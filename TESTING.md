@@ -347,8 +347,8 @@ is WAN-scale; validating it, and the budget-aware composing-timeout fix,
 is the reopened task-33's remaining work, owned by wave-2 (task-15) and
 tied to the real-RTT re-measure (task-35).
 
-**Header hygiene** (`daemon/src/server.rs`, pinned by
-`daemon/tests/header_hygiene.rs`): the daemon is a transparent proxy, so
+**Header hygiene** (`daemon-core/src/server.rs`, pinned by
+`daemon-core/tests/header_hygiene.rs`): the daemon is a transparent proxy, so
 the policy is **strip a fixed hop-by-hop set, forward everything else
 verbatim** (the inverse of a curated allowlist — the client-verified
 content fields must all survive). STRIP = the RFC 7230 §6.1 hop-by-hop
@@ -1032,7 +1032,7 @@ gate (wave-1 S1).
 
 S6. **Peer-served NAR (the core p2p acceptance signal).** In a >=2-node
 testbed, node A resolves a path's NarHash (via the discovery layer),
-fetches the NAR from node B over iroh (whole-blob), and it passes the
+fetches the NAR from node B over libp2p, and it passes the
 NarHash gate — byte-identical to what cache.nixos.org would serve. The
 measurement (net-upstream-egress-v2) counts this as a VALID 0-egress
 crossing (a real offload). If S6 can pass while bytes crossed the cache
@@ -1065,7 +1065,7 @@ Everything up to S9 measures either two nodes or a swarm of daemon
 *processes* fed synthetic payloads with a host-side HTTP reader standing
 in for nix. S10 is the deployment-shaped case: **≥10 containers, each a
 real nix client plus a daemon, substituting a real closure, with NAR
-bytes actually crossing iroh.**
+bytes actually crossing the peer transport (libp2p).**
 
 The load-bearing distinction is **cold-start vs steady state**, and it
 invalidates a naive reading of every offload number published so far. At
@@ -1186,9 +1186,9 @@ profiler, policy thresholds, gossip) is a velocity surface.
 enforced by round-trip tests, which are blind to exactly the change that
 splits a network: rename a field or retag a variant and encode+decode
 still agree with each other, just not with the other node. The bytes are
-now pinned in `daemon/tests/golden/claim_wire_v1.json` and checked in
+now pinned in `daemon-core/tests/golden/claim_wire_v1.json` and checked in
 both directions — what we emit and what we accept — by
-`daemon/tests/claim_wire_golden.rs`. Proven to bite: renaming
+`daemon-core/tests/claim_wire_golden.rs`. Proven to bite: renaming
 `HoldAnswer::Absent`'s tag and renaming `Claim::holders` on the wire each
 turn a named vector red. Changing a vector is a RE-FREEZE; the correct
 response to a failure is a `schema_version` bump or a revert, never an
@@ -1218,7 +1218,7 @@ described:
   batch answer is the first message whose SHAPE resembles a listing. The
   answer is positional over keys the asker named and carries no keys of
   its own — the golden bytes contain no `sha256:` string at all — and
-  `daemon/tests/no_enumeration.rs` makes it structural: across
+  `daemon-core/tests/no_enumeration.rs` makes it structural: across
   `claim`/`availability`/`discovery` — three modules, and NO others — a
   plural holdings return requires named keys in its parameters. That
   guard proves it bites against a synthetic

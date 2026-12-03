@@ -109,7 +109,8 @@ iroh crate ever appears.
 `EndpointId`, get authenticated QUIC bytes") but has no content-provider routing — it
 answers "*where is this node?*", never "*who has hash X?*". So discovery uses
 libp2p-kad's `get_providers`, adopted from a mainnet-proven library rather than
-hand-rolled, and iroh-blobs remains an optional transport backend.
+hand-rolled. (An iroh backend existed and was removed as unused; it is recoverable
+from git commit 6868d31.)
 
 **Bootstrapping the first peer.** A DHT can't start from nothing. On a **LAN** this is
 zero-config: mDNS finds neighbours by multicast and hands their addresses to the kad
@@ -138,7 +139,7 @@ picked up automatically for paths fetched through the daemon
 wired up yet.
 
 Crates: `peer-fabric/` (the seam, zero p2p deps) · `fabric-libp2p/` (primary backend) ·
-`fabric-iroh/` (optional backend) · `daemon-core/` (stack-neutral frontend) ·
+`daemon-core/` (stack-neutral frontend) ·
 `daemon-libp2p/` (the primary binary) · `testproxy/` (permanent test fixture owning all
 fault injection). Design: `docs/peer-fabric-seam.md`.
 

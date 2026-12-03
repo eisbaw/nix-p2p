@@ -3,8 +3,8 @@
 The reusable CPU/RAM/wall-clock instrument for the **primary libp2p path**. This is
 **instrumentation only** — it produces no policy evidence, no PRD success claim, and gates
 nothing. The value-thesis measurement is TASK-237, a separate thing; the bespoke iroh-path
-harnesses (`just iroh-bench`, `scripts/profile_p2p.py`, task-65 fitters) are left in place
-and are explicitly **not** what this replaces day-to-day.
+harnesses (`scripts/profile_p2p.py`, task-65 fitters) are not what this replaces; their
+swarm/size arms refuse to run since the iroh backend was removed (re-port: TASK-330).
 
 ## What it targets
 
@@ -243,7 +243,7 @@ The compression sweeps above **exclude** discovery latency (PRD risk 3), and it 
 unmeasured leg. This is the first real measurement of the **shipped** libp2p discovery path —
 mDNS peer-discovery + kad `get_providers` — in **integer milliseconds**. It is produced, not
 modelled: `fabric-libp2p` emits a `DISCOVERY-LATENCY-*` `tracing::info!` marker at each real
-boundary (`swarm.rs`), the composite `/bin/daemon` installs the subscriber when `RUST_LOG` is
+boundary (`swarm.rs`), `daemon-libp2p` installs the subscriber when `RUST_LOG` is
 set (TASK-272 `init_tracing`), and `just discovery-latency` drives a real two-node zero-bootstrap
 mDNS fetch and parses the integers **from the raw daemon logs** into `evidence/task-272/`
 (`discovery-latency.json` + `lp-provider.log` / `lp-consumer.log`).
