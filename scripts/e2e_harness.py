@@ -86,14 +86,6 @@ HOST_DAEMON = 18082
 # (8082..8113 / 18082..18113) that fails fast on an absurd value.
 MAX_DAEMON_CHAIN = 32
 
-# Ceiling on `p2p_holders=N` (task-42 swarm profiling): a p2p pod takes in-pod
-# port DAEMON_PORT+i and host port HOST_DAEMON+i for node-a plus each holder, so
-# N holders occupy N+1 ports. 30 keeps the whole swarm inside the same
-# 8082..8113 / 18082..18113 band MAX_DAEMON_CHAIN reserves, and matches the
-# TESTING.md S5 "target 1..30 nodes" range - above that the sweep would silently
-# collide with whatever else the host published.
-MAX_P2P_HOLDERS = 30
-
 # Where a daemon's on-disk state (its narinfo disk cache) is mounted inside the
 # container when a pod is given a `state_root`. The HOST side of that mount is
 # what task-42 walks to measure disk footprint: host-side on purpose, because
@@ -120,8 +112,7 @@ READY_TIMEOUT_S = 45.0
 
 # --- libp2p (S7, TASK-161) ----------------------------------------------------
 # The kad/identify network scope every libp2p node in an S7 pod shares (mismatched
-# scopes give distinct kad protocol names, so the nodes never meet). Distinct from
-# the iroh "offline-test" endpoint scope; the two backends are independent.
+# scopes give distinct kad protocol names, so the nodes never meet).
 LIBP2P_SCOPE = "e2e-s7"
 # Container mount for the TASK-103 public-NAR allowlist (a dedicated NON-world-writable
 # writable dir; the store refuses a 0777 parent like /tmp). The host side is created 0755
@@ -398,10 +389,10 @@ def build_tamper_tree(fixtures: Fixtures, scratch: Path, kind: str) -> Path:
 
 @dataclass
 class P2pSeed:
-    """One raw NAR node B will seed into its iroh provider, plus the NarHash it
-    backs. `filename` is the file's in-mount name (/srv/seed/<filename>);
-    `nar_hash` is the full `sha256:<base32>` the narinfo carries; `nar_size` is the
-    uncompressed byte length node B's provider counter should report per serve."""
+    """One raw NAR a libp2p provider seeds, plus the NarHash it backs. `filename`
+    is the file's in-mount name (/srv/seed/<filename>); `nar_hash` is the full
+    `sha256:<base32>` the narinfo carries; `nar_size` is the uncompressed byte
+    length of the served NAR."""
 
     filename: str
     nar_hash: str
@@ -413,12 +404,12 @@ def build_p2p_seed_dir(
     fixtures: Fixtures, scratch: Path, attrs: list[str]
 ) -> tuple[Path, list[P2pSeed]]:
     """Materialise the RAW (uncompressed) NAR for each `attr` into a fresh scratch
-    dir node B mounts and seeds. Already-raw NARs are copied; xz NARs are
+    dir a provider mounts and seeds. Already-raw NARs are copied; xz NARs are
     decompressed with stdlib `lzma` - so an `xz` fixture exercises the task-49
-    compressed->raw narinfo rewrite while node B still serves the raw bytes whose
+    compressed->raw narinfo rewrite while the provider still serves the raw bytes whose
     sha256 is the signed NarHash (Nix's gate 2 re-checks that on the client, so a
     wrong decompression fails LOUD rather than silently). zstd is unsupported here
-    (no stdlib codec); pick raw/xz attrs for S6.
+    (no stdlib codec); pick raw/xz attrs.
     """
     seed_dir = scratch / "seed"
     seed_dir.mkdir(parents=True)
@@ -605,10 +596,6 @@ class Pod:
         expect,
         daemon_extra_args: tuple[str, ...] = (),
         daemon_chain: int = 0,
-        p2p_seed_dir: Path | None = None,
-        p2p_seeds: tuple[P2pSeed, ...] = (),
-        p2p_claim_overrides: dict[str, str] | None = None,
-        p2p_holders: int = 1,
         state_root: Path | None = None,
         libp2p_seed_dir: Path | None = None,
         libp2p_provider_seeds: tuple[P2pSeed, ...] = (),
@@ -616,49 +603,16 @@ class Pod:
         libp2p_store_supply: bool = False,
         libp2p_announce_after_fetch: bool = False,
         libp2p_seed_and_grow: bool = False,
-        libp2p_thin_provider: bool = False,
         libp2p_announce_budget: int = 256,
         libp2p_leech: bool = False,
         libp2p_consumer_status_port: int | None = None,
         proxy_write_idle_ms: int | None = None,
-        daemon_binary: str = "/bin/daemon",
+        daemon_binary: str = "/bin/daemon-libp2p",
     ):
         self.ctx = ctx
         self.pod = f"{POD_PREFIX}-{name}"
         self.served_cache = served_cache
         self.proxy_write_idle_ms = proxy_write_idle_ms
-        # p2p (task-41, S6): a TWO-NODE topology - node B runs an iroh provider
-        # seeded from `p2p_seed_dir`, node A is wired to fetch those NARs from B
-        # over iroh. Mutually exclusive with the single-daemon / chain paths. The
-        # two nodes share the pod's loopback netns, so node A dials node B's iroh
-        # endpoint on 127.0.0.1 (verified this crosses the container sandbox netns).
-        self.p2p = bool(p2p_seeds)
-        self.p2p_seed_dir = p2p_seed_dir
-        self.p2p_seeds = tuple(p2p_seeds)
-        # Optional per-NarHash blake3 override (the corruption bite): serve a claim
-        # whose content id points at a DIFFERENT seeded file, so node A fetches a
-        # valid-but-wrong NAR that passes the transport gate yet fails Nix's
-        # sha256==NarHash gate. Maps nar_hash -> the filename whose blake3 to use.
-        self.p2p_claim_overrides = dict(p2p_claim_overrides or {})
-        # SWARM (task-42): how many HOLDER peers this p2p pod runs. 1 is the
-        # task-41 two-node S6 topology and is what every existing scenario gets,
-        # byte-for-byte unchanged. N > 1 adds node-b2..node-bN, each a real,
-        # independently-seeded iroh provider process, so a resource sweep has a
-        # peer-count axis with REAL points instead of extrapolating from 2.
-        #
-        # HONEST LIMITATION, stated where it is created rather than discovered in
-        # the report: node A's claims all name holder `node-b`. `InMemoryDiscovery
-        # ::announce` REPLACES on key, so a multi-holder claim cannot be expressed
-        # through `--p2p-claim` today (last write wins) - the swarm therefore
-        # measures what N peer PROCESSES plus an N-entry peer address book cost,
-        # NOT holder-selection or dial fan-out across N candidates. Multi-holder
-        # claims are TASK-43/47 territory.
-        self.p2p_holders = int(p2p_holders)
-        if self.p2p and not (1 <= self.p2p_holders <= MAX_P2P_HOLDERS):
-            die(
-                f"Pod: p2p_holders={self.p2p_holders} outside 1..{MAX_P2P_HOLDERS} "
-                "(higher counts collide with other published host ports)"
-            )
         # libp2p (S7, TASK-161): a THREE-daemon decentralized topology - a dedicated
         # BOOT node (a PURE kad router, FIXED identity, holds NO content and never
         # announces), a PROVIDER `P` that seeds the real target NAR and joins the DHT
@@ -666,7 +620,7 @@ class Pod:
         # a lone genesis provider cannot), and a CONSUMER `C` wired to bootstrap off
         # BOOT ALONE - never told P's dial address. C discovers P via libp2p-kad
         # get_providers and resolves P's dial address via kad peer-routing (both inside
-        # the fabric, TASK-159/169). Mutually exclusive with the iroh p2p and the plain
+        # the fabric, TASK-159/169). Mutually exclusive with the plain
         # daemon/chain paths. All three share the pod's loopback netns (an HONEST scope
         # limit vs a separate-netns routed network - see `_create_libp2p`). BOOT (C's
         # only direct peer) holding NO content is what makes the F1 load-bearing
@@ -705,13 +659,6 @@ class Pod:
         # at the SAME time - the exact combo the pre-278 mode-select silently dropped. The scenario
         # drives A to ALSO self-fetch a DISTINCT path and grow, proving both legs live in one fabric.
         self.libp2p_seed_and_grow = bool(libp2p_seed_and_grow)
-        # TASK-279 AC#4: run the PROVIDER slot `A` on the THIN `/bin/daemon-libp2p` binary (the
-        # primary NORTH-STAR node) instead of the composite `/bin/daemon`, so the ADDITIVE supply
-        # path (seed leg + announce-after-fetch union) is e2e-covered on the thin binary, not only
-        # unit-tested. The thin binary accepts the SAME provider flags (it is exercised as a full
-        # HTTP+libp2p node by the leech scenario); only the binary name and its boot log prefix
-        # differ, and the additive report + LIBP2P-SEED/ANNOUNCE-AFTER-FETCH markers are identical.
-        self.libp2p_thin_provider = bool(libp2p_thin_provider)
         self.libp2p_announce_budget = int(libp2p_announce_budget)
         # TASK-78 (leech / consume-only): the node in the PROVIDER slot `A` is instead launched as a
         # `--libp2p-leech` CONSUMER - it fetches the target through its own daemon (so it HOLDS the
@@ -722,12 +669,10 @@ class Pod:
         # with A as an announce-after-fetch provider (0 upstream on B instead of >=1). A leech needs
         # no trusted key / allowlist (it never announces), so those are not required here.
         self.libp2p_leech = bool(libp2p_leech)
-        # TASK-242 item 3: when set, the CONSUMER runs the primary `/bin/daemon-libp2p` binary (the
-        # one carrying the operator observability surface) with `--status-listen 127.0.0.1:<port>`,
+        # TASK-242 item 3: when set, the CONSUMER runs with `--status-listen 127.0.0.1:<port>`,
         # so the containerized dependency-outage drill can read the LIVE `/nix-p2p/status` surface
         # from inside the consumer container (via `podman exec`) and watch bootstrap health flip when
-        # BOOT is killed. `None` (every existing scenario) leaves the consumer on `/bin/daemon` with
-        # no admin surface — byte-identical to before.
+        # BOOT is killed. `None` (every other scenario) runs the consumer with no admin surface.
         self.libp2p_consumer_status_port = (
             int(libp2p_consumer_status_port)
             if libp2p_consumer_status_port is not None
@@ -768,8 +713,8 @@ class Pod:
         # `--libp2p-listen` AND the address it announces/resolves to). The oracle asserts
         # NO consumer bootstrap entry resolves to any of these (out-of-band injection).
         self.libp2p_provider_listen_addrs: set[str] = set()
-        if self.libp2p and (with_daemon or daemon_chain or bool(p2p_seeds)):
-            die("Pod: libp2p is mutually exclusive with with_daemon/daemon_chain/p2p")
+        if self.libp2p and (with_daemon or daemon_chain):
+            die("Pod: libp2p is mutually exclusive with with_daemon/daemon_chain")
         # Optional HOST directory under which each daemon role gets its own
         # bind-mounted state dir (used as `--narinfo-cache-dir`). Present so
         # task-42 can measure a node's on-disk footprint by walking the host side
@@ -777,10 +722,6 @@ class Pod:
         # the image. None means there is no host-persisted state mount; the daemon
         # may still keep pod-local state for the lifetime of its container.
         self.state_root = Path(state_root).resolve() if state_root else None
-        # Parsed once node B announces (node_id, sockets); oracles read it.
-        self.iroh_identity: tuple[str, str] | None = None
-        if self.p2p and (with_daemon or daemon_chain):
-            die("Pod: p2p is mutually exclusive with with_daemon / daemon_chain")
         # `daemon_chain=N` (task-11) runs N product daemons in series:
         # client -> daemon-1 -> ... -> daemon-N -> testproxy. It is mutually
         # exclusive with the single-daemon `with_daemon` path so the 15 existing
@@ -871,15 +812,6 @@ class Pod:
             # bootstrap (a pure kad router, no content). Bring-up order (BOOT, then P,
             # then C) is handled in `_create_libp2p`; this list is the PORT/HTTP order.
             return ["lp-consumer", "lp-provider", "lp-boot"]
-        if self.p2p:
-            # node-a (index 0 -> DAEMON_PORT, the client's substituter) first so
-            # the generic publish/await loops map it to the standard daemon ports;
-            # node-b (index 1 -> DAEMON_PORT+1) is the iroh provider that every
-            # claim names. node-b2..node-bN (task-42 swarm) are additional real
-            # provider processes at DAEMON_PORT+2.. - the peer-count axis.
-            return ["node-a", "node-b"] + [
-                f"node-b{i}" for i in range(2, self.p2p_holders + 1)
-            ]
         if self.daemon_chain:
             return [f"daemon-{i}" for i in range(1, self.daemon_chain + 1)]
         if self.with_daemon:
@@ -930,29 +862,6 @@ class Pod:
         if self.state_root is None:
             return []
         return ["--narinfo-cache-dir", DAEMON_STATE_MOUNT]
-
-    def _iroh_runtime_flags(self, role: str) -> list[str]:
-        """Hermetic Iroh runtime inputs for p2p scenarios.
-
-        Each daemon container has its own filesystem/state mount, so the same
-        in-container path is node-local. The explicit offline scope is part of
-        the test contract: no relay, address lookup, port mapping or public bind.
-        """
-        parent = DAEMON_STATE_MOUNT if self.state_root is not None else "/tmp"
-        try:
-            role_offset = self._daemon_roles().index(role)
-        except ValueError as error:
-            raise RuntimeError(
-                f"unknown daemon role for Iroh port: {role!r}"
-            ) from error
-        return [
-            "--iroh-state-dir",
-            f"{parent}/iroh",
-            "--iroh-endpoint-scope",
-            "offline-test",
-            "--iroh-port",
-            str(36000 + role_offset),
-        ]
 
     def _assert_no_secret_key_served(self) -> None:
         """AC#5, observed at the RIGHT boundary: walk the exact host tree that
@@ -1083,8 +992,6 @@ class Pod:
         # chain carried the payload, no hop skipped.
         if self.libp2p:
             self._create_libp2p()
-        elif self.p2p:
-            self._create_p2p()
         else:
             roles = self._daemon_roles()
             for i, role in enumerate(roles):
@@ -1116,107 +1023,6 @@ class Pod:
                     ]
                 )
         self._await_ready()
-
-    def _create_p2p(self) -> None:
-        """Two-phase p2p bring-up (S6, swarm-capable): start every HOLDER node
-        (iroh provider, seeded), read each announced iroh identity + per-blob
-        content ids from its log, then start node A wired to dial ALL of them and
-        to claim each NarHash from `node-b`. Node A can only be configured AFTER
-        the holders announce, so this cannot use the single-shot loop.
-
-        With `p2p_holders=1` this is exactly the task-41 two-node S6 topology.
-        With N > 1 it is a swarm of N independent provider PROCESSES - the
-        peer-count axis task-42 fits. Every holder seeds the SAME NARs, so the
-        per-node cost is comparable across the swarm; only node-b is claimed
-        (see `p2p_holders` for why a multi-holder claim is not expressible yet).
-        """
-        node_a_port = DAEMON_PORT  # index 0: the client's substituter target
-        proxy = f"http://127.0.0.1:{PROXY_PORT}"
-
-        # -- holders: provider + HTTP daemon, each seeded with every raw NAR --
-        seed_args: list[str] = []
-        for seed in self.p2p_seeds:
-            seed_args += ["--iroh-seed-nar", f"/srv/seed/{seed.filename}"]
-        if self.p2p_seed_dir is None:
-            die("Pod: p2p_seeds given without p2p_seed_dir")
-        holder_roles = self._daemon_roles()[1:]
-        for offset, role in enumerate(holder_roles):
-            run(
-                [
-                    self._pm,
-                    "run",
-                    "-d",
-                    "--pod",
-                    self.pod,
-                    "--name",
-                    self._c(role),
-                    "--label",
-                    PROJECT_LABEL,
-                    "--volume",
-                    f"{self.p2p_seed_dir}:/srv/seed:ro",
-                    *self._state_args(role),
-                    self.ctx.image,
-                    "/bin/daemon",
-                    "--listen",
-                    f"0.0.0.0:{DAEMON_PORT + 1 + offset}",
-                    "--upstream",
-                    proxy,
-                    "--iroh-provider",
-                    "--iroh-print-peer-address",
-                    *self._iroh_runtime_flags(role),
-                    *self._daemon_state_flags(),
-                    *seed_args,
-                ]
-            )
-        # Await each holder's identity SEPARATELY. Fail-closed by construction:
-        # `_await_iroh_identity` dies if a holder never announces, so a swarm
-        # point can never be recorded with a node that silently failed to come up.
-        holders: list[tuple[str, str, dict[str, str]]] = [
-            self._await_iroh_identity(role, len(self.p2p_seeds))
-            for role in holder_roles
-        ]
-        node_id, sockets, blake3_by_path = holders[0]
-        self.iroh_identity = (node_id, sockets)
-
-        # -- node A: iroh client wired to EVERY holder's identity + one claim per
-        # seed (all naming holder 0, `node-b`) --
-        peer_args: list[str] = []
-        for holder_id, holder_sockets, _ in holders:
-            peer_args += ["--iroh-peer", f"{holder_id}@{holder_sockets}"]
-        claim_args: list[str] = []
-        for seed in self.p2p_seeds:
-            # The corruption bite points a NarHash at a DIFFERENT file's blake3.
-            src_file = self.p2p_claim_overrides.get(seed.nar_hash, seed.filename)
-            blake3 = blake3_by_path.get(f"/srv/seed/{src_file}")
-            if blake3 is None:
-                self._dump_logs()
-                die(f"node B never announced a blake3 for /srv/seed/{src_file}")
-            claim_args += ["--p2p-claim", f"{seed.nar_hash}={blake3}@{node_id}"]
-        run(
-            [
-                self._pm,
-                "run",
-                "-d",
-                "--pod",
-                self.pod,
-                "--name",
-                self._c("node-a"),
-                "--label",
-                PROJECT_LABEL,
-                *self._state_args("node-a"),
-                self.ctx.image,
-                "/bin/daemon",
-                "--listen",
-                f"0.0.0.0:{node_a_port}",
-                "--upstream",
-                proxy,
-                *self._iroh_runtime_flags("node-a"),
-                *peer_args,
-                *claim_args,
-                *self._daemon_state_flags(),
-                *self.daemon_extra_args,
-            ]
-        )
 
     def _create_libp2p(self) -> None:
         """Three-daemon decentralized libp2p bring-up (S7, TASK-161).
@@ -1276,7 +1082,7 @@ class Pod:
                 PROJECT_LABEL,
                 *self._state_args("lp-boot"),
                 self.ctx.image,
-                "/bin/daemon",
+                "/bin/daemon-libp2p",
                 "--listen",
                 f"0.0.0.0:{DAEMON_PORT + 2}",
                 "--upstream",
@@ -1373,13 +1179,8 @@ class Pod:
             if self.libp2p_announce_after_fetch
             else proxy
         )
-        # TASK-279 AC#4: the ADDITIVE provider may run on the THIN `/bin/daemon-libp2p` (primary
-        # NORTH-STAR binary) so its seed+grow union path is e2e-covered, not just the composite's.
-        provider_bin = (
-            "/bin/daemon-libp2p" if self.libp2p_thin_provider else "/bin/daemon"
-        )
         daemon_argv = [
-            provider_bin,
+            "/bin/daemon-libp2p",
             "--listen",
             f"0.0.0.0:{DAEMON_PORT + 1}",
             "--upstream",
@@ -1446,15 +1247,8 @@ class Pod:
         self.libp2p_provider_listen_addrs.add(prov_listen)
 
         # 3. C (consumer): bootstraps to BOOT ALONE. NO provider-addr injection.
-        # TASK-242: the dependency-outage drill runs C on the PRIMARY /bin/daemon-libp2p binary (the
-        # one carrying the operator --status surface) + a loopback --status-listen, so the drill can
-        # read live bootstrap health from inside the container. Every other libp2p scenario keeps C
-        # on /bin/daemon (no admin surface) byte-identical to before.
-        consumer_binary = (
-            "/bin/daemon-libp2p"
-            if self.libp2p_consumer_status_port is not None
-            else "/bin/daemon"
-        )
+        # TASK-242: the dependency-outage drill adds a loopback --status-listen so it can read
+        # live bootstrap health from inside the container.
         status_flags = (
             ["--status-listen", f"127.0.0.1:{self.libp2p_consumer_status_port}"]
             if self.libp2p_consumer_status_port is not None
@@ -1473,7 +1267,7 @@ class Pod:
                 PROJECT_LABEL,
                 *self._state_args("lp-consumer"),
                 self.ctx.image,
-                consumer_binary,
+                "/bin/daemon-libp2p",
                 "--listen",
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
@@ -1512,10 +1306,9 @@ class Pod:
         origin = f"http://127.0.0.1:{ORIGIN_PORT}"
 
         # A: the leech in the provider slot (port+1). Origin-direct upstream keeps the proxy cold.
-        # TASK-78 (fix): the leech node runs the PRIMARY /bin/daemon-libp2p binary, whose --libp2p-leech
-        # wraps the fabric in peer_fabric::LeechFabric and threads it into daemon_core::run - so this
-        # scenario exercises the CAPABILITY-SEAM mask end to end (not the composite daemon's separate
-        # consume-only NarSource path).
+        # TASK-78 (fix): daemon-libp2p's --libp2p-leech wraps the fabric in peer_fabric::LeechFabric
+        # and threads it into daemon_core::run - so this scenario exercises the CAPABILITY-SEAM mask
+        # end to end.
         run(
             [
                 self._pm,
@@ -1561,7 +1354,7 @@ class Pod:
                 PROJECT_LABEL,
                 *self._state_args("lp-consumer"),
                 self.ctx.image,
-                "/bin/daemon",
+                "/bin/daemon-libp2p",
                 "--listen",
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
@@ -1587,13 +1380,8 @@ class Pod:
         the node never announces within the readiness window (never wires a dead peer).
         """
         deadline = time.time() + READY_TIMEOUT_S
-        # TASK-279 AC#4: accept BOTH provider-address spellings - the composite `/bin/daemon` prints
-        # `listen=<csv>` while the thin `/bin/daemon-libp2p` prints `addrs=<csv>` (the same drift the
-        # lan-share awaits already handle). Either way the captured value is a comma-separated
-        # multiaddr list the loopback filter below consumes.
-        addr_re = re.compile(
-            r"LIBP2P-PROVIDER-ADDR peer_id=(\S+) (?:listen|addrs)=(\S+)"
-        )
+        # The captured value is a comma-separated multiaddr list the loopback filter below consumes.
+        addr_re = re.compile(r"LIBP2P-PROVIDER-ADDR peer_id=(\S+) addrs=(\S+)")
         # Matches BOTH the seed-nar announce (`LIBP2P-SEED`) and the STORE-supply announce
         # (`LIBP2P-PROVIDE-STORE`, TASK-194), so identity-await works in either provider mode.
         seed_re = re.compile(r"LIBP2P-(?:SEED|PROVIDE-STORE) narhash=(\S+) ")
@@ -1637,50 +1425,6 @@ class Pod:
                 self._dump_logs()
                 die(f"{role} did not become HTTP-ready at {url}")
             time.sleep(0.25)
-
-    def _await_iroh_identity(
-        self, role: str, n_seeds: int
-    ) -> tuple[str, str, dict[str, str]]:
-        """Poll `role`'s log for the provider's announced identity + seed content
-        ids. Returns (node_id, dialable_sockets_csv, {seed_path: blake3}). Filters
-        the announced sockets to loopback IPv4 because the harness' peer format
-        uses that deterministic in-pod address; the offline profile's IPv6
-        loopback address is intentionally not needed here."""
-        deadline = time.time() + READY_TIMEOUT_S
-        addr_re = re.compile(r"IROH-PROVIDER-ADDR node_id=(\S+) sockets=(\S+)")
-        seed_re = re.compile(r"IROH-SEED path=(\S+) bytes=\d+ blake3=(\S+)")
-        while True:
-            log = self.logs(role)
-            addr = addr_re.search(log)
-            seeds = dict(seed_re.findall(log))
-            if addr and len(seeds) >= n_seeds:
-                node_id, sockets_csv = addr.group(1), addr.group(2)
-                socks = [
-                    s for s in sockets_csv.split(",") if s.startswith("127.0.0.1:")
-                ]
-                socks = socks or sockets_csv.split(",")
-                return node_id, ",".join(socks), seeds
-            if time.time() > deadline:
-                self._dump_logs()
-                die(f"{role} never announced its iroh identity + {n_seeds} seed(s)")
-            time.sleep(0.25)
-
-    def node_b_served_bytes(
-        self, want_at_least: int = 1, timeout_s: float = 5.0
-    ) -> int:
-        """The GROUND-TRUTH peer-served byte count: the max `IROH-SERVED-TOTAL
-        bytes=N` node B has logged (from its own iroh provider counter, NOT node
-        A's self-report). Polls up to `timeout_s` for the counter to reach
-        `want_at_least`, since node B's monitor logs it slightly after a fetch."""
-        served_re = re.compile(r"IROH-SERVED-TOTAL bytes=(\d+)")
-        deadline = time.time() + timeout_s
-        best = 0
-        while True:
-            vals = [int(m) for m in served_re.findall(self.logs("node-b"))]
-            best = max([best, *vals])
-            if best >= want_at_least or time.time() > deadline:
-                return best
-            time.sleep(0.2)
 
     def libp2p_consumer_argv(self) -> list[str]:
         """The exact argv the consumer (`lp-consumer`) container was launched with,
@@ -2216,7 +1960,7 @@ class Libp2pNetnsTopology:
                 "--ip",
                 self.IP_BOOT,
                 self.ctx.image,
-                "/bin/daemon",
+                "/bin/daemon-libp2p",
                 "--listen",
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
@@ -2286,7 +2030,7 @@ class Libp2pNetnsTopology:
                 f"{self.seed_dir}:/srv/seed:ro",
                 *allowlist_mount,
                 self.ctx.image,
-                "/bin/daemon",
+                "/bin/daemon-libp2p",
                 "--listen",
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
@@ -2320,7 +2064,7 @@ class Libp2pNetnsTopology:
                 "--ip",
                 self.IP_CONSUMER,
                 self.ctx.image,
-                "/bin/daemon",
+                "/bin/daemon-libp2p",
                 "--listen",
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
@@ -2404,13 +2148,8 @@ class Libp2pNetnsTopology:
         return (peer_id, announced_listen_csv). Fail-closed: dies if it never
         announces (never wires a dead peer)."""
         deadline = time.time() + READY_TIMEOUT_S
-        # TASK-279 AC#4: accept BOTH provider-address spellings - the composite `/bin/daemon` prints
-        # `listen=<csv>` while the thin `/bin/daemon-libp2p` prints `addrs=<csv>` (the same drift the
-        # lan-share awaits already handle). Either way the captured value is a comma-separated
-        # multiaddr list the loopback filter below consumes.
-        addr_re = re.compile(
-            r"LIBP2P-PROVIDER-ADDR peer_id=(\S+) (?:listen|addrs)=(\S+)"
-        )
+        # The captured value is a comma-separated multiaddr list the loopback filter below consumes.
+        addr_re = re.compile(r"LIBP2P-PROVIDER-ADDR peer_id=(\S+) addrs=(\S+)")
         # Matches BOTH the seed-nar announce (`LIBP2P-SEED`) and the STORE-supply announce
         # (`LIBP2P-PROVIDE-STORE`, TASK-194), so identity-await works in either provider mode.
         seed_re = re.compile(r"LIBP2P-(?:SEED|PROVIDE-STORE) narhash=(\S+) ")
@@ -2532,10 +2271,11 @@ class Libp2pMdnsTopology:
     oracle (no bootstrap, no provider-addr) AND by the mutation the caller runs (different
     `--libp2p-scope` => the scoped kad protocol refuses the join => upstream fallback).
 
-    Consumers are launched with `--libp2p-leech` (honest consume-only) but the COMPOSITE
-    `/bin/daemon` runs kad in SERVER mode (flag-authoritative, TASK-120 fix-C deferred), so a
-    consumer STORES the provider's put-record and satisfies the lone provider's put-quorum -
-    which is why a two-node P+C topology can bootstrap with no dedicated router.
+    Consumers are launched with `--libp2p-leech` (honest consume-only). KNOWN OPEN: daemon-libp2p
+    runs consume-only as a kad CLIENT, so a leech consumer does not store the provider's
+    put-record; whether a two-node P+C topology still reaches the lone provider's put-quorum with
+    no dedicated router is unverified on this binary (the retired composite ran leeches as kad
+    servers, which is what this topology was designed around).
     """
 
     SUBNET = "10.211.33.0/24"
@@ -2569,7 +2309,7 @@ class Libp2pMdnsTopology:
         # `lan-share.v1` from the profile, so the caller must set the whole pool to lan-share.v1).
         zeroconfig_roles: tuple[str, ...] = (),
         # TASK-283: extra environment passed into the DAEMON containers only (never origin/proxy).
-        # The discovery-latency scenario sets {"RUST_LOG": "info"} so the composite /bin/daemon's
+        # The discovery-latency scenario sets {"RUST_LOG": "info"} so daemon-libp2p's
         # `init_tracing()` (TASK-272) installs its stderr subscriber and the fabric-libp2p
         # `DISCOVERY-LATENCY-*` markers surface in `podman logs`. Empty by default so every OTHER
         # scenario sharing this topology stays byte-for-byte unchanged (no subscriber installed).
@@ -2761,7 +2501,7 @@ class Libp2pMdnsTopology:
                         ip,
                         *self._env_args(),
                         self.ctx.image,
-                        "/bin/daemon",
+                        "/bin/daemon-libp2p",
                         "--listen",
                         f"0.0.0.0:{DAEMON_PORT}",
                         "--upstream",
@@ -2820,7 +2560,7 @@ class Libp2pMdnsTopology:
             *allowlist_mount,
             *self._env_args(),
             self.ctx.image,
-            "/bin/daemon",
+            "/bin/daemon-libp2p",
             "--listen",
             f"0.0.0.0:{DAEMON_PORT}",
             "--upstream",
@@ -2892,7 +2632,7 @@ class Libp2pMdnsTopology:
         via mDNS, so the announce lands with no external supervisor. Dies LOUD if the provider
         exits (announce hard-failed) or never announces within `window_s`."""
         deadline = time.time() + window_s
-        addr_re = re.compile(r"LIBP2P-PROVIDER-ADDR peer_id=(\S+) listen=(\S+)")
+        addr_re = re.compile(r"LIBP2P-PROVIDER-ADDR peer_id=(\S+) addrs=(\S+)")
         seed_re = re.compile(r"LIBP2P-(?:SEED|PROVIDE-STORE) narhash=(\S+) ")
         while time.time() < deadline:
             log = self.logs(role)
@@ -3414,7 +3154,7 @@ class Libp2pIsolationBridgeTopology:
                              POSITIVE CONTROL — H fetches K from P peer-served (0 upstream), proving
                              the lan-share.v1 DHT works, so the P_pub negative below is not vacuous.
       * X   (lp-bridge)    : the malicious/misconfigured DUAL-HOMED same-network bridge. A STANDARD
-                             `/bin/daemon` on the un-scoped default scope `v1`, on BOTH nets
+                             `/bin/daemon-libp2p` on the un-scoped default scope `v1`, on BOTH nets
                              (`--network lan --network public`). P discovers X via mDNS on the LAN;
                              X is wired toward the public side. X reuses the FIXED BOOT identity
                              (LIBP2P_BOOT_SEED_HEX -> LIBP2P_BOOT_PEER_ID) so P_pub can bootstrap to
@@ -3611,7 +3351,7 @@ class Libp2pIsolationBridgeTopology:
                 "--ip",
                 self.IP_H,
                 self.ctx.image,
-                "/bin/daemon",
+                "/bin/daemon-libp2p",
                 "--listen",
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
@@ -3635,7 +3375,7 @@ class Libp2pIsolationBridgeTopology:
         # VALIDATED (2026-08-20, rootless podman): `--network lan --network public` attaches BOTH
         #   NICs and the `--network <net>:ip=<addr>` pin form is accepted by rootless netavark here, so
         #   IP_X_LAN/IP_X_PUB address X's REAL interfaces (P_pub's bootstrap to IP_X_PUB and the LAN
-        #   readiness probe on IP_X_LAN both succeed). The composite /bin/daemon accepts the wildcard
+        #   readiness probe on IP_X_LAN both succeed). The daemon accepts the wildcard
         #   --libp2p-listen (X binds and routes). STILL OPEN (identify non-vacuity, below): whether X
         #   then ADVERTISES the concrete 203.0.113.20 to P over identify is NOT directly observed — the
         #   DIAL/identify GREEN is consistent with "advertised-then-filtered" OR "never advertised".
@@ -3653,7 +3393,7 @@ class Libp2pIsolationBridgeTopology:
                 "--network",
                 f"{self.PUB_NET}:ip={self.IP_X_PUB}",
                 self.ctx.image,
-                "/bin/daemon",
+                "/bin/daemon-libp2p",
                 "--listen",
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
@@ -3691,7 +3431,7 @@ class Libp2pIsolationBridgeTopology:
                 "--ip",
                 self.IP_P_PUB,
                 self.ctx.image,
-                "/bin/daemon",
+                "/bin/daemon-libp2p",
                 "--listen",
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
@@ -6265,265 +6005,10 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
         )
 
 
-# ---- S6: peer-served NAR over iroh (task-41, the wave-2 acceptance signal) --
-#
-# Topology: node B seeds the raw NARs into an iroh provider; node A resolves each
-# NarHash via a configured claim and fetches the NAR from B over iroh (whole-blob,
-# BLAKE3-gated), rewrites the narinfo to raw (task-49), and a REAL nix client
-# accepts the peer-served bytes. The oracle is hardened per the wave-2 review:
-#   - the peer-served count is node B's PROVIDER byte counter (ground truth), not
-#     node A's self-report;
-#   - 0 upstream NAR egress is non-vacuous because the client store is absent-
-#     before (a fresh --rm container) and a peers-OFF contrast arm proves the same
-#     build pulls the FULL NAR from upstream (the egress channel is not dead);
-#   - "cache untouched" is scoped honestly: NAR-payload egress == 0, while narinfo
-#     egress is asserted NONZERO as context (narinfo still comes from upstream in
-#     wave-2a - claiming otherwise would be an overclaim).
-
-# app (xz upstream -> exercises the compressed->raw rewrite) references lib (raw);
-# both are peer-served so upstream NAR egress is a clean 0 for the whole closure.
-S6_ATTRS = ["app", "lib"]
-
-
-def scenario_s6_p2p(ctx: Ctx, expect) -> None:
-    """S6 core: a real nix build served from a peer over iroh, byte-identical,
-    with the hardened 0-egress oracle + the peers-OFF contrast arm."""
-    fixtures = ctx.fixtures
-    seed_dir, seeds = build_p2p_seed_dir(fixtures, ctx.scratch / "s6-seed", S6_ATTRS)
-    # Realise BOTH paths explicitly (app pulls lib transitively anyway) so
-    # `nix path-info` reports a NarHash for each and the byte oracle can check
-    # both - a transitive-only path is substituted correctly but not queryable.
-    targets = [fixtures.store_path(a) for a in S6_ATTRS]
-    expected_served = sum(s.nar_size for s in seeds)
-
-    # -- peers ON: the peer serves the whole closure --
-    with Pod(
-        ctx,
-        "s6",
-        fixtures.cache,
-        with_daemon=False,
-        expect=expect,
-        p2p_seed_dir=seed_dir,
-        p2p_seeds=seeds,
-    ) as pod:
-        # absent-before: a fresh --rm client container has only the image closure
-        # in its store, so app+lib are absent before this build (the 0-egress is
-        # therefore about THIS acquisition, not a warm store).
-        pod.proxy_reset()
-        res = pod.client_run(
-            targets, ctx.substituter_daemon_only(), fixtures.public_key
-        )
-        expect(
-            res.exit_code == 0,
-            "S6: real nix build completes with the NAR served by node B over iroh",
-            res.stderr[-600:],
-        )
-        for attr in S6_ATTRS:
-            sp = fixtures.store_path(attr)
-            got = res.narhash(sp)
-            expect(
-                got == fixtures.nar_hash(attr),
-                f"S6 S1 byte-identity: {attr} NarHash matches signed upstream",
-                f"got={got} want={fixtures.nar_hash(attr)}",
-            )
-
-        stats = pod.proxy_stats()
-        nar_up = stats["upstream"].get("nar", 0)
-        ninfo_up = stats["upstream"].get("narinfo", 0)
-        served = pod.node_b_served_bytes(want_at_least=expected_served)
-        # THE oracle: 0 NAR-payload egress PAIRED with node B's ground-truth
-        # provider byte counter (not node A's self-report).
-        expect(
-            nar_up == 0 and served >= expected_served,
-            "S6 oracle: 0 upstream NAR egress PAIRED with node B provider-counted "
-            "peer-served bytes",
-            f"upstream.nar={nar_up} node_b_served={served} want>={expected_served}",
-        )
-        # honest scope: narinfo STILL comes from upstream in wave-2a (context, not
-        # an overclaim of 'cache untouched').
-        expect(
-            ninfo_up > 0,
-            "S6 context: narinfo egress is NONZERO (wave-2a serves narinfo upstream)",
-            f"upstream.narinfo={ninfo_up}",
-        )
-
-    # -- peers OFF contrast: the SAME build pulls the full NAR from upstream --
-    with Pod(ctx, "s6-off", fixtures.cache, with_daemon=True, expect=expect) as pod:
-        pod.proxy_reset()
-        res = pod.client_run(
-            targets, ctx.substituter_daemon_only(), fixtures.public_key
-        )
-        expect(
-            res.exit_code == 0,
-            "S6 contrast: peers-off build still succeeds (via upstream)",
-            res.stderr[-600:],
-        )
-        nar_up = pod.proxy_stats()["upstream"].get("nar", 0)
-        expect(
-            nar_up >= 1,
-            "S6 contrast: peers-off pulls the FULL NAR from upstream (falsifies "
-            "the 0-egress - the channel is live)",
-            f"upstream.nar={nar_up}",
-        )
-
-
-def scenario_s6_corrupt_bite(ctx: Ctx, expect) -> None:
-    """S6 bite: a peer serving a DIFFERENT valid NAR (passes the BLAKE3 transport
-    gate) is caught by Nix's sha256==NarHash gate; the build FAILS and no wrong
-    bytes are stored. We point `lib`'s claim at `app`'s (smaller) blake3, so the
-    substituted NAR passes the signed-NarSize cap and reaches the NarHash gate."""
-    fixtures = ctx.fixtures
-    seed_dir, seeds = build_p2p_seed_dir(
-        fixtures, ctx.scratch / "s6-bite-seed", S6_ATTRS
-    )
-    lib_hash = fixtures.nar_hash("lib")
-    app_seed = next(s for s in seeds if s.store_path == fixtures.store_path("app"))
-    lib_path = fixtures.store_path("lib")
-    # This bite RELIES on app's NAR being smaller than lib's signed NarSize: only
-    # then does the substituted (app) NAR pass the task-51 NarSize cap and reach
-    # Nix's hash gate. Guard it, so a fixture regeneration that inverted the sizes
-    # fails LOUD here instead of silently moving the bite to the size-abort path.
-    expect(
-        fixtures.entry("app")["nar_size"] < fixtures.entry("lib")["nar_size"],
-        "S6 bite precondition: app NarSize < lib NarSize (bite hits the hash gate, "
-        "not the size cap)",
-        f"app={fixtures.entry('app')['nar_size']} lib={fixtures.entry('lib')['nar_size']}",
-    )
-
-    with Pod(
-        ctx,
-        "s6-bite",
-        fixtures.cache,
-        with_daemon=False,
-        expect=expect,
-        p2p_seed_dir=seed_dir,
-        p2p_seeds=seeds,
-        # lib's NarHash now points at app's blake3 -> a valid-but-wrong NAR.
-        p2p_claim_overrides={lib_hash: app_seed.filename},
-    ) as pod:
-        res = pod.client_run(
-            [lib_path], ctx.substituter_daemon_only(), fixtures.public_key
-        )
-        expect(
-            res.exit_code != 0,
-            "S6 bite: build FAILS when the peer serves a valid-but-wrong NAR",
-            f"exit={res.exit_code}",
-        )
-        expect(
-            HASH_REJECT_NEEDLE in (res.stderr + res.stdout),
-            "S6 bite: failure is the sha256==NarHash gate (no wrong bytes stored)",
-            res.stderr[-600:],
-        )
-
-
-def scenario_s6_fallback(ctx: Ctx, expect) -> None:
-    """S6 through S2: node B dies -> node A's p2p primary fails and it falls back
-    to upstream, so the build still succeeds (the task-51 safety envelope bounds
-    the dead holder, FallbackNarSource routes to the cache).
-
-    Uses `lib`, an ALREADY-RAW upstream path. A REAL wave-2a limitation this
-    surfaces: for a COMPRESSED-upstream path the daemon rewrote to raw (e.g.
-    `app`), upstream has no raw NAR under the rewritten token, so a dead peer is
-    NOT recoverable from upstream - the build fails FAIL-CLOSED (no wrong bytes),
-    it does not fail OVER. Upstream fallback of a peer-served path therefore holds
-    only where upstream can also serve the raw NAR (already-raw paths). Making
-    raw-serve health-aware (don't rewrite when no live raw source) is deferred to
-    the task-43/44 policy work. We kill node B before the build (dead-holder); a
-    killed-MID-115MB-transfer variant extends this in the task-43 suite."""
-    fixtures = ctx.fixtures
-    seed_dir, seeds = build_p2p_seed_dir(fixtures, ctx.scratch / "s6-fb-seed", ["lib"])
-    lib_path = fixtures.store_path("lib")
-    with Pod(
-        ctx,
-        "s6-fb",
-        fixtures.cache,
-        with_daemon=False,
-        expect=expect,
-        p2p_seed_dir=seed_dir,
-        p2p_seeds=seeds,
-    ) as pod:
-        pod.kill("node-b")
-        pod.proxy_reset()
-        res = pod.client_run(
-            [lib_path], ctx.substituter_daemon_only(), fixtures.public_key
-        )
-        expect(
-            res.exit_code == 0,
-            "S6 fallback: peer-served path builds despite node B dead (p2p miss -> upstream)",
-            res.stderr[-600:],
-        )
-        got = res.narhash(lib_path)
-        expect(
-            got == fixtures.nar_hash("lib"),
-            "S6 fallback: lib still byte-identical (served by upstream after failover)",
-            f"got={got}",
-        )
-        nar_up = pod.proxy_stats()["upstream"].get("nar", 0)
-        expect(
-            nar_up >= 1,
-            "S6 fallback: upstream actually served the NAR (fallback engaged, not "
-            "a silent local hit)",
-            f"upstream.nar={nar_up}",
-        )
-
-
-def scenario_s6_compressed_fail_closed(ctx: Ctx, expect) -> None:
-    """S6 bite (the fail-CLOSED limitation, GROUNDED, not just documented): a
-    COMPRESSED-upstream path (`app`, xz) whose narinfo node A rewrote to raw has no
-    raw NAR upstream under the rewritten token, so when the peer dies the p2p miss
-    CANNOT fail over - the build must fail CLEANLY (bounded, no wrong bytes, no
-    hang), NOT hang and NOT poison the store. This is the negative-feedback the
-    mped review flagged as missing for the milestone's core safety claim. The
-    proper fail-OVER fix (preserve the compressed token + decompress-on-fallback)
-    is task-43/44; here we prove the current behaviour is fail-closed, not unsafe."""
-    fixtures = ctx.fixtures
-    # Seed + claim ONLY app (compressed): app is rewritten to raw, lib (app's dep,
-    # unclaimed) is served normally from upstream, so any failure is app's raw path.
-    seed_dir, seeds = build_p2p_seed_dir(fixtures, ctx.scratch / "s6-fc-seed", ["app"])
-    app_path = fixtures.store_path("app")
-    with Pod(
-        ctx,
-        "s6-fc",
-        fixtures.cache,
-        with_daemon=False,
-        expect=expect,
-        p2p_seed_dir=seed_dir,
-        p2p_seeds=seeds,
-    ) as pod:
-        pod.kill("node-b")
-        pod.proxy_reset()
-        # client_run has a 300s subprocess timeout; a genuine hang would raise
-        # TimeoutExpired -> a FAILING scenario, so a PASS here already means bounded.
-        res = pod.client_run(
-            [app_path], ctx.substituter_daemon_only(), fixtures.public_key
-        )
-        expect(
-            res.exit_code != 0,
-            "S6 fail-closed: compressed-rewritten path FAILS when the peer is dead "
-            "(no raw NAR upstream to fail over to)",
-            f"exit={res.exit_code}",
-        )
-        # No wrong bytes: app was never materialised (fail-closed, not poisoned).
-        expect(
-            res.narhash(app_path) is None,
-            "S6 fail-closed: app NOT stored (no wrong/partial bytes imported)",
-            f"narhash={res.narhash(app_path)}",
-        )
-        # The failure is a clean 'no substituter'/'missing in cache', NOT a hash
-        # mismatch (which would mean bytes were fetched) or a hang.
-        out = res.stderr + res.stdout
-        clean = ("no substituter" in out) or ("does not exist in binary cache" in out)
-        expect(
-            clean,
-            "S6 fail-closed: failure is a clean bounded gateway/absent error",
-            out[-600:],
-        )
-
-
 # S7 (task-161): the libp2p arm - a real 3-daemon decentralized discover->resolve->
 # fetch->serve across containers. The target NAR is `lib` (an ALREADY-RAW upstream
-# path), so byte-identity is proven without the compressed->raw narinfo rewrite (that
-# path is exercised by S6's `app`; a libp2p xz target is a documented follow-up). The
+# path), so byte-identity is proven without the compressed->raw narinfo rewrite (a
+# libp2p xz target is a documented follow-up). The
 # dedicated BOOT node holds NO content, so target bytes can only reach C via a
 # DHT-resolved dial to the provider - the F1 load-bearing lever. `app` is the MISS-arm
 # decoy the provider seeds while C builds `lib` (which no peer announces).
@@ -6634,7 +6119,7 @@ def no_injection_self_test() -> int:
     decoy_id = "12D3KooWDecoyBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 
     clean_argv = [
-        "/bin/daemon",
+        "/bin/daemon-libp2p",
         "--listen",
         f"0.0.0.0:{DAEMON_PORT}",
         "--upstream",
@@ -7536,15 +7021,12 @@ def scenario_s9_libp2p_grow(ctx: Ctx, expect) -> None:
         )
 
 
-def _seed_and_grow_impl(ctx: Ctx, expect, thin: bool) -> None:
+def scenario_libp2p_seed_and_grow(ctx: Ctx, expect) -> None:
     """S10 (TASK-278 ADDITIVE supply): ONE provider A carries BOTH a static `--libp2p-seed-nar S`
     AND `--libp2p-announce-after-fetch` - the exact combination the pre-278 mode-select SILENTLY
     DROPPED (announce-after-fetch selected the store/grow mode and ignored the seed).
 
-    Runs on EITHER binary (TASK-279 AC#4): the composite `/bin/daemon` (`thin=False`) and the primary
-    THIN `/bin/daemon-libp2p` (`thin=True`), so the additive union path is e2e-covered on the thin
-    binary too (previously only unit-tested). Both share this body; only the provider binary + its boot
-    log prefix differ. This scenario proves both supply legs live in ONE fabric:
+    This scenario proves both supply legs live in ONE fabric:
 
       * SEED leg: consumer B fetches the static seed S peer-served from A, 0 upstream NAR egress -
         the seed is NOT dropped.
@@ -7554,9 +7036,8 @@ def _seed_and_grow_impl(ctx: Ctx, expect, thin: bool) -> None:
     Topology (3 real daemon containers): BOOT (pure kad router, no content), A (an ADDITIVE provider
     with a static seed S AND announce-after-fetch), B (a plain consumer bootstrapped to BOOT alone).
 
-    MUTATION (restore the mode-select in the provider install path - `install_libp2p_provider` in the
-    composite, `install_provider` in the thin binary: build the store leg XOR the seed leg on
-    `announce_after_fetch`): A never SERVES S from the union, so B's S fetch finds no provider
+    MUTATION (restore the mode-select in the provider install path - `install_provider` in
+    daemon-libp2p: build the store leg XOR the seed leg on `announce_after_fetch`): A never SERVES S from the union, so B's S fetch finds no provider
     record and falls back to UPSTREAM (upstream.nar>=1), reddening the SEED SERVE oracle specifically
     (STEP 1 below: 0 upstream NAR egress on B's S build), while the announce-after-fetch GROWTH leg
     stays green - attributable to the seed leg exactly as finding #1.
@@ -7574,10 +7055,7 @@ def _seed_and_grow_impl(ctx: Ctx, expect, thin: bool) -> None:
     fixtures = ctx.fixtures
     # S = the STATIC seed (attr "lib"); P' = a DISTINCT growth target (attr "app"), so the growth
     # leg cannot be answered by the seed leg (different content) and vice-versa.
-    # Distinct seed-dir tag per binary so the composite + thin scenarios never collide on the same
-    # scratch path when both run in one invocation (each _s7_seeds mkdir is fail-if-exists).
-    seed_tag = "seed-and-grow-thin" if thin else "seed-and-grow"
-    seed_dir, prov_seeds, seed_sp = _s7_seeds(ctx, seed_tag, S7_TARGET)
+    seed_dir, prov_seeds, seed_sp = _s7_seeds(ctx, "seed-and-grow", S7_TARGET)
     seed_nar_hash = fixtures.nar_hash(S7_TARGET)
     grow_sp = fixtures.store_path(S7_DECOY)
     grow_nar_hash = fixtures.nar_hash(S7_DECOY)
@@ -7585,7 +7063,7 @@ def _seed_and_grow_impl(ctx: Ctx, expect, thin: bool) -> None:
 
     with Pod(
         ctx,
-        "s10t" if thin else "s10",
+        "s10",
         fixtures.cache,
         with_daemon=False,
         expect=expect,
@@ -7594,7 +7072,6 @@ def _seed_and_grow_impl(ctx: Ctx, expect, thin: bool) -> None:
         libp2p_trusted_key=fixtures.public_key,
         libp2p_announce_after_fetch=True,
         libp2p_seed_and_grow=True,
-        libp2p_thin_provider=thin,
     ) as pod:
         # -- A boots ADDITIVELY: announce-after-fetch enabled AND the static seed announced. --
         plog = pod.logs("lp-provider")
@@ -7736,17 +7213,6 @@ def _seed_and_grow_impl(ctx: Ctx, expect, thin: bool) -> None:
             "attributable to the SEED oracle specifically.",
             f"upstream.nar={p_nar_up}",
         )
-
-
-def scenario_libp2p_seed_and_grow(ctx: Ctx, expect) -> None:
-    """S10 on the COMPOSITE `/bin/daemon` (the interim dual-stack binary)."""
-    _seed_and_grow_impl(ctx, expect, thin=False)
-
-
-def scenario_libp2p_seed_and_grow_thin(ctx: Ctx, expect) -> None:
-    """S10 on the THIN `/bin/daemon-libp2p` (TASK-279 AC#4): the primary NORTH-STAR binary's additive
-    union path (seed leg + announce-after-fetch), e2e-covered end to end rather than unit-only."""
-    _seed_and_grow_impl(ctx, expect, thin=True)
 
 
 def _leech_drive_a_fetch(pod, ctx, target_sp, a_daemon):
@@ -8177,7 +7643,7 @@ def _parse_discovery_latencies(log: str) -> tuple[list[int], list[int]]:
     """Extract INTEGER-ms mDNS + kad latencies from one daemon's `RUST_LOG=info` log.
 
     Returns (mdns_ms, kad_ms). Empty lists when the markers are absent - which is EXACTLY the
-    TASK-283 bite: strip the fabric-libp2p instrumentation OR the composite RUST_LOG subscriber
+    TASK-283 bite: strip the fabric-libp2p instrumentation OR the daemon's RUST_LOG subscriber
     and this returns ([], []), so the scenario's "at least one of each" assertions go RED. The
     parse re-derives from the raw captured log (written to evidence/), never a self-reported
     number.
@@ -8192,14 +7658,14 @@ def scenario_measure_discovery_latency(ctx: Ctx, expect) -> None:
     """TASK-283: measure the REAL shipped-path discovery latency (mDNS peer-discovery + kad
     `get_providers`) in INTEGER ms, off the same zero-bootstrap mDNS topology the bootstrap proof
     uses. RUST_LOG=info is plumbed into the daemon containers (TASK-272 `init_tracing` on the
-    composite /bin/daemon), a real fetch drives a real `get_providers` walk, and the integer-ms
+    daemon-libp2p), a real fetch drives a real `get_providers` walk, and the integer-ms
     `DISCOVERY-LATENCY-*` markers are parsed FROM the raw daemon logs and written to
     evidence/task-272/.
 
     CONTAINER/LOOPBACK FLOOR, not real-network latency: all nodes share one podman bridge on one
     host, so these numbers are a lower bound. Real-network discovery latency is TASK-268/237/282.
 
-    THE BITE: this scenario FAILS/null if the fabric-libp2p instrumentation OR the composite
+    THE BITE: this scenario FAILS/null if the fabric-libp2p instrumentation OR the daemon's
     RUST_LOG subscriber is removed - with no markers the parse yields no integers and the
     "captured >= 1 mDNS latency / >= 1 kad latency" assertions go RED. It measures the real path,
     not a hardcoded value.
@@ -9668,11 +9134,6 @@ SCENARIOS = [
     # the TASK-33 latency-vs-timeout boundary pinned + shown to move.
     ("fault-depth-matrix", scenario_fault_depth_matrix),
     ("chain-timeout-boundary", scenario_chain_timeout_boundary),
-    # S6 (task-41): peer-served NAR over iroh - the wave-2 acceptance signal.
-    ("s6-p2p", scenario_s6_p2p),
-    ("s6-corrupt-bite", scenario_s6_corrupt_bite),
-    ("s6-fallback", scenario_s6_fallback),
-    ("s6-compressed-fail-closed", scenario_s6_compressed_fail_closed),
     # S7 (task-161): the libp2p arm - real 3-daemon decentralized discover->resolve->
     # fetch->serve across containers, with the F1 load-bearing control + a MISS arm.
     ("s7-libp2p", scenario_s7_libp2p),
@@ -9695,10 +9156,6 @@ SCENARIOS = [
     # distinct P' that B also fetches peer-served. Restoring the mode-select reddens the SEED
     # oracle (S falls to upstream) while the growth leg stays green - attributable to the seed leg.
     ("s10-libp2p-seed-and-grow", scenario_libp2p_seed_and_grow),
-    # S10-THIN (TASK-279 AC#4): the SAME additive seed+grow union path on the PRIMARY thin
-    # /bin/daemon-libp2p binary (previously unit-only), so the NORTH-STAR node's shipped additive
-    # supply is e2e-covered end to end.
-    ("s10-libp2p-seed-and-grow-thin", scenario_libp2p_seed_and_grow_thin),
     # S-LEECH (TASK-78): a consume-only leech serves + announces NOTHING, verified from the peer
     # side - a second consumer that WOULD discover A (and does, in the serving mutation) gets
     # nothing from the leech and falls back to upstream. Minimal pair on A's mode (leech vs serving).

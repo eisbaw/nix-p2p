@@ -440,11 +440,10 @@ package:
 #                         worth paying seconds for.
 #   chain-s1-and-counts   depth-3 composition - proves the daemon composes with
 #                         itself, which single-hop scenarios cannot show
-#   s6-p2p                the wave-2 peer-served-NAR acceptance signal
 #
 # NOT covered here, and the reason `e2e-full` still exists as the real gate: the
 # crash suite (6 scenarios), the 7-fault x depth matrix, the timeout boundary,
-# and the remaining tamper/s6 variants. Those are where regressions HIDE, so
+# and the remaining tamper variants. Those are where regressions HIDE, so
 # `e2e-full` is what must pass before a commit that touches the serving path.
 #
 # MEASURED 2026-08-10 (the harness prints per-scenario seconds, so this is data
@@ -459,7 +458,7 @@ package:
 #   * There is a ~11s floor per scenario (pod setup), so the COUNT of scenarios
 #     dominates the cost far more than which ones are chosen. Adding a sixth
 #     "cheap" scenario here costs ~11s, not ~1s.
-E2E_FAST := "--only libp2p-lan-custom-build --only libp2p-lan-custom-private-bootstrap --only s1-byte-and-counts --only narinfo-default-cache-offload --only s2-fallback --only substituter-errors --only tamper-narhash --only chain-s1-and-counts --only s6-p2p --only s9-libp2p-grow --only s10-libp2p-seed-and-grow --only libp2p-leech --only libp2p-bootstrap-outage --only libp2p-mdns-bootstrap --only libp2p-mdns-scope-isolation --only libp2p-lan-share-zeroconfig --only libp2p-lan-share-cross-host-serve --only libp2p-lan-share-isolation-bridge --only nix-midbody-abort-retry"
+E2E_FAST := "--only libp2p-lan-custom-build --only libp2p-lan-custom-private-bootstrap --only s1-byte-and-counts --only narinfo-default-cache-offload --only s2-fallback --only substituter-errors --only tamper-narhash --only chain-s1-and-counts --only s9-libp2p-grow --only s10-libp2p-seed-and-grow --only libp2p-leech --only libp2p-bootstrap-outage --only libp2p-mdns-bootstrap --only libp2p-mdns-scope-isolation --only libp2p-lan-share-zeroconfig --only libp2p-lan-share-cross-host-serve --only libp2p-lan-share-isolation-bridge --only nix-midbody-abort-retry"
 
 # Run the fast breadth-first e2e subset - the common pre-commit loop.
 # NB: libp2p-lan-share-isolation-bridge (TASK-280 AC#4) needs rootless two-network podman
