@@ -22,7 +22,7 @@
 //!
 //! The raw-serve decision ("will a peer serve this NAR raw?") is the other per-narinfo cost:
 //! a DHT lookup on every response, cache hits included. [`MemoRawServe`] remembers each
-//! decision for [`RAW_DECISION_TTL`] and single-flights concurrent asks, and the prefetcher
+//! decision for [`RAW_DECISION_TTL`] (a "no" for [`RAW_DECISION_NEGATIVE_TTL`]) and single-flights concurrent asks, and the prefetcher
 //! warms it, so Nix's request is a disk-cache hit plus a memo hit.
 
 use std::collections::{HashMap, HashSet};
@@ -43,9 +43,12 @@ pub const PREFETCH_CONCURRENCY: usize = 16;
 /// How many distinct store hashes the prefetcher remembers before it stops prefetching
 /// new ones (the set is then cleared, so a long-running daemon keeps prefetching).
 pub const MAX_SEEN: usize = 65_536;
-/// How long a raw-serve decision is reused. A stale "yes" costs what a peer failure costs
-/// today (the NAR falls back); a stale "no" only means one NAR comes from upstream.
+/// How long a "yes" raw-serve decision is reused. A stale "yes" costs what a peer failure
+/// costs today (the NAR falls back).
 pub const RAW_DECISION_TTL: Duration = Duration::from_secs(30);
+/// How long a "no" is reused: short, because a peer often announces a path moments after
+/// the first ask (its LAN metadata lookup admits and announces it).
+pub const RAW_DECISION_NEGATIVE_TTL: Duration = Duration::from_secs(2);
 
 /// A [`NarinfoSource`] wrapper that prefetches each served narinfo's references.
 pub struct PrefetchingNarinfoSource {
@@ -266,7 +269,14 @@ impl MemoRawServe {
     fn fresh(&self, nar_hash: &str) -> Option<bool> {
         let memo = self.memo.lock().expect("raw memo poisoned");
         memo.get(nar_hash)
-            .filter(|(_, at)| at.elapsed() < RAW_DECISION_TTL)
+            .filter(|(v, at)| {
+                at.elapsed()
+                    < if *v {
+                        RAW_DECISION_TTL
+                    } else {
+                        RAW_DECISION_NEGATIVE_TTL
+                    }
+            })
             .map(|(v, _)| *v)
     }
 }
