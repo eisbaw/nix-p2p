@@ -831,7 +831,18 @@ impl NarinfoSource for LanNarinfoSource {
         });
         // Dropping this future drops the JoinHandle, which detaches (does not abort) the task.
         let lan = async move { task.await.ok().flatten() };
-        race_lan_upstream(lan, self.upstream.fetch_within(hash, budget)).await
+        let started = std::time::Instant::now();
+        let answer = race_lan_upstream(lan, self.upstream.fetch_within(hash, budget)).await;
+        tracing::debug!(
+            hash = hash.as_str(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            status = answer.as_ref().map(|r| r.status).unwrap_or(0),
+            from_lan = answer
+                .as_ref()
+                .is_ok_and(|r| r.headers.is_empty() && r.status == 200),
+            "NARINFO-RACE"
+        );
+        answer
     }
 }
 
