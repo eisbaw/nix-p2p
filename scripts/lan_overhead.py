@@ -45,7 +45,7 @@ AXES
                peer): 0 (the image's ~160) or `--large-store` (default 50,000). They are
                unregistered names, which is all `LocalLanMetadata::produce`'s read_dir scan
                sees (TASK-309).
-  concurrency  narinfo phase: R = max(2c, 8) parallel GETs at concurrency c. Realise
+  concurrency  narinfo phase: R = max(2c, 4) parallel GETs at concurrency c. Realise
                phase: `nix-store --realise` with max-substitution-jobs = c (16 is Nix's
                default), a fresh chroot store and a fresh client narinfo cache.
 
@@ -833,7 +833,8 @@ class Lab:
         for role in roles:
             run([self.pm, "run", "-d", "--name", self.name(role), "--network", net,
                  "--ip", IPS[role], "--label", LABEL,
-                 "--volume", f"{self.scratch}:{LAB_MOUNT}:ro",
+                 # rw: `nix copy --from file://` creates log/ and realisations/.
+                 "--volume", f"{self.scratch}:{LAB_MOUNT}",
                  self.image, "sleep", "infinity"])  # fmt: skip
 
     def exec(self, role: str, *args: str, check: bool = True, timeout=None):
@@ -991,10 +992,11 @@ def make_grid(full: bool, large: int, arms: tuple[str, ...]) -> Grid:
         points += [(a, 0) for a in LAN_ARMS] + [(a, large) for a in LAN_ARMS]
         g = Grid("full", (1, 4, 16, 32), (1, 16), tuple(points))
     else:
-        # Unreachable waits out 20 s timeouts and does not depend on store size: small only.
+        # Kept under ~10 min: unreachable waits out 20 s timeouts and busy needs the loader,
+        # so both run at the small store only; --full adds them at the large one.
         points = [("direct", 0), ("control", 0)]
         points += [(a, 0) for a in LAN_ARMS]
-        points += [(a, large) for a in ("absent", "healthy", "busy")]
+        points += [(a, large) for a in ("absent", "healthy")]
         g = Grid("quick", (1, 16), (16,), tuple(points))
     if arms:
         g = Grid(
@@ -1004,7 +1006,7 @@ def make_grid(full: bool, large: int, arms: tuple[str, ...]) -> Grid:
 
 
 def requests_for(c: int) -> int:
-    return max(2 * c, 8)
+    return max(2 * c, 4)
 
 
 @dataclass
@@ -1619,7 +1621,7 @@ def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads best
     check(
         make_grid(False, 50000, ("direct",)).points == (("direct", 0),), "--arm filter"
     )
-    check(requests_for(1) == 8 and requests_for(16) == 32, "requests per c")
+    check(requests_for(1) == 4 and requests_for(16) == 32, "requests per c")
 
     # The driver is valid Python.
     compile(DRIVER, "driver.py", "exec")
