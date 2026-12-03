@@ -71,7 +71,7 @@ WHAT IS MEASURED, precisely (this instrument's counting rule):
     e2e image - an in-container probe returns rc=127 and passes unconditionally,
     which is the dead-oracle trap this repo has shipped three times.
     FINDING, not an omission: the iroh blob store is `MemStore`
-    (`fabric-iroh/src/transport_iroh.rs`), so held content costs RAM, not disk. The
+    (the removed `fabric-iroh/src/transport_iroh.rs`), so held content costs RAM, not disk. The
     on-disk figure is therefore small and the RAM figure carries the content -
     see `disk_finding` in the report. (TASK-54 owns bounding the footprint.)
   * LATENCY: the IN-CONTAINER `nix-store --realise` duration (REALISE_NS). The

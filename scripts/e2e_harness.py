@@ -4884,7 +4884,7 @@ def scenario_crash_kill_during_narinfo(ctx: Ctx, expect) -> None:
     complete narinfo, and before any NAR.
 
     OBSERVABILITY LIMIT (honest): the daemon serves /nix-cache-info LOCALLY
-    (daemon/src/cacheinfo.rs), so the proxy never sees a daemon cache-info, and a
+    (daemon-core/src/cacheinfo.rs), so the proxy never sees a daemon cache-info, and a
     narinfo only hits the proxy log on COMPLETION. There is thus no proxy event
     that means 'the daemon is mid-narinfo'. So this scenario does not claim a
     microsecond-precise 'during the response' hit; it ENFORCES the property that
@@ -6647,7 +6647,7 @@ def scenario_s7_libp2p_netns(ctx: Ctx, expect) -> None:
         # (the dial to the loopback-resolved address failed) - NOT the "libp2p-kad miss"
         # that a discovery failure would log. So get_providers (discovery) succeeded and
         # only the address-resolution/dial leg broke. (Distinct code paths in
-        # daemon/src/source_libp2p.rs: Lookup::Miss vs the "discovered ... but none
+        # daemon-core/src/peer_source.rs: Lookup::Miss vs the "discovered ... but none
         # yielded verified bytes" per-offer-failure return.)
         clog = topo.logs("lp-consumer")
         expect(
