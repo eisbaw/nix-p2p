@@ -77,9 +77,11 @@ ORIGIN_PORT = 8080
 PROXY_PORT = 8081
 DAEMON_PORT = 8082
 # Host-published ports for host-side oracles (proxy admin, daemon cache-info).
-HOST_ORIGIN = 18080
-HOST_PROXY = 18081
-HOST_DAEMON = 18082
+# NIX_P2P_E2E_HOST_PORT_BASE moves all three (default 18080), e.g. on a host whose own
+# deployed nix-p2p daemon already listens on 127.0.0.1:18082.
+HOST_ORIGIN = int(os.environ.get("NIX_P2P_E2E_HOST_PORT_BASE", "18080"))
+HOST_PROXY = HOST_ORIGIN + 1
+HOST_DAEMON = HOST_ORIGIN + 2
 # Ceiling on `daemon_chain=N` (task-11): daemon i takes in-pod port DAEMON_PORT+i
 # and host port HOST_DAEMON+i, so an unbounded N would eventually collide with
 # other host services. Depth-3 is the standing test; 32 is a generous band
@@ -1091,6 +1093,10 @@ class Pod:
                 f"/ip4/127.0.0.1/tcp/{LIBP2P_BASE_PORT + 2}",
                 "--libp2p-bootstrap",
                 f"{LIBP2P_DUMMY_PEER}@/ip4/127.0.0.1/tcp/1",
+                # A kad SERVER that holds no content (the composite BOOT was a kad server;
+                # a profile-less daemon-libp2p is a consume-only kad CLIENT, which cannot
+                # satisfy a provider's put quorum).
+                "--libp2p-router",
                 "--libp2p-identity-seed",
                 LIBP2P_BOOT_SEED_HEX,
                 "--libp2p-scope",
@@ -1969,6 +1975,10 @@ class Libp2pNetnsTopology:
                 f"/ip4/{self.IP_BOOT}/tcp/{LIBP2P_BASE_PORT + 2}",
                 "--libp2p-bootstrap",
                 f"{LIBP2P_DUMMY_PEER}@/ip4/127.0.0.1/tcp/1",
+                # A kad SERVER that holds no content (the composite BOOT was a kad server;
+                # a profile-less daemon-libp2p is a consume-only kad CLIENT, which cannot
+                # satisfy a provider's put quorum).
+                "--libp2p-router",
                 "--libp2p-identity-seed",
                 LIBP2P_BOOT_SEED_HEX,
                 "--libp2p-scope",
@@ -3356,7 +3366,7 @@ class Libp2pIsolationBridgeTopology:
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
                 lan_proxy_url,
-                "--libp2p-leech",
+                "--libp2p-router",  # quorum peer: a kad SERVER holding no content
                 "--libp2p-mdns",
                 "--libp2p-listen",
                 f"/ip4/{self.IP_H}/tcp/{LIBP2P_BASE_PORT}",
@@ -3403,6 +3413,10 @@ class Libp2pIsolationBridgeTopology:
                 f"/ip4/0.0.0.0/tcp/{LIBP2P_BASE_PORT}",
                 "--libp2p-bootstrap",
                 f"{LIBP2P_DUMMY_PEER}@/ip4/127.0.0.1/tcp/1",
+                # A kad SERVER that holds no content (the composite BOOT was a kad server;
+                # a profile-less daemon-libp2p is a consume-only kad CLIENT, which cannot
+                # satisfy a provider's put quorum).
+                "--libp2p-router",
                 "--libp2p-identity-seed",
                 LIBP2P_BOOT_SEED_HEX,
                 "--libp2p-scope",
