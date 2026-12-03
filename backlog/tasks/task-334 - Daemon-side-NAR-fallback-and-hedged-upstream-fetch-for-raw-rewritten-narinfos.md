@@ -1,0 +1,27 @@
+---
+id: TASK-334
+title: Daemon-side NAR fallback and hedged upstream fetch for raw-rewritten narinfos
+status: To Do
+assignee: []
+created_date: '2026-12-03T22:44:00Z'
+labels:
+  - performance
+  - lan-share
+  - reliability
+dependencies:
+  - TASK-332
+priority: high
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Supersedes the mechanism of TASK-310. When a narinfo was rewritten to raw and the peer then declines, is unreachable or truncates, Nix sees a 404 and retries the next substituter (9 404s in the healthy arm). Instead the daemon falls back itself: fetch the compressed NAR from upstream and decompress it on the fly to the raw bytes Nix expects. Hedge: if the peer has not delivered the first byte within a few RTTs, start the upstream fetch in parallel and use whichever verifies first.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 No Nix-visible 404 caused by a peer failure in the healthy, busy and unreachable arms
+- [ ] #2 Hash verification unchanged: the served raw NAR still matches the signed NarHash
+- [ ] #3 Hedge delay is RTT-derived, not a fixed constant
+<!-- AC:END -->
