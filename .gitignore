@@ -42,3 +42,7 @@ __pycache__/
 
 # hypothesis example DB (prop_tests.py uses database=None, but ignore any stray dir)
 /.hypothesis/
+
+# TASK-329 lan-overhead run outputs (report.json, summary.txt, daemon logs). Regenerable
+# via `just lan-overhead`; the first run's numbers are recorded in docs/profiling.md.
+/artifacts/lan-overhead/
