@@ -31,8 +31,7 @@
       rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
       craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
-      irohPatchSource = craneLib.cleanCargoSource ./vendor/iroh;
-      # TASK-284: the client-only vendored `mainline` patch. Like iroh it is a global
+      # TASK-284: the client-only vendored `mainline` patch. It is a global
       # `[patch.crates-io]` path replacement, so it must be put back into the workspace
       # dummy sources below (crane would otherwise dummify it and hide its real API from
       # its dependant `mainline-rendezvous`).
@@ -43,14 +42,6 @@
       cargoVersion =
         (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
 
-      # Bind routed evidence images to the exact source revision used to build
-      # them. Dirty trees remain buildable for development, but their `-dirty`
-      # label is rejected by the artifact finalizers.
-      implementationRevision =
-        if self ? rev then self.rev
-        else if self ? dirtyRev then self.dirtyRev
-        else throw "Iroh evidence images require a Git revision";
-
       # cleanCargoSource keeps only Cargo manifests and *.rs. Task-1 left a
       # note here to widen it once fixtures existed; task-3 did not, because
       # the fixture cache is a GENERATED, gitignored artifact and is invisible
@@ -59,12 +50,10 @@
       # docstring carries the tradeoff.
       #
       # Task-48 widens it by exactly one class: the COMMITTED golden vectors
-      # (daemon/tests/golden/*.json), which `daemon/tests/golden_vectors.rs`
+      # (daemon-core/tests/golden/*.json), which `daemon-core/tests/golden_vectors.rs`
       # `include_str!`s so the frozen addressed-unit encoding is conformance-tested
       # inside the sandbox. TASK-219 also keeps the exact README + MIT license of the
-      # reproducibly vendored libp2p-stream patch. The Iroh 1.0.3 shutdown patch likewise
-      # carries its exact upstream license texts, packaged BSD-3-Clause notice,
-      # and a narrow local provenance record.
+      # reproducibly vendored libp2p-stream patch.
       # TASK-120 widens it by one more committed class: the frozen operator
       # profile-budget artifact (artifacts/profile-budget-v1.json), which
       # `daemon-core/src/profile_budget.rs` `include_str!`s so the daemon
@@ -84,26 +73,20 @@
           || (builtins.match ".*/tests/real-corpus/.*\\.narinfo$" path != null)
           || (builtins.match ".*/artifacts/profile-budget-v1\\.json$" path != null)
           || (builtins.match ".*/vendor/libp2p-stream/(README\\.md|LICENSE)$" path != null)
-          || (builtins.match ".*/vendor/iroh/(README\\.md|PATCH-PROVENANCE\\.md|LICENSE-(MIT|APACHE|BSD3)|\\.cargo_vcs_info\\.json)$" path != null)
           # TASK-284: keep the client-only mainline patch's provenance (README, upstream
           # README/CHANGELOG, MIT license, vcs info) in the sandboxed source tree.
           || (builtins.match ".*/vendor/mainline/(README\\.md|UPSTREAM-README\\.md|CHANGELOG\\.md|LICENSE|\\.cargo_vcs_info\\.json)$" path != null)
           || craneLib.filterCargoSources path type;
       };
 
-      # Crane normally dummifies every workspace path dependency. Because Iroh
-      # is a global crates.io path patch, that hides its real public API from
-      # external dependants such as iroh-util while building daemon deps. Put
-      # the cleaned real patch back into workspace dummy sources at the root.
+      # Crane normally dummifies every workspace path dependency. Because mainline
+      # is a global crates.io path patch, that hides its real public API from its
+      # dependant `mainline-rendezvous` while building deps. Put the cleaned real
+      # (client-only) patch back into workspace dummy sources at the root.
       workspaceDummySrc = craneLib.mkDummySrc {
         inherit src;
         extraDummyScript = ''
-          rm -rf "$out/vendor/iroh"
           mkdir -p "$out/vendor"
-          cp -R --no-preserve=mode,ownership "${irohPatchSource}" "$out/vendor/iroh"
-          # TASK-284: same reasoning as iroh — mainline is a global crates.io path patch,
-          # so restore the real cleaned source over crane's dummy so its dependant
-          # `mainline-rendezvous` compiles against the real (client-only) API.
           rm -rf "$out/vendor/mainline"
           cp -R --no-preserve=mode,ownership "${mainlinePatchSource}" "$out/vendor/mainline"
         '';
@@ -170,21 +153,6 @@
       # (clippy/test), never by the two packages - see memberPackage.
       workspaceArtifacts = buildWorkspaceDeps commonArgs;
 
-      # The patched Iroh crate is deliberately excluded from the root workspace:
-      # its upstream integration targets contact staging infrastructure. Keep a
-      # separate dependency closure from its preserved crates.io lockfile so the
-      # sandbox can lint the production delta and run only our deterministic
-      # fixed-port release regressions.
-      irohPatchCargoVendorDir = craneLib.vendorCargoDeps {
-        cargoLock = ./vendor/iroh/Cargo.lock;
-      };
-      irohPatchArgs = commonArgs // {
-        pname = "iroh-shutdown-patch";
-        cargoExtraArgs = "--locked --manifest-path vendor/iroh/Cargo.toml";
-        cargoVendorDir = irohPatchCargoVendorDir;
-      };
-      irohPatchArtifacts = craneLib.buildDepsOnly irohPatchArgs;
-
       # Per-member argument set. Each package gets its OWN dependency closure,
       # so a broken testproxy dependency no longer fails `nix build .#daemon`
       # once task-2/task-4 pick different HTTP stacks. Two couplings remain and
@@ -205,14 +173,15 @@
           meta.mainProgram = name;
         });
 
-      daemon = memberPackage "daemon";
       testproxy = memberPackage "testproxy";
-      # The PRIMARY thin libp2p binary (docs/peer-fabric-seam.md): daemon-core +
-      # fabric-libp2p, a pure single-stack libp2p node. Built as its OWN crane
-      # package (own dependency closure, meta.mainProgram = "daemon-libp2p" so
-      # lib.getExe resolves /bin/daemon-libp2p). Consumed by the NAT VM test
-      # (nixos/nat-vm-test.nix, TASK-207) which drives it through a real relay.
+      # The shipped daemon (docs/peer-fabric-seam.md): daemon-core + fabric-libp2p,
+      # a pure single-stack libp2p node. Built as its OWN crane package (own
+      # dependency closure, meta.mainProgram = "daemon-libp2p" so lib.getExe
+      # resolves /bin/daemon-libp2p).
       daemonLibp2p = memberPackage "daemon-libp2p";
+      # `daemon` is the public-ish attribute name the NixOS module, the VM tests
+      # and the e2e image consume; it is the same derivation as daemon-libp2p.
+      daemon = daemonLibp2p;
 
       # TASK-258 SPIKE: the Mainline rendezvous prototype's `rendezvous-spike` bin. Its own
       # crane package (own dependency closure incl. the `mainline` crate), mainProgram set to
@@ -224,17 +193,6 @@
           cargoArtifacts = buildWorkspaceDeps args;
           meta.mainProgram = "rendezvous-spike";
         });
-
-      # TASK-138's adversarial authority is deliberately absent from the
-      # production daemon package. Build a separate derivation with the narrow
-      # evidence feature so only the routed lookup image contains that binary.
-      lookupEvidenceDaemonArgs = commonArgs // {
-        pname = "daemon-iroh-lookup-evidence";
-        cargoExtraArgs = "--locked --package daemon --features evidence-fixture";
-      };
-      daemonLookupEvidence = craneLib.buildPackage (lookupEvidenceDaemonArgs // {
-        cargoArtifacts = buildWorkspaceDeps lookupEvidenceDaemonArgs;
-      });
 
       # Static /etc for the e2e image. A real /etc/passwd is what lets the
       # AC#3 scenarios drop from the container root (which runs nix-daemon) to
@@ -322,10 +280,6 @@
             python3Minimal # origin: `python3 -m http.server`; stdlib only
             utillinux # setpriv: drop to the untrusted client uid, no PAM
             daemon
-            # TASK-78: the PRIMARY thin binary. The leech e2e scenario launches /bin/daemon-libp2p
-            # for the node under test so the LeechFabric capability-seam mask (threaded into
-            # daemon_core::run) is what's exercised end-to-end, not the composite's NarSource path.
-            daemonLibp2p
             testproxy
             e2eEtc
           ];
@@ -355,104 +309,6 @@
         };
       };
 
-      # TASK-137's routed publication proof runs the authority and publisher in
-      # separate containers (never an e2e Pod/shared network namespace) and
-      # captures only pkarr/DNS traffic inside the publisher namespace. Keep
-      # tcpdump/iproute2 out of the normal e2e image: they are evidence tools,
-      # not runtime dependencies of nix-p2p.
-      irohPublicationEvidenceImage = pkgs.dockerTools.buildImage {
-        name = "nix-p2p-iroh-publication-evidence";
-        tag = "latest";
-        copyToRoot = pkgs.buildEnv {
-          name = "nix-p2p-iroh-publication-evidence-root";
-          paths = with pkgs; [
-            bash
-            coreutils
-            iproute2
-            tcpdump
-            daemon
-            e2eEtc
-          ];
-          pathsToLink = [ "/bin" "/etc" "/share" ];
-        };
-        extraCommands = ''
-          mkdir -p tmp var/tmp root run
-          chmod 1777 tmp var/tmp
-        '';
-        config = {
-          Cmd = [ "/bin/bash" ];
-          Env = [ "PATH=/bin" ];
-          Labels = {
-            "org.nix-p2p.implementation-revision" = implementationRevision;
-          };
-        };
-      };
-
-      # TASK-138 proves query-only lookup over a routed boundary. Its image is
-      # separate from both production and TASK-137 publication evidence so the
-      # feature-gated adversarial responder cannot leak into either closure.
-      irohLookupEvidenceImage = pkgs.dockerTools.buildImage {
-        name = "nix-p2p-iroh-lookup-evidence";
-        tag = "latest";
-        copyToRoot = pkgs.buildEnv {
-          name = "nix-p2p-iroh-lookup-evidence-root";
-          paths = with pkgs; [
-            bash
-            coreutils
-            iproute2
-            tcpdump
-            daemonLookupEvidence
-            e2eEtc
-          ];
-          pathsToLink = [ "/bin" "/etc" "/share" ];
-        };
-        extraCommands = ''
-          mkdir -p tmp var/tmp root run
-          chmod 1777 tmp var/tmp
-        '';
-        config = {
-          Cmd = [ "/bin/bash" ];
-          Env = [ "PATH=/bin" ];
-          Labels = {
-            "org.nix-p2p.implementation-revision" = implementationRevision;
-          };
-        };
-      };
-
-      # TASK-142 proves the relay TRANSPORT carries a real connection across an
-      # L3-blocked routed boundary. It reuses the same feature-gated daemon
-      # derivation (daemonLookupEvidence builds every bin under
-      # --features evidence-fixture, including iroh-relay-evidence-server /
-      # iroh-relay-evidence-peer), and adds the packet-capture tooling. Kept a
-      # SEPARATE image so the relay-server dependency tree stays out of both
-      # production and the other evidence closures.
-      irohRelayEvidenceImage = pkgs.dockerTools.buildImage {
-        name = "nix-p2p-iroh-relay-evidence";
-        tag = "latest";
-        copyToRoot = pkgs.buildEnv {
-          name = "nix-p2p-iroh-relay-evidence-root";
-          paths = with pkgs; [
-            bash
-            coreutils
-            iproute2
-            tcpdump
-            daemonLookupEvidence
-            e2eEtc
-          ];
-          pathsToLink = [ "/bin" "/etc" "/share" ];
-        };
-        extraCommands = ''
-          mkdir -p tmp var/tmp root run
-          chmod 1777 tmp var/tmp
-        '';
-        config = {
-          Cmd = [ "/bin/bash" ];
-          Env = [ "PATH=/bin" ];
-          Labels = {
-            "org.nix-p2p.implementation-revision" = implementationRevision;
-          };
-        };
-      };
     in
     {
       # The NixOS module (task-10). System-independent, so it lives outside the
@@ -466,24 +322,12 @@
         # (task-10). These attribute names are a public-ish interface: renaming
         # them breaks those consumers.
         inherit daemon testproxy;
-        # The primary thin libp2p binary, exposed so the NAT VM test and any
-        # libp2p-node deployment can consume it (TASK-207).
+        # The same derivation under its crate name (TASK-207 consumers).
         daemon-libp2p = daemonLibp2p;
         # The e2e container image (task-5). Slow-tier: built by `just e2e`, kept
         # out of `checks` so `nix flake check` and the devshell closure stay
         # lean (like the 110 MiB fixture payload).
         e2e-image = e2eImage;
-        # Separate routed-network evidence image for TASK-137. Kept out of
-        # checks because packet capture requires rootless Podman capabilities.
-        iroh-publication-evidence-image = irohPublicationEvidenceImage;
-        # Separate feature-gated routed lookup image for TASK-138. The fixture
-        # executable exists here and nowhere in the production package.
-        iroh-lookup-evidence-image = irohLookupEvidenceImage;
-        # Separate feature-gated routed RELAY-transport evidence image for
-        # TASK-142. Carries the relay server + relay peer evidence binaries and
-        # the packet-capture tooling; the relay-server closure lives only here.
-        iroh-relay-evidence-image = irohRelayEvidenceImage;
-
         # The NixOS VM test (task-10): real nix-daemon + systemd, the S2 truth
         # layer. A PACKAGE, not a check, on purpose (task-1 codex finding 4):
         # `nix flake check` builds every `checks` attr and the devshell pulls
@@ -555,25 +399,7 @@
           cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
         });
 
-        iroh-shutdown-clippy = craneLib.cargoClippy (irohPatchArgs // {
-          cargoArtifacts = irohPatchArtifacts;
-          cargoClippyExtraArgs = "--lib -- -D warnings";
-        });
-
-        iroh-lookup-fixture-clippy = craneLib.cargoClippy (commonArgs // {
-          pname = "nix-p2p-iroh-lookup-fixture-clippy";
-          cargoArtifacts = workspaceArtifacts;
-          cargoClippyExtraArgs = "--package daemon --all-targets --features evidence-fixture -- -D warnings";
-        });
-
         fmt = craneLib.cargoFmt { inherit src; pname = "nix-p2p-workspace"; version = cargoVersion; };
-
-        iroh-shutdown-fmt = craneLib.cargoFmt {
-          inherit src;
-          pname = "iroh-shutdown-patch";
-          version = cargoVersion;
-          cargoExtraArgs = "--manifest-path vendor/iroh/Cargo.toml";
-        };
 
         test = craneLib.cargoTest (commonArgs // {
           cargoArtifacts = workspaceArtifacts;
@@ -581,20 +407,6 @@
           # restored target tree. Point the cross-package fault-loop test at
           # the real packaged fixture instead of letting it mistake that dummy
           # for a runnable testproxy.
-          TESTPROXY_BIN = "${self.packages.${system}.testproxy}/bin/testproxy";
-        });
-
-        iroh-shutdown-test = craneLib.cargoTest (irohPatchArgs // {
-          cargoArtifacts = irohPatchArtifacts;
-          cargoTestExtraArgs = "--lib fixed_port_";
-        });
-
-        # Compile and test the feature-gated adversarial lookup fixture on the
-        # ordinary sandboxed gate. Only packet capture stays outside checks.
-        iroh-lookup-fixture = craneLib.cargoTest (commonArgs // {
-          pname = "nix-p2p-iroh-lookup-fixture";
-          cargoArtifacts = workspaceArtifacts;
-          cargoExtraArgs = "--locked --package daemon --all-targets --features evidence-fixture";
           TESTPROXY_BIN = "${self.packages.${system}.testproxy}/bin/testproxy";
         });
 

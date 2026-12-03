@@ -172,7 +172,7 @@ pkgs.testers.runNixOSTest {
         # give/consume flag reached its ExecStart (the mode is not merely logged but unwired).
         client.succeed(
             "journalctl -u nix-p2p-daemon --no-pager "
-            "| grep 'daemon: operator profile=upstream-only'"
+            "| grep 'daemon-libp2p: operator profile=upstream-only'"
         )
         client.fail(
             "systemctl cat nix-p2p-daemon.service | grep -E -- '--libp2p-(provider|leech|announce-after-fetch)'"
@@ -206,7 +206,7 @@ pkgs.testers.runNixOSTest {
         # the container layer cannot exercise).
         client.succeed(
             "journalctl -u nix-p2p-daemon --no-pager "
-            "| grep 'daemon: narinfo disk cache at /var/lib/nix-p2p/narinfo'"
+            "| grep 'daemon-libp2p: narinfo disk cache at /var/lib/nix-p2p/narinfo'"
         )
 
     with subtest("S2: daemon stopped -> fallback still builds"):

@@ -63,6 +63,11 @@ bytes = "1"
 http = "1"
 http-body-util = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "io-util", "time"] }
+# The libp2p_* serving-path tests share daemon-core's test harness
+# (daemon-core/tests/common), which builds real gzip bodies with flate2; libp2p_raw_serve
+# models Nix's sha256 == NarHash trust gate with sha2.
+flate2 = "1"
+sha2 = "0.10"
 
 [lints]
 workspace = true

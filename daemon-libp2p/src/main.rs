@@ -1717,7 +1717,7 @@ impl daemon_core::availability::CancellationCheck for NeverCancel {
 /// an owned, killable, stdout-capped process group by the [`CatalogNarSupplier`]'s supervisor. It
 /// is authorized ONLY by the env guard that supply path sets (`raw_nar_helper_authorized`), so it
 /// is not a user-invokable mode. Store paths are served by `nix-store --dump` (a Process source)
-/// and never reach this. Handled before any flag parsing, mirroring the `daemon` binary.
+/// and never reach this. Handled before any flag parsing.
 fn run_raw_nar_helper() -> Option<ExitCode> {
     use std::io::Write;
     let mut raw = std::env::args_os().skip(1);
@@ -1754,6 +1754,34 @@ fn run_raw_nar_helper() -> Option<ExitCode> {
     }
 }
 
+/// The `rewrite-narinfo` filter subcommand: read a narinfo on stdin, apply the task-49
+/// transport rewrite ([`daemon_core::to_raw`]), write the rewritten narinfo on stdout. Exits 0
+/// on success, 3 on a `RewriteError` (an un-rewritable narinfo), 1 on an I/O error. It is the
+/// exact serving-layer rewrite as a pure filter, so an operator (and
+/// `scripts/check-rewrite-realnix.py`) can verify what the daemon hands a client for a
+/// peer-served path.
+fn run_rewrite_narinfo_filter() -> ExitCode {
+    use std::io::{Read, Write};
+    let mut input = Vec::new();
+    if let Err(err) = std::io::stdin().read_to_end(&mut input) {
+        eprintln!("daemon-libp2p rewrite-narinfo: reading stdin: {err}");
+        return ExitCode::FAILURE;
+    }
+    match daemon_core::to_raw(&input) {
+        Ok(rewrite) => {
+            if let Err(err) = std::io::stdout().write_all(&rewrite.body) {
+                eprintln!("daemon-libp2p rewrite-narinfo: writing stdout: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("daemon-libp2p rewrite-narinfo: {err}");
+            ExitCode::from(3)
+        }
+    }
+}
+
 /// TASK-284: the first TCP port among this node's bound libp2p listen multiaddrs, if any. Used as
 /// the membership address the Mainline rendezvous announces (BEP5 records source-IP + this port).
 /// `None` for a listenless node (a pure consumer), which then only DISCOVERS.
@@ -1772,6 +1800,10 @@ async fn main() -> ExitCode {
     // the parent owns this process group, caps stdout, and kills/reaps it on cancel/shutdown.
     if let Some(code) = run_raw_nar_helper() {
         return code;
+    }
+    // A synchronous stdin->stdout filter, handled before tracing so its output stays clean.
+    if std::env::args().nth(1).as_deref() == Some("rewrite-narinfo") {
+        return run_rewrite_narinfo_filter();
     }
 
     daemon_libp2p::init_tracing();

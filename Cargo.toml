@@ -1,42 +1,33 @@
 [workspace]
 resolver = "3"
-# Two strictly separated binaries (PRD "Two components, strictly separated"):
-#   daemon    - the product; modular, capabilities behind traits.
+# Two strictly separated components (PRD "Two components, strictly separated"):
+#   daemon    - the product (daemon-core frontend + the daemon-libp2p thin binary);
+#               modular, capabilities behind traits.
 #   testproxy - the test fixture; simple, hardcoding allowed, owns fault
 #               injection. Never depended on by the daemon, and vice versa.
 # There is deliberately no shared crate: per PRD round 5/6 sharing is limited
 # to low-level pure-data crates, and only once a second consumer actually
 # exists. `just lint` asserts that independence mechanically.
 # peer-fabric (TASK-140) is a daemon-SIDE seam crate: the intention-level P2P
-# abstraction the daemon-core/fabric-* crates build on (TASK-141). It carries ZERO
-# p2p deps. fabric-iroh (TASK-144) is the iroh BACKEND behind that seam - the iroh
-# node-runtime/discovery/publication weld isolated out of the daemon; it depends on
-# peer-fabric (never on the daemon) and the daemon depends on it (one-way edge).
-# Both are shared only AMONG the daemon's own components; testproxy shares nothing
-# with either, so `just independence` stays green.
-# mainline-rendezvous (TASK-258 SPIKE): the BitTorrent Mainline DHT peer-address
-# rendezvous prototype. A separate workspace member (not depended on by the shipped
-# discovery crates yet — adoption is gated on the spike's decision) so `just build`,
-# `just test` and `just audit` all exercise it and its new `mainline` supply-chain edge.
-members = ["daemon", "daemon-core", "daemon-libp2p", "fabric-iroh", "fabric-libp2p", "mainline-rendezvous", "peer-fabric", "proc-supervisor", "testproxy", "vendor/libp2p-stream"]
-# Iroh is a crates.io patch used by production, but not a workspace member:
-# its upstream integration suite reaches staging DNS/relays and Linux network
-# namespaces. Canonical gates exercise our focused vendored regression explicitly.
-#
-# mainline (TASK-284) is likewise a crates.io PATCH, not a workspace member: it is a
+# abstraction daemon-core and the fabric-libp2p backend build on (TASK-141). It
+# carries ZERO p2p deps. It is shared only AMONG the daemon's own components;
+# testproxy shares nothing with it, so `just independence` stays green.
+# mainline-rendezvous: the BitTorrent Mainline DHT peer-address rendezvous, an
+# opt-in public bootstrap linked by daemon-libp2p (TASK-284).
+members = ["daemon-core", "daemon-libp2p", "fabric-libp2p", "mainline-rendezvous", "peer-fabric", "proc-supervisor", "testproxy", "vendor/libp2p-stream"]
+# mainline (TASK-284) is a crates.io PATCH, not a workspace member: it is a
 # large third-party crate whose own clippy/style would pollute the workspace
 # `-D warnings` gate. Excluding it keeps workspace lint focused on OUR code while the
 # `[patch.crates-io]` below still swaps every `mainline` dep for our client-only
 # vendored copy. Its own client-only oracle runs against its own manifest
 # (`cargo test --manifest-path vendor/mainline/Cargo.toml no_adaptive`).
-exclude = ["vendor/iroh", "vendor/mainline"]
+exclude = ["vendor/mainline"]
 
 # TASK-219: crates.io libp2p-stream 0.4.0-alpha chooses a random connection for a peer and exposes
 # no exact-ConnectionId stream-open API. The tiny upstream crate is vendored verbatim (MIT,
 # provenance in vendor/libp2p-stream/README.md) with a narrow exact-open method and matching
 # sender cleanup so a signature-authorized route cannot be substituted or reused after closure.
 [patch.crates-io]
-iroh = { path = "vendor/iroh" }
 libp2p-stream = { path = "vendor/libp2p-stream" }
 
 # TASK-284: stock `mainline` v8 has NO client-only mode — `build()` runs an ADAPTIVE
@@ -64,13 +55,9 @@ unsafe_code = "forbid"
 [profile.dev]
 debug = 1
 
-[profile.dev.package.daemon]
-debug = 2
 [profile.dev.package.daemon-core]
 debug = 2
 [profile.dev.package.daemon-libp2p]
-debug = 2
-[profile.dev.package.fabric-iroh]
 debug = 2
 [profile.dev.package.fabric-libp2p]
 debug = 2

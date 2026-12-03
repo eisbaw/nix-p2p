@@ -96,8 +96,8 @@ harness = false
 # shared, disk-tight host; `cargo_bench_support` is the piece `criterion_main!` needs.
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 # The serving-core in-process integration tests moved here with the modules; several stand
-# up fake NAR sources + drive time.
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "io-util", "time", "sync", "test-util"] }
+# up fake NAR sources + drive time. `process`: fault_loop spawns the real testproxy binary.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "io-util", "time", "sync", "test-util", "process"] }
 # TASK-24 TLS tests: a fixture CA (rcgen, ring backend - default features are
 # already ring-based, pinned explicit here so a future rcgen default cannot pull
 # aws-lc-rs) issues a valid-hostname leaf plus the wrong-hostname / expired /

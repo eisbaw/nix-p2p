@@ -12,7 +12,7 @@ the acceptance oracle for that fix, against the real Nix client.
 Two properties, each proven END TO END with real nix over a served binary cache:
 
   ACCEPT  For each of the none/xz/zstd fixtures, the daemon's OWN rewrite (via
-          `daemon rewrite-narinfo`, so the oracle bites the real Rust) plus the
+          `daemon-libp2p rewrite-narinfo`, so the oracle bites the real Rust) plus the
           RAW nar is fetched, signature-verified and NarHash-verified by nix.
 
   REJECT  Mutating one char of a SIGNED field (NarHash) in the rewritten narinfo
@@ -79,7 +79,7 @@ def daemon_rewrite(daemon_bin: Path, narinfo_bytes: bytes) -> bytes:
         capture_output=True,
     )
     if proc.returncode != 0:
-        fail(f"daemon rewrite-narinfo exited {proc.returncode}: {proc.stderr.decode()}")
+        fail(f"daemon-libp2p rewrite-narinfo exited {proc.returncode}: {proc.stderr.decode()}")
     return proc.stdout
 
 
@@ -229,7 +229,7 @@ def main() -> int:
     # whether cargo built into the in-tree ./target or the shared cache; a dev-box
     # `target` -> cache symlink can mask a hardcode locally, but CI has no symlink.
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or (repo / "target"))
-    daemon_bin = target_dir / "debug" / "daemon"
+    daemon_bin = target_dir / "debug" / "daemon-libp2p"
     if not daemon_bin.is_file():
         fail(f"{daemon_bin} missing - run `just build` first")
     src_cache = repo / "fixtures" / "out" / "current" / "cache"
