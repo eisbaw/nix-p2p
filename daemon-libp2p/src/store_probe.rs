@@ -47,11 +47,30 @@ impl CatalogProbe for Libp2pCatalogProbe {
             declared_size: record.declared_size,
             source: match record.source {
                 NarProductionSource::Process { program, args } => {
-                    ProbedSource::Process { program, args }
+                    match small_store_path_nar(&args, record.declared_size) {
+                        Some(bytes) => ProbedSource::Memory(std::sync::Arc::new(bytes)),
+                        None => ProbedSource::Process { program, args },
+                    }
                 }
                 NarProductionSource::RegularFile(path) => ProbedSource::RegularFile(path),
                 NarProductionSource::Memory(bytes) => ProbedSource::Memory(bytes),
             },
         })
     }
+}
+
+/// A small store path's NAR serialised in process (daemon_core::nar_dump), for a
+/// `nix-store --dump <path>` source of at most `IN_PROCESS_MAX_BYTES`. Spawning the dump
+/// twice per serve cost more than a WAN round trip for small paths. `None` keeps the process
+/// path: other programs or args, a larger NAR, an I/O error, or a size that disagrees with
+/// the declared NarSize (the declared size is what the serve gate and consumer bound on).
+fn small_store_path_nar(args: &[std::ffi::OsString], declared_size: u64) -> Option<Vec<u8>> {
+    let [flag, path] = args else {
+        return None;
+    };
+    if flag != "--dump" || declared_size > daemon_core::nar_dump::IN_PROCESS_MAX_BYTES {
+        return None;
+    }
+    let bytes = daemon_core::nar_dump::dump(std::path::Path::new(path), declared_size).ok()?;
+    (bytes.len() as u64 == declared_size).then_some(bytes)
 }

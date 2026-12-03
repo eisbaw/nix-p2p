@@ -30,6 +30,7 @@ pub mod claim;
 pub mod content_id;
 pub mod derive_ledger;
 pub mod discovery;
+pub mod nar_dump;
 pub mod narinfo_cache;
 mod nixbase32;
 pub mod observ;
