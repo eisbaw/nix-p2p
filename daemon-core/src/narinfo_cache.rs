@@ -51,8 +51,10 @@
 //! detection from signature presence - so unsigned upstreams cache too - is a
 //! filed wave-2 follow-up, not an accident.
 //!
-//! Bounds + eviction (TASK-27). The on-disk cache is BOUNDED by an integer
-//! `max_entries` COUNT (a constructor parameter; [`NarinfoDiskCache::new`] applies
+//! Bounds + eviction (TASK-27). The on-disk cache is BEST-EFFORT bounded (in steady
+//! state) by an integer `max_entries` COUNT — NOT a hard on-disk cap: crash-orphan
+//! `.nic` files can drift the actual count above it (see "Cap honesty" below). It is
+//! a constructor parameter; [`NarinfoDiskCache::new`] applies
 //! [`DEFAULT_MAX_ENTRIES`], [`NarinfoDiskCache::with_max_entries`] takes an
 //! explicit cap). Count (not bytes) because each entry is already per-entry
 //! byte-capped at [`crate::source::MAX_NARINFO_BYTES`], so a count cap bounds disk
@@ -125,11 +127,13 @@ pub const POSITIVE_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 pub const NEGATIVE_TTL: Duration = Duration::from_secs(3600);
 
 /// Default on-disk entry cap when the caller does not pass one to
-/// [`NarinfoDiskCache::new`]. Chosen so the cache is bounded by default (never
-/// unbounded on disk) while being ample for a workstation substituter: at the
-/// per-entry [`crate::source::MAX_NARINFO_BYTES`] ceiling this is a loose upper
-/// bound, and real narinfos are ~1 KiB, so the steady-state footprint is far
-/// smaller. An operator who wants a different cap uses
+/// [`NarinfoDiskCache::new`]. Chosen so the cache is BEST-EFFORT bounded by default —
+/// steady-state eviction holds the live-entry count at/under this, though it is NOT a
+/// hard on-disk cap (crash-orphan `.nic` files can drift the actual count above it
+/// until the next rescan; see the module "Cap honesty" note) — while being ample for a
+/// workstation substituter: at the per-entry [`crate::source::MAX_NARINFO_BYTES`]
+/// ceiling this is a loose upper bound, and real narinfos are ~1 KiB, so the
+/// steady-state footprint is far smaller. An operator who wants a different cap uses
 /// [`NarinfoDiskCache::with_max_entries`].
 pub const DEFAULT_MAX_ENTRIES: usize = 100_000;
 

@@ -340,6 +340,11 @@ fn build_contract(cfg: &Config) -> Result<OperatorContract, String> {
         // the report matches the wire. Inert for the give/consume modes (their public participation is
         // intrinsic).
         advertises_public_reachability: !cfg.libp2p_external_addresses.is_empty(),
+        // TASK-303 HIGH#2: libp2p is the ONLY substrate of the thin binary, so the SERVE/ANNOUNCE axes
+        // track the profile — a serving profile installs the libp2p serve gate, an announcing profile the
+        // announce limiter. (The composite `daemon` sets these independently when it serves over iroh.)
+        libp2p_serve_installed: cfg.profile.serves(),
+        libp2p_announce_installed: cfg.profile.announces(),
     };
     contract.validate().map_err(|e| e.to_string())?;
     Ok(contract)

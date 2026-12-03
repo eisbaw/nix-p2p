@@ -100,8 +100,11 @@
 //!   LIBP2P `/nar` SERVE-BODY EGRESS by `daemon_core::UploadRateLedger` (TASK-299). HONEST STRENGTH
 //!   (codex #7): this is a COARSE, NON-RESERVING ADMISSION THRESHOLD, not an exact per-window byte
 //!   ceiling — `admit_upload` is level-triggered (`used < cap`) and reserves nothing, so a window can
-//!   overshoot `cap` by the concurrently-admitted volume (itself bounded by the enforced in-flight
-//!   ceiling), enforcing a long-run rate AT MOST a hair above `cap/window` (see `upload_ledger.rs`).
+//!   overshoot the threshold by the concurrently-admitted volume (bounded only by the FAR-LARGER
+//!   in-flight-byte ceiling: 128 MiB threshold vs a ~1 GiB uncompressed inflight cap ⇒ up to an
+//!   order-of-magnitude single-window overshoot), enforcing a long-run rate at most
+//!   `(threshold + overshoot)/window` — bounded, never below `threshold/window` but well above it, not
+//!   a tight per-window ceiling (see `upload_ledger.rs`).
 //!   HONEST SCOPE: bounds the amplifying NAR-BODY egress on the libp2p serve path only — NOT the tiny
 //!   request-gated protocol-control responses, NOT a non-serving profile (0 cap = no serve axis), NOT
 //!   the iroh serve path (TASK-299 is libp2p-only). The `_compressed_wire` unit is transport octets,
@@ -176,9 +179,10 @@
 //!     aggregate on-disk byte quota is an operator OS choice nix-p2p does not ship.
 //! * [`Disposition::Politeness`] — operator-tunable self-limiting volume, or coarsely bounded by an
 //!   enforced deadline/count; octet-precision is not a safety envelope:
-//!   * `discovery_work_octets`, `discovery_control_octets` — a consultation is already bounded by the
-//!     enforced `discovery_deadline_ns` + `discovery_max_peers`; octet-precise shaping adds no safety
-//!     bound over the deadline/peer cap.
+//!   * `discovery_work_octets`, `discovery_control_octets` — a consultation's FAN-OUT is safety-bounded
+//!     by the enforced `discovery_deadline_ns` + `discovery_max_peers` (which caps retained providers and
+//!     the follow-up round trips at the source); only the per-consultation OCTET figure is advisory —
+//!     octet-precise shaping adds no safety bound OVER that fan-out cap.
 //!   * `announce_wire_octets`, `announce_rate_octets_per_window`, `announce_rate_window_ns` —
 //!     announce volume is operator-tunable via `announce_count` (`--libp2p-announce-budget`) and
 //!     deadline-bounded (the announcer's publish timeout); per-announce octet shaping is self-limiting
@@ -244,7 +248,13 @@ pub struct ProfileBudget {
     /// Upload shaper admission THRESHOLD: compressed octets per [`upload_rate_window_ns`](ProfileBudget)
     /// window. A COARSE non-reserving admission threshold (may overshoot within a window) — NOT a "cap"
     /// nor an exact per-window ceiling; matches the rendered shaper marker ("coarse per-profile
-    /// admission threshold"). The enforced long-run rate is at most a hair above `value/window`.
+    /// admission threshold"). The overshoot is NOT "a hair": `admit_upload` is level-triggered, so at an
+    /// empty-window instant every concurrently-admitted serve passes and then charges — the window can
+    /// exceed this threshold by the compressed-wire volume in flight at that instant, itself bounded only
+    /// by the far-larger in-flight-byte ceiling (128 MiB threshold vs a ~1 GiB uncompressed inflight cap
+    /// ⇒ up to an ORDER-OF-MAGNITUDE single-window overshoot). The enforced long-run rate is therefore at
+    /// most `(threshold + that overshoot)/window` — bounded, never below `threshold/window`, but well
+    /// above it, not a tight per-window ceiling (see `upload_ledger.rs`).
     pub upload_rate_bytes_compressed_wire_per_window: u64,
     /// The upload-rate window, ns (an explicit integer window — never a float rate).
     pub upload_rate_window_ns: u64,
@@ -680,13 +690,15 @@ pub fn check_serve_ms_within_envelope(
     )
 }
 
-/// The runtime EGRESS (upload-rate) budget the active `profile` enforces on the serve path
-/// (TASK-299), sourced from the VERIFIED frozen artifact — so the cap the shaper enforces has the
-/// same provenance as every other budget number: the content-hashed, envelope-checked,
-/// parity-checked artifact, and a serve can never run on an unverified cap (this fail-closes on the
-/// same checks as [`verify`]). The cap is the profile's frozen
-/// `upload_rate_bytes_compressed_wire_per_window`; the window is its `upload_rate_window_ns`
-/// (integer nanoseconds → [`std::time::Duration`], never a float).
+/// The runtime EGRESS (upload-rate) budget the active `profile` shapes the serve path with (TASK-299),
+/// sourced from the VERIFIED frozen artifact — so the admission THRESHOLD the shaper applies has the
+/// same provenance as every other budget number: the content-hashed, envelope-checked, parity-checked
+/// artifact, and a serve can never run on an unverified threshold (this fail-closes on the same checks
+/// as [`verify`]). The threshold is the profile's frozen
+/// `upload_rate_bytes_compressed_wire_per_window`; the window is its `upload_rate_window_ns` (integer
+/// nanoseconds → [`std::time::Duration`], never a float). It is a COARSE non-reserving admission
+/// threshold, NOT a hard per-window cap — a window can overshoot it by the in-flight-byte ceiling's
+/// worth of compressed wire (see [`UploadRateLedger`](crate::upload_ledger) and the shaper marker doc).
 ///
 /// PROFILE-VARYING by design (this is why it is sourced here, not from the flat, profile-invariant
 /// `ResourceCaps`): 0 for a non-serving profile (upstream-only/consume-only/router — no serve axis,
@@ -757,6 +769,49 @@ pub fn verify_raw(
     Ok(artifact)
 }
 
+/// Which libp2p give/consume mechanisms actually run on THIS process, PER AXIS — the three axes move
+/// INDEPENDENTLY on the composite `daemon`, so a per-axis budget claim gates on ITS OWN mechanism
+/// rather than one coarse "libp2p participating" boolean (TASK-303 HIGH#2, codex).
+///
+/// The bug the single boolean caused: a MIXED composite (an iroh provider + `--libp2p-mdns` for LAN
+/// peer-address discovery, NO `--libp2p-provider`) engages a libp2p swarm — so the old boolean
+/// (`dht_role != none`) was `true` — and then advertised the libp2p `upload_rate_*` /
+/// `concurrent_serves_count` / `announce_count` mechanisms as ENABLED, though that node SERVES and
+/// ANNOUNCES over IROH with NO libp2p serve/announce mechanism installed (only DISCOVER + fetch are).
+/// The three axes are:
+/// * `serve` — a participating libp2p SERVE gate is installed (the upload-rate shaper TASK-299 and the
+///   accept-loop serve-count permit TASK-303). Composite: only with `--libp2p-provider`.
+/// * `announce` — a participating libp2p ANNOUNCE limiter is installed. Composite: only with
+///   `--libp2p-provider`.
+/// * `discover` — a participating libp2p DISCOVER swarm (kad + peer-routing) is up. Composite: whenever
+///   ANY swarm engages (`--libp2p-provider`/`-bootstrap`/`-listen`/`-mdns`).
+///
+/// For the thin `daemon-libp2p` binary libp2p is the ONLY substrate, so all three axes track the
+/// profile: it passes `true.into()` (see [`From<bool>`]). Only the composite constructs the axes
+/// independently, from its flags.
+#[derive(Debug, Clone, Copy)]
+pub struct Libp2pInstall {
+    /// A participating libp2p SERVE gate (upload-rate shaper + accept-loop serve-count) is installed.
+    pub serve: bool,
+    /// A participating libp2p ANNOUNCE limiter is installed.
+    pub announce: bool,
+    /// A participating libp2p DISCOVER swarm (kad + peer-routing) is up.
+    pub discover: bool,
+}
+
+impl From<bool> for Libp2pInstall {
+    /// A single "libp2p participating" signal drives ALL three axes — the thin `daemon-libp2p` binary
+    /// (libp2p its only substrate) and every profile-only test/render. Only the composite `daemon`
+    /// constructs the axes independently (its serve/announce install differ from discover).
+    fn from(participating: bool) -> Self {
+        Libp2pInstall {
+            serve: participating,
+            announce: participating,
+            discover: participating,
+        }
+    }
+}
+
 /// The preflight/status lines that make the frozen artifact VISIBLE (AC#3/#10): the artifact path,
 /// its content hash, and the selected profile's typed integer FROZEN CEILING budget. Integers only —
 /// a human MiB gloss is a terminal display concern, not stored here. This surfaces the frozen
@@ -766,12 +821,15 @@ pub fn verify_raw(
 /// override — a tightening override must not make this fail. Fail-closed: if the embedded artifact
 /// does not verify, the lines say so loudly rather than pretending a budget exists.
 ///
-/// `libp2p_installed` is whether THIS process runs a participating libp2p swarm — the composite
-/// `daemon` passes `dht_role != none`, so an iroh-only composite (serving over iroh, no libp2p swarm)
-/// does NOT advertise the libp2p-specific mechanisms (upload shaper / accept-loop serve-count /
-/// discovery / announce) as enforced (see [`mechanism_installed_for`]). The thin `daemon-libp2p`
-/// binary passes `true` (libp2p is its only substrate).
-pub fn preflight_lines(profile: SharingProfile, libp2p_installed: bool) -> Vec<String> {
+/// `install` is which libp2p give/consume mechanisms actually run on THIS process, PER AXIS
+/// ([`Libp2pInstall`]): serve, announce, and discover move INDEPENDENTLY on the composite `daemon`.
+/// A mixed composite (an iroh provider + `--libp2p-mdns` for LAN discovery, NO `--libp2p-provider`)
+/// runs a libp2p DISCOVER swarm while it SERVES/ANNOUNCES over iroh — so its libp2p serve/announce
+/// budget fields render NOT-INSTALLED while discovery stays honest. A single boolean could not
+/// represent that (TASK-303 HIGH#2). The thin `daemon-libp2p` binary passes `true.into()` (libp2p is
+/// its only substrate, so all three axes track the profile).
+pub fn preflight_lines(profile: SharingProfile, install: impl Into<Libp2pInstall>) -> Vec<String> {
+    let install = install.into();
     let mut out = Vec::new();
     match verify(profile, &ResourceCaps::default()) {
         Ok(artifact) => {
@@ -789,7 +847,7 @@ pub fn preflight_lines(profile: SharingProfile, libp2p_installed: bool) -> Vec<S
             ));
             match budget_for(&artifact, profile) {
                 Ok(b) => {
-                    for line in budget_lines(profile, b, libp2p_installed) {
+                    for line in budget_lines(profile, b, install) {
                         out.push(format!("  {line}"));
                     }
                 }
@@ -874,9 +932,11 @@ const ANNOUNCE_TUNABLE_MARKER: &str = "  [operator-overridable announce-after-fe
 /// HONEST STRENGTH (codex #7): this is a COARSE, NON-RESERVING ADMISSION THRESHOLD, not an exact
 /// per-window byte ceiling. `admit_upload` is level-triggered (`used < cap`) and reserves nothing, so
 /// concurrently-arriving serves at an empty-window instant all pass and then charge — the window can
-/// OVERSHOOT `cap` by the compressed-wire volume admitted in that instant (itself bounded by the
-/// enforced in-flight ceiling). So the enforced long-run rate is AT MOST a hair above `cap/window`,
-/// never below (see `upload_ledger.rs`); the label says "admission threshold", not "ceiling". Worded
+/// OVERSHOOT the threshold by the compressed-wire volume admitted in that instant, bounded only by the
+/// FAR-LARGER in-flight-byte ceiling (128 MiB threshold vs a ~1 GiB uncompressed inflight cap ⇒ up to an
+/// order-of-magnitude single-window overshoot, NOT "a hair"). So the enforced long-run rate is at most
+/// `(threshold + overshoot)/window`, never below `threshold/window` but well above it (see
+/// `upload_ledger.rs`); the label says "admission threshold", not "ceiling". Worded
 /// to name the exact enforced path (libp2p `/nar` serve body, on a serving node) so it does NOT
 /// overclaim: a non-serving profile (cap 0) runs no shaper, the iroh serve path is out of TASK-299
 /// scope, and tiny protocol-control responses are outside the shaped envelope. Kept mutually
@@ -995,14 +1055,20 @@ const DECLARED_ONLY_FIELD_DISPOSITIONS: &[(&str, Disposition, &str)] = &[
     (
         "discovery_work_octets",
         Disposition::Politeness,
-        "a consultation is already bounded by the enforced discovery_deadline_ns + discovery_max_peers; \
-         octet-precise WORK shaping adds no safety bound over the deadline/peer cap",
+        "the FAN-OUT of a consultation IS safety-bounded — by the enforced discovery_deadline_ns (a hard \
+         per-lookup deadline) AND discovery_max_peers, which caps the RETAINED providers and therefore \
+         the follow-up get_record round trips at the SOURCE (fabric_libp2p directory retain_bounded_provider: \
+         O(max_peers), not O(sybil-flood)). This octet FIGURE is the ADVISORY per-consultation work volume \
+         that shaping the exact octets would refine; it adds no safety bound OVER the deadline + max_peers \
+         fan-out cap that already bounds the work",
     ),
     (
         "discovery_control_octets",
         Disposition::Politeness,
-        "control overhead of a consultation already bounded by the enforced discovery_deadline_ns + \
-         discovery_max_peers; octet-precise CONTROL shaping adds no safety bound",
+        "control overhead of a consultation whose FAN-OUT is already safety-bounded by the enforced \
+         discovery_deadline_ns + discovery_max_peers (the retained-provider + follow-up round-trip cap, \
+         fabric_libp2p directory retain_bounded_provider). This octet figure is ADVISORY per-consultation \
+         control volume; octet-precise CONTROL shaping adds no safety bound over that fan-out cap",
     ),
     (
         "announce_wire_octets",
@@ -1067,24 +1133,27 @@ enum FieldTag {
 }
 
 /// Is the enforcing mechanism for `field` actually INSTALLED for `profile` on THIS running process
-/// (codex profile-sensitivity + composite install-awareness)? Two independent reasons a mechanism may
-/// be absent:
+/// (codex profile-sensitivity + composite PER-AXIS install-awareness, HIGH#2)? Two independent reasons
+/// a mechanism may be absent:
 ///   * PROFILE: a non-serving profile installs no serve gate; a non-announcing profile no announce
 ///     limiter; upstream-only sends no discovery lookups.
-///   * LIBP2P NOT PARTICIPATING (`libp2p_installed == false`): the composite `daemon` installs the
-///     libp2p provider CONDITIONALLY (daemon/src/main.rs); an iroh-only composite serves/discovers
-///     over IROH with NO libp2p swarm (its `dht_role` is `none`). The LIBP2P-SPECIFIC mechanisms
-///     (upload-rate shaper TASK-299, accept-loop serve-count TASK-303, libp2p DiscoveryBudget, the
-///     libp2p announce limiter) are then NOT installed even though the profile serves/announces —
-///     claiming them enforced would be a phantom-mechanism falsehood. The fabric-NEUTRAL `ServeBudget`
-///     fields (single/inflight NAR bytes, serve duration) are enforced on BOTH serve paths (the iroh
-///     serve path enforces them, daemon/src/main.rs `ServeBudget`), so they gate on the profile ALONE
-///     and stay honest on an iroh-only composite.
+///   * LIBP2P AXIS NOT INSTALLED: the composite `daemon` installs the libp2p provider CONDITIONALLY
+///     (daemon/src/main.rs), and its SERVE / ANNOUNCE / DISCOVER axes move INDEPENDENTLY ([`Libp2pInstall`]).
+///     A mixed composite (iroh provider + `--libp2p-mdns`, no `--libp2p-provider`) runs a libp2p DISCOVER
+///     swarm (`install.discover == true`, `dht_role: server`) while it SERVES/ANNOUNCES over IROH with
+///     `install.serve == install.announce == false` — so its libp2p SERVE mechanisms (upload-rate shaper
+///     TASK-299, accept-loop serve-count TASK-303) and the libp2p announce limiter are NOT installed even
+///     though the profile serves/announces, while its DISCOVER budget IS honest. Gating each field on ITS
+///     OWN axis is what stops the phantom-mechanism falsehood a single "participating" boolean produced.
+///     The fabric-NEUTRAL `ServeBudget` fields (single/inflight NAR bytes, serve duration) are enforced on
+///     BOTH serve paths (the iroh serve path enforces them, daemon/src/main.rs `ServeBudget`), so they
+///     gate on the profile ALONE and stay honest on any composite.
 ///
 /// `true` for every other field (OS-enforced fd and the declared-only advisory figures handle their
 /// own applicability). For the thin `daemon-libp2p` binary libp2p is the only substrate, so callers
-/// pass `libp2p_installed = true` there and only the profile gate applies (its historical behaviour).
-fn mechanism_installed_for(field: &str, profile: SharingProfile, libp2p_installed: bool) -> bool {
+/// pass `true.into()` (all three axes track the profile) and only the profile gate applies (its
+/// historical behaviour).
+fn mechanism_installed_for(field: &str, profile: SharingProfile, install: Libp2pInstall) -> bool {
     match field {
         // Fabric-NEUTRAL ServeBudget — enforced on BOTH the libp2p AND the iroh serve path, so a
         // serving profile enforces these whichever transport is installed (an iroh-only composite
@@ -1093,15 +1162,17 @@ fn mechanism_installed_for(field: &str, profile: SharingProfile, libp2p_installe
         | "inflight_nar_bytes_uncompressed_nar"
         | "serve_duration_ns" => profile.serves(),
         // LIBP2P-ONLY serve mechanisms (TASK-299 upload shaper, TASK-303 accept-loop serve-count):
-        // installed only when a serving profile ALSO runs a participating libp2p swarm.
+        // installed only when a serving profile ALSO runs a participating libp2p SERVE gate (HIGH#2:
+        // its OWN axis — a mixed iroh+mdns composite serves over iroh with no libp2p serve gate).
         "upload_rate_bytes_compressed_wire_per_window"
         | "upload_rate_window_ns"
-        | "concurrent_serves_count" => profile.serves() && libp2p_installed,
-        // libp2p kad DiscoveryBudget — a discovering profile running a libp2p swarm; upstream-only
-        // sends no discovery lookups, and an iroh-only composite discovers over iroh (no libp2p kad).
-        "discovery_deadline_ns" => profile.sends_discovery_lookups() && libp2p_installed,
-        // The libp2p announce limiter — an announcing profile running a libp2p swarm.
-        "announce_count" => profile.announces() && libp2p_installed,
+        | "concurrent_serves_count" => profile.serves() && install.serve,
+        // libp2p kad DiscoveryBudget — a discovering profile running a libp2p DISCOVER swarm;
+        // upstream-only sends no discovery lookups, and an iroh-only composite discovers over iroh.
+        "discovery_deadline_ns" => profile.sends_discovery_lookups() && install.discover,
+        // The libp2p announce limiter — an announcing profile running a participating libp2p ANNOUNCE
+        // mechanism (its OWN axis, HIGH#2).
+        "announce_count" => profile.announces() && install.announce,
         _ => true,
     }
 }
@@ -1111,48 +1182,51 @@ fn mechanism_installed_for(field: &str, profile: SharingProfile, libp2p_installe
 /// LIBP2P-NOT-PARTICIPATING cause (an iroh-only composite whose profile DOES serve/announce but which
 /// runs no libp2p swarm), so the operator sees WHY the libp2p mechanism is absent rather than a
 /// misleading "does not serve" on a node that serves over iroh.
-fn not_installed_reason(field: &str, profile: SharingProfile, libp2p_installed: bool) -> String {
+fn not_installed_reason(field: &str, profile: SharingProfile, install: Libp2pInstall) -> String {
     let p = profile.as_str();
-    // Composite iroh-only: the profile WOULD run this libp2p mechanism, but no libp2p swarm
-    // participates (serving/discovering over iroh; dht_role none). Name that as the cause.
-    if !libp2p_installed {
-        let libp2p_absent = "runs no participating libp2p swarm (serving/discovering over iroh; \
-                             dht_role none)";
-        match field {
-            "upload_rate_bytes_compressed_wire_per_window" | "upload_rate_window_ns"
-                if profile.serves() =>
-            {
-                return format!(
-                    "{p} {libp2p_absent} — the libp2p upload-rate shaper is not installed"
-                );
-            }
-            "concurrent_serves_count" if profile.serves() => {
-                return format!(
-                    "{p} {libp2p_absent} — the libp2p accept-loop serve-count permit is not installed"
-                );
-            }
-            "discovery_deadline_ns" if profile.sends_discovery_lookups() => {
-                return format!(
-                    "{p} {libp2p_absent} — the libp2p DiscoveryBudget is not installed"
-                );
-            }
-            "announce_count" if profile.announces() => {
-                return format!(
-                    "{p} {libp2p_absent} — the libp2p announce limiter is not installed"
-                );
-            }
-            _ => {}
-        }
-    }
-    // Otherwise the PROFILE itself does not run the mechanism.
+    // PER-AXIS (HIGH#2): the profile WOULD run this mechanism, but the libp2p leg for THIS field's
+    // OWN axis is absent — the composite serves/announces/discovers over iroh (or via a non-provider
+    // swarm) with no libp2p mechanism on that axis. Name the axis HONESTLY and do NOT assert "dht_role
+    // none": a `--libp2p-mdns` composite has `dht_role: server` (its DISCOVER swarm is up) yet installs
+    // NO libp2p serve/announce, so a blanket "no participating swarm; dht_role none" would be false for
+    // it. Each arm checks its OWN axis flag.
     match field {
+        "upload_rate_bytes_compressed_wire_per_window" | "upload_rate_window_ns"
+            if profile.serves() && !install.serve =>
+        {
+            format!(
+                "{p} serves but runs no participating libp2p provider serve gate on this process \
+                 (serving over iroh) — the libp2p upload-rate shaper is not installed"
+            )
+        }
+        "concurrent_serves_count" if profile.serves() && !install.serve => {
+            format!(
+                "{p} serves but runs no participating libp2p provider serve gate on this process \
+                 (serving over iroh) — the libp2p accept-loop serve-count permit is not installed"
+            )
+        }
+        "discovery_deadline_ns" if profile.sends_discovery_lookups() && !install.discover => {
+            format!(
+                "{p} discovers but runs no participating libp2p swarm on this process (discovering \
+                 over iroh) — the libp2p DiscoveryBudget is not installed"
+            )
+        }
+        "announce_count" if profile.announces() && !install.announce => {
+            format!(
+                "{p} announces but runs no participating libp2p provider on this process (announcing \
+                 over iroh) — the libp2p announce limiter is not installed"
+            )
+        }
+        // Otherwise the PROFILE itself does not run the mechanism.
         "discovery_deadline_ns" => {
             format!("{p} runs no libp2p discovery — DiscoveryBudget is not installed")
         }
         "announce_count" => {
             format!("{p} does not announce — the announce limiter is not installed")
         }
-        _ => format!("{p} does not serve — the serve gate / shaper / count CAS is not installed"),
+        _ => {
+            format!("{p} does not serve — the serve gate / shaper / count permit is not installed")
+        }
     }
 }
 
@@ -1160,7 +1234,12 @@ fn not_installed_reason(field: &str, profile: SharingProfile, libp2p_installed: 
 /// tagged so the surface cannot advertise a phantom bound as if it were an enforced envelope ceiling.
 /// PROFILE-SENSITIVE (codex): an enforced-category field whose mechanism is not installed for `profile`
 /// is demoted to [`NOT_INSTALLED_MARKER`], so a non-serving profile never claims a serve bound.
-fn budget_lines(profile: SharingProfile, b: &ProfileBudget, libp2p_installed: bool) -> Vec<String> {
+fn budget_lines(
+    profile: SharingProfile,
+    b: &ProfileBudget,
+    install: impl Into<Libp2pInstall>,
+) -> Vec<String> {
+    let install = install.into();
     use FieldTag::{
         AnnounceTunable, DeclaredOnly, Enforced, EnforcedOs, EnforcedSemaphore, EnforcedShaper,
     };
@@ -1270,10 +1349,10 @@ fn budget_lines(profile: SharingProfile, b: &ProfileBudget, libp2p_installed: bo
             // for THIS profile must not claim enforcement. `mechanism_installed_for` is `true` for the
             // OS/declared-only fields (handled by their own conditionals), so this only rewrites the
             // serve/discovery/announce fields on a profile that does not run that mechanism.
-            if !mechanism_installed_for(field, profile, libp2p_installed) {
+            if !mechanism_installed_for(field, profile, install) {
                 return format!(
                     "{line}{NOT_INSTALLED_MARKER} ({})",
-                    not_installed_reason(field, profile, libp2p_installed)
+                    not_installed_reason(field, profile, install)
                 );
             }
             let marker = match tag {
@@ -1594,17 +1673,18 @@ mod tests {
         );
     }
 
-    /// TASK-120 AC#3 (codex composite fix) BITE — an IROH-ONLY composite (`libp2p_installed == false`)
-    /// SERVES over iroh but runs NO libp2p swarm (`dht_role: none`). Its render must NOT claim the
-    /// LIBP2P-SPECIFIC mechanisms enforced — that is the phantom-mechanism falsehood. The SAME serving
-    /// profile (public-share) with `libp2p_installed == true` DOES claim them, so the demotion is
-    /// caused by the install signal, not the profile. Note the fabric-NEUTRAL ServeBudget fields
-    /// (single/inflight NAR bytes, serve duration) STAY enforced even iroh-only — the iroh serve path
-    /// bounds them — so they must NOT be demoted.
+    /// TASK-120 AC#3 (codex composite fix) BITE — an IROH-ONLY composite (all three [`Libp2pInstall`]
+    /// axes false, via `false.into()`) SERVES over iroh but runs NO libp2p swarm (`dht_role: none`). Its
+    /// render must NOT claim the LIBP2P-SPECIFIC mechanisms enforced — that is the phantom-mechanism
+    /// falsehood. The SAME serving profile (public-share) with all axes installed (`true.into()`) DOES
+    /// claim them, so the demotion is caused by the install signal, not the profile. Note the
+    /// fabric-NEUTRAL ServeBudget fields (single/inflight NAR bytes, serve duration) STAY enforced even
+    /// iroh-only — the iroh serve path bounds them — so they must NOT be demoted.
     ///
-    /// MUTATION-PROVEN: drop the `&& libp2p_installed` from the libp2p arms of
-    /// `mechanism_installed_for` (revert the install-awareness) and the iroh-only render claims the
-    /// libp2p markers again — reddening every "must be NOT-INSTALLED" assertion below.
+    /// MUTATION-PROVEN: drop the `&& install.serve` / `&& install.discover` / `&& install.announce`
+    /// axis check from the libp2p arms of `mechanism_installed_for` (revert the install-awareness) and
+    /// the iroh-only render claims the libp2p markers again — reddening every "must be NOT-INSTALLED"
+    /// assertion below.
     #[test]
     fn iroh_only_composite_does_not_claim_libp2p_mechanisms_enforced() {
         // A serving profile (public-share) that WOULD run every libp2p mechanism — but no libp2p
@@ -1728,7 +1808,8 @@ mod tests {
     #[test]
     fn consume_only_and_router_claim_no_serve_or_announce_mechanism() {
         for profile in [SharingProfile::ConsumeOnly, SharingProfile::Router] {
-            // libp2p_installed = true isolates the PROFILE gate (not the composite install gate).
+            // `true.into()` (all three libp2p axes installed) isolates the PROFILE gate from the
+            // composite per-axis install gate.
             let lines = preflight_lines(profile, true).join("\n");
             let line_of = |field: &str| -> String {
                 lines

@@ -677,6 +677,14 @@ fn derive_contract(config: &Config) -> Result<OperatorContract, String> {
         advertises_public_reachability: false,
         // TASK-257: LAN mDNS active on this node iff the default-OFF flag was passed.
         lan_mdns_enabled: config.libp2p_mdns,
+        // TASK-303 HIGH#2: the libp2p SERVE gate + ANNOUNCE limiter are wired only on the
+        // `--libp2p-provider` path (install_libp2p_provider; the consumer/mdns leg builds the fabric
+        // WITHOUT a supplier, so it installs neither). These axes are INDEPENDENT of `dht_role`
+        // (the DISCOVER axis, `libp2p_swarm_active`): a mixed iroh-provider + `--libp2p-mdns` composite
+        // discovers over libp2p while it serves/announces over iroh, so its libp2p serve/announce budget
+        // mechanisms must render NOT-INSTALLED. Both gate on `--libp2p-provider`.
+        libp2p_serve_installed: config.libp2p_provider,
+        libp2p_announce_installed: config.libp2p_provider,
     };
     contract.validate().map_err(|e| e.to_string())?;
 
@@ -2553,7 +2561,7 @@ async fn setup_p2p_source(
             libp2p_raw_serve = Some(raw_serve);
             // TASK-78: the non-provider path is CONSUME-ONLY by construction - it builds the fabric
             // WITHOUT a supplier, so the libp2p backend installs no serve gate (every inbound NAR
-            // request is answered NotHeld) and runs no announce loop. When `--libp2p-leech` is set,
+            // stream is dropped pre-admission) and runs no announce loop. When `--libp2p-leech` is set,
             // wrap the fabric in the SAME transport-agnostic seam mask the primary `daemon-libp2p`
             // binary uses (peer_fabric::LeechFabric) and ASSERT, fail-closed, that the give-side
             // axes are absent - so BOTH binaries enforce consume-only through the one capability

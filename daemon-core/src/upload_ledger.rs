@@ -55,8 +55,11 @@
 //! CROSS-UNIT magnitude bound (compressed-wire octets vs the uncompressed-NAR inflight cap plus proof
 //! overhead) — NOT a clean same-unit `cap + max_inflight` inequality, and NOT `cap + one NAR`. Because
 //! the window is TUMBLING and non-reserving, this overshoot volume (call it `T_wire`) can recur EACH
-//! window, so the enforced long-run rate is AT MOST `(cap + T_wire) / window` — a hair above the
-//! nominal `cap / window`, never below it (units: a byte VOLUME `cap + T_wire` over a window). It is
+//! window, so the enforced long-run rate is AT MOST `(cap + T_wire) / window` — NOT "a hair above" the
+//! nominal `cap / window`: `T_wire` is bounded by the FAR-LARGER in-flight-byte ceiling, so with the
+//! defaults (128 MiB/s threshold vs a ~1 GiB uncompressed inflight cap) a single window can overshoot
+//! by up to an ORDER OF MAGNITUDE. Never BELOW `cap / window`, but well above it (units: a byte VOLUME
+//! `cap + T_wire` over a window). It is
 //! a coarse egress rate-limit that bounds SUSTAINED NAR-body egress (a burst drains the window, then
 //! body serves decline until it rolls); a true reserving/sliding bound is a deliberate non-goal. It is
 //! a SAFETY/amplification cap, not a fairness mechanism: a single greedy peer can spend the whole node
@@ -220,7 +223,8 @@ impl UploadRateLedger {
         window.bytes
     }
 
-    /// The window octet ceiling (the reported CAP).
+    /// The window octet admission THRESHOLD (the reported budget — a coarse non-reserving threshold a
+    /// window may overshoot, NOT a hard per-window ceiling; see the module doc).
     pub fn window_bytes_cap(&self) -> u64 {
         self.budget.max_bytes_per_window
     }

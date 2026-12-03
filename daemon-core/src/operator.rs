@@ -959,6 +959,19 @@ pub struct OperatorContract {
     /// It is TASK-120 axis-1 only: enabling it implies NOTHING about serving/announcing/public
     /// participation. Default `false` (a fresh install emits zero mDNS multicast).
     pub lan_mdns_enabled: bool,
+    /// Whether a participating libp2p SERVE gate is installed on THIS process (TASK-303 HIGH#2). This is
+    /// the SERVE axis — INDEPENDENT of [`dht_role`] (the DISCOVER axis): the composite `daemon` can run a
+    /// libp2p DISCOVER swarm (`--libp2p-mdns`, so `dht_role != none`) while it SERVES over IROH with NO
+    /// `--libp2p-provider`, and must then render the libp2p serve budget mechanisms (upload-rate shaper,
+    /// accept-loop serve-count) NOT-INSTALLED. One `dht_role != none` boolean cannot represent the three
+    /// independent give/consume axes; this is the SERVE one. Composite: `--libp2p-provider`. Thin
+    /// `daemon-libp2p` (libp2p its only substrate): `profile.serves()`. Default `false`.
+    pub libp2p_serve_installed: bool,
+    /// Whether a participating libp2p ANNOUNCE limiter is installed on THIS process (TASK-303 HIGH#2) —
+    /// the ANNOUNCE axis, independent of serve and discover (a mixed iroh+mdns composite announces over
+    /// iroh with no libp2p announce limiter). Gates the `announce_count` budget claim on its OWN axis.
+    /// Composite: `--libp2p-provider`. Thin `daemon-libp2p`: `profile.announces()`. Default `false`.
+    pub libp2p_announce_installed: bool,
 }
 
 impl OperatorContract {
@@ -975,6 +988,9 @@ impl OperatorContract {
             advertises_public_reachability: false,
             // TASK-257: a fresh install runs no swarm and emits zero mDNS multicast.
             lan_mdns_enabled: false,
+            // TASK-303 HIGH#2: a fresh install runs no libp2p serve/announce mechanism.
+            libp2p_serve_installed: false,
+            libp2p_announce_installed: false,
         }
     }
 
@@ -1003,11 +1019,17 @@ impl OperatorContract {
     /// realistic THIN-node role for the profile ([`DhtRole::for_libp2p_profile`]), NOT the
     /// upstream-only default of [`fresh_install`](Self::fresh_install), so a `for_profile(public-share)`
     /// participates in libp2p exactly as a real thin public-share node does (its libp2p mechanisms
-    /// render active, not phantom-demoted by the TASK-120 AC#3 install-awareness gate).
+    /// render active, not phantom-demoted by the TASK-120 AC#3 install-awareness gate). For the thin
+    /// binary libp2p is the ONLY substrate, so the SERVE/ANNOUNCE axes (TASK-303 HIGH#2) track the
+    /// profile: a serving profile's libp2p serve gate IS installed, an announcing profile's announce
+    /// limiter IS. (A composite that serves over iroh sets these independently; see
+    /// [`libp2p_install`](Self::libp2p_install).)
     pub fn for_profile(profile: SharingProfile) -> Self {
         OperatorContract {
             profile,
             dht_role: DhtRole::for_libp2p_profile(profile),
+            libp2p_serve_installed: profile.serves(),
+            libp2p_announce_installed: profile.announces(),
             ..OperatorContract::fresh_install()
         }
     }
@@ -1043,6 +1065,21 @@ impl OperatorContract {
     /// [`dht_role`]: OperatorContract::dht_role
     pub fn libp2p_participating(&self) -> bool {
         self.dht_role != DhtRole::None
+    }
+
+    /// The PER-AXIS libp2p install signals ([`crate::profile_budget::Libp2pInstall`]) the budget
+    /// surface gates each mechanism claim on (TASK-303 HIGH#2). The three axes move independently on a
+    /// composite: DISCOVER is `libp2p_participating()` (a swarm is up), while SERVE and ANNOUNCE are the
+    /// dedicated [`libp2p_serve_installed`](Self::libp2p_serve_installed) /
+    /// [`libp2p_announce_installed`](Self::libp2p_announce_installed) flags — so a mixed iroh+mdns
+    /// composite (discover up, serve/announce over iroh) renders the libp2p serve/announce budget fields
+    /// NOT-INSTALLED while its discovery stays honest, instead of the phantom "enabled" one boolean gave.
+    fn libp2p_install(&self) -> crate::profile_budget::Libp2pInstall {
+        crate::profile_budget::Libp2pInstall {
+            serve: self.libp2p_serve_installed,
+            announce: self.libp2p_announce_installed,
+            discover: self.libp2p_participating(),
+        }
     }
 
     /// Validate the whole contract FAIL-CLOSED (AC#2/#8). Rejects:
@@ -1246,9 +1283,20 @@ impl OperatorContract {
                         Mechanism::Libp2pKadDiscovery | Mechanism::Libp2pNarTransfer
                     ) && !self.libp2p_participating() =>
                 {
+                    // MED#5: name the ACTUAL transport honestly. A composite serving over iroh has
+                    // IrohTransport in `active_reference_mechanisms`; a THIN upstream-only node has no
+                    // iroh at all (HTTP-only) — claiming "over iroh" there is a false-transport reason.
+                    let cause = if self
+                        .active_reference_mechanisms
+                        .contains(&Mechanism::IrohTransport)
+                    {
+                        "serving/discovering over iroh"
+                    } else {
+                        "this node uses HTTP upstreams only (no iroh path)"
+                    };
                     out.push(format!(
                         "  {} = NOT ACTIVE (this process runs no participating libp2p swarm — \
-                         dht_role none; serving/discovering over iroh)",
+                         dht_role none; {cause})",
                         m.as_str()
                     ));
                 }
@@ -1310,14 +1358,13 @@ impl OperatorContract {
         // the values ACTUALLY IN FORCE (a tightening override is reflected there) and is envelope-
         // guarded against the frozen ceiling. Verification (hash + envelope + parity of the code's
         // frozen defaults vs the artifact) runs on the running node.
-        // TASK-120 AC#3 (codex composite fix): the libp2p-specific budget mechanisms (upload shaper,
-        // accept-loop serve-count, discovery, announce) are installed only when a participating libp2p
-        // swarm runs. `dht_role != none` is exactly that signal (the composite sets `dht_role` from
-        // `libp2p_swarm_active`; the thin binary derives it from the profile), so an iroh-only composite
-        // renders those fields not-installed instead of a phantom "enforced". See `preflight_lines`.
-        for line in
-            crate::profile_budget::preflight_lines(self.profile, self.libp2p_participating())
-        {
+        // TASK-303 HIGH#2 (per-axis composite install-awareness): the libp2p-specific budget mechanisms
+        // gate on their OWN axis — SERVE (upload shaper + accept-loop serve-count) on `libp2p_serve_installed`,
+        // ANNOUNCE on `libp2p_announce_installed`, DISCOVER on `libp2p_participating()`. A mixed iroh+mdns
+        // composite (discover up, serve/announce over iroh) renders serve/announce NOT-INSTALLED while its
+        // discovery stays honest; a single `dht_role != none` boolean could not (it falsely claimed serve/
+        // announce enabled). See `preflight_lines` / `Libp2pInstall`.
+        for line in crate::profile_budget::preflight_lines(self.profile, self.libp2p_install()) {
             out.push(line);
         }
         out.push(String::new());
@@ -2080,16 +2127,22 @@ mod tests {
     /// and not the libp2p budget markers. The SAME profile with a participating swarm (`dht_role:
     /// server`) DOES, so the demotion is caused by the install signal, not the profile.
     ///
-    /// MUTATION-PROVEN: make `libp2p_participating` return `true` unconditionally (revert the
-    /// install-awareness) and the iroh-only render claims the libp2p mechanisms ENABLED/enforced again
-    /// — reddening every "must NOT claim" assertion below.
+    /// MUTATION-PROVEN: make `libp2p_participating` return `true` unconditionally (revert the DISCOVER
+    /// install-awareness) and the registry `libp2p-kad-discovery`/`libp2p-nar-transfer` lines claim
+    /// ENABLED again — reddening the registry assertions. The `concurrent_serves_count` demotion gates
+    /// on the SERVE axis (`libp2p_serve_installed == false` here); collapsing that back to participating
+    /// (or setting `libp2p_serve_installed: true`) reddens its assertion — the per-axis case is bitten
+    /// distinctly by `mixed_iroh_mdns_composite_renders_libp2p_serve_announce_not_installed` below.
     #[test]
     fn iroh_only_composite_render_claims_no_libp2p_mechanism() {
         // The composite iroh-only shape: a serving profile, iroh transport active, but NO libp2p
-        // swarm (dht_role none — the SAME signal the composite derives from libp2p_swarm_active).
+        // swarm (dht_role none — the SAME signal the composite derives from libp2p_swarm_active), and
+        // no libp2p serve/announce mechanism installed (it serves/announces over iroh).
         let iroh_only = OperatorContract {
             active_reference_mechanisms: vec![Mechanism::IrohTransport],
             dht_role: DhtRole::None,
+            libp2p_serve_installed: false,
+            libp2p_announce_installed: false,
             ..OperatorContract::for_profile(SharingProfile::PublicShare)
         };
         assert!(!iroh_only.libp2p_participating());
@@ -2137,6 +2190,114 @@ mod tests {
         assert!(
             cs2.contains("[enforced at stream ACCEPT"),
             "with libp2p the serve-count IS enforced: {cs2}"
+        );
+    }
+
+    /// TASK-303 HIGH#2 BITE — a MIXED composite (an iroh provider + `--libp2p-mdns` for LAN discovery,
+    /// NO `--libp2p-provider`) runs a libp2p DISCOVER swarm (`dht_role: server`, so `libp2p_participating()`
+    /// is `true`) while it SERVES and ANNOUNCES over IROH. Its libp2p SERVE/ANNOUNCE budget mechanisms
+    /// (upload-rate shaper, accept-loop serve-count, announce limiter) must render NOT-INSTALLED — those
+    /// mechanisms are NOT wired for a consumer/mdns leg — while its DISCOVERY (deadline) stays honest.
+    /// A single "participating" boolean could not: it would claim serve/announce ENABLED next to a
+    /// swarm that is up. This is the case the per-axis [`Libp2pInstall`] exists for.
+    ///
+    /// MUTATION-PROVEN: collapse the SERVE/ANNOUNCE axes back to the single DISCOVER boolean — e.g. make
+    /// [`OperatorContract::libp2p_install`] set `serve`/`announce` from `self.libp2p_participating()`
+    /// instead of the dedicated flags (equivalently set `libp2p_serve_installed`/`announce` from
+    /// `dht_role != none`) — and the serve/announce fields render ENFORCED here, reddening the
+    /// NOT-INSTALLED assertions. The discovery positive control keeps it non-vacuous.
+    #[test]
+    fn mixed_iroh_mdns_composite_renders_libp2p_serve_announce_not_installed() {
+        // Discover up (mdns swarm -> dht_role server), but serve+announce ride IROH (no libp2p provider).
+        let mixed = OperatorContract {
+            active_reference_mechanisms: vec![Mechanism::IrohTransport],
+            dht_role: DhtRole::Server,
+            libp2p_serve_installed: false,
+            libp2p_announce_installed: false,
+            lan_mdns_enabled: true,
+            ..OperatorContract::for_profile(SharingProfile::PublicShare)
+        };
+        assert!(
+            mixed.libp2p_participating(),
+            "the mdns DISCOVER swarm IS up (dht_role server)"
+        );
+        let p = mixed.preflight();
+        let line_of = |field: &str| -> String {
+            p.lines()
+                .find(|l| l.trim_start().starts_with(field))
+                .unwrap_or_else(|| panic!("{field} line missing:\n{p}"))
+                .to_string()
+        };
+        // The libp2p SERVE + ANNOUNCE budget mechanisms are NOT-INSTALLED (they ride iroh, not libp2p).
+        for field in [
+            "upload_rate_bytes_compressed_wire_per_window",
+            "upload_rate_window_ns",
+            "concurrent_serves_count",
+            "announce_count",
+        ] {
+            let line = line_of(field);
+            assert!(
+                line.contains("[not applicable for this profile")
+                    && !line.contains("[enforced")
+                    && !line.contains("[operator-overridable"),
+                "mixed iroh+mdns composite must render libp2p {field} NOT-INSTALLED (it serves/announces \
+                 over iroh, discover-only over libp2p): {line}"
+            );
+        }
+        // DISCOVERY stays HONEST — the libp2p discover swarm IS up, so its deadline is enforced.
+        let disc = line_of("discovery_deadline_ns");
+        assert!(
+            disc.contains("[enforced") && !disc.contains("[not applicable"),
+            "the libp2p DISCOVER mechanism IS installed (mdns swarm up), so discovery_deadline_ns is \
+             enforced: {disc}"
+        );
+        // The fabric-NEUTRAL ServeBudget stays enforced (the iroh serve path bounds it).
+        let single = line_of("single_nar_bytes_uncompressed_nar");
+        assert!(
+            single.contains("[enforced") && !single.contains("[not applicable"),
+            "the fabric-neutral single_nar stays enforced (iroh serve path bounds it): {single}"
+        );
+        // And the coarse registry DISCOVER/transfer mechanisms read ENABLED (a swarm participates).
+        assert!(
+            p.contains("libp2p-kad-discovery = ENABLED"),
+            "the mdns DISCOVER swarm participates, so kad-discovery reads ENABLED:\n{p}"
+        );
+    }
+
+    /// MED#5 BITE — the "NOT ACTIVE" reason for the libp2p CONTENT mechanisms must name the ACTUAL
+    /// transport. A composite serving over iroh (IrohTransport active) may say "over iroh"; a THIN
+    /// upstream-only node (no iroh path, HTTP-only) must NOT — that was a false-transport reason.
+    ///
+    /// MUTATION-PROVEN: hardcode the reason back to "serving/discovering over iroh" for every
+    /// `dht_role: none` contract and the upstream-only assertion (must NOT say "over iroh") reddens.
+    #[test]
+    fn libp2p_not_active_reason_names_the_actual_transport() {
+        // Thin upstream-only: no libp2p swarm AND no iroh — HTTP-only. The reason must not claim iroh.
+        let thin = OperatorContract::fresh_install().preflight();
+        assert!(
+            thin.contains("libp2p-nar-transfer = NOT ACTIVE"),
+            "upstream-only renders the libp2p content mechanisms NOT ACTIVE:\n{thin}"
+        );
+        assert!(
+            !thin.contains("serving/discovering over iroh"),
+            "a thin upstream-only node is HTTP-only — the NOT-ACTIVE reason must NOT claim iroh:\n{thin}"
+        );
+        assert!(
+            thin.contains("HTTP upstreams only"),
+            "the honest reason names HTTP upstreams for a node with no iroh path:\n{thin}"
+        );
+        // Iroh-only composite: iroh IS active, so naming iroh is honest.
+        let iroh = OperatorContract {
+            active_reference_mechanisms: vec![Mechanism::IrohTransport],
+            dht_role: DhtRole::None,
+            libp2p_serve_installed: false,
+            libp2p_announce_installed: false,
+            ..OperatorContract::for_profile(SharingProfile::PublicShare)
+        }
+        .preflight();
+        assert!(
+            iroh.contains("serving/discovering over iroh"),
+            "an iroh-serving composite may honestly name iroh as the NOT-ACTIVE cause:\n{iroh}"
         );
     }
 
