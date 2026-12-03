@@ -1,0 +1,40 @@
+---
+id: TASK-313
+title: >-
+  Profile the peer-hit path: LAN peer hits are slower than cache.nixos.org on
+  the deployed tunnel
+status: To Do
+assignee: []
+created_date: '2026-10-07 05:18'
+labels:
+  - performance
+  - lan
+  - overhead
+dependencies: []
+references:
+  - fabric-libp2p/src/nar.rs
+  - docs/profiling.md
+  - scripts/live_overhead.py
+priority: medium
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Measured on 2026-10-07 on the deployed lan-share swarm (tunnel RTT 17-20 ms). With narinfo warm in the daemon, a sequential per-path fetch of the nodejs_22 closure: peer hits were p50 +25 to +48 ms and p90 about +270 ms slower than fetching the same path from cache.nixos.org. A warm php-with-extensions realise with 41 of 121 paths served by peers (none declined) took 14.5 s against about 11.5 s direct. glibc was served at about 15 MB/s.
+
+The peer link negotiates zstd-3 by default (`ServeCodecPolicy::default`), so the earlier "raw bytes" explanation is not established. Candidate costs per hit, none measured yet:
+- provider-side two-pass Bao regeneration (nix-store --dump twice plus BLAKE3)
+- per-serve zstd compression
+- dial and authorized-route setup
+- the serial provider lookup before the stream starts
+- tunnel throughput
+
+Goal: a hit should never be slower than the CDN on a link at least as fast as the CDN link.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Per-hit time is broken into lookup, dial/route, provider regeneration, compression, transfer and consumer verification, using integer-ms tracing at each boundary, on a real two-host run.
+- [ ] #2 The dominant cost is identified and either fixed or filed as a follow-up with numbers; docs/profiling.md records the breakdown.
+<!-- AC:END -->

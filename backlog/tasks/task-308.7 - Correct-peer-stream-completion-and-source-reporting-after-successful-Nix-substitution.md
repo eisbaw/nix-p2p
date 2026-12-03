@@ -6,6 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-10-05 12:05'
+updated_date: '2026-10-07 05:18'
 labels: []
 dependencies: []
 parent_task_id: TASK-308
@@ -24,3 +25,9 @@ On deployed revision 9de0f51, a fresh input-addressed custom output containing 8
 - [ ] #2 Carry authoritative peer-stream completion and actual selected source through the HTTP/accounting layers; do not infer success solely from declared length or rewrite only the log text.
 - [ ] #3 Retain negative coverage for truncated streams, pending verification errors and client disconnects; CI gates pass without weakening signature or provenance checks.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed on 2026-10-07 in live measurements: every peer-served NAR in go and php closure realises was logged as `substitution-aborted path=/nar/<h>.nar source=http://127.0.0.1:8083 ... reason=body dropped before completion` while Nix imported the path successfully. scripts/live_overhead.py counts peer hits from exactly these lines until this is fixed; update its `provenance()` when the log changes.
+<!-- SECTION:NOTES:END -->

@@ -275,3 +275,46 @@ the shipped path is instrumented and (b) give the LAN floor the compression swee
 `u64::try_from`); the serialized `discovery-latency.json` carries only integers and provenance
 strings — no float enters any field. The instrumentation is off the byte path (one marker per
 discovered peer / completed walk), so it does not perturb transfer timing.
+
+## Live-host overhead of the deployed daemon (2026-10-07)
+
+`just live-overhead narinfo|realise|hitrate` (`scripts/live_overhead.py`) measures the
+RUNNING local daemon against cache.nixos.org without root. It realises closures into a
+private chroot store owned by the caller, and compares narinfo latency against a temporary
+`--profile upstream-only` control instance of the same binary in front of the same upstream.
+Its docstring states the limits. The most important: the daemon's narinfo disk cache (the
+unit's state directory) can't be cleared by the caller, so a path is cold for the daemon
+only once. The tool keeps a ledger of the hashes it has requested and never reuses one for
+a cold measurement.
+
+First run: one host, a profile with LAN trusted keys and `--lan-share-custom-builds`, two
+peers on a private tunnel (RTT 17-20 ms). This is a single topology, so read it as a
+profile, not a benchmark of record.
+
+| question | result |
+| --- | --- |
+| miss, one large NAR (go, 59 MiB compressed, 5 pairs) | no penalty (median 7.9 s via daemon vs 9.6 s direct; within WAN noise) |
+| narinfo not in the daemon's disk cache (p50) | daemon 605-818 ms vs control 102-185 ms |
+| same, concurrency 24 | daemon 6-12 req/s vs control 151 req/s |
+| same, host loaded (load average 34, RTT 58-100 ms) | daemon p50 4.6 s; 20.3 s at concurrency 24 (consistent with the 20 s LAN metadata timeout; not traced) |
+| cold closure, php-with-extensions (121 paths) | 42.4 s via daemon vs about 11.9 s direct |
+| same closure, daemon narinfo warm | 14.5-15.3 s vs 11.1-12.2 s direct |
+| peer hit vs CDN, per path, narinfo warm | p50 +25 to +48 ms, p90 about +270 ms (hits are slower) |
+| `hitrate`, 7 days before the measurements | 4125 NAR fetches; provider found 39; peer-served 17; unreachable 22 |
+
+Comparisons against `direct` are indicative only: it pays TCP+TLS on every curl, while the
+daemon and the control reuse upstream connections. Daemon vs control is like-for-like.
+
+NAR transfers run concurrently (up to 11-16 in flight, mean 3.5-7 while busy), so NAR transfer
+is not where the overhead is. The overhead is per narinfo that misses the disk cache, and Nix
+resolves a closure level by level, so that cost multiplies:
+
+- TASK-309: the LAN metadata lookup runs serially before the upstream fetch; it scans all of
+  /nix/store under a global lock, locally and on every peer.
+- TASK-314: leaf paths (narinfo without `References:`) are never written to the disk cache, so
+  they pay the cold cost on every request.
+- TASK-310: when a peer declines or is unreachable after the narinfo was rewritten to raw, Nix
+  gets a 404 and refetches the path from the next substituter.
+- TASK-311: peers decline NAR serves as Busy under Nix's default 16 substitution jobs.
+- TASK-312: the daemon picks itself as the only provider and dials itself.
+- TASK-313: profile why peer hits are slower than the CDN.

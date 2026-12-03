@@ -841,3 +841,13 @@ profile-ram: _toolchain
     # dhat writes dhat-heap.json to CWD; run inside artifacts/profiling so it lands there.
     ( cd artifacts/profiling && "${bin}" --iters 2000 --payload large )
     echo "profile-ram: allocation profile in artifacts/profiling/dhat-heap.json"
+
+# Live-host overhead of the RUNNING local daemon versus the public cache - no root, no
+# containers. `narinfo`: cold-narinfo latency (direct / upstream-only control / daemon) plus a
+# concurrency sweep. `realise`: Nix-level closure A/B into private chroot stores under
+# ~/.cache/nix-p2p-live-overhead (several hundred MiB per root). `hitrate`: peer-hit counts
+# from the daemon journal. Reports only; gates nothing.
+# Rationale and limits: scripts/live_overhead.py and docs/profiling.md.
+# Measure the deployed daemon's overhead vs cache.nixos.org (e.g. `just live-overhead narinfo`).
+live-overhead *ARGS: _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/live_overhead.py {{ARGS}}
