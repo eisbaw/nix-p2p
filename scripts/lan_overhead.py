@@ -34,6 +34,8 @@ ARMS
   control      Nix -> `--profile upstream-only` daemon-libp2p (prio 10) -> testproxy, with the
                testproxy at prio 50: pure proxy cost.
   absent       Nix -> lan-share daemon (prio 10), testproxy (prio 50); no peer at all.
+  full         same chain; the peer is up and holds the WHOLE closure (the goal case:
+               everything is on a LAN peer, so nix-p2p should beat direct).
   healthy      same chain; the peer is up and holds part of the closure.
   unreachable  same chain; the peer was discovered and has announced, then is SIGSTOPped:
                its kernel still ACKs TCP, the process answers nothing (a blackhole as seen
@@ -155,9 +157,13 @@ REQUEST_TIMEOUT_S = 120
 REALISE_TIMEOUT_S = 900
 READY_TIMEOUT_S = 60
 
-ARMS = ("direct", "control", "absent", "healthy", "busy", "unreachable")
-LAN_ARMS = ("absent", "healthy", "busy", "unreachable")
-PEER_ARMS = ("healthy", "busy", "unreachable")
+ARMS = ("direct", "control", "absent", "full", "healthy", "busy", "unreachable")
+LAN_ARMS = ("absent", "full", "healthy", "busy", "unreachable")
+PEER_ARMS = ("full", "healthy", "busy", "unreachable")
+# Gate (TASK-332): a non-direct arm may be at most this much slower than direct, per metric:
+# max(GATE_SLACK_PCT % of direct, GATE_SLACK_MS).
+GATE_SLACK_PCT = 5
+GATE_SLACK_MS = 10
 
 # Substring markers counted per log slice: name -> (needle, what it means).
 MARKERS = {
@@ -386,8 +392,9 @@ def closure_plan(run_id: str, tag: str) -> list[list[SynthPath]]:
     return [[root], *levels]
 
 
-def peer_held(levels: list[list[SynthPath]]) -> list[SynthPath]:
-    return [p for level in levels[PEER_FROM_LEVEL:] for p in level]
+def peer_held(levels: list[list[SynthPath]], arm: str = "healthy") -> list[SynthPath]:
+    start = 0 if arm == "full" else PEER_FROM_LEVEL
+    return [p for level in levels[start:] for p in level]
 
 
 def leaf_paths(run_id: str, tag: str, count: int) -> list[SynthPath]:
@@ -568,12 +575,12 @@ def point_problems(point: dict) -> list[str]:
             problems.append(f"realise {c} failed rc={block.get('rc')}")
     if arm in PEER_ARMS and not point.get("lan_ready"):
         problems.append("consumer never resolved a peer-only canary over LAN metadata")
-    if arm == "healthy":
+    if arm in ("healthy", "full"):
         served = sum(
             r.get("peer_served_nars", 0) for r in point.get("realise", {}).values()
         )
         if point.get("realise") and served == 0:
-            problems.append("healthy peer served no NAR of the closure")
+            problems.append(f"{arm} peer served no NAR of the closure")
     if arm == "busy":
         declines = point.get("markers_total", {}).get("declined_busy", 0)
         if declines == 0:
@@ -751,6 +758,43 @@ def verdict(points: list[dict], realise_c: str, small: int, large: int) -> dict:
     }
 
 
+def gate_vs_direct(points: list[dict], realise_c: str) -> dict:
+    """TASK-332: compare every valid non-direct point with direct. Pure, integers only.
+
+    A metric fails when it exceeds direct by more than max(GATE_SLACK_PCT %, GATE_SLACK_MS).
+    `faster` lists the metrics where the arm beat direct outright.
+    """
+    by = {point_key(p): p for p in points if not p.get("problems")}
+    d = by.get("direct@0")
+    out: dict = {"direct_present": d is not None, "arms": {}, "failed": []}
+    if d is None:
+        return out
+    metrics = {
+        f"narinfo_{c}_p50_ms": ("narinfo", c, "p50_ms") for c in d.get("narinfo", {})
+    }
+    metrics |= {
+        f"narinfo_{c}_p99_ms": ("narinfo", c, "p99_ms") for c in d.get("narinfo", {})
+    }
+    metrics[f"realise_{realise_c}_ms"] = ("realise", realise_c, "wall_ms")
+    for key, p in by.items():
+        if p["arm"] == "direct":
+            continue
+        row: dict = {"fail": [], "faster": [], "values": {}}
+        for name, path in metrics.items():
+            base, got = _get(by, "direct@0", *path), _get(by, key, *path)
+            if base is None or got is None:
+                continue
+            row["values"][name] = [got, base]
+            if got - base > max(base * GATE_SLACK_PCT // 100, GATE_SLACK_MS):
+                row["fail"].append(name)
+            elif got < base:
+                row["faster"].append(name)
+        out["arms"][key] = row
+        if row["fail"]:
+            out["failed"].append(key)
+    return out
+
+
 def human_summary(report: dict) -> list[str]:
     s = report["shaping"]
     lines = [
@@ -786,6 +830,15 @@ def human_summary(report: dict) -> list[str]:
             lines.append(f"  {'':18}markers {interesting}")
         for prob in p.get("problems", []):
             lines.append(f"  {'':18}INVALID: {prob}")
+    g = report.get("gate")
+    if g and g["direct_present"]:
+        lines.append(
+            f"vs direct (arm / direct, fail if > max({GATE_SLACK_PCT}%, {GATE_SLACK_MS} ms)):"
+        )
+        for key, row in g["arms"].items():
+            cells = [f"{n} {a}/{b}" for n, (a, b) in row["values"].items()]
+            state = "FAIL " + ",".join(row["fail"]) if row["fail"] else "ok"
+            lines.append(f"  {key:18}{state:10} " + " | ".join(cells))
     v = report["verdict"]
     lines.append(
         f"verdict: stall {'REPRODUCED' if v['stall_reproduced'] else 'not reproduced'}; "
@@ -998,7 +1051,13 @@ def make_grid(full: bool, large: int, arms: tuple[str, ...]) -> Grid:
     else:
         # The minimum that shows the stall in ~3 minutes: control vs the production chain
         # with a healthy and an unreachable peer, at Nix's default 16 jobs only.
-        points = (("control", 0), ("healthy", 0), ("unreachable", 0))
+        points = (
+            ("direct", 0),
+            ("control", 0),
+            ("full", 0),
+            ("healthy", 0),
+            ("unreachable", 0),
+        )
         g = Grid("quick", (16,), (16,), points)
     if arms:
         g = Grid(
@@ -1109,7 +1168,7 @@ def measure_point(lab: Lab, grid: Grid, arm: str, extra: int, plan: PointPaths) 
             held = [
                 p.store_path
                 for c in grid.realise_c
-                for p in peer_held(plan.closures[c])
+                for p in peer_held(plan.closures[c], arm)
             ]
             lab.import_paths("peer", "upstream", held)
             lab.import_paths("peer", "peer-only", [p.store_path for p in plan.canaries])
@@ -1201,7 +1260,7 @@ def measure_point(lab: Lab, grid: Grid, arm: str, extra: int, plan: PointPaths) 
                 "timed_out": out["timed_out"],
                 "wall_ms": out["wall_ms"],
                 "closure_paths": len(paths),
-                "peer_held_paths": len(peer_held(levels)) if peer else 0,
+                "peer_held_paths": len(peer_held(levels, arm)) if peer else 0,
                 "upstream_nar_fetches": up,
                 "peer_served_nars": max(len(paths) - up, 0) if out["rc"] == 0 else 0,
                 "nix_404": nix_404s(out["stderr"]),
@@ -1356,6 +1415,7 @@ def run_grid(args) -> int:
     report["points"] = points
     realise_key = f"j{max(grid.realise_c)}"
     report["verdict"] = verdict(points, realise_key, 0, args.large_store)
+    report["gate"] = gate_vs_direct(points, realise_key)
     floats = report_float_paths(report)
     if floats:
         raise e2e.HarnessError(f"float values in the report (no-floats rule): {floats}")
@@ -1364,6 +1424,11 @@ def run_grid(args) -> int:
     (artifacts / "summary.txt").write_text(summary + "\n")
     print("\n" + summary)
     print(f"\nlan-overhead: report {artifacts / 'report.json'}")
+    if report["gate"]["failed"]:
+        print(
+            f"lan-overhead: GATE FAILED (slower than direct): {report['gate']['failed']}"
+        )
+        return 1
     return 0
 
 
@@ -1618,7 +1683,8 @@ def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads best
     q = make_grid(False, 50000, ())
     check(q.narinfo_c == (16,) and q.realise_c == (16,), "quick grid is c16 only", q)
     check(
-        {a for a, _ in q.points} == {"control", "healthy", "unreachable"},
+        {a for a, _ in q.points}
+        == {"direct", "control", "full", "healthy", "unreachable"},
         "quick arms",
         q,
     )
@@ -1628,6 +1694,26 @@ def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads best
         make_grid(True, 50000, ("direct",)).points == (("direct", 0),), "--arm filter"
     )
     check(requests_for(1) == 4 and requests_for(16) == 16, "requests per c")
+
+    # TASK-332 gate: slower than direct beyond the slack fails, equal passes, faster is noted.
+    def gp(arm, p50, wall):
+        return {"arm": arm, "store_extra": 0, "problems": [],
+                "narinfo": {"c16": {"p50_ms": p50, "p99_ms": p50}},
+                "realise": {"j16": {"wall_ms": wall}}}  # fmt: skip
+
+    g = gate_vs_direct(
+        [gp("direct", 100, 1000), gp("full", 100, 1000), gp("healthy", 120, 1060),
+         gp("absent", 50, 400)], "j16")  # fmt: skip
+    check(g["arms"]["full@0"]["fail"] == [], "gate: equal passes", g)
+    check(
+        g["arms"]["healthy@0"]["fail"] == ["narinfo_c16_p50_ms", "narinfo_c16_p99_ms",
+                                           "realise_j16_ms"], "gate: slower fails", g)  # fmt: skip
+    check("realise_j16_ms" in g["arms"]["absent@0"]["faster"], "gate: faster noted", g)
+    check(g["failed"] == ["healthy@0"], "gate: failed list", g)
+    check(
+        gate_vs_direct([gp("full", 1, 1)], "j16")["direct_present"] is False,
+        "gate: no direct",
+    )
 
     # The driver is valid Python.
     compile(DRIVER, "driver.py", "exec")
