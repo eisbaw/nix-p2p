@@ -1474,7 +1474,8 @@ enum AdmittedServe {
 /// Serve ONE inbound NAR stream, entirely OFF the swarm poll loop (AC#3): this runs on a
 /// task the accept loop spawned, never touching the swarm, so a large or slow serve never
 /// stalls kad / identify / other transfers. It reads the 32-byte request digest, admits it
-/// through the installed [`ServeGate`] (or answers `NotHeld` when this node is not serving),
+/// through the installed [`ServeGate`] (a `None` gate answers `NotHeld`, but the accept loop never spawns one since TASK-303
+/// HIGH#1 declines it first),
 /// and streams the response:
 ///
 ///   * a non-admit ([`Serve::Now`]) or an inline Memory NAR is written straight back;
@@ -2373,10 +2374,15 @@ pub struct ServeCounters {
     /// surface honestly names WHICH bound fired; on the wire it is coalesced into a generic
     /// `Busy` decline (no precise remaining-budget oracle for a hostile peer).
     pub refused_upload_rate: u64,
-    /// Declined: the per-profile CONCURRENT-SERVE COUNT ceiling (`concurrent_serves_count`,
-    /// TASK-120 AC#3) was already full when the request was admitted. Distinct from `declined_busy`
-    /// (the in-flight uncompressed-NAR-BYTE ceiling) so the operator surface — and the biting test —
-    /// honestly names WHICH bound fired; on the wire it is coalesced into a generic `Busy` decline.
+    /// Declined: the per-profile CONCURRENT-SERVE COUNT ceiling (`concurrent_serves_count`, TASK-303,
+    /// tightening TASK-120 AC#3) was already full when an inbound `/nar` stream was ACCEPTED. The count
+    /// is now reserved at the ACCEPT LOOP ([`ServeGate::try_acquire_serve_count`], before the request
+    /// digest is read), so an over-ceiling stream is DROPPED pre-admission — NO decline frame is written
+    /// on the wire (a spawned decline-writer would itself be an unbounded pre-admission task). The
+    /// fetcher observes a closed stream (`Unavailable`) and moves to its next offer, then upstream.
+    /// Distinct from
+    /// `declined_busy` (the in-flight uncompressed-NAR-BYTE ceiling, an admit-time decline) so the
+    /// operator surface — and the biting test — honestly names WHICH bound fired.
     pub declined_concurrency: u64,
 }
 
@@ -2504,23 +2510,27 @@ pub struct ServeGate {
     /// test gate; a non-serving fabric). When `Some`, an over-budget window declines further
     /// serves until it rolls.
     upload_shaper: Option<Arc<dyn ServeUploadShaper>>,
-    /// The per-profile CONCURRENT-SERVE COUNT ceiling (TASK-120 AC#3), the frozen
+    /// The per-profile CONCURRENT-SERVE COUNT ceiling (TASK-303, tightening TASK-120 AC#3), the frozen
     /// `concurrent_serves_count` the composition root wires from the verified profile budget via
     /// [`Libp2pServer::set_serve_concurrency`]. `None` for a server no count was wired onto (every
     /// in-process test gate; the Memory-only path) — then serving is bounded only by the in-flight
     /// BYTE ceiling and the Bao worker pool, exactly as before. When `Some(n)`, at most `n` serves
-    /// may be IN FLIGHT at once: the `n+1`th admission is DECLINED `Busy` (nothing produced), a
-    /// COUNT bound distinct from the in-flight-byte ceiling (which a flood of tiny NARs slips under)
-    /// and stricter than the 64-slot Bao worker pool. Enforced by a CAS on
-    /// [`inflight_serves`](Self::inflight_serves) in [`admit_plan`](Self::admit_plan), released by
-    /// the [`InflightReservation`] guard so an abandoned request can never leak a slot.
+    /// may be IN FLIGHT at once: the `n+1`th ACCEPTED stream is DROPPED pre-admission (no wire frame),
+    /// a COUNT bound distinct from the in-flight-byte ceiling (which a flood of tiny NARs slips under)
+    /// and stricter than the 64-slot Bao worker pool. Reserved at the ACCEPT LOOP by
+    /// [`ServeGate::try_acquire_serve_count`] (before the request digest is read), released by the
+    /// [`ServeCountPermit`] guard held through the whole serve so an abandoned stream can never leak a
+    /// slot. This is what makes the `n` bound cover PRE-admission accepted streams, not just admitted
+    /// serves (the pre-TASK-303 admit-time CAS bounded only parsed+admitted serves).
     max_concurrent_serves: Option<u64>,
-    /// The SSOT count of serves currently IN FLIGHT (admitted, not yet released). Reserved by a CAS
-    /// in [`admit_plan`](Self::admit_plan) against [`max_concurrent_serves`](Self::max_concurrent_serves)
-    /// and released by the [`InflightReservation`] guard's `Drop` — the SAME reserve/guard-at-admit
-    /// discipline as [`inflight_bytes`](Self::inflight_bytes), so a request dropped before its first
-    /// poll releases its slot. Always present (an `AtomicU64` starting at 0); it simply does nothing
-    /// when `max_concurrent_serves` is `None`.
+    /// The SSOT count of serves currently IN FLIGHT (a count permit acquired, not yet released).
+    /// Reserved at the ACCEPT loop by [`ServeGate::try_acquire_serve_count`] against
+    /// [`max_concurrent_serves`](Self::max_concurrent_serves) and released by the [`ServeCountPermit`]
+    /// guard's `Drop` — the SAME reserve/guard-at-acquire discipline as
+    /// [`inflight_bytes`](Self::inflight_bytes), so a stream dropped before its first poll releases its
+    /// slot. Always present (an `AtomicU64` starting at 0); it simply does nothing when
+    /// `max_concurrent_serves` is `None`. SERVER-owned and shared across serve sessions (not per-gate),
+    /// so the ceiling holds across a teardown->re-serve handoff.
     inflight_serves: Arc<AtomicU64>,
     /// Cleared by the serve teardown guard's `Drop`: the SYNCHRONOUS stop-admitting
     /// signal. Once `false`, [`respond`](ServeGate::respond) answers `NotHeld` without
@@ -2542,10 +2552,11 @@ pub struct ServeGate {
     refused_stopped: AtomicU64,
     refused_amplification: AtomicU64,
     refused_upload_rate: AtomicU64,
-    /// Declined: the CONCURRENT-SERVE COUNT ceiling (`max_concurrent_serves`) was already full when
-    /// this request was admitted (TASK-120 AC#3). Distinct from `declined_busy` (the in-flight
-    /// uncompressed-NAR-BYTE ceiling) so the operator surface — and the biting test — honestly names
-    /// WHICH bound fired; on the wire it is coalesced into a generic `Busy` decline.
+    /// Declined: the CONCURRENT-SERVE COUNT ceiling (`max_concurrent_serves`) was already full when an
+    /// inbound `/nar` stream was ACCEPTED (TASK-303, tightening TASK-120 AC#3). The over-ceiling stream
+    /// is DROPPED pre-admission (no wire frame; the fetcher gets `Unavailable` and falls back), NOT declined at
+    /// admit time. Distinct from `declined_busy` (the in-flight uncompressed-NAR-BYTE ceiling) so the
+    /// operator surface — and the biting test — honestly names WHICH bound fired.
     declined_concurrency: AtomicU64,
     observations: Option<tokio::sync::mpsc::Sender<ServeObservation>>,
 }
@@ -2593,13 +2604,15 @@ impl ServeGate {
         }
     }
 
-    /// Wire the per-profile CONCURRENT-SERVE COUNT ceiling (TASK-120 AC#3): at most `n` serves may
-    /// be in flight at once; the `n+1`th admission is DECLINED `Busy`. Builder-style so the many
-    /// existing `new` call sites (and every Memory-only test gate) stay unbounded-by-count exactly as
-    /// before; a serving fabric's composition root wires the frozen `concurrent_serves_count` here via
+    /// Wire the per-profile CONCURRENT-SERVE COUNT ceiling (TASK-303, tightening TASK-120 AC#3): at
+    /// most `n` serves may be in flight at once; the `n+1`th ACCEPTED stream is DROPPED pre-admission
+    /// (no wire frame; the fetcher gets `Unavailable` and falls back). Builder-style so the many existing `new`
+    /// call sites (and every Memory-only test gate) stay unbounded-by-count exactly as before; a serving
+    /// fabric's composition root wires the frozen `concurrent_serves_count` here via
     /// [`Libp2pServer::set_serve_concurrency`]. A `0` count means "serve nothing by count" — but a
     /// non-serving profile installs no serve gate at all, so in practice this is only wired with the
-    /// serving profiles' `64` (matching the Bao serve-worker pool). Enforced in [`admit_plan`](Self::admit_plan).
+    /// serving profiles' `64` (matching the Bao serve-worker pool). Reserved at the accept loop by
+    /// [`try_acquire_serve_count`](Self::try_acquire_serve_count).
     ///
     /// `shared_counter` is the in-flight-serve COUNT this gate reserves against. It MUST be SHARED
     /// across successor serve sessions on the same [`Libp2pServer`] (owned by the server, not minted
@@ -2724,19 +2737,40 @@ impl ServeGate {
 
     /// The accept-loop admission decision for ONE accepted inbound /nar stream (TASK-303): acquire a
     /// concurrent-serve count permit against the CURRENT serve gate (the accept loop snapshots it
-    /// per stream). Returns [`StreamAdmission::Spawn`] (with the permit, or `None` when no gate or no
-    /// count ceiling is wired) to spawn the serve task, or [`StreamAdmission::Decline`] to DROP the
-    /// stream because the `n`-serve ceiling is already full. An associated fn over the snapshot so
-    /// the production accept loop and its mutation-bite test both drive the EXACT same admission.
+    /// per stream). Returns [`StreamAdmission::Spawn`] (with the permit, or `None` when a wired gate
+    /// carries no count ceiling) to spawn the serve task, or [`StreamAdmission::Decline`] to DROP the
+    /// stream. An associated fn over the snapshot so the production accept loop and its mutation-bite
+    /// test both drive the EXACT same admission.
+    ///
+    /// FAIL-CLOSED on a MISSING gate (TASK-303 HIGH#1, codex): when no serve gate is installed
+    /// (`None` — the listener opens BEFORE the count-wired gate is installed, and any teardown window
+    /// where the slot is cleared), the accepted stream is DECLINED, NOT spawned. A missing gate is not
+    /// "serve unbounded": this node is not (yet) configured to serve, so spawning a per-stream serve
+    /// task would be an UNBOUNDED pre-admission task the profile `concurrent_serves_count` cannot bound
+    /// (the count ceiling lives ON the gate). Declining drops the stream; the fetcher gets
+    /// `Unavailable` and moves to its next offer, then the upstream substituter (there is no
+    /// same-provider retry). This closes the startup fail-open window where the bound previously
+    /// fell back silently to the transport's (yamux) substream limits.
+    ///
+    /// A `None` count ceiling on a WIRED gate ([`ServeCountAcquire::Unbounded`]) is a DIFFERENT case: a
+    /// gate is installed but carries no `max_concurrent_serves` (every Memory-only test gate). That
+    /// spawns with no permit, bounded by the in-flight-byte ceiling + Bao pool, exactly as before — a
+    /// production serving gate always has the count ceiling wired ([`Libp2pServer::set_serve_concurrency`]).
     pub(crate) fn admit_accepted_stream(gate: &Option<Arc<ServeGate>>) -> StreamAdmission {
         match gate {
-            None => StreamAdmission::Spawn { permit: None },
+            // No serve gate installed: fail CLOSED (decline + drop), never spawn an unbounded serve
+            // task the profile count ceiling cannot bound (HIGH#1).
+            None => StreamAdmission::Decline {
+                cause: DeclineCause::NoServeGate,
+            },
             Some(gate) => match gate.try_acquire_serve_count() {
                 ServeCountAcquire::Unbounded => StreamAdmission::Spawn { permit: None },
                 ServeCountAcquire::Admitted(permit) => StreamAdmission::Spawn {
                     permit: Some(permit),
                 },
-                ServeCountAcquire::Full => StreamAdmission::Decline,
+                ServeCountAcquire::Full => StreamAdmission::Decline {
+                    cause: DeclineCause::CeilingFull,
+                },
             },
         }
     }
@@ -3034,10 +3068,24 @@ pub(crate) enum StreamAdmission {
     /// Spawn the per-stream serve task, moving `permit` (the count reservation, `None` when no
     /// count ceiling is wired) into it so the slot is held through the serve.
     Spawn { permit: Option<ServeCountPermit> },
-    /// The concurrent-serve COUNT ceiling is full: DROP this accepted stream rather than spawn a
-    /// serve task, so a peer that floods pre-admission streams cannot exceed the operator-declared
-    /// `n`. Bounded, not unconditionally spawned.
-    Decline,
+    /// DROP this accepted stream rather than spawn a serve task. Two causes, both fail-closed: the
+    /// concurrent-serve COUNT ceiling is already full (a peer flooding pre-admission streams cannot
+    /// exceed the operator-declared `n`), OR no serve gate is installed yet (HIGH#1 — the count
+    /// ceiling lives on the gate, so a missing gate cannot bound a spawned task; declining is the only
+    /// bounded choice). Bounded, never unconditionally spawned. `cause` says which, so the accept
+    /// loop logs the real reason (TASK-315).
+    Decline { cause: DeclineCause },
+}
+
+/// Why the accept loop dropped an inbound /nar stream ([`StreamAdmission::Decline`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclineCause {
+    /// No serve gate is installed: a never-serving node (consume-only, leech, mDNS-only), the
+    /// window before the gate installs, or after teardown. Normal on such nodes, and any peer can
+    /// trigger it, so it is not an overload signal.
+    NoServeGate,
+    /// The concurrent-serve count ceiling (`concurrent_serves_count`) is full.
+    CeilingFull,
 }
 
 #[cfg(test)]

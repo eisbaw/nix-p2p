@@ -10,11 +10,16 @@
 //!     [`ServeGate`] on the running swarm worker and returns a [`ServeHandle`] whose
 //!     `Drop` STOPS ADMITTING new requests.
 //!   * Teardown is SYNCHRONOUS at the admission boundary: the handle's guard flips the
-//!     gate's `active` flag on `Drop`, so the very next inbound request is answered
-//!     `NotHeld` - independent of the (best-effort, async) worker uninstall command.
-//!     The peer_fabric [`ServeHandle`] contract only promises "stops admitting new
-//!     requests" (in-flight may drain); inline production this cycle means there is no
-//!     lingering in-flight transfer to drain (TASK-157 adds off-worker streaming).
+//!     gate's `active` flag on `Drop` AND clears the serve slot (both on the same Drop),
+//!     so the very next inbound `/nar` stream is DROPPED pre-admission by the accept loop
+//!     (a cleared slot is a MISSING gate — HIGH#1 fail-closed: a node with no gate cannot
+//!     bound a serve response, so it declines rather than spawn an unbounded task), and the
+//!     fetcher sees `Unavailable` and falls back to its next offer / upstream. The `active` flag remains the synchronous stop
+//!     for any request that snapshots a still-installed-but-inactive gate (a race with the
+//!     slot-clear, or a stale reference): that path answers `NotHeld`. The peer_fabric
+//!     [`ServeHandle`] contract only promises "stops admitting new requests" (in-flight may
+//!     drain), which either observable outcome satisfies; inline production this cycle means
+//!     there is no lingering in-flight transfer to drain (TASK-157 adds off-worker streaming).
 //!   * Admission (declared-size-before-produce, the task-72 GAP-1 peer-triggerable-OOM
 //!     defense) lives in [`ServeGate::respond`], driven on the worker for each request.
 
@@ -134,8 +139,9 @@ struct ServeTeardown {
 
 impl Drop for ServeTeardown {
     fn drop(&mut self) {
-        // Synchronous, authoritative stop: the next inbound request sees `active=false`
-        // and is answered NotHeld.
+        // Synchronous, authoritative stop: a request on a stale gate snapshot sees
+        // `active=false` and is answered NotHeld; once the slot below is cleared, new
+        // streams are dropped pre-admission (no gate, HIGH#1).
         self.gate.stop();
         // Best-effort cleanup so a subsequent serve() replaces cleanly and the worker
         // drops its gate Arc. Non-blocking: safe to call from Drop. Carries THIS gate's
@@ -178,5 +184,78 @@ impl NarServer for Libp2pServer {
             handle: self.handle.clone(),
         };
         Ok(ServeHandle::with_teardown("libp2p-nar", Box::new(guard)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nar::{MemoryNarSupplier, ServeCountAcquire};
+    use crate::swarm::{Node, NodeConfig};
+    use peer_fabric::ServeBudget;
+
+    /// MED#4 BITE (the SHARED server-owned in-flight-serve counter is wired into EVERY serve session):
+    /// the profile `concurrent_serves_count` ceiling must hold across a teardown->re-serve HANDOFF, so
+    /// two PRODUCTION `Libp2pServer::serve()` sessions reserve against the SAME counter (combined bound
+    /// `N`, never `2N`). The nar.rs handoff test constructs two gates over its OWN shared `Arc`, so it
+    /// never exercises `serve()`'s `Arc::clone(&self.serve_inflight_counter)` — replacing that clone with
+    /// a fresh per-session counter stayed green there. This drives `serve()` TWICE through the real
+    /// server and observes (via the read-only `peek_installed_serve_gate`) that the two installed gates
+    /// share the count.
+    ///
+    /// MUTATION-PROVEN: replace `Arc::clone(&self.serve_inflight_counter)` in [`Libp2pServer::serve`]
+    /// with `Arc::new(AtomicU64::new(0))` (a per-session counter) — the successor gate then acquires its
+    /// own full `N` while the predecessor still holds `N` (the handoff reaches `2N`), so the `Full`
+    /// assertion below reddens. Restore -> GREEN.
+    #[tokio::test]
+    async fn serve_sessions_share_the_server_owned_serve_counter() {
+        const N: u64 = 3;
+        let node =
+            Node::start(NodeConfig::new([151u8; 32]).with_network_scope("med4-shared-counter"))
+                .expect("the node starts");
+        let supplier = Arc::new(MemoryNarSupplier::new([b"unused".to_vec()]));
+        let server = Libp2pServer::new(
+            node.handle.clone(),
+            supplier,
+            TaskSupervisorHandle::disconnected(),
+        );
+        server.set_serve_concurrency(N);
+
+        // Session 1: install its gate, then FILL its `N` count permits (held, not dropped).
+        let _session1 = server
+            .serve(ServeBudget::default())
+            .await
+            .expect("serve session 1 installs");
+        let gate1 = node
+            .handle
+            .peek_installed_serve_gate()
+            .expect("session 1 gate installed");
+        let mut held = Vec::new();
+        for i in 0..N {
+            match gate1.try_acquire_serve_count() {
+                ServeCountAcquire::Admitted(permit) => held.push(permit),
+                ServeCountAcquire::Full => panic!("session 1 serve {i} within its N must admit"),
+                ServeCountAcquire::Unbounded => panic!("a wired server gate must not be Unbounded"),
+            }
+        }
+
+        // Session 2 (the re-serve handoff): its gate must see the SHARED counter already at `N`, so its
+        // VERY FIRST acquire is `Full` — the combined in-flight total is bounded to `N`, never `2N`.
+        let _session2 = server
+            .serve(ServeBudget::default())
+            .await
+            .expect("serve session 2 installs");
+        let gate2 = node
+            .handle
+            .peek_installed_serve_gate()
+            .expect("session 2 gate installed");
+        match gate2.try_acquire_serve_count() {
+            ServeCountAcquire::Full => {}
+            ServeCountAcquire::Admitted(_) => panic!(
+                "handoff bypass: session 2 acquired a permit while session 1 holds the full N — the \
+                 serve counter is NOT shared across sessions (mutation: per-session counter)"
+            ),
+            ServeCountAcquire::Unbounded => panic!("a wired server gate must not be Unbounded"),
+        }
     }
 }

@@ -516,18 +516,22 @@ async fn dropping_the_serve_handle_stops_admission() {
         .expect("fetch succeeds while serving");
     assert_eq!(ok, nar);
 
-    // Drop the handle: the session stops admitting. The next fetch must see NotHeld.
+    // Drop the handle: the session stops admitting AND clears the serve slot. The next fetch must
+    // therefore hit the no-gate fail-closed path — the accept loop DROPS the inbound stream
+    // pre-admission (HIGH#1), so the fetcher sees Unavailable (a torn-down node cannot bound a serve
+    // response, so it declines rather than spawn an unbounded task).
     drop(serve);
-    // The synchronous stop is via the gate's active flag; the worker uninstall is
-    // best-effort/async, so give it a beat to settle before asserting.
+    // The synchronous stop is via the gate's active flag; the slot-clear rides the same Drop, so give
+    // it a beat to settle before asserting.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let err = transport
         .fetch(&content, &offer, Some(nar.len() as u64), &envelope())
         .await
         .expect_err("a torn-down session must not serve");
     assert!(
-        matches!(err, TransferError::NotHeld(_)),
-        "expected NotHeld after teardown, got {err}"
+        matches!(err, TransferError::Unavailable(_)),
+        "expected Unavailable after teardown (the slot is cleared, so the inbound stream is dropped \
+         pre-admission — HIGH#1 fail-closed), got {err}"
     );
 }
 
@@ -536,19 +540,20 @@ async fn dropping_the_serve_handle_stops_admission() {
 /// `None`, so nothing can start the serve lifecycle). This test proves the peer-observable
 /// consequence DIRECTLY, at the swarm boundary and INDEPENDENTLY of discovery: a consumer that
 /// has the leech's exact dial address (the "told the leech is a provider" case - `add_address` +
-/// `dial` in `direct_fetch`) and asks for content the leech holds gets `NotHeld` - the leech's
-/// inbound `/nar/4` handler answers "not held" for EVERY request because its serve slot is empty
-/// (`nar.rs`: `None => NarResponse::NotHeld`). So a peer cannot obtain bytes from a leech by ANY
-/// path: not via the DHT (a leech never announces, so there is no record to find), and not via a
-/// direct dial (this test). MUTATION: install a serve gate on the "leech" (make it serve) and the
-/// `NotHeld` assertion reddens - the `dropping_the_serve_handle_stops_admission` test above is the
-/// live proof that WITH a gate the very same fetch succeeds.
+/// `dial` in `direct_fetch`) and asks for content the leech holds gets an `Unavailable` fetch error -
+/// with an EMPTY serve slot the accept loop DROPS the inbound `/nar/4` stream pre-admission (HIGH#1
+/// fail-closed: a no-gate node cannot bound a serve response, so it declines rather than spawn an
+/// unbounded task), so the fetcher's substream is closed unanswered. So a peer cannot obtain bytes
+/// from a leech by ANY path: not via the DHT (a leech never announces, so there is no record to
+/// find), and not via a direct dial (this test). MUTATION: install a serve gate on the "leech" (make
+/// it serve) and the assertion reddens - the `dropping_the_serve_handle_stops_admission` test above is
+/// the live proof that WITH a gate the very same fetch succeeds.
 #[tokio::test]
 async fn a_leech_serves_nothing_to_a_reachable_peer() {
     let scope = "nar-leech";
     // The leech has, in the field, FETCHED this content (it holds it in its nix store) - but it
     // installs no serve gate, so it cannot hand it out. We model "content the leech holds" by the
-    // digest a peer would request; the leech's answer must be NotHeld regardless.
+    // digest a peer would request; the leech must serve nothing regardless (the stream is dropped: Unavailable).
     let held = b"content a leech fetched but must never serve".to_vec();
     let held_content = Blake3Digest::from_raw_nar(&held);
 
@@ -569,8 +574,10 @@ async fn a_leech_serves_nothing_to_a_reachable_peer() {
     .await;
     let err = outcome.expect_err("a leech must serve NOTHING even to a peer holding its address");
     assert!(
-        matches!(err, TransferError::NotHeld(_)),
-        "a reachable leech must answer NotHeld to every request (no serve gate installed); got {err}"
+        matches!(err, TransferError::Unavailable(_)),
+        "a reachable leech serves NOTHING — with no serve gate installed the accept loop DROPS every \
+         inbound /nar/4 stream pre-admission (HIGH#1 fail-closed), so the fetcher sees Unavailable; \
+         got {err}"
     );
 }
 

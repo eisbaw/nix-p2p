@@ -321,12 +321,14 @@ cosmetic:
   hard-coded `None`. On the libp2p backend serving is a lifecycle armed only by
   `NarServer::serve()` (which installs the inbound gate); with `server()` masked
   to `None`, no composition root / `run()` / future caller can reach the inner
-  server to start it, and a gate that was never installed answers every inbound
-  request `NotHeld` (`nar.rs`: `None => NarResponse::NotHeld`).
+  server to start it, and with no installed gate the accept loop drops every inbound
+  `/nar` stream before reading the request (`nar.rs`: `admit_accepted_stream`,
+  `None => Decline`), so the fetcher gets `Unavailable` and falls back to its next
+  offer or the upstream substituter.
 - **The mask is load-bearing over CONTENT, and each give-axis is proven
   independently.** `fabric-libp2p/tests/leech_seam.rs` wraps a **content-bearing**
   fabric (a real supplier, so it *could* serve) in `LeechFabric` and shows a
-  reachable peer that dials it directly still gets `NotHeld`; the reddening
+  reachable peer that dials it directly still gets nothing (`Unavailable`); the reddening
   mutation *unwraps* the fabric and installs the gate through the inner server, so
   the very same fetch returns the bytes — proving the mask, not an empty node, is
   what withholds the content. A sibling test does the same for the **announce**

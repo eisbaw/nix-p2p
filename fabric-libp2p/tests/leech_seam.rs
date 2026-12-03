@@ -7,7 +7,10 @@
 //!   * SERVE axis (over CONTENT): a CONTENT-BEARING fabric (a real supplier, so it COULD serve)
 //!     wrapped in `LeechFabric` exposes `server() == None`, so the composition can never install a
 //!     serve gate - and a reachable peer that dials it directly and asks for the content it holds
-//!     gets `NotHeld`. MUTATION: install the gate through the UNWRAPPED inner fabric and the very
+//!     gets an `Unavailable` fetch error: with NO serve gate installed the accept loop DROPS the
+//!     inbound stream pre-admission (HIGH#1 fail-closed — a no-gate node cannot bound a serve
+//!     response, so it declines rather than spawn an unbounded task), so the fetcher's substream is
+//!     closed unanswered. MUTATION: install the gate through the UNWRAPPED inner fabric and the very
 //!     same fetch returns the bytes. This is NOT "an empty node serves nothing" - the node HOLDS
 //!     the content; the mask is the only thing standing between the peer and the bytes.
 //!   * ANNOUNCE axis: a provider wrapped in `LeechFabric` exposes `announcer() == None`, so nothing
@@ -167,8 +170,10 @@ async fn leech_over_content_serves_nothing_until_unwrapped() {
         )
         .await;
     assert!(
-        matches!(before, Err(TransferError::NotHeld(_))),
-        "a reachable leech HOLDING the content still serves NOTHING (no gate installed); got {before:?}"
+        matches!(before, Err(TransferError::Unavailable(_))),
+        "a reachable leech HOLDING the content still serves NOTHING — with no serve gate installed the \
+         accept loop DROPS the inbound stream pre-admission (HIGH#1 fail-closed), so the fetcher sees \
+         Unavailable, not a served body; got {before:?}"
     );
 
     // MUTATION (unwrap): install the serve gate through the inner fabric's OWN server axis - the
@@ -192,7 +197,7 @@ async fn leech_over_content_serves_nothing_until_unwrapped() {
         .expect("unwrapped + serving, the peer gets the content");
     assert_eq!(
         after, content,
-        "unwrapping to install the gate reddens the NotHeld: serve was the ONLY masked axis"
+        "unwrapping to install the gate reddens the Unavailable: serve was the ONLY masked axis"
     );
 }
 
