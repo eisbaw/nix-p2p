@@ -3,10 +3,10 @@ id: TASK-201
 title: >-
   fabric-iroh: adopt peer_fabric::codec (negotiated zstd link compression) on
   the iroh NarTransfer/NarServer path
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-14 07:14'
-updated_date: '2026-08-14 08:51'
+created_date: 2026-08-14 07:14
+updated_date: '2026-12-03T21:00:00Z'
 labels:
   - wave-2b
 dependencies:
@@ -32,3 +32,9 @@ TASK-99 landed the transport-agnostic peer-LINK compression codec in peer_fabric
 <!-- SECTION:NOTES:BEGIN -->
 DEPRIORITIZED 2026-08-14 (owner steer): 'dont worry much about compression, ok to measure but dont lean into it — we want basics first like discovery and good robust connectivity. then we will consider CA chunking and compression later.' TASK-99 already MEASURED the compression thesis (near-parity on home uplinks, peers don't beat CDN). This task is a compression follow-on (speedup-restatement / pipelining / iroh-codec) — defer until the discovery + robust-connectivity trunk (TASK-103/151/191/194) is solid. Not next.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->

@@ -818,6 +818,10 @@ adopt libp2p's. Durable decisions:
   iroh-transport build additionally links iroh for the data plane only. A single
   ed25519 keypair derives both the libp2p `PeerId` and the iroh `EndpointId`
   (same-keypair, not byte-equal).
+  *Note (2026-12-03, TASK-327):* the iroh backend (`fabric-iroh`, vendored iroh)
+  and the iroh+libp2p composite `daemon` binary were removed as unused; the only
+  shipped binary is `daemon-libp2p`. Resurrect from commit 6868d31 if the iroh
+  transport arm is ever revisited. Wire-level iroh variants are unchanged (TASK-328).
 - **The seam changes packaging, not the gates.** Production still requires a
   passing decentralized exact-key mechanism (TASK-126 froze the contract, TASK-103
   implements + passes it over libp2p-kad); a backend swap is never a shortcut

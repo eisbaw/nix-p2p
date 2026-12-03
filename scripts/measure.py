@@ -67,7 +67,7 @@ SELF_COUNTER_TOL = 0.01
 LATENCY_INJECT_MS = 200
 # Injected narinfo->nar gaps for the gap-oracle bite (AC#4): two values, so the
 # histogram must both REPORT a known X and TRACK a changed X. Both MUST stay
-# below the daemon's 1000 ms upstream header_timeout (daemon/src/upstream.rs):
+# below the daemon's 1000 ms upstream header_timeout (daemon-core/src/upstream.rs):
 # the injection works by delaying the NAR *response* (the proxy computes the gap
 # after the delay), and a delay past that timeout makes the daemon abort the
 # fetch before the proxy can log the gap - a real ceiling on the synthesizable
@@ -92,7 +92,7 @@ GAP_INJECT_MS = (300, 500)
 # opts back in explicitly with its own --narinfo-cache-dir.
 MEASURE_DAEMON_CACHE_OFF = ("--no-narinfo-cache",)
 
-# The daemon's per-substitution narration (daemon/src/server.rs::log_substitution).
+# The daemon's per-substitution narration (daemon-core/src/server.rs::log_substitution).
 # `bytes=` is the upstream Content-Length - the self-report we MEASURE, never trust.
 SUBST_RE = re.compile(
     r"daemon: substituted path=\S+ source=\S+ bytes=(\d+) duration_ms=\d+"

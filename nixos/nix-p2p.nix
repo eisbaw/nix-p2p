@@ -12,8 +12,8 @@
 # `?priority=50` - client-side ordering that is deterministic regardless of the
 # priority a cache advertises in its nix-cache-info (ref: bmcgee.ie TIL).
 #
-# It consumes the flake's `packages.<system>.daemon` (crane single binary,
-# meta.mainProgram = "daemon"); it never rebuilds the daemon. `package` is a
+# It consumes the flake's `packages.<system>.daemon` (= `daemon-libp2p`, crane
+# single binary, meta.mainProgram = "daemon-libp2p"); it never rebuilds the daemon. `package` is a
 # required option so the module has no opinion on which build it runs.
 { config, lib, pkgs, ... }:
 
@@ -77,8 +77,9 @@ in
     package = lib.mkOption {
       type = lib.types.package;
       description = ''
-        The daemon package to run. Wire the flake's
-        `packages.<system>.daemon` here - the module never rebuilds it.
+        The daemon package to run: the `daemon-libp2p` binary. Wire the flake's
+        `packages.<system>.daemon` (an alias of `packages.<system>.daemon-libp2p`)
+        here - the module never rebuilds it.
       '';
     };
 
@@ -153,8 +154,7 @@ in
     # ---- libp2p P2P node options (TASK-207) --------------------------------
     # ADDITIVE: with `libp2p.enable = false` (the default) the service is exactly
     # the wave-1 HTTP substituter above - no `--libp2p-*` flag is appended, so the
-    # existing TASK-10 e2e-vm is untouched. Set `libp2p.enable` (with a package
-    # that speaks the flags, i.e. `daemon-libp2p`) to deploy the shipped libp2p
+    # existing TASK-10 e2e-vm is untouched. Set `libp2p.enable` to deploy the shipped libp2p
     # node - the decentralized directory + NAR transfer + NAT traversal
     # (AutoNAT/DCUtR/relay). Each option maps 1:1 to a `daemon-libp2p` CLI flag;
     # daemon-libp2p owns the cross-flag validation (a provider needs a listen and a
@@ -576,11 +576,9 @@ in
         # a bound the kernel enforces — the shipped mechanism codex's AC#3 crux requires, not a
         # suggestion. Visibility: `--preflight` is a SEPARATE process, so it shows the profile-declared
         # value + whether the rlimit is in force FOR THAT INVOCATION — NOT the running service's live
-        # limit. The running SERVICE here is the composite `daemon`, which exposes NO live-status
-        # endpoint, so its actual in-force RLIMIT_NOFILE/MemoryMax are visible via
-        # `systemctl show nix-p2p-daemon -p LimitNOFILE -p MemoryMax` (a composite live-status endpoint
-        # is TASK-304). NOT via the thin `daemon-libp2p` `--status` endpoint: that endpoint is an HTTP
-        # client for a SEPARATELY-started thin daemon and cannot inspect this composite service. Applied
+        # limit. The running service's in-force RLIMIT_NOFILE/MemoryMax are visible via
+        # `systemctl show nix-p2p-daemon -p LimitNOFILE -p MemoryMax` (this module does not enable the
+        # daemon's opt-in `--status-listen` admin surface). Applied
         # only when the libp2p node is enabled: the wave-1 HTTP-only service keeps its byte-identical
         # ExecStart AND its default rlimits (its fd pressure is trivial).
         LimitNOFILE = lib.mkIf lcfg.enable activeBudget.open_fds_count;

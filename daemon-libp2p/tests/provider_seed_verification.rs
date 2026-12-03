@@ -3,8 +3,7 @@
 //! `sha256(Y) != X`, signing/announcing a ProviderRecord for X over Y would advertise
 //! content this node cannot honestly serve - a consumer discovers it by X, fetches,
 //! and rejects at its own NarHash gate: a wasted dial. The guard lives at the announce
-//! SSOT (`announce_provider_seeds`, called by BOTH thin binaries and the composite
-//! daemon), reusing `daemon_core::NarHashKey::from_raw_nar` - the exact helper the
+//! SSOT (`announce_provider_seeds`, called by the binary), reusing `daemon_core::NarHashKey::from_raw_nar` - the exact helper the
 //! availability index uses to close the same gap on the index-backed path.
 //!
 //! Two bites:

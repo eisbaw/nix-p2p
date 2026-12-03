@@ -50,8 +50,9 @@ import tomllib
 from collections import deque
 from pathlib import Path
 
-# The two components PRD round 4 declares strictly separated.
-SEPARATED = ("daemon", "testproxy")
+# The two components PRD round 4 declares strictly separated (the shipped daemon
+# binary crate, which reaches daemon-core and every other daemon-side crate).
+SEPARATED = ("daemon-libp2p", "testproxy")
 
 # Workspace-local crates both components may legally share. Empty on purpose.
 ALLOWLIST: frozenset[str] = frozenset()
@@ -259,13 +260,18 @@ def http_convergence(
 HTTP_SELF_TEST_CASES: list[tuple[str, dict[str, set[str]], bool]] = [
     (
         "std-only testproxy, hyper daemon - no convergence",
-        {"daemon": {"hyper", "h2"}, "testproxy": set(), "hyper": set(), "h2": set()},
+        {
+            "daemon-libp2p": {"hyper", "h2"},
+            "testproxy": set(),
+            "hyper": set(),
+            "h2": set(),
+        },
         False,
     ),
     (
         "different stacks - axum daemon, ureq testproxy",
         {
-            "daemon": {"axum"},
+            "daemon-libp2p": {"axum"},
             "testproxy": {"ureq"},
             "axum": {"hyper"},
             "hyper": set(),
@@ -275,13 +281,13 @@ HTTP_SELF_TEST_CASES: list[tuple[str, dict[str, set[str]], bool]] = [
     ),
     (
         "same stack reached directly by both",
-        {"daemon": {"hyper"}, "testproxy": {"hyper"}, "hyper": set()},
+        {"daemon-libp2p": {"hyper"}, "testproxy": {"hyper"}, "hyper": set()},
         True,
     ),
     (
         "same stack reached transitively by both",
         {
-            "daemon": {"axum"},
+            "daemon-libp2p": {"axum"},
             "axum": {"hyper"},
             "testproxy": {"myhelper"},
             "myhelper": {"hyper"},
@@ -295,13 +301,17 @@ HTTP_SELF_TEST_CASES: list[tuple[str, dict[str, set[str]], bool]] = [
     # denylist would leave every self-test case green - a silent weakening.
     (
         "shared TLS stack - both reach native-tls directly",
-        {"daemon": {"native-tls"}, "testproxy": {"native-tls"}, "native-tls": set()},
+        {
+            "daemon-libp2p": {"native-tls"},
+            "testproxy": {"native-tls"},
+            "native-tls": set(),
+        },
         True,
     ),
     (
         "shared TLS backend - both reach openssl transitively",
         {
-            "daemon": {"native-tls"},
+            "daemon-libp2p": {"native-tls"},
             "native-tls": {"openssl"},
             "testproxy": {"helper"},
             "helper": {"openssl"},
@@ -311,13 +321,13 @@ HTTP_SELF_TEST_CASES: list[tuple[str, dict[str, set[str]], bool]] = [
     ),
     (
         "shared TLS stack - both reach rustls directly",
-        {"daemon": {"rustls"}, "testproxy": {"rustls"}, "rustls": set()},
+        {"daemon-libp2p": {"rustls"}, "testproxy": {"rustls"}, "rustls": set()},
         True,
     ),
     (
         "shared TLS stack - both reach tokio-rustls directly",
         {
-            "daemon": {"tokio-rustls"},
+            "daemon-libp2p": {"tokio-rustls"},
             "testproxy": {"tokio-rustls"},
             "tokio-rustls": set(),
         },
@@ -326,7 +336,7 @@ HTTP_SELF_TEST_CASES: list[tuple[str, dict[str, set[str]], bool]] = [
     (
         "disjoint TLS stacks - daemon rustls, testproxy native-tls (the real arrangement)",
         {
-            "daemon": {"rustls", "tokio-rustls"},
+            "daemon-libp2p": {"rustls", "tokio-rustls"},
             "testproxy": {"native-tls", "openssl"},
             "rustls": set(),
             "tokio-rustls": set(),
@@ -358,12 +368,18 @@ SHARED = '[dependencies]\nshared = { path = "../shared" }\n'
 SELF_TEST_CASES: list[
     tuple[str, dict[str, str], dict[str, str], frozenset[str], bool]
 ] = [
-    ("independent members", {"daemon": "", "testproxy": ""}, {}, frozenset(), False),
+    (
+        "independent members",
+        {"daemon-libp2p": "", "testproxy": ""},
+        {},
+        frozenset(),
+        False,
+    ),
     (
         "direct edge testproxy -> daemon",
         {
-            "daemon": "",
-            "testproxy": '[dependencies]\ndaemon = { path = "../daemon" }\n',
+            "daemon-libp2p": "",
+            "testproxy": '[dependencies]\ndaemon-libp2p = { path = "../daemon-libp2p" }\n',
         },
         {},
         frozenset(),
@@ -372,7 +388,7 @@ SELF_TEST_CASES: list[
     (
         "direct edge daemon -> testproxy",
         {
-            "daemon": '[dependencies]\ntestproxy = { path = "../testproxy" }\n',
+            "daemon-libp2p": '[dependencies]\ntestproxy = { path = "../testproxy" }\n',
             "testproxy": "",
         },
         {},
@@ -381,7 +397,7 @@ SELF_TEST_CASES: list[
     ),
     (
         "shared crate as a plain dependency",
-        {"daemon": SHARED, "testproxy": SHARED, "shared": ""},
+        {"daemon-libp2p": SHARED, "testproxy": SHARED, "shared": ""},
         {},
         frozenset(),
         True,
@@ -389,7 +405,7 @@ SELF_TEST_CASES: list[
     (
         "shared crate behind an optional feature",
         {
-            "daemon": '[dependencies]\nshared = { path = "../shared", optional = true }\n',
+            "daemon-libp2p": '[dependencies]\nshared = { path = "../shared", optional = true }\n',
             "testproxy": '[dependencies]\nshared = { path = "../shared", optional = true }\n',
             "shared": "",
         },
@@ -400,7 +416,7 @@ SELF_TEST_CASES: list[
     (
         "shared crate under target-specific dependencies",
         {
-            "daemon": '[target."cfg(unix)".dependencies]\nshared = { path = "../shared" }\n',
+            "daemon-libp2p": '[target."cfg(unix)".dependencies]\nshared = { path = "../shared" }\n',
             "testproxy": '[target."cfg(windows)".dependencies]\nshared = { path = "../shared" }\n',
             "shared": "",
         },
@@ -411,7 +427,7 @@ SELF_TEST_CASES: list[
     (
         "shared crate reachable only as a dev-dependency",
         {
-            "daemon": '[dev-dependencies]\nshared = { path = "../shared" }\n',
+            "daemon-libp2p": '[dev-dependencies]\nshared = { path = "../shared" }\n',
             "testproxy": SHARED,
             "shared": "",
         },
@@ -422,7 +438,7 @@ SELF_TEST_CASES: list[
     (
         "shared crate reachable only as a build-dependency",
         {
-            "daemon": '[build-dependencies]\nshared = { path = "../shared" }\n',
+            "daemon-libp2p": '[build-dependencies]\nshared = { path = "../shared" }\n',
             "testproxy": SHARED,
             "shared": "",
         },
@@ -433,7 +449,7 @@ SELF_TEST_CASES: list[
     (
         "shared crate laundered through a dependency rename",
         {
-            "daemon": '[dependencies]\nwireutil = { package = "shared", path = "../shared" }\n',
+            "daemon-libp2p": '[dependencies]\nwireutil = { package = "shared", path = "../shared" }\n',
             "testproxy": SHARED,
             "shared": "",
         },
@@ -444,7 +460,7 @@ SELF_TEST_CASES: list[
     (
         "shared crate two hops away inside the workspace",
         {
-            "daemon": '[dependencies]\nmiddle = { path = "../middle" }\n',
+            "daemon-libp2p": '[dependencies]\nmiddle = { path = "../middle" }\n',
             "testproxy": SHARED,
             "middle": SHARED,
             "shared": "",
@@ -456,7 +472,7 @@ SELF_TEST_CASES: list[
     (
         "shared crate hopped through a crate OUTSIDE the workspace",
         {
-            "daemon": '[dependencies]\nmiddle = { path = "../../outside/middle" }\n',
+            "daemon-libp2p": '[dependencies]\nmiddle = { path = "../../outside/middle" }\n',
             "testproxy": '[dependencies]\nshared = { path = "../../outside/shared" }\n',
         },
         {"middle": SHARED, "shared": ""},
@@ -465,7 +481,7 @@ SELF_TEST_CASES: list[
     ),
     (
         "allowlisted shared crate is permitted",
-        {"daemon": SHARED, "testproxy": SHARED, "shared": ""},
+        {"daemon-libp2p": SHARED, "testproxy": SHARED, "shared": ""},
         {},
         frozenset({"shared"}),
         False,

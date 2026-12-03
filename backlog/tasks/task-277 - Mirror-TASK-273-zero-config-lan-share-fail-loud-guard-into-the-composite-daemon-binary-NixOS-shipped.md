@@ -3,10 +3,10 @@ id: TASK-277
 title: >-
   Mirror TASK-273 zero-config lan-share + fail-loud guard into the composite
   daemon binary (NixOS-shipped)
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-19 23:17'
-updated_date: '2026-08-20 01:22'
+created_date: 2026-08-19 23:17
+updated_date: '2026-12-03T20:59:00Z'
 labels:
   - parity
   - usability
@@ -32,3 +32,9 @@ Add finding #7: the composite parser rejects --libp2p-external-address as unknow
 
 codex #5: composite public-share with ONLY --libp2p-provider-addr is over-rejected (daemon/src/main.rs:1256 recognizes only bootstrap/mdns as entry, though :1285 counts provider-addr as libp2p-requesting). Fail-closed, not silent-dark. Add provider-addr as an accepted composite entry path (parity with daemon-libp2p:840).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->

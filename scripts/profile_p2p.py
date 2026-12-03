@@ -71,7 +71,7 @@ WHAT IS MEASURED, precisely (this instrument's counting rule):
     e2e image - an in-container probe returns rc=127 and passes unconditionally,
     which is the dead-oracle trap this repo has shipped three times.
     FINDING, not an omission: the iroh blob store is `MemStore`
-    (`fabric-iroh/src/transport_iroh.rs`), so held content costs RAM, not disk. The
+    (the removed `fabric-iroh/src/transport_iroh.rs`), so held content costs RAM, not disk. The
     on-disk figure is therefore small and the RAM figure carries the content -
     see `disk_finding` in the report. (TASK-54 owns bounding the footprint.)
   * LATENCY: the IN-CONTAINER `nix-store --realise` duration (REALISE_NS). The
@@ -4892,6 +4892,16 @@ def main() -> int:
             print(f"profile: DISCOVERY ARM INVALID: {problem}", file=sys.stderr)
         return 1 if block.get("problems") else 0
 
+    # The swarm, speedup and size arms ran on the e2e harness's iroh holder
+    # topology, which was removed with the iroh backend. Refuse loudly rather than
+    # fail deep inside a pod; re-porting the arms onto the libp2p topology is a
+    # filed follow-up. The arm code, self-tests and the upstream-shaping helpers
+    # stay importable.
+    e2e.die(
+        "profile: the swarm/speedup/size arms need the iroh holder topology, which "
+        "was removed with the iroh backend; they are not yet ported to libp2p. "
+        "Only `--discovery-only` and `--self-test` run today."
+    )
     # Reused, not re-declared: `scale_sweep` already owns the SIGTERM->teardown
     # contract, and two copies of "how a sweep cleans up when killed" is two
     # things to forget to update.

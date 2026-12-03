@@ -1,7 +1,7 @@
 //! TASK-297 HIGH-4 / HIGH-5 / HIGH-3 / HIGH-2: the PRODUCTION wiring + charge-at-spawn bites.
 //!
-//! `wire_disclose_serve_provider` is the ONE helper BOTH shipped provider binaries (the thin
-//! `daemon-libp2p` and the composite `daemon`, the flake DEFAULT) call to run the ordered
+//! `wire_disclose_serve_provider` is the ONE helper the shipped provider binary
+//! (`daemon-libp2p`) calls to run the ordered
 //! wire -> disclose -> serve sequence that caps per-authenticated-PeerId serve amplification. These
 //! tests drive a REAL two-node `/nar` serve through that helper over the REAL [`PeerDeriveLedger`]:
 //!

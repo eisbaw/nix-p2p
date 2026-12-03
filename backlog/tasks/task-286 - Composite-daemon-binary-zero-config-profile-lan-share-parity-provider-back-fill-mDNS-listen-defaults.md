@@ -3,9 +3,10 @@ id: TASK-286
 title: >-
   Composite daemon binary: zero-config --profile lan-share parity (provider
   back-fill + mDNS + listen defaults)
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-20 18:26'
+created_date: 2026-08-20 18:26
+updated_date: '2026-12-03T20:59:00Z'
 labels:
   - follow-up
 dependencies:
@@ -23,3 +24,9 @@ TASK-279 AC#3 was ruled satisfied on the THIN daemon-libp2p binary (the zero-con
 <!-- AC:BEGIN -->
 - [ ] #1 Decide (adopt / adopt-with-conditions / won't-do): whether composite /bin/daemon should support zero-config --profile lan-share. If adopt: --profile lan-share --libp2p-seed-nar S --libp2p-announce-after-fetch with NO explicit provider/listen/mdns flags succeeds on the composite binary identically to the thin binary, with a biting parse test. If won't-do: record the deliberate divergence in docs + a fail-loud message pointing lan-share users at the thin binary.
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->

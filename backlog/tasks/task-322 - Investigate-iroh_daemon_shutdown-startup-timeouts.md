@@ -1,9 +1,10 @@
 ---
 id: TASK-322
 title: Investigate iroh_daemon_shutdown startup timeouts
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-03T19:12:00Z'
+updated_date: '2026-12-03T20:59:00Z'
 labels:
   - testing
   - flaky
@@ -22,3 +23,9 @@ cargo test -p daemon --test iroh_daemon_shutdown: sigterm_restarts_same_identity
 - [ ] #1 Rerun in isolation on an idle host and on HEAD without the working-tree changes; record the result
 - [ ] #2 If environmental, make the startup deadline robust (or pass --no-narinfo-cache); if caused by code, fix it
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->

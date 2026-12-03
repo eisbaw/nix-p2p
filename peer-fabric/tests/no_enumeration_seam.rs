@@ -21,7 +21,7 @@
 //! keyed form passes) - AC#4's negative mutation.
 //!
 //! The signature parser is copied VERBATIM from the daemon-core no-enumeration guard
-//! (`daemon/tests/no_enumeration.rs`), which a cross-model review hardened against many
+//! (`daemon-core/tests/no_enumeration.rs`), which a cross-model review hardened against many
 //! adversarial shapes (`pub(crate) fn`, `#[cfg(test)]` truncation, wrapper-type returns,
 //! per-impl-block exemptions). Two guards exist because they cover two crates with two
 //! type vocabularies; the parser is the shared, proven core.

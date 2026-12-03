@@ -1,5 +1,5 @@
-//! TASK-272 AC#1 bite: the shared `daemon_libp2p::init_tracing` — the ONE wiring both the thin
-//! `daemon-libp2p` binary and the composite `/bin/daemon` call — surfaces `fabric-libp2p`
+//! TASK-272 AC#1 bite: the shared `daemon_libp2p::init_tracing` — the wiring the
+//! `daemon-libp2p` binary calls — surfaces `fabric-libp2p`
 //! `tracing::info!` diagnostics on stderr IFF `RUST_LOG` is set, and installs nothing (stays
 //! quiet) when `RUST_LOG` is unset.
 //!
@@ -55,8 +55,8 @@ fn run_child(rust_log: Option<&str>) -> String {
 #[test]
 fn init_tracing_surfaces_only_with_rust_log() {
     // CHILD role: install the shared subscriber, emit ONE fabric-libp2p-shaped INFO diagnostic,
-    // exit before libtest can run anything else. This is the exact call the shipped composite
-    // /bin/daemon makes (TASK-272); if the subscriber is absent this event is swallowed.
+    // exit before libtest can run anything else. This is the exact call the shipped
+    // /bin/daemon-libp2p makes (TASK-272); if the subscriber is absent this event is swallowed.
     if std::env::var_os(CHILD_FLAG).is_some() {
         daemon_libp2p::init_tracing();
         tracing::info!("{MARKER}");

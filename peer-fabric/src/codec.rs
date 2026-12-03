@@ -1,6 +1,6 @@
 //! Transport-agnostic peer-LINK compression codec (TASK-99): negotiated zstd with a
 //! MANDATORY raw fallback, living BELOW the peer-fabric seam so every backend
-//! ([`fabric-libp2p`], and a future `fabric-iroh` adoption) shares one implementation and
+//! ([`fabric-libp2p`], and any future one) shares one implementation and
 //! one set of integrity bites.
 //!
 //! # Compress the LINK, not the content

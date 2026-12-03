@@ -26,9 +26,10 @@ pub enum NarProductionSource {
 
 /// Immutable snapshot returned by a single digest probe. `pub` (TASK-146) so a backend
 /// binary can bridge it into that backend's provider-supply seam: `daemon-core` is
-/// stack-neutral and cannot name `fabric_iroh::CatalogProbe`, so the iroh binary wraps a
-/// [`SupplyCatalogHandle`] in a newtype and maps this record into `fabric_iroh::ProbedSupply`
-/// (the orphan rule forbids implementing that foreign trait for this type in a third crate).
+/// stack-neutral and cannot name `fabric_libp2p::CatalogProbe`, so daemon-libp2p wraps a
+/// [`SupplyCatalogHandle`] in a newtype (`Libp2pCatalogProbe`) and maps this record into
+/// `fabric_libp2p::ProbedSupply` (the orphan rule forbids implementing that foreign trait for
+/// this type in a third crate).
 #[derive(Clone)]
 pub struct SupplyCatalogRecord {
     pub declared_size: u64,
@@ -85,15 +86,11 @@ impl SupplyCatalogHandle {
     }
 }
 
-// The provider-facing `CatalogProbe` seam (TASK-150 AC#3) is a BACKEND type
-// (`fabric_iroh::transport_iroh::CatalogProbe`). `daemon-core` is stack-neutral and does
-// NOT depend on any backend, so it cannot implement that trait here (and the orphan rule
-// would forbid a third crate doing it for this type). TASK-146 relocated the bridge into
-// the iroh binary: a newtype `IrohCatalogProbe(SupplyCatalogHandle)` there implements
-// `CatalogProbe` by calling [`SupplyCatalogHandle::probe_record`] (now `pub`) and mapping
-// the returned [`SupplyCatalogRecord`] into `fabric_iroh::ProbedSupply`. The daemon still
-// fills the provider's supply seam with the availability index's inert read handle; only
-// the impl site moved below the backend boundary.
+// The provider-facing `CatalogProbe` seam is a BACKEND type (`fabric_libp2p::CatalogProbe`).
+// `daemon-core` is stack-neutral and does NOT depend on any backend, so it cannot implement
+// that trait here (and the orphan rule would forbid a third crate doing it for this type).
+// daemon-libp2p's newtype `Libp2pCatalogProbe(SupplyCatalogHandle)` implements it by calling
+// [`SupplyCatalogHandle::probe_record`] and mapping the returned [`SupplyCatalogRecord`].
 
 /// Availability-side writer. This type is crate-private so transport code
 /// cannot activate or retire provider records.

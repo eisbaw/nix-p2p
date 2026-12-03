@@ -1,5 +1,5 @@
 //! BYTE-LEVEL conformance for the FROZEN ProviderRecord codec + ContentKey
-//! derivation (TASK-126). The peer-fabric twin of `daemon/tests/claim_wire_golden.rs`.
+//! derivation (TASK-126). The peer-fabric twin of `daemon-core/tests/claim_wire_golden.rs`.
 //!
 //! ## Why this test exists (and why round-trip tests are not enough)
 //!

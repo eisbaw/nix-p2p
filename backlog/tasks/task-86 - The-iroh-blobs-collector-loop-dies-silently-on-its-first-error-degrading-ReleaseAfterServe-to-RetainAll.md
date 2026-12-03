@@ -3,10 +3,10 @@ id: TASK-86
 title: >-
   The iroh-blobs collector loop dies silently on its first error, degrading
   ReleaseAfterServe to RetainAll
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-09 23:03'
-updated_date: '2026-08-18 20:25'
+created_date: 2026-08-09 23:03
+updated_date: '2026-12-03T20:59:00Z'
 labels:
   - forward-carried-from-task-72
   - deferred-pending-202
@@ -39,3 +39,9 @@ BITE IT BY MUTATION: inject a store error (or a supplier that makes gc_run_once 
 - [ ] #1 A collector that has stopped is DETECTED and reported, not inferred later from a memory graph
 - [ ] #2 The detector is proven by mutation: the collector is deliberately killed and the alarm fires on a named check
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->

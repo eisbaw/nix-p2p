@@ -30,9 +30,6 @@ __pycache__/
 
 # Raw routed-evidence run outputs (pcaps + run.json). The finalized
 # artifacts/*-v1.json are tracked; these regenerable raw trees are not.
-/artifacts/iroh-relay/
-/artifacts/iroh-lookup/
-/artifacts/iroh-publication/
 /artifacts/decentralized-content-discovery/
 
 # TASK-253 profiling/benchmark outputs (flamegraph.svg, callgrind.out, dhat-heap.json,

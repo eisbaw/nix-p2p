@@ -9,8 +9,8 @@
 //! type was ALREADY generic over `Arc<dyn PeerFabric>` - only its *construction* named
 //! `fabric_libp2p`. Moving the type here (into the peer-fabric-only `daemon-core`) makes the
 //! decentralized content path a property of the SEAM, not of any one backend: a
-//! `daemon-libp2p` binary constructs a `Libp2pFabric` and a `daemon-iroh` binary an
-//! `IrohFabric`, and both wrap the running fabric in the SAME source. The per-backend
+//! backend binary (today `daemon-libp2p`, constructing a `Libp2pFabric`) wraps its running
+//! fabric in this one source. The per-backend
 //! connectivity/bootstrap wiring stays in each binary; only the intention (discover, then
 //! fetch behind the frozen [`NarSource`] seam) lives here.
 //!

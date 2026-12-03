@@ -23,11 +23,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Crates whose src/ compiles into the shipped daemon / testproxy binaries.
 SHIPPED_CRATE_SRC = [
-    "daemon/src",
     "daemon-core/src",
     "daemon-libp2p/src",
     "fabric-libp2p/src",
-    "fabric-iroh/src",
     "peer-fabric/src",
     "testproxy/src",
 ]

@@ -85,26 +85,18 @@ allow = [
 # are clarified individually below instead.
 private = { ignore = true }
 
-# Our eight first-party workspace crates carry no per-manifest `license` field,
+# Our first-party workspace crates carry no per-manifest `license` field,
 # so cargo-deny cannot classify them. They ARE covered by the repo-root MIT
 # LICENSE (see ./LICENSE, README "## License"), so clarifying them to MIT states
 # the real license rather than inventing one. (Adding `license = "MIT"` /
 # `publish = false` to each Cargo.toml is the tidier long-term fix but is out of
 # this tooling change's scope.)
 [[licenses.clarify]]
-crate = "daemon"
-expression = "MIT"
-license-files = []
-[[licenses.clarify]]
 crate = "daemon-core"
 expression = "MIT"
 license-files = []
 [[licenses.clarify]]
 crate = "daemon-libp2p"
-expression = "MIT"
-license-files = []
-[[licenses.clarify]]
-crate = "fabric-iroh"
 expression = "MIT"
 license-files = []
 [[licenses.clarify]]
@@ -140,7 +132,7 @@ expression = "ISC AND MIT AND OpenSSL"
 license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 
 [bans]
-# Duplicate versions are common and benign in a large libp2p+iroh tree (multiple
+# Duplicate versions are common and benign in a large libp2p tree (multiple
 # rand/hashbrown/windows-sys majors). Warn so the count is visible and can be
 # trimmed opportunistically, but do not fail the build on it.
 multiple-versions = "warn"
@@ -150,7 +142,7 @@ deny = []
 
 [sources]
 # Every dependency must come from a vetted source. crates.io is the only
-# registry in Cargo.lock today (607/607 registry entries, zero git sources), so
+# registry in Cargo.lock today (zero git sources), so
 # an unknown registry or a git dependency sneaking in fails the gate.
 unknown-registry = "deny"
 unknown-git = "deny"

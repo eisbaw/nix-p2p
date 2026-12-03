@@ -52,12 +52,11 @@ a measurement.
 
 STATED LIMITS
 -------------
-  * No containers and no nix. Production still wires `InMemoryDiscovery` from
-    config (daemon/src/main.rs), so there is no peer-probing container path for
-    this to run over; when TASK-100/TASK-101 give the daemon a real content
-    discovery seam, this arm should be re-pointed at it. Until then it measures
-    the LIBRARY's resolver over the real wire codec, which is where the round
-    trips are decided.
+  * No containers and no nix. The shipped daemon-libp2p discovers through
+    libp2p-kad, not through this hold-query resolver, so there is no peer-probing
+    container path for this to run over. It measures the daemon-core LIBRARY's
+    resolver (example `closure_discovery`) over the real wire codec, which is where
+    the round trips are decided.
   * The topology is deterministic and uniform (key i is held by peer i % peers
     inside the hit fraction). Real holder distributions are skewed; a skew would
     change the SERIAL arm's cost (a hit found at the first peer is cheap) and
@@ -117,7 +116,7 @@ def run_instrument(
 ) -> dict:
     """Run the Rust instrument and return its JSON report.
 
-    RELEASE on purpose, like `just iroh-bench`: a debug build measures rustc, not
+    RELEASE on purpose: a debug build measures rustc, not
     the resolver. Failures are LOUD - a missing instrument must not degrade into
     a missing arm nobody notices.
     """

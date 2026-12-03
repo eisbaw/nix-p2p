@@ -29,7 +29,7 @@
 //!     moved with its constant into `peer_fabric::ids`, and it fails the WHOLE
 //!     workspace build in every profile, so the daemon inherits it;
 //!   * the golden VALUE's single source of truth is the committed golden JSON,
-//!     which `daemon/tests/golden_vectors.rs` runs the daemon RE-EXPORT against -
+//!     which `daemon-core/tests/golden_vectors.rs` runs the daemon RE-EXPORT against -
 //!     that is the genuine cross-crate anchor (`scripts/check-golden-vectors.py`
 //!     cross-checks the same JSON against a stock `b3sum`).
 //!
@@ -114,7 +114,7 @@ mod tests {
     // prove it resolves to a working type. They deliberately do NOT re-hardcode the
     // golden hex - the recipe vectors live once in `peer_fabric::ids`, and the
     // golden VALUE's SSOT is the committed golden JSON that
-    // `daemon/tests/golden_vectors.rs` runs THIS re-export against (the genuine
+    // `daemon-core/tests/golden_vectors.rs` runs THIS re-export against (the genuine
     // cross-crate anchor).
     use super::*;
 

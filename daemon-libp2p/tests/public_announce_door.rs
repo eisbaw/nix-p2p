@@ -1,7 +1,6 @@
 //! TASK-204: the thin `daemon-libp2p` binary now routes a bootstrapped PROVIDER's public announce
-//! through the SAME typed public-NAR allowlist door as the composite `daemon` binary, built from
-//! the SAME shared wiring (`daemon_libp2p::open_public_allowlist` -> `announce_public_seeds`), so
-//! the two binaries' publication policy cannot drift. Two levels of bite:
+//! through the typed public-NAR allowlist door, built from the shared wiring
+//! (`daemon_libp2p::open_public_allowlist` -> `announce_public_seeds`). Two levels of bite:
 //!
 //!   * `the_public_seed_door_refuses_an_unallowlisted_seed_on_a_real_fabric` - PROVIDER level, over
 //!     a real DHT-joined provider. TWO refusals + one attribution positive:
@@ -38,8 +37,8 @@ use peer_fabric::{
 };
 
 /// The real `app` fixture narinfo (NarHash sha256:0pgsb9..., NarSize 408), trusted-signed by
-/// `FIXTURE_PUBKEY` - the same fixture the lib-level door tests and the composite daemon's
-/// `public_allowlist_learn` e2e use. Its trusted signature is what PROVES the NAR public.
+/// `FIXTURE_PUBKEY` - the same fixture the lib-level door tests and daemon-core's
+/// `public_allowlist_learn` test use. Its trusted signature is what PROVES the NAR public.
 const FIXTURE_PUBKEY: &str = "nix-p2p-test-1:empdFBu9wVZG12rPKToHMOTsU1qzWzeCcLdq/KQH0JQ=";
 const APP_STORE_HASH: &str = "l30jg5xg904s62jvw5znmr682xpr993c";
 const APP_NAR_HASH: &str = "sha256:0pgsb9mjmfj57w1ddmqn9z9667nwbqbnn699j1s1s99jhy6cppsm";

@@ -90,9 +90,6 @@ _python:
 # Compile the whole workspace, tests and benches included.
 build: _toolchain
     cargo build --locked --workspace --all-targets
-    # TASK-138 keeps its adversarial authority out of production builds, so
-    # compile the evidence-only feature explicitly on every normal build gate.
-    cargo build --locked --package daemon --all-targets --features evidence-fixture
 
 # scripts/ is linted too: the gate scripts are safety-critical and would
 # otherwise be the only unchecked files in a repo gated at -D warnings. The
@@ -134,14 +131,7 @@ lint: _toolchain _python
     run "independence (source-policy guards)" just independence
     run "clippy: workspace all-targets -D warnings" \
         cargo clippy --locked --workspace --all-targets -- -D warnings
-    run "clippy: daemon evidence-fixture -D warnings" \
-        cargo clippy --locked --package daemon --all-targets --features evidence-fixture -- -D warnings
-    # The production Iroh patch is intentionally excluded from workspace-wide
-    # upstream integration targets; lint its patched library explicitly.
-    run "clippy: vendored iroh lib -D warnings" \
-        cargo clippy --locked --manifest-path vendor/iroh/Cargo.toml --lib -- -D warnings
     run "rustfmt: workspace --check" cargo fmt --all --check
-    run "rustfmt: vendored iroh --check" cargo fmt --manifest-path vendor/iroh/Cargo.toml -- --check
     run "ruff check: scripts" ruff check scripts
     run "ruff format --check: scripts" ruff format --check scripts
     run "check-source-guard.py" "${NIX_P2P_PYTHON}/bin/python3" scripts/check-source-guard.py
@@ -283,11 +273,6 @@ check-commit-msg range="HEAD~1..HEAD":
 # Run the fast unit, integration, fixture, and evidence self-test suite.
 test: _headroom build _python fixtures
     cargo test --locked --workspace
-    # Exercise only the deterministic release-barrier regressions in vendored
-    # Iroh; its upstream integration targets contact staging infrastructure.
-    cargo test --locked --manifest-path vendor/iroh/Cargo.toml --lib fixed_port_
-    # The evidence fixture is feature-gated out of the workspace-default suite.
-    cargo test --locked --package daemon --bin iroh-node-lookup-fixture --features evidence-fixture
     "${NIX_P2P_PYTHON}/bin/python3" scripts/check-fixtures.py
     # task-53: NO --allow-missing-fixtures here. `fixtures` is a dependency of
     # this recipe, so the tree IS present; absence is a real failure and must
@@ -311,15 +296,6 @@ test: _headroom build _python fixtures
     # mutation (a report stripped of its labels must be REJECTED).
     "${NIX_P2P_PYTHON}/bin/python3" scripts/scalefit.py --self-test
     "${NIX_P2P_PYTHON}/bin/python3" scripts/scale_sweep.py --self-test
-    # task-137: exercise routed-publication command safety and artifact mutation bites.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/iroh_node_publication_evidence.py --self-test
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/finalize_iroh_node_publication.py --self-test
-    # task-138: query-only routed lookup command safety and artifact mutation bites.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/iroh_node_lookup_evidence.py --self-test
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/finalize_iroh_node_lookup.py --self-test
-    # task-142: routed relay-capability command safety and artifact mutation bites.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/iroh_relay_capability_evidence.py --self-test
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/finalize_iroh_relay_capability.py --self-test
     # TASK-155: the decentralized-content-discovery-v1 finalizer's full mutation set -
     # harness/ac9 bites, WIRE-level pcap bites (mdns / multicast / external unicast /
     # truncated pcap / kernel drop / no peer transfer), and TASK-126 frozen-tree bites
@@ -332,7 +308,7 @@ test: _headroom build _python fixtures
     # rule is proven by mutation.
     "${NIX_P2P_PYTHON}/bin/python3" scripts/profile_p2p.py --self-test
     # task-49: real nix accepts the daemon's rewritten narinfo + raw nar
-    # (none/xz/zstd) and rejects a signed-field mutation. Needs the `daemon`
+    # (none/xz/zstd) and rejects a signed-field mutation. Needs the `daemon-libp2p`
     # binary (hence the `build` dep) and the fast-tier fixtures.
     "${NIX_P2P_PYTHON}/bin/python3" scripts/check-rewrite-realnix.py
     # TASK-112: the Python PROPERTY tests (hypothesis) with a FIXED seed + bounded
@@ -464,11 +440,10 @@ package:
 #                         worth paying seconds for.
 #   chain-s1-and-counts   depth-3 composition - proves the daemon composes with
 #                         itself, which single-hop scenarios cannot show
-#   s6-p2p                the wave-2 peer-served-NAR acceptance signal
 #
 # NOT covered here, and the reason `e2e-full` still exists as the real gate: the
 # crash suite (6 scenarios), the 7-fault x depth matrix, the timeout boundary,
-# and the remaining tamper/s6 variants. Those are where regressions HIDE, so
+# and the remaining tamper variants. Those are where regressions HIDE, so
 # `e2e-full` is what must pass before a commit that touches the serving path.
 #
 # MEASURED 2026-08-10 (the harness prints per-scenario seconds, so this is data
@@ -483,7 +458,7 @@ package:
 #   * There is a ~11s floor per scenario (pod setup), so the COUNT of scenarios
 #     dominates the cost far more than which ones are chosen. Adding a sixth
 #     "cheap" scenario here costs ~11s, not ~1s.
-E2E_FAST := "--only libp2p-lan-custom-build --only libp2p-lan-custom-private-bootstrap --only s1-byte-and-counts --only narinfo-default-cache-offload --only s2-fallback --only substituter-errors --only tamper-narhash --only chain-s1-and-counts --only s6-p2p --only s9-libp2p-grow --only s10-libp2p-seed-and-grow --only libp2p-leech --only libp2p-bootstrap-outage --only libp2p-mdns-bootstrap --only libp2p-mdns-scope-isolation --only libp2p-lan-share-zeroconfig --only libp2p-lan-share-cross-host-serve --only libp2p-lan-share-isolation-bridge --only nix-midbody-abort-retry"
+E2E_FAST := "--only libp2p-lan-custom-build --only libp2p-lan-custom-private-bootstrap --only s1-byte-and-counts --only narinfo-default-cache-offload --only s2-fallback --only substituter-errors --only tamper-narhash --only chain-s1-and-counts --only s9-libp2p-grow --only s10-libp2p-seed-and-grow --only libp2p-leech --only libp2p-bootstrap-outage --only libp2p-lan-share-zeroconfig --only libp2p-lan-share-cross-host-serve --only libp2p-lan-share-isolation-bridge --only nix-midbody-abort-retry"
 
 # Run the fast breadth-first e2e subset - the common pre-commit loop.
 # NB: libp2p-lan-share-isolation-bridge (TASK-280 AC#4) needs rootless two-network podman
@@ -628,9 +603,12 @@ measure *ARGS: _headroom _python fixtures-large
 scale-sweep *ARGS: _headroom _python fixtures-large
     "${NIX_P2P_PYTHON}/bin/python3" scripts/scale_sweep.py {{ ARGS }}
 
+# CURRENTLY REFUSES (exit non-zero, before any pod): the swarm/speedup/size arms
+# below ran on the removed iroh holder topology and are not yet ported to libp2p.
+# `just discovery` (--discovery-only) still runs. Original design:
 # The owner-goal profiling instrument (task-42): RAM / disk / latency /
 # throughput / speedup over the p2p testbed. Two arms. (1) A real SWARM of n
-# holder peers (n+1 daemon processes in one pod, each an iroh provider) swept
+# holder peers (n+1 daemon processes in one pod, each a peer provider) swept
 # over 1,2,4,8,16 - the peer axis with REAL points, since two nodes cannot
 # discriminate O(n) from O(n log n) - fitted by scripts/scalefit.py and
 # extrapolated to 10/100/1000 as labelled MODEL OUTPUT. (2) A peers-ON vs
@@ -695,18 +673,6 @@ shaped-kad *ARGS: _toolchain _python
     cargo build --locked -p fabric-libp2p --example shaped_kad_probe
     "${NIX_P2P_PYTHON}/bin/python3" scripts/shaped_kad.py {{ ARGS }}
 
-# The task-64 transport decomposition: a layered loopback throughput bench
-# (memcpy / TCP / raw UDP / raw QUIC / iroh-blobs / the product's own fetch)
-# that attributes the peer-path per-byte cost to a LAYER, so "iroh is slow" is
-# replaced by a number per layer. RELEASE on purpose: a debug build measures
-# rustc, not iroh. No containers and no fixtures - it synthesises its payload -
-# so it runs in ~3 minutes anywhere. NOT a gate: it prints numbers and asserts
-# only that each arm really moved the bytes. A throughput THRESHOLD on a shared
-# host would be a flake, not an oracle.
-# Decompose the iroh peer-path throughput by layer (task-64).
-iroh-bench: _toolchain
-    cargo run --locked --release --example iroh_throughput
-
 # Reuses the e2e Pod seam (scripts/e2e_harness.py) as its driver and asserts the
 # two operator oracles - the daemon's per-substitution log story (AC#1) and the
 # fallback-served-by-request-counts proof (AC#2) - then emits its FRICTION
@@ -715,30 +681,6 @@ iroh-bench: _toolchain
 # J1 operator journey (task-6): substitute through the daemon, then lose it.
 journey: _headroom _python fixtures-large
     "${NIX_P2P_PYTHON}/bin/python3" scripts/journey.py
-
-# Capture isolated routed Iroh node-publication evidence with an immutable image.
-iroh-publication-evidence image output="artifacts/iroh-publication" *ARGS: _python
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/iroh_node_publication_evidence.py --image {{ quote(image) }} --output {{ quote(output) }} {{ ARGS }}
-
-# Finalize one passing raw publication run against its reviewed implementation commit.
-iroh-publication-artifact raw_run implementation_commit output="artifacts/iroh-node-publication-v1.json" *ARGS: _python
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/finalize_iroh_node_publication.py --raw-run {{ quote(raw_run) }} --implementation-commit {{ quote(implementation_commit) }} --output {{ quote(output) }} {{ ARGS }}
-
-# Capture isolated routed Iroh NodeId-lookup evidence with an immutable image.
-iroh-lookup-evidence image output="artifacts/iroh-lookup" *ARGS: _python
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/iroh_node_lookup_evidence.py --image {{ quote(image) }} --output {{ quote(output) }} {{ ARGS }}
-
-# Finalize one passing raw lookup run against its reviewed implementation commit.
-iroh-lookup-artifact raw_run implementation_commit output="artifacts/iroh-node-lookup-v1.json" *ARGS: _python
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/finalize_iroh_node_lookup.py --raw-run {{ quote(raw_run) }} --implementation-commit {{ quote(implementation_commit) }} --output {{ quote(output) }} {{ ARGS }}
-
-# Capture isolated routed Iroh relay-capability evidence with an immutable image.
-iroh-relay-evidence image output="artifacts/iroh-relay" *ARGS: _python
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/iroh_relay_capability_evidence.py --image {{ quote(image) }} --output {{ quote(output) }} {{ ARGS }}
-
-# Finalize one passing raw relay-capability run against its reviewed implementation commit.
-iroh-relay-artifact raw_run implementation_commit output="artifacts/iroh-relay-capability-v1.json" *ARGS: _python
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/finalize_iroh_relay_capability.py --raw-run {{ quote(raw_run) }} --implementation-commit {{ quote(implementation_commit) }} --output {{ quote(output) }} {{ ARGS }}
 
 # TASK-155: capture the decentralized-content-discovery-v1 evidence (runs the s7-libp2p
 # arms + AC#9 guard + TASK-126 anchor, and captures the s7 pod netns to a pcap). Needs

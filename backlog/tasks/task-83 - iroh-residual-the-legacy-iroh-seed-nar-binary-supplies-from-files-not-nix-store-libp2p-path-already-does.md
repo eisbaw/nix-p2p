@@ -3,10 +3,10 @@ id: TASK-83
 title: >-
   iroh residual: the legacy --iroh-seed-nar binary supplies from files, not
   /nix/store (libp2p path already does)
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-09 22:24'
-updated_date: '2026-08-18 20:24'
+created_date: 2026-08-09 22:24
+updated_date: '2026-12-03T20:59:00Z'
 labels:
   - forward-carried-from-task-72
   - deferred-pending-202
@@ -35,3 +35,9 @@ Traps retained if this is ever picked up: CommandNarDumper buffers the whole dum
 - [ ] #2 An e2e scenario serves a peer from a store path the holder never had as a .nar file
 - [ ] #3 The per-serve memory of the CommandNarDumper buffering path is measured, and the ServeBudget defaults are re-derived from it rather than inherited
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->

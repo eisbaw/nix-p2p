@@ -1,8 +1,7 @@
 //! The ONE authoritative typed operator contract (TASK-120, the spine / AC#9).
 //!
 //! This module is the single source of truth for what an operator asked the node to
-//! be. BOTH product binaries (`daemon-libp2p`, the primary; and the composite
-//! `daemon`), the NixOS module, and the status/preflight surfaces map ONTO the types
+//! be. The product binary (`daemon-libp2p`), the NixOS module, and the status/preflight surfaces map ONTO the types
 //! here rather than each re-encoding the policy. The design goal is that a
 //! contradictory or duplicated default in any one surface is caught by a parity test
 //! against these types, not discovered in production.
@@ -922,7 +921,7 @@ pub struct OperatorContract {
     /// fails closed.
     pub selected_mechanisms: Vec<Mechanism>,
     /// Mechanisms ACTIVE on the wire as a DEFERRED REFERENCE (TASK-120 fix #4), NOT as
-    /// a selectable primary. The composite `daemon` populates this with
+    /// a selectable primary. A dual-stack binary (the removed iroh+libp2p composite) populates this with
     /// [`IrohTransport`](Mechanism::IrohTransport) when its legacy iroh give-side is
     /// running and [`DnsPkarr`](Mechanism::DnsPkarr) when its iroh node-lookup is on,
     /// so the preflight/status REPORT MATCHES THE WIRE (a running iroh provider is not
@@ -933,7 +932,7 @@ pub struct OperatorContract {
     /// a pending mechanism as primary (which validate still rejects).
     pub active_reference_mechanisms: Vec<Mechanism>,
     /// The node's Kademlia participation ON THE WIRE (TASK-120 fix A). Set by each binary to what
-    /// its swarm actually runs (daemon-libp2p derives it from the profile; the composite reflects
+    /// its swarm actually runs (daemon-libp2p derives it from the profile; the removed composite reflected
     /// its flag-authoritative always-server behaviour, C-deferred), so the reported DHT role cannot
     /// drift from reality. Default [`DhtRole::None`] (a fresh install runs no participating swarm).
     pub dht_role: DhtRole,
@@ -960,7 +959,7 @@ pub struct OperatorContract {
     /// participation. Default `false` (a fresh install emits zero mDNS multicast).
     pub lan_mdns_enabled: bool,
     /// Whether a participating libp2p SERVE gate is installed on THIS process (TASK-303 HIGH#2). This is
-    /// the SERVE axis — INDEPENDENT of [`dht_role`] (the DISCOVER axis): the composite `daemon` can run a
+    /// the SERVE axis — INDEPENDENT of [`dht_role`] (the DISCOVER axis): a dual-stack binary (the removed iroh+libp2p composite) can run a
     /// libp2p DISCOVER swarm (`--libp2p-mdns`, so `dht_role != none`) while it SERVES over IROH with NO
     /// `--libp2p-provider`, and must then render the libp2p serve budget mechanisms (upload-rate shaper,
     /// accept-loop serve-count) NOT-INSTALLED. One `dht_role != none` boolean cannot represent the three
@@ -1053,7 +1052,7 @@ impl OperatorContract {
     }
 
     /// Whether THIS process runs a PARTICIPATING libp2p swarm (TASK-120 AC#3 codex composite fix).
-    /// The composite `daemon` installs the libp2p provider CONDITIONALLY and sets [`dht_role`] from
+    /// A dual-stack binary (the removed iroh+libp2p composite) installs the libp2p provider CONDITIONALLY and sets [`dht_role`] from
     /// that same `libp2p_swarm_active` signal, so `dht_role != none` is exactly "a libp2p swarm is
     /// participating": an iroh-only composite (serving/discovering over iroh) reports `dht_role: none`
     /// and this returns `false`, so the libp2p-specific mechanism claims (kad-discovery/nar-transfer in
@@ -1959,8 +1958,8 @@ mod tests {
     /// TASK-120 AC#3 SSOT bite (HELPER-level, codex honest-scope): `ResourceCaps::announce_budget()`
     /// sources the publish DEADLINE from `announce_deadline_ms` — NOT a hardcoded literal — so the
     /// value the operator surface renders and the value the roots install cannot diverge THROUGH THIS
-    /// HELPER. Both production roots call this exact helper inline
-    /// (`ResourceCaps::default().announce_budget()`; daemon/src/main.rs + daemon-libp2p/src/main.rs),
+    /// HELPER. The production root calls this exact helper inline
+    /// (`ResourceCaps::default().announce_budget()` in daemon-libp2p/src/main.rs),
     /// so there is no separate literal for a root to drift to.
     ///
     /// HONEST SCOPE (codex): this is a HELPER bite, NOT a root-install bite. It proves the helper is

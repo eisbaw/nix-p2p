@@ -778,7 +778,7 @@ fn forward(result: Result<UpstreamResponse, SourceError>, is_head: bool) -> Resp
 }
 
 /// The daemon's forwarded/stripped header allowlist, documented so it is a
-/// deliberate policy and asserted by `daemon/tests/header_hygiene.rs` (task-13).
+/// deliberate policy and asserted by `daemon-core/tests/header_hygiene.rs` (task-13).
 /// The daemon is a TRANSPARENT proxy, so the policy is deny-a-fixed-set,
 /// forward-everything-else - the inverse of a curated allowlist, because the
 /// content-integrity fields the client verifies (`Content-Encoding`,

@@ -1,8 +1,10 @@
 # `PeerFabric` — intention-level P2P seam
 
-Status: **IMPLEMENTED.** The seam (`peer-fabric`), both backends (`fabric-libp2p`,
-`fabric-iroh`), the stack-neutral frontend (`daemon-core`), and the primary thin
-binary (`daemon-libp2p`) exist and are gated. The realised decisions: **dynamic
+Status: **IMPLEMENTED.** The seam (`peer-fabric`), the libp2p backend
+(`fabric-libp2p`), the stack-neutral frontend (`daemon-core`), and the thin binary
+(`daemon-libp2p`) exist and are gated. The iroh backend (`fabric-iroh`) and the
+iroh+libp2p composite `daemon` binary were removed as unused; they are recoverable
+from commit 6868d31. iroh text below is design history. The realised decisions: **dynamic
 dispatch (trait objects)** and **per-backend binaries**; this supersedes the
 hand-rolled-Kademlia framing of TASK-126.
 
@@ -33,66 +35,42 @@ the backend becomes a **compile-time selection**.
 
 | Selection | When | Mechanism |
 |---|---|---|
-| **Backend** — iroh vs libp2p vs future | **compile time** | cargo feature → `type Fabric = …` alias; the unselected backend is **not linked** |
+| **Backend** — libp2p today, future others | **compile time** | which `fabric-*` crate the thin binary links; an unselected backend is **not linked** |
 | **Participation profile** — `upstream_only` / `consume_only` / `lan_share` / `public_share` | **run time** (operator config) | which capabilities the constructed fabric exposes (`Some`/`None`) |
 
-## Crate topology — one backend linked, ever
-
-The split the owner asked for: shared *frontend*, swappable *backend*, and
-**exactly one P2P backend compiled in at a time — the other is never required.**
+## Crate topology — one backend linked
 
 ```
 peer-fabric      seam only: the 7 capability traits, PeerFabric, value types
                  (ContentKey, ProviderRecord, NodeId, Blake3Digest), Lookup,
-                 Exposure, budgets, FakeFabric.  NO iroh, NO libp2p.
+                 Exposure, budgets, FakeFabric.  NO p2p stack.
       ^   ^
 daemon-core      the FRONTEND: serving core, correlation, policy, budgets,
-      |   |      orchestration.  Depends on peer-fabric only.  NO iroh, NO libp2p.
+      |   |      orchestration.  Depends on peer-fabric only.  NO p2p stack.
       |   |
-      |   +-- fabric-iroh     IrohFabric   = peer-fabric + iroh + iroh-blobs
-      |   +-- fabric-libp2p   Libp2pFabric = peer-fabric + libp2p  (the PRIMARY backend)
-   daemon-libp2p thin bins over daemon-core.  daemon-libp2p (PRIMARY, shipped) =
-   daemon-iroh   daemon-core + fabric-libp2p — ONE fabric, pure libp2p, single
-                 stack, proven by a crate-graph guard to link no iroh.  daemon-iroh
-                 (DEFERRED) is the optional tournament binary and is DUAL-STACK
-                 (fabric-iroh transfer/locator + fabric-libp2p directory, since iroh
-                 has no directory), so its closure links BOTH.  The binary, not a
-                 feature, IS the composition.
+      |   +-- fabric-libp2p   Libp2pFabric = peer-fabric + libp2p
+      |
+   daemon-libp2p the thin binary = daemon-core + fabric-libp2p (+ mainline-rendezvous
+                 as an opt-in bootstrap).  The shipped daemon (flake
+                 `packages.daemon` is an alias of it).
 ```
 
-Why this satisfies "never both, never require both" **for the primary build** —
-and how the deferred dual-stack binary relaxes it:
-- A single-stack binary depends on exactly one `fabric-*`, so its closure contains
-  exactly one stack — this is `daemon-libp2p` (libp2p directory *and* transfer, no
-  iroh), enforced by a crate-graph guard that fails if iroh appears in its closure.
-  **The deferred `daemon-iroh` is the deliberate exception: it is dual-stack**
-  (iroh transfer/locator + libp2p-kad directory, because iroh has no
-  content-provider routing), so its closure links both. The disjoint-closure
-  guarantee holds for the primary binary, not for the dual-stack one. No feature,
-  no `cfg`, no `compile_error!` — composition is by which `fabric-*` crates the
-  binary's `fn main()` assembles.
+- The binary links exactly one `fabric-*` crate, so its closure contains exactly
+  one p2p stack; `daemon-libp2p/tests/no_iroh_closure_guard.rs` fails if an iroh
+  crate ever enters it. No feature, no `cfg`, no `compile_error!` — composition is
+  by which `fabric-*` crate the binary's `fn main()` assembles.
 - `daemon-core` and `peer-fabric` carry **zero** p2p-lib deps, so the frontend
-  compiles and unit-tests without either stack — which also *proves*
+  compiles and unit-tests without any stack — which also *proves*
   stack-neutrality by construction: a `FakeFabric` is the only backend the core
   tests ever link.
-- `daemon-libp2p` pulls libp2p; `daemon-core` and `peer-fabric` never do — so the
-  frontend's stack-neutrality is a dependency-graph fact, not a convention.
-
-Final wiring: **two thin binaries** `daemon-libp2p` and `daemon-iroh`, each a
-`fn main()` constructing its fabric and calling `daemon_core::run(fabric)` — no
-features, no `cfg`. `daemon-libp2p` (the primary, shipped) = `daemon-core` + one
-backend crate (pure libp2p). `daemon-iroh` (deferred) is dual-stack: its
-`fn main()` assembles an iroh transfer/locator with a libp2p-kad directory into
-one `Fabric`. Rationale beyond dep-exclusion: it keeps **tests and tournament runs
-from conflating backends** — each backend is a distinct build artifact, so
-tournament evidence and every test bind to a named binary, never to an ambiguous
-feature combination.
+- A second backend would be a second `fabric-*` crate plus a second thin binary
+  (`fn main()` constructing its fabric and calling `daemon_core::run`), so tests
+  and tournament runs bind to a named binary, never to a feature combination.
 
 Independence guard unaffected: these crates are shared **among the daemon's own
 components**, never with `testproxy` (which stays an independent wire witness and
-depends on none of them). The workspace "no shared crate" rule was conditioned on
-"once a second consumer actually exists" — two backends is that second consumer,
-so the precondition is now met.
+depends on none of them); `scripts/check-independence.py` separates
+`daemon-libp2p` from `testproxy`.
 
 ## Dispatch — dynamic trait objects (decided)
 
@@ -126,7 +104,6 @@ pub struct IrohFabric {                     // a plain struct, not a generic umb
 
 // each backend crate constructs its own fabric; the binary IS the choice:
 // daemon-libp2p bin (primary):  fn main() { daemon_core::run(fabric_libp2p::Libp2pFabric::new(cfg)) }
-// daemon-iroh   bin (deferred): fn main() { daemon_core::run(fabric_iroh::IrohFabric::new(cfg)) }
 ```
 
 `None` then means exactly one thing — "this profile turned this axis off." The
@@ -337,14 +314,8 @@ cosmetic:
   test never serves), so a serve-only or announce-only re-enablement is caught on
   its own. The peer-fabric unit tests mirror this per-axis independence at the
   seam.
-- **One enforcement type in both binaries; the e2e exercises the seam.** The
-  primary `daemon-libp2p --libp2p-leech` threads the `LeechFabric` into
-  `daemon_core::run` (behavioural enforcement); the iroh-native composite
-  `daemon --libp2p-leech` — whose consumer path is consume-only by construction
-  (it consumes libp2p as a `NarSource`, never as a serving `PeerFabric`) — still
-  constructs the **same** `LeechFabric` and asserts, fail-closed, that
-  `server()`/`announcer()` are absent, so both binaries enforce through the one
-  seam type rather than two divergent mechanisms. The `libp2p-leech` e2e scenario
+- **The e2e exercises the seam.** `daemon-libp2p --libp2p-leech` threads the
+  `LeechFabric` into `daemon_core::run` (behavioural enforcement). The `libp2p-leech` e2e scenario
   launches **`/bin/daemon-libp2p`** for the node under test, so the end-to-end
   proof (a second consumer gets nothing from the leech and falls back; the serving
   mutation flips it to 0 upstream) exercises the actual `LeechFabric` seam.

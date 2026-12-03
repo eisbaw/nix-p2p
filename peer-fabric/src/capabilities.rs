@@ -465,8 +465,8 @@ pub trait NarTransfer: Send + Sync {
 // Both properties (declared-size-before-production, cancellation-safe production)
 // belong to the RUNTIME layer that can actually enforce them. So the supplier is
 // bound to the concrete server AT CONSTRUCTION and stays a substrate-internal detail
-// (the backend's own SEALED, plan-based supplier, e.g. `fabric-iroh`'s
-// `SupplyPlan{declared_size, Process/Memory/RegularFile source}`), never a type that
+// (the backend's own SEALED, plan-based supplier, e.g. fabric-libp2p's
+// `NarSupplyPlan`), never a type that
 // crosses this seam. [`NarServer::serve`] therefore takes no supplier: the server it
 // is called on already holds one. This keeps `peer_fabric` substrate-neutral (no
 // process/memory/plan/size machinery leaks up) while the invariants stay provable
@@ -484,10 +484,8 @@ pub trait NarTransfer: Send + Sync {
 /// nor does it hand back a "stopped" signal. A frontend that needs to know serving
 /// has fully stopped must observe the backend, not the drop.
 ///
-/// The concrete `fabric-iroh` backend, for one, aborts its serve DRIVER on drop (no
-/// new admissions) while any in-flight transfer keeps running under the node runtime
-/// until it completes or hits its serve-duration bound - so a caller must not treat
-/// drop as an immediate hard stop or as reclaiming in-flight budget.
+/// A caller must therefore not treat drop as an immediate hard stop or as reclaiming
+/// in-flight budget.
 ///
 /// The `label` is for logs/status; the teardown is carried by an OPAQUE guard the
 /// backend attaches with [`with_teardown`](ServeHandle::with_teardown) - a task

@@ -1,7 +1,7 @@
 //! TASK-299: the PRODUCTION upload-rate egress shaper bites through the SHIPPED wiring.
 //!
-//! `wire_disclose_serve_provider` is the ONE helper BOTH shipped provider binaries (the thin
-//! `daemon-libp2p` and the composite `daemon`, the flake DEFAULT) call. This test drives a REAL
+//! `wire_disclose_serve_provider` is the ONE helper the shipped provider binary
+//! (`daemon-libp2p`) calls. This test drives a REAL
 //! two-node `/nar` serve through it over the REAL [`UploadRateLedger`], so the shipped serve path
 //! (`serve_stream` -> `ShapingWriter` charge + `admit_plan` decline) — not a unit mock — is what is
 //! exercised:

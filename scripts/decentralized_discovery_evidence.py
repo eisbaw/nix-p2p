@@ -157,8 +157,7 @@ FROZEN_ANCHOR_OK_SUBSTRING = "check-content-key-derivation: OK"
 # bound to the exact code it was produced from.
 TREE_FILES = (
     "daemon-libp2p/src/lib.rs",
-    "daemon/src/main.rs",
-    "daemon/src/lib.rs",
+    "daemon-libp2p/src/main.rs",
     "daemon-core/src/public_allowlist.rs",
     "scripts/e2e_harness.py",
     "scripts/check-discovery-no-shortcut.py",

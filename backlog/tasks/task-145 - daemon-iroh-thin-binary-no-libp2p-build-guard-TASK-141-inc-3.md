@@ -1,10 +1,10 @@
 ---
 id: TASK-145
 title: daemon-iroh thin binary + no-libp2p build guard (TASK-141 inc 3)
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-11 23:58'
-updated_date: '2026-08-18 20:25'
+created_date: 2026-08-11 23:58
+updated_date: '2026-12-03T20:59:00Z'
 labels:
   - iroh
   - seam
@@ -43,3 +43,9 @@ UNBLOCKED by TASK-144 (commit 4a4397c): fabric_iroh::IrohFabric now exists as th
 
 UNBLOCKED by TASK-146 (commits ecb9b1f/46b9dcc/785d746): daemon-core now EXISTS (stack-neutral serving frontend, deps = peer-fabric + proc-supervisor ONLY), proc-supervisor holds the generic TaskSupervisor + process_group (both residues relocated - NO longer in fabric-iroh), and daemon_core::run(fabric: Arc<dyn PeerFabric>, RunConfig) is the shared composition root (require_axes gate + PeerFabricNarSource + upstream fallback + serve). The daemon-libp2p thin binary is the working template: fn main builds the backend fabric + connectivity and calls daemon_core::run. So daemon-iroh = daemon-core + fabric-iroh is now a straightforward sibling: a bin that builds fabric_iroh::IrohFabric (+ its runtime/provider setup) and calls daemon_core::run, PLUS a no-libp2p cargo-tree closure guard (mirror daemon-libp2p/tests/no_iroh_closure_guard.rs). NOTE the iroh-fetch-path residues that must move INTO daemon-iroh with it (they stayed in the interim `daemon` composite, NOT daemon-core, due to the orphan rule): transport_fetch (the legacy Transport/registry fetch path), transport_iroh_bridge (direct impl Transport for IrohTransport), iroh_catalog_probe (the CatalogProbe->SupplyCatalogHandle newtype). The CatalogProbe seam still lives in fabric_iroh::transport_iroh; daemon-core exposes SupplyCatalogHandle::probe_record + SupplyCatalogRecord (pub) so the newtype bridges without daemon-core naming any iroh type. AC#3 (s6-p2p driving daemon-iroh) is the remaining e2e once the bin exists; today s6-p2p drives the retained `daemon` composite.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->
