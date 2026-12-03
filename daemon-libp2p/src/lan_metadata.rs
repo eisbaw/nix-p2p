@@ -378,7 +378,15 @@ pub struct LocalLanMetadata {
     excluded: HashSet<NarHashKey>,
     work: Arc<tokio::sync::Semaphore>,
     fetched_slots: Arc<tokio::sync::Semaphore>,
+    /// Signed metadata already produced, by store hash, with the store path it describes.
+    /// A store path is immutable, so a repeat lookup is answered from here while the path
+    /// exists: no store scan, no `nix path-info`, no lock (lan-share overhead goal). Cleared
+    /// when an alias is retired, and when it grows past [`ANSWER_CACHE_MAX`].
+    answers: Mutex<HashMap<String, (PathBuf, Vec<u8>)>>,
 }
+
+/// Bound on [`LocalLanMetadata`]'s answer cache (entries are < MAX_LAN_NARINFO each).
+const ANSWER_CACHE_MAX: usize = 8192;
 
 pub struct LocalLanMetadataConfig {
     pub signer: LanSigningKey,
@@ -452,12 +460,16 @@ impl LocalLanMetadata {
             excluded,
             work: Arc::new(tokio::sync::Semaphore::new(2)),
             fetched_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            answers: Mutex::new(HashMap::new()),
         })
     }
 
     async fn produce(&self, peer: PeerId, hash: &str) -> Option<Vec<u8>> {
         if !valid_store_hash(hash) {
             return None;
+        }
+        if let Some(bytes) = self.cached_answer(hash).await {
+            return Some(bytes);
         }
         let deadline = std::time::Instant::now() + LAN_METADATA_TIMEOUT;
         let _publication = self.publication.lock().await;
@@ -527,6 +539,7 @@ impl LocalLanMetadata {
         // Existing static supply has its own publication owner. Never refresh
         // or withdraw its claim from the local-output manager.
         if self.excluded.contains(&nar_hash) {
+            self.remember_answer(hash, &path, &bytes);
             return Some(bytes);
         }
         if !self.aliases.can_admit(hash) {
@@ -561,7 +574,35 @@ impl LocalLanMetadata {
         .ok()??;
         self.announce(&provisions).await?;
         tracing::info!("LAN custom metadata published with verified store supply");
+        self.remember_answer(hash, &path_text, &bytes);
         Some(bytes)
+    }
+
+    async fn cached_answer(&self, hash: &str) -> Option<Vec<u8>> {
+        let (path, bytes) = self
+            .answers
+            .lock()
+            .expect("LAN answer cache poisoned")
+            .get(hash)
+            .cloned()?;
+        // Garbage collection can remove the path; then the full lookup decides again.
+        if tokio::fs::symlink_metadata(&path).await.is_ok() {
+            Some(bytes)
+        } else {
+            self.answers
+                .lock()
+                .expect("LAN answer cache poisoned")
+                .remove(hash);
+            None
+        }
+    }
+
+    fn remember_answer(&self, hash: &str, path: impl Into<PathBuf>, bytes: &[u8]) {
+        let mut answers = self.answers.lock().expect("LAN answer cache poisoned");
+        if answers.len() >= ANSWER_CACHE_MAX {
+            answers.clear();
+        }
+        answers.insert(hash.to_string(), (path.into(), bytes.to_vec()));
     }
 
     async fn announce(&self, provisions: &[crate::StoreProvision]) -> Option<()> {
@@ -630,6 +671,11 @@ impl LocalLanMetadata {
                         .await,
                         Ok(Ok(_))
                     ) {
+                        // A retired alias must not be answered from the cache any more.
+                        self.answers
+                            .lock()
+                            .expect("LAN answer cache poisoned")
+                            .clear();
                         if self.aliases.remove_key(key).is_err() {
                             tracing::warn!("LAN alias retirement persistence failed");
                         }
