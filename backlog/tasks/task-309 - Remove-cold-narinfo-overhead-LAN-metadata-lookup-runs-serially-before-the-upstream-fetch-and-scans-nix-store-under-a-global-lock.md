@@ -3,10 +3,10 @@ id: TASK-309
 title: >-
   Remove cold-narinfo overhead: LAN metadata lookup runs serially before the
   upstream fetch and scans /nix/store under a global lock
-status: To Do
+status: In Progress
 assignee: []
-created_date: '2026-10-07 05:17'
-updated_date: '2026-10-07 05:43'
+created_date: 2026-10-07 05:17
+updated_date: '2026-12-03T22:35:00Z'
 labels:
   - performance
   - lan
@@ -42,3 +42,9 @@ rdbench (scratch, not in repo): a tokio main that awaits `tokio::fs::read_dir("/
 - [ ] #4 Which signature a consumer receives for a public path that a peer also holds (the LAN signature or upstream) is decided and documented, because racing or reordering the lookup changes it. The libp2p-lan-custom-build and libp2p-lan-custom-private-bootstrap e2e scenarios pass, and no trust checks are weakened.
 - [ ] #5 Before and after numbers are recorded in the notes: `just live-overhead narinfo` on never-requested paths (the tool keeps a ledger) and `just live-overhead realise` on a closure not previously requested.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-03 podman lan-overhead (testproxy RTT 50 ms, c16/j16, peer SIGSTOPped = unreachable). Before (86686c4^): cold narinfo p50 25135 ms, closure realise 151112 ms vs control 1077 ms. After race + 30 s peer backoff + 500 ms LAN grace (b0acdf1): cold narinfo p50 5663 ms, realise 53693 ms vs control 904 ms; healthy peer unchanged (7/33 NARs from the peer, cold p50 102 ms). The remaining ~5 s per narinfo, also on disk-cache hits (warm p50 5002 ms), is will_serve_raw's kad find_providers waiting out the 5 s discovery deadline against the frozen peer. Not yet fixed: the store scan under the global lock (AC#3) and per-stage tracing (AC#1).
+<!-- SECTION:NOTES:END -->
