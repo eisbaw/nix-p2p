@@ -650,6 +650,9 @@ pub struct SwarmHandle {
     metadata_protocol: StreamProtocol,
     metadata_lan_conns: Option<LanServeConns>,
     metadata_cursor: Arc<std::sync::atomic::AtomicUsize>,
+    /// LAN metadata peers that recently failed to answer (dial, stream or timeout), and until
+    /// when they are skipped as lookup candidates (TASK-309). Shared by every handle clone.
+    metadata_backoff: Arc<std::sync::Mutex<std::collections::HashMap<PeerId, std::time::Instant>>>,
     /// The installed serve gate (or `None`); read by the accept loop, written by install /
     /// uninstall. See [`ServeSlot`].
     serve_slot: ServeSlot,
@@ -821,6 +824,39 @@ impl SwarmHandle {
         let (reply, receiver) = oneshot::channel();
         self.send(Command::MetadataPeerRoute { peer, reply }).await;
         receiver.await.unwrap_or_default()
+    }
+
+    /// Skip `peer` as a LAN metadata candidate for [`crate::metadata::LAN_METADATA_BACKOFF`].
+    pub(crate) fn back_off_metadata_peer(&self, peer: PeerId) {
+        let until = std::time::Instant::now() + crate::metadata::LAN_METADATA_BACKOFF;
+        self.metadata_backoff
+            .lock()
+            .expect("metadata backoff poisoned")
+            .insert(peer, until);
+    }
+
+    pub(crate) fn clear_metadata_backoff(&self, peer: PeerId) {
+        self.metadata_backoff
+            .lock()
+            .expect("metadata backoff poisoned")
+            .remove(&peer);
+    }
+
+    /// Whether `peer` is currently skipped as a LAN metadata candidate. Expired entries are
+    /// dropped here, so the map holds only peers inside their backoff window.
+    pub(crate) fn metadata_peer_backed_off(&self, peer: PeerId) -> bool {
+        let mut backoff = self
+            .metadata_backoff
+            .lock()
+            .expect("metadata backoff poisoned");
+        match backoff.get(&peer) {
+            Some(until) if *until > std::time::Instant::now() => true,
+            Some(_) => {
+                backoff.remove(&peer);
+                false
+            }
+            None => false,
+        }
     }
 
     pub(crate) async fn metadata_peers(&self) -> Vec<PeerId> {
@@ -4265,6 +4301,7 @@ impl Node {
                 metadata_protocol,
                 metadata_lan_conns: lan_serve_conns,
                 metadata_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                metadata_backoff: Arc::default(),
                 serve_slot,
             },
             node_id,
