@@ -113,8 +113,7 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// every still-unresolved key folds to a CLEAN miss -> upstream fallback (the safe
 /// direction; never wrong bytes - task-40).
 ///
-/// 30 s = 6 x [`PROBE_TIMEOUT`] and half the fabric-iroh `FETCH_TIMEOUT` (60 s) total
-/// fetch bound, so discovery stays a bounded FRACTION of the overall build-path
+/// 30 s = 6 x [`PROBE_TIMEOUT`] and half the 60 s total fetch bound the iroh transport used, so discovery stays a bounded FRACTION of the overall build-path
 /// budget. It is a BACKSTOP, not the common path: on a live peer set the first peer
 /// answers in milliseconds and this never fires; it bites only the pathological
 /// silent/wedged config the per-probe bound alone left unbounded. With per-peer fault

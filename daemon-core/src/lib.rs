@@ -17,9 +17,8 @@
 //! one stack, so the frontend compiles and unit-tests substrate-free against a
 //! `peer_fabric::FakeFabric`.
 //!
-//! The product is a set of thin per-backend binaries, each `daemon-core` + exactly one
-//! `fabric-*`: `daemon-libp2p` = daemon-core + fabric-libp2p; `daemon-iroh` = daemon-core +
-//! fabric-iroh. Each binary constructs its fabric and calls [`run`]. Because a binary links
+//! The product is a thin per-backend binary, `daemon-core` + exactly one `fabric-*`:
+//! `daemon-libp2p` = daemon-core + fabric-libp2p. It constructs its fabric and calls [`run`]. Because a binary links
 //! one backend, its dependency closure contains one stack - a real crate-graph guarantee,
 //! not a content ratchet.
 
@@ -127,10 +126,8 @@ pub use supply_catalog::{NarProductionSource, SupplyCatalogHandle, SupplyCatalog
 pub use transport::{BitTorrentInfoHash, NODE_ID_LEN, NodeId, NodeIdParseError};
 pub use upstream::{CONNECT_TIMEOUT_MS, HEADER_TIMEOUT_MS, UpstreamHttp};
 
-// TransportTag is a peer-fabric value type; re-exported for consumers that had it via the
-// daemon's former `transport_fetch` re-export. The daemon's own `Transport`/registry fetch
-// path (the legacy iroh fetch layer) lives in the `daemon` composite crate, not here (it is
-// pulled only by the iroh path; the libp2p path resolves through `PeerFabricNarSource`).
+// TransportTag is a peer-fabric value type, re-exported for daemon-side consumers. The libp2p
+// path resolves through `PeerFabricNarSource`.
 pub use peer_fabric::TransportTag;
 
 // The generic task/subprocess supervisor lives in `proc-supervisor`; re-exported so the

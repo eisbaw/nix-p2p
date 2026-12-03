@@ -1,6 +1,6 @@
 [package]
 name = "daemon-core"
-description = "nix-p2p STACK-NEUTRAL serving frontend (TASK-146): the serving core (server/source/upstream/catalog/rewrite/narinfo_cache), correlation, claim/discovery/availability orchestration, and the generic PeerFabric-backed NarSource. Depends on peer-fabric + proc-supervisor ONLY - ZERO p2p-lib deps (no iroh, no libp2p, no fabric-* backend). The per-backend thin binaries (daemon-libp2p, daemon-iroh) are daemon-core + exactly one fabric-* crate; see docs/peer-fabric-seam.md 'Crate topology'."
+description = "nix-p2p STACK-NEUTRAL serving frontend (TASK-146): the serving core (server/source/upstream/catalog/rewrite/narinfo_cache), correlation, claim/discovery/availability orchestration, and the generic PeerFabric-backed NarSource. Depends on peer-fabric + proc-supervisor ONLY - ZERO p2p-lib deps (no iroh, no libp2p, no fabric-* backend). The per-backend thin binary (daemon-libp2p) is daemon-core + exactly one fabric-* crate; see docs/peer-fabric-seam.md 'Crate topology'."
 version.workspace = true
 edition.workspace = true
 
@@ -21,8 +21,7 @@ proc-supervisor = { path = "../proc-supervisor" }
 
 # HTTP stack (task-4 decision): tokio + hyper 1.x LOW-LEVEL client/server + body/util
 # helpers. The serving core forwards bytes verbatim; hyper's low-level client does no
-# auto-decompression. Same crates the monolith `daemon` used (the daemon now re-exports
-# this crate), so the independence HTTP-stack denylist is unchanged.
+# auto-decompression. These are named in the independence HTTP-stack denylist.
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "io-util", "time", "sync"] }
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -37,9 +36,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # TLS upstream client (TASK-24): front cache.nixos.org over https on the SAME
 # `UpstreamHttp::send` path, preserving verbatim byte forwarding + no
-# auto-decompression. rustls over `ring` (the crypto provider iroh already locks;
-# `default-features = false` + `ring` keeps aws-lc-rs OUT of the closure and the
-# Cargo.lock unchanged). tokio-rustls wraps the TCP stream BEFORE hyper's http1
+# auto-decompression. rustls over `ring`
+# (`default-features = false` + `ring` keeps aws-lc-rs OUT of the closure). tokio-rustls wraps the TCP stream BEFORE hyper's http1
 # handshake. webpki-roots supplies the Mozilla public-CA trust anchors as a
 # COMPILED-IN, filesystem-free bundle (deterministic + Nix-sandbox-safe) that
 # reaches the real CDN; `UpstreamHttp::with_root_store` accepts operator/fixture

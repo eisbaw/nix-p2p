@@ -770,7 +770,7 @@ pub fn verify_raw(
 }
 
 /// Which libp2p give/consume mechanisms actually run on THIS process, PER AXIS — the three axes move
-/// INDEPENDENTLY on the composite `daemon`, so a per-axis budget claim gates on ITS OWN mechanism
+/// INDEPENDENTLY on a dual-stack binary (the removed iroh+libp2p composite), so a per-axis budget claim gates on ITS OWN mechanism
 /// rather than one coarse "libp2p participating" boolean (TASK-303 HIGH#2, codex).
 ///
 /// The bug the single boolean caused: a MIXED composite (an iroh provider + `--libp2p-mdns` for LAN
@@ -787,7 +787,7 @@ pub fn verify_raw(
 ///   ANY swarm engages (`--libp2p-provider`/`-bootstrap`/`-listen`/`-mdns`).
 ///
 /// For the thin `daemon-libp2p` binary libp2p is the ONLY substrate, so all three axes track the
-/// profile: it passes `true.into()` (see [`From<bool>`]). Only the composite constructs the axes
+/// profile: it passes `true.into()` (see [`From<bool>`]). Only a dual-stack binary constructs the axes
 /// independently, from its flags.
 #[derive(Debug, Clone, Copy)]
 pub struct Libp2pInstall {
@@ -801,7 +801,7 @@ pub struct Libp2pInstall {
 
 impl From<bool> for Libp2pInstall {
     /// A single "libp2p participating" signal drives ALL three axes — the thin `daemon-libp2p` binary
-    /// (libp2p its only substrate) and every profile-only test/render. Only the composite `daemon`
+    /// (libp2p its only substrate) and every profile-only test/render. Only a dual-stack binary (the removed iroh+libp2p composite)
     /// constructs the axes independently (its serve/announce install differ from discover).
     fn from(participating: bool) -> Self {
         Libp2pInstall {
@@ -822,7 +822,7 @@ impl From<bool> for Libp2pInstall {
 /// does not verify, the lines say so loudly rather than pretending a budget exists.
 ///
 /// `install` is which libp2p give/consume mechanisms actually run on THIS process, PER AXIS
-/// ([`Libp2pInstall`]): serve, announce, and discover move INDEPENDENTLY on the composite `daemon`.
+/// ([`Libp2pInstall`]): serve, announce, and discover move INDEPENDENTLY on a dual-stack binary (the removed iroh+libp2p composite).
 /// A mixed composite (an iroh provider + `--libp2p-mdns` for LAN discovery, NO `--libp2p-provider`)
 /// runs a libp2p DISCOVER swarm while it SERVES/ANNOUNCES over iroh — so its libp2p serve/announce
 /// budget fields render NOT-INSTALLED while discovery stays honest. A single boolean could not

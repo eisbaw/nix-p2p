@@ -6,7 +6,7 @@
 //! reach a holder, which are NOT derivable from the content identity and differ
 //! by transport:
 //!   * iroh: a holder [`NodeId`] (an ed25519 public key) + the `IROH_BLOBS_ALPN`
-//!     protocol identifier (now in `fabric-iroh`). iroh dials a NodeId and streams the blob addressed by
+//!     protocol identifier. iroh dials a NodeId and streams the blob addressed by
 //!     the universal [`crate::content_id::Blake3Digest`].
 //!   * BitTorrent: a [`BitTorrentInfoHash`] naming a swarm/piece-layout. A future
 //!     BitTorrent backend addresses the swarm by infohash, then still verifies the
@@ -26,8 +26,7 @@
 //! the canonical home of every value type that crosses the P2P seam - and are
 //! re-exported here (the daemon used to keep byte-compatible DUPLICATES, deleted by
 //! TASK-141). `BitTorrentInfoHash` is `peer_fabric::InfoHash` under its
-//! daemon-facing name. This module keeps the freeze NARRATIVE (the iroh protocol
-//! constant `IROH_BLOBS_ALPN` moved to the `fabric-iroh` backend crate, TASK-146), and a
+//! daemon-facing name. This module keeps the freeze NARRATIVE and a
 //! light RE-EXPORT SMOKE TEST proving the daemon path resolves to a working
 //! `NodeId`/`BitTorrentInfoHash` with the canonical string/serde forms. (The
 //! authoritative codec conformance for these types lives with them in
@@ -52,14 +51,6 @@
 pub use peer_fabric::{
     InfoHash as BitTorrentInfoHash, InfoHashParseError, NODE_ID_LEN, NodeId, NodeIdParseError,
 };
-
-// The iroh-blobs ALPN constant (`IROH_BLOBS_ALPN`) is an iroh-specific value, not a
-// cross-seam identity, so it lives in the `fabric-iroh` backend crate (co-located with the
-// iroh-blobs get-protocol and the compile-time `IROH_BLOBS_ALPN == iroh_blobs::ALPN`
-// assertion). TASK-146 moved this module into the stack-neutral `daemon-core` crate, which
-// has NO iroh dependency, so the re-export that used to sit here is gone; the monolith
-// `daemon` (and the future `daemon-iroh` binary) re-export `fabric_iroh::IROH_BLOBS_ALPN`
-// directly. `fabric-iroh` owns the ALPN freeze test.
 
 #[cfg(test)]
 mod tests {
