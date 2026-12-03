@@ -19,7 +19,7 @@
 //!     asked about a whole closure at once: N named NarHashes, one round trip,
 //!     one positional yes/no vector back. ADDED ALONGSIDE the single-key form,
 //!     which is unchanged; both are pinned byte-for-byte in
-//!     `daemon/tests/golden/claim_wire_v1.json`. No KNOWN-offer enumeration: the
+//!     `daemon-core/tests/golden/claim_wire_v1.json`. No KNOWN-offer enumeration: the
 //!     answer is positional over keys the asker already named, and its KNOWN
 //!     offers are bounded one-per-transport-kind. An unknown-KIND offer can no
 //!     longer name a LIST of identities either (task-224): the shared
@@ -896,7 +896,7 @@ enum HoldAnswerWire {
 //
 // ADDED ALONGSIDE the single-key form above, which is FROZEN and unchanged -
 // [`HoldQuery`], [`HoldAnswer`] and [`HoldResponse`] keep their exact bytes
-// (pinned in `daemon/tests/golden/claim_wire_v1.json`). A peer that speaks only
+// (pinned in `daemon-core/tests/golden/claim_wire_v1.json`). A peer that speaks only
 // the single-key form is unaffected; the batch is a new message kind on the same
 // `QUERY_SCHEMA_VERSION` envelope.
 // -------------------------------------------------------------------------
@@ -3654,7 +3654,7 @@ mod tests {
     fn the_frozen_single_key_types_are_untouched_by_the_batch_addition() {
         // A guard test in the same module as the change: the single-key probe
         // still encodes to exactly its historical bytes. (The full byte-level
-        // freeze lives in daemon/tests/claim_wire_golden.rs; this is the fast
+        // freeze lives in daemon-core/tests/claim_wire_golden.rs; this is the fast
         // in-module signal.)
         let query = HoldQuery {
             schema_version: QUERY_SCHEMA_VERSION,

@@ -1137,8 +1137,8 @@ enum FieldTag {
 /// a mechanism may be absent:
 ///   * PROFILE: a non-serving profile installs no serve gate; a non-announcing profile no announce
 ///     limiter; upstream-only sends no discovery lookups.
-///   * LIBP2P AXIS NOT INSTALLED: the composite `daemon` installs the libp2p provider CONDITIONALLY
-///     (daemon/src/main.rs), and its SERVE / ANNOUNCE / DISCOVER axes move INDEPENDENTLY ([`Libp2pInstall`]).
+///   * LIBP2P AXIS NOT INSTALLED: a dual-stack binary (the removed iroh+libp2p composite was one)
+///     installs the libp2p provider CONDITIONALLY, and its SERVE / ANNOUNCE / DISCOVER axes move INDEPENDENTLY ([`Libp2pInstall`]).
 ///     A mixed composite (iroh provider + `--libp2p-mdns`, no `--libp2p-provider`) runs a libp2p DISCOVER
 ///     swarm (`install.discover == true`, `dht_role: server`) while it SERVES/ANNOUNCES over IROH with
 ///     `install.serve == install.announce == false` — so its libp2p SERVE mechanisms (upload-rate shaper
@@ -1146,7 +1146,7 @@ enum FieldTag {
 ///     though the profile serves/announces, while its DISCOVER budget IS honest. Gating each field on ITS
 ///     OWN axis is what stops the phantom-mechanism falsehood a single "participating" boolean produced.
 ///     The fabric-NEUTRAL `ServeBudget` fields (single/inflight NAR bytes, serve duration) are enforced on
-///     BOTH serve paths (the iroh serve path enforces them, daemon/src/main.rs `ServeBudget`), so they
+///     BOTH serve paths (an iroh serve path enforced them through the same `ServeBudget`), so they
 ///     gate on the profile ALONE and stay honest on any composite.
 ///
 /// `true` for every other field (OS-enforced fd and the declared-only advisory figures handle their

@@ -31,7 +31,7 @@
 //! light RE-EXPORT SMOKE TEST proving the daemon path resolves to a working
 //! `NodeId`/`BitTorrentInfoHash` with the canonical string/serde forms. (The
 //! authoritative codec conformance for these types lives with them in
-//! `peer_fabric::ids`; the golden claim-wire JSON in `daemon/tests/golden_vectors.rs`
+//! `peer_fabric::ids`; the golden claim-wire JSON in `daemon-core/tests/golden_vectors.rs`
 //! and `claim_wire_golden.rs` is the cross-crate wire anchor.)
 //!
 //! ## Canonical encodings pinned here

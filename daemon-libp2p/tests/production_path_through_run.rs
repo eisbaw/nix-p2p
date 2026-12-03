@@ -6,7 +6,7 @@
 //! require_axes gate -> `PeerFabricNarSource` + HTTP-upstream fallback -> `App` -> `serve` -
 //! is genuinely exercised, not hand-assembled.
 //!
-//! Sibling `daemon/tests/libp2p_production_path.rs` proves the SAME discover/fetch topology
+//! Sibling `daemon-libp2p/tests/libp2p_production_path.rs` proves the SAME discover/fetch topology
 //! but hand-assembles `App`; it does NOT call `run`. This one closes that gap: the ~15 lines
 //! of `run.rs` composition and the fetch-through-`run` byte path were previously unguarded.
 //!

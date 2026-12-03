@@ -2,7 +2,7 @@
 //!
 //! ## Why this test exists (and why it did not before)
 //!
-//! `daemon/src/claim.rs` declares the claim wire schema FROZEN - it is on the
+//! `daemon-core/src/claim.rs` declares the claim wire schema FROZEN - it is on the
 //! irreversibility map, because two daemons that disagree about it do not
 //! interoperate, they split the network. Until task-91 that freeze was enforced
 //! only by ROUND-TRIP tests (`encode` then `decode` equals the input). A

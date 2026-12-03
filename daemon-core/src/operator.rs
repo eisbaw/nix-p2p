@@ -1959,8 +1959,8 @@ mod tests {
     /// TASK-120 AC#3 SSOT bite (HELPER-level, codex honest-scope): `ResourceCaps::announce_budget()`
     /// sources the publish DEADLINE from `announce_deadline_ms` — NOT a hardcoded literal — so the
     /// value the operator surface renders and the value the roots install cannot diverge THROUGH THIS
-    /// HELPER. Both production roots call this exact helper inline
-    /// (`ResourceCaps::default().announce_budget()`; daemon/src/main.rs + daemon-libp2p/src/main.rs),
+    /// HELPER. The production root calls this exact helper inline
+    /// (`ResourceCaps::default().announce_budget()` in daemon-libp2p/src/main.rs),
     /// so there is no separate literal for a root to drift to.
     ///
     /// HONEST SCOPE (codex): this is a HELPER bite, NOT a root-install bite. It proves the helper is

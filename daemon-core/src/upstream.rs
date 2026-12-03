@@ -39,7 +39,7 @@
 //! upstream: the h1 handshake writes an HTTP/1.1 request line and then fails to
 //! parse the peer's HTTP/2 frames, which surfaces as a fast, clean
 //! [`SourceError`] (a 502 to Nix), never a hang or a mis-decode. That
-//! fail-closed behaviour is pinned by `daemon/tests/header_hygiene.rs`
+//! fail-closed behaviour is pinned by `daemon-core/tests/header_hygiene.rs`
 //! (`h2_only_upstream_fails_closed_not_hang`). TASK-24 added TLS but NOT
 //! h2/ALPN: the daemon still negotiates no ALPN protocol and speaks h1.1 over
 //! TLS, which cache.nixos.org accepts. Adding h2 remains a later concern.

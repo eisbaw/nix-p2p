@@ -1187,7 +1187,7 @@ impl SwarmHandle {
     /// It composes the same [`add_address`](Self::add_address) + [`dial`](Self::dial) +
     /// [`bootstrap`](Self::bootstrap) + poll-`routing_peers` idiom the single-bootstrap
     /// join used, generalized to a set. This is the reusable helper the multi-node tests
-    /// use; the daemon composition root (`daemon/src/source_libp2p.rs`) currently
+    /// use; the daemon composition root (`daemon-libp2p/src/lib.rs`) currently
     /// hand-rolls a COLD-START variant of the same idiom that returns BEFORE the routing
     /// table converges (it starts serving immediately and falls back to HTTP until kad
     /// fills; TASK-163). Unifying the two behind one readiness contract is that task's

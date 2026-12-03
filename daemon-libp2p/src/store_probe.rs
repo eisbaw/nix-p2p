@@ -2,9 +2,7 @@
 //!
 //! The libp2p provider's supply seam is [`fabric_libp2p::CatalogProbe`] (returning
 //! [`fabric_libp2p::ProbedSupply`]). The daemon fills it from the availability index's inert
-//! read handle [`daemon_core::SupplyCatalogHandle`]. This is the EXACT libp2p analogue of the
-//! iroh provider's `daemon/src/iroh_catalog_probe.rs` (TASK-146), for TASK-191's store-supply
-//! wiring.
+//! read handle [`daemon_core::SupplyCatalogHandle`], for TASK-191's store-supply wiring.
 //!
 //! ## Why a NEWTYPE (orphan rule)
 //!
