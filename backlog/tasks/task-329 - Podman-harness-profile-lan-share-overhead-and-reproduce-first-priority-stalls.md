@@ -1,9 +1,10 @@
 ---
 id: TASK-329
 title: 'Podman harness: profile lan-share overhead and reproduce first-priority stalls'
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-03T20:23:00Z'
+updated_date: '2026-12-03T20:30:00Z'
 labels:
   - profiling
   - lan-share

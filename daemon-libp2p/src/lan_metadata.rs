@@ -760,21 +760,79 @@ impl NarinfoSource for LanNarinfoSource {
         hash: &StoreHash,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
-        let start = std::time::Instant::now();
+        // TASK-309: the LAN lookup and the upstream fetch run CONCURRENTLY. A frozen or asleep
+        // LAN peer keeps its connection open, so a serial "LAN first, then upstream" made every
+        // cold narinfo wait out LAN_METADATA_TIMEOUT. Which answer is used:
+        //   * a valid LAN answer that arrives first wins (it carries the LAN signature);
+        //   * an upstream 200 that arrives first wins after at most LAN_GRACE more for the LAN
+        //     answer (the upstream signature), and the LAN lookup is dropped. Both signatures
+        //     are trusted, so for a public path the consumer may get either. The grace keeps
+        //     peer hits: a peer announces a path when it answers this lookup, so a dropped LAN
+        //     answer would make will_serve_raw miss and Nix fetch the NAR upstream;
+        //   * an upstream non-200 (e.g. 404 for a LAN-only custom build) or error waits for the
+        //     LAN answer, which is then the only possible source, up to the LAN limit.
         let limit = budget
             .unwrap_or(LAN_METADATA_TIMEOUT)
             .min(LAN_METADATA_TIMEOUT);
-        if let Ok(Some(bytes)) = tokio::time::timeout(limit, self.lookup(hash)).await {
-            return Ok(UpstreamResponse {
-                status: 200,
-                headers: http::HeaderMap::new(),
-                body: Full::new(bytes::Bytes::from(bytes))
-                    .map_err(|never| match never {})
-                    .boxed(),
-            });
+        let lan = async {
+            tokio::time::timeout(limit, self.lookup(hash))
+                .await
+                .ok()
+                .flatten()
+        };
+        race_lan_upstream(lan, self.upstream.fetch_within(hash, budget)).await
+    }
+}
+
+/// After an upstream 200, how much longer the LAN answer may take and still win. A peer that
+/// fails its lookup is backed off (fabric-libp2p `LAN_METADATA_BACKOFF`), so a frozen peer
+/// costs this only until its first timeout, not LAN_METADATA_TIMEOUT per narinfo.
+const LAN_GRACE: Duration = Duration::from_millis(500);
+
+/// The TASK-309 race policy described in [`LanNarinfoSource::fetch_within`], over plain futures
+/// so it is testable without a swarm.
+async fn race_lan_upstream(
+    lan: impl std::future::Future<Output = Option<Vec<u8>>>,
+    upstream: impl std::future::Future<Output = Result<UpstreamResponse, SourceError>>,
+) -> Result<UpstreamResponse, SourceError> {
+    tokio::pin!(lan, upstream);
+    let mut lan_done = false;
+    let mut upstream_miss = None;
+    let mut upstream_hit = None;
+    let grace = tokio::time::sleep(Duration::MAX);
+    tokio::pin!(grace);
+    loop {
+        tokio::select! {
+            answer = &mut lan, if !lan_done => {
+                if let Some(bytes) = answer {
+                    return Ok(UpstreamResponse {
+                        status: 200,
+                        headers: http::HeaderMap::new(),
+                        body: Full::new(bytes::Bytes::from(bytes))
+                            .map_err(|never| match never {})
+                            .boxed(),
+                    });
+                }
+                if let Some(response) = upstream_hit.take().or_else(|| upstream_miss.take()) {
+                    return response;
+                }
+                lan_done = true;
+            }
+            response = &mut upstream, if upstream_miss.is_none() && upstream_hit.is_none() => {
+                if lan_done {
+                    return response;
+                }
+                if matches!(&response, Ok(r) if r.status == 200) {
+                    grace.as_mut().reset(tokio::time::Instant::now() + LAN_GRACE);
+                    upstream_hit = Some(response);
+                } else {
+                    upstream_miss = Some(response);
+                }
+            }
+            () = &mut grace, if upstream_hit.is_some() => {
+                return upstream_hit.take().expect("guarded by is_some");
+            }
         }
-        let remaining = budget.map(|b| b.saturating_sub(start.elapsed()));
-        self.upstream.fetch_within(hash, remaining).await
     }
 }
 
@@ -902,6 +960,88 @@ impl daemon_core::PostFetchAnnounce for UpstreamOnlyAfterFetch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn upstream_status(status: u16) -> Result<UpstreamResponse, SourceError> {
+        Ok(UpstreamResponse {
+            status,
+            headers: http::HeaderMap::new(),
+            body: Full::new(bytes::Bytes::from_static(b"upstream"))
+                .map_err(|never| match never {})
+                .boxed(),
+        })
+    }
+
+    async fn body(response: Result<UpstreamResponse, SourceError>) -> (u16, Vec<u8>) {
+        let response = response.expect("a response");
+        let bytes = response.body.collect().await.unwrap().to_bytes().to_vec();
+        (response.status, bytes)
+    }
+
+    /// TASK-309: a LAN peer that never answers (frozen, asleep) must not delay a path the
+    /// upstream has. The serial "LAN first" code waited out LAN_METADATA_TIMEOUT here.
+    #[tokio::test]
+    async fn upstream_200_wins_over_a_lan_peer_that_never_answers() {
+        let lan = std::future::pending::<Option<Vec<u8>>>();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(1),
+            race_lan_upstream(lan, async { upstream_status(200) }),
+        )
+        .await
+        .expect("must not wait for the LAN peer");
+        assert_eq!(body(answer).await, (200, b"upstream".to_vec()));
+    }
+
+    /// A LAN answer inside the grace after an upstream 200 still wins (keeps peer hits).
+    #[tokio::test]
+    async fn lan_answer_within_the_grace_beats_an_earlier_upstream_200() {
+        let lan = async {
+            tokio::time::sleep(LAN_GRACE / 5).await;
+            Some(b"lan".to_vec())
+        };
+        let answer = race_lan_upstream(lan, async { upstream_status(200) }).await;
+        assert_eq!(body(answer).await, (200, b"lan".to_vec()));
+    }
+
+    /// A LAN-only custom build: upstream 404s first, the LAN answer arrives later and wins.
+    #[tokio::test]
+    async fn upstream_404_waits_for_the_lan_answer() {
+        let lan = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Some(b"lan".to_vec())
+        };
+        let answer = race_lan_upstream(lan, async { upstream_status(404) }).await;
+        assert_eq!(body(answer).await, (200, b"lan".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn lan_answer_that_arrives_first_wins() {
+        let upstream = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            upstream_status(200)
+        };
+        let answer = race_lan_upstream(async { Some(b"lan".to_vec()) }, upstream).await;
+        assert_eq!(body(answer).await, (200, b"lan".to_vec()));
+    }
+
+    /// Both miss: the upstream's own answer (here 404) is returned, in either order.
+    #[tokio::test]
+    async fn both_missing_returns_the_upstream_answer() {
+        let early_lan = race_lan_upstream(async { None }, async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            upstream_status(404)
+        })
+        .await;
+        assert_eq!(body(early_lan).await.0, 404);
+        let late_lan = race_lan_upstream(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                None
+            },
+            async { upstream_status(404) },
+        )
+        .await;
+        assert_eq!(body(late_lan).await.0, 404);
+    }
 
     struct NeverCancelled;
     impl daemon_core::availability::CancellationCheck for NeverCancelled {

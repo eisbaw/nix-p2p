@@ -16,6 +16,11 @@ pub(crate) const MAX_LAN_METADATA_ADDRESSES: usize = 8;
 
 pub const MAX_LAN_NARINFO: usize = 64 * 1024;
 pub const LAN_METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a LAN peer that failed a metadata exchange (no connection, no stream, or no
+/// answer within [`LAN_METADATA_TIMEOUT`]) is skipped as a candidate. A frozen or asleep
+/// peer keeps its connection open, so without this every cold narinfo would wait out the
+/// full timeout again (TASK-309). A peer that answers, even "not held", is never backed off.
+pub const LAN_METADATA_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Implemented by the composition root, which owns local Nix metadata and trust.
 #[async_trait]
@@ -75,13 +80,16 @@ impl SwarmHandle {
         })))
     }
 
-    /// Query at most eight routing peers on the confined LAN. The caller
-    /// verifies signatures and can continue past an invalid first answer.
+    /// Query at most eight routing peers on the confined LAN, skipping peers that recently
+    /// failed to answer ([`LAN_METADATA_BACKOFF`]). The caller verifies signatures and can
+    /// continue past an invalid first answer.
     pub async fn lan_metadata_candidates(&self) -> Vec<PeerId> {
         if self.lan_metadata_protocol().is_err() {
             return Vec::new();
         }
-        self.metadata_peers().await
+        let mut peers = self.metadata_peers().await;
+        peers.retain(|peer| !self.metadata_peer_backed_off(*peer));
+        peers
     }
 
     pub async fn fetch_lan_metadata(&self, peer: PeerId, hash: &str) -> Option<Vec<u8>> {
@@ -89,6 +97,8 @@ impl SwarmHandle {
             return None;
         }
         let protocol: StreamProtocol = self.lan_metadata_protocol().ok()?;
+        // `Err(())`: the peer did not answer properly (no connection, no stream, I/O error,
+        // oversized or trailing data). `Ok(None)`: it answered "not held".
         let exchange = async {
             let (live, addresses) = self.metadata_peer_route(peer).await;
             let connection = match live {
@@ -96,33 +106,43 @@ impl SwarmHandle {
                 None => self
                     .connect_lan_metadata(peer, addresses, LAN_METADATA_TIMEOUT)
                     .await
-                    .ok()?,
+                    .map_err(drop)?,
             };
             let mut stream = self
                 .metadata_control()
                 .open_stream_on_connection(peer, connection, protocol)
                 .await
-                .ok()?;
+                .map_err(drop)?;
             let mut size = [0u8; 4];
-            stream.write_all(hash.as_bytes()).await.ok()?;
-            stream.flush().await.ok()?;
-            stream.read_exact(&mut size).await.ok()?;
+            stream.write_all(hash.as_bytes()).await.map_err(drop)?;
+            stream.flush().await.map_err(drop)?;
+            stream.read_exact(&mut size).await.map_err(drop)?;
             let size = u32::from_be_bytes(size) as usize;
-            if size == 0 || size > MAX_LAN_NARINFO {
-                return None;
+            if size == 0 {
+                return Ok(None);
+            }
+            if size > MAX_LAN_NARINFO {
+                return Err(());
             }
             let mut bytes = vec![0u8; size];
-            stream.read_exact(&mut bytes).await.ok()?;
+            stream.read_exact(&mut bytes).await.map_err(drop)?;
             let mut tail = [0u8; 1];
-            if stream.read(&mut tail).await.ok()? != 0 {
-                return None;
+            if stream.read(&mut tail).await.map_err(drop)? != 0 {
+                return Err(());
             }
-            Some(bytes)
+            Ok(Some(bytes))
         };
-        tokio::time::timeout(LAN_METADATA_TIMEOUT, exchange)
-            .await
-            .ok()
-            .flatten()
+        match tokio::time::timeout(LAN_METADATA_TIMEOUT, exchange).await {
+            Ok(Ok(answer)) => {
+                self.clear_metadata_backoff(peer);
+                answer
+            }
+            Ok(Err(())) | Err(_) => {
+                tracing::debug!(%peer, "LAN metadata peer did not answer; backing off");
+                self.back_off_metadata_peer(peer);
+                None
+            }
+        }
     }
 }
 
@@ -204,6 +224,18 @@ mod tests {
                     .any(|known| known.to_string().starts_with(&address.to_string()))
             );
 
+            // TASK-309: a failed exchange (nothing listens at the retained route) backs the
+            // peer off, so later cold narinfos skip it instead of waiting for it again.
+            assert_eq!(consumer.handle.fetch_lan_metadata(peer, hash).await, None);
+            assert!(
+                !consumer
+                    .handle
+                    .lan_metadata_candidates()
+                    .await
+                    .contains(&peer),
+                "a peer that failed to answer must be skipped during its backoff"
+            );
+
             let provider = confined_node(132);
             provider.handle.listen(address).await.unwrap();
             let _server = provider
@@ -214,6 +246,14 @@ mod tests {
                 consumer.handle.fetch_lan_metadata(peer, hash).await,
                 Some(expected),
                 "metadata lookup must reconnect using the retained LAN route"
+            );
+            assert!(
+                consumer
+                    .handle
+                    .lan_metadata_candidates()
+                    .await
+                    .contains(&peer),
+                "a successful answer must end the backoff"
             );
             let (connection, _) = consumer.handle.metadata_peer_route(peer).await;
             assert!(

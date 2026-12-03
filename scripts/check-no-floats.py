@@ -93,6 +93,7 @@ SCANNED = [
     "shaped_kad.py",
     "measure.py",
     "profile_p2p.py",
+    "lan_overhead.py",
     "scalefit.py",
     "scale_sweep.py",
     "measure_real_gap.py",

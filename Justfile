@@ -307,6 +307,9 @@ test: _headroom build _python fixtures
     # container-free, so the honesty machinery is covered on EVERY cycle. Every
     # rule is proven by mutation.
     "${NIX_P2P_PYTHON}/bin/python3" scripts/profile_p2p.py --self-test
+    # TASK-329: the lan-overhead harness's parsing, percentiles, shaping judge and
+    # stall/attribution verdict, container-free and proven by mutation.
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/lan_overhead.py --self-test
     # task-49: real nix accepts the daemon's rewritten narinfo + raw nar
     # (none/xz/zstd) and rejects a signed-field mutation. Needs the `daemon-libp2p`
     # binary (hence the `build` dep) and the fast-tier fixtures.
@@ -783,6 +786,18 @@ profile-ram: _toolchain
     # dhat writes dhat-heap.json to CWD; run inside artifacts/profiling so it lands there.
     ( cd artifacts/profiling && "${bin}" --iters 2000 --payload large )
     echo "profile-ram: allocation profile in artifacts/profiling/dhat-heap.json"
+
+# TASK-329: lan-share overhead in rootless podman, offline. Nix -> testproxy (direct), ->
+# upstream-only daemon (control), and -> lan-share daemon-libp2p first (prio 10, testproxy 50)
+# with the LAN peer absent / healthy / busy / unreachable (SIGSTOPped), over a small and a
+# 50k-entry /nix/store and a concurrency sweep including 16. The testproxy is shaped to a WAN
+# and the shaping is asserted. Quick grid ~20 min; `--full` for the wide one; `--self-test`
+# is in `just test`. Writes artifacts/lan-overhead/<run>/. Uses its own podman label
+# (`--clean` removes it), but do NOT run it concurrently with e2e/profile/scale-sweep: they
+# compete for the CPU the numbers depend on. Reports only; gates nothing.
+# Profile lan-share overhead and first-priority stalls in podman (TASK-329).
+lan-overhead *ARGS: _headroom _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/lan_overhead.py {{ARGS}}
 
 # Live-host overhead of the RUNNING local daemon versus the public cache - no root, no
 # containers. `narinfo`: cold-narinfo latency (direct / upstream-only control / daemon) plus a
