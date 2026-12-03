@@ -45,7 +45,7 @@ AXES
                peer): 0 (the image's ~160) or `--large-store` (default 50,000). They are
                unregistered names, which is all `LocalLanMetadata::produce`'s read_dir scan
                sees (TASK-309).
-  concurrency  narinfo phase: R = max(2c, 4) parallel GETs at concurrency c. Realise
+  concurrency  narinfo phase: R = max(c, 4) parallel GETs at concurrency c. Realise
                phase: `nix-store --realise` with max-substitution-jobs = c (16 is Nix's
                default), a fresh chroot store and a fresh client narinfo cache.
 
@@ -134,9 +134,9 @@ PROBE_NAR_BYTES = 16 * 1024 * 1024
 # Synthetic closure: a root plus CLOSURE_LEVELS levels of CLOSURE_WIDTH paths; each path
 # references two in the next level. The peer holds levels >= PEER_FROM_LEVEL, which is
 # reference-closed because edges only point down.
-CLOSURE_LEVELS = 6
-CLOSURE_WIDTH = 16
-PEER_FROM_LEVEL = 4
+CLOSURE_LEVELS = 4
+CLOSURE_WIDTH = 8
+PEER_FROM_LEVEL = 3
 SYNTH_NAR_BYTES = 32 * 1024
 # Readiness probes: peer-only paths, one fresh hash per poll because the daemon caches a
 # 404 for an hour.
@@ -149,7 +149,7 @@ BIG_NAR_BYTES = 32 * 1024 * 1024
 HAMMER_THREADS = 12
 HAMMER_WARMUP_S = 8
 # Requests repeated warm per point for TASK-314.
-WARM_REPEATS = 8
+WARM_REPEATS = 4
 
 REQUEST_TIMEOUT_S = 120
 REALISE_TIMEOUT_S = 900
@@ -602,6 +602,10 @@ def verdict(points: list[dict], realise_c: str, small: int, large: int) -> dict:
     findings: list[dict] = []
     stalls: list[str] = []
 
+    measured = sorted(
+        {c for p in by.values() for c in p.get("narinfo", {})}, key=lambda c: int(c[1:])
+    )
+    lo_c = measured[0] if measured else "c1"
     ctl_wall = _get(by, "control@0", "realise", realise_c, "wall_ms")
     ctl_over = {
         c: b.get("over_1000ms", 0) for c, b in (ctl or {}).get("narinfo", {}).items()
@@ -624,26 +628,26 @@ def verdict(points: list[dict], realise_c: str, small: int, large: int) -> dict:
     # TASK-309: the LAN metadata stage costs more than its budget even with no peer.
     for size in (small, large):
         key = f"absent@{size}"
-        lan = _get(by, key, "narinfo", "c1", "p50_ms")
-        base = _get(by, "control@0", "narinfo", "c1", "p50_ms")
+        lan = _get(by, key, "narinfo", lo_c, "p50_ms")
+        base = _get(by, "control@0", "narinfo", lo_c, "p50_ms")
         if lan is not None and base is not None and lan - base > TASK309_P50_BUDGET_MS:
             findings.append(
                 {
                     "task": "TASK-309",
                     "rule": "lan-stage-over-budget-without-peer",
-                    "evidence": f"{key} narinfo c1 p50 {lan} ms vs control {base} ms "
+                    "evidence": f"{key} narinfo {lo_c} p50 {lan} ms vs control {base} ms "
                     f"(+{lan - base} ms > {TASK309_P50_BUDGET_MS} ms budget)",
                 }
             )
     for arm in ("absent", "healthy"):
-        lo = _get(by, f"{arm}@{small}", "narinfo", "c1", "p50_ms")
-        hi = _get(by, f"{arm}@{large}", "narinfo", "c1", "p50_ms")
+        lo = _get(by, f"{arm}@{small}", "narinfo", lo_c, "p50_ms")
+        hi = _get(by, f"{arm}@{large}", "narinfo", lo_c, "p50_ms")
         if lo is not None and hi is not None and hi - lo > TASK309_P50_BUDGET_MS:
             findings.append(
                 {
                     "task": "TASK-309",
                     "rule": "store-scan-scales-with-store-size",
-                    "evidence": f"{arm} narinfo c1 p50 {lo} ms at +{small} entries vs "
+                    "evidence": f"{arm} narinfo {lo_c} p50 {lo} ms at +{small} entries vs "
                     f"{hi} ms at +{large}",
                 }
             )
@@ -653,17 +657,17 @@ def verdict(points: list[dict], realise_c: str, small: int, large: int) -> dict:
         key=lambda c: int(c[1:]),
         default=None,
     )
-    if top and top != "c1":
+    if top and top != lo_c:
         ctl_growth = None
         a = _get(by, "control@0", "narinfo", top, "p50_ms")
-        b = _get(by, "control@0", "narinfo", "c1", "p50_ms")
+        b = _get(by, "control@0", "narinfo", lo_c, "p50_ms")
         if a is not None and b is not None:
             ctl_growth = a - b
         for key, p in by.items():
             if p["arm"] not in ("absent", "healthy") or ctl_growth is None:
                 continue
             hi = _get(by, key, "narinfo", top, "p50_ms")
-            lo = _get(by, key, "narinfo", "c1", "p50_ms")
+            lo = _get(by, key, "narinfo", lo_c, "p50_ms")
             if hi is None or lo is None:
                 continue
             if hi - lo > ctl_growth + TASK309_P50_BUDGET_MS:
@@ -671,7 +675,7 @@ def verdict(points: list[dict], realise_c: str, small: int, large: int) -> dict:
                     {
                         "task": "TASK-309",
                         "rule": "lan-stage-serialises-under-concurrency",
-                        "evidence": f"{key} narinfo p50 {lo} ms at c1 -> {hi} ms at {top}"
+                        "evidence": f"{key} narinfo p50 {lo} ms at {lo_c} -> {hi} ms at {top}"
                         f" (control grows {ctl_growth} ms)",
                     }
                 )
@@ -719,7 +723,7 @@ def verdict(points: list[dict], realise_c: str, small: int, large: int) -> dict:
         if p["arm"] not in ("control", *LAN_ARMS):
             continue
         warm = _get(by, key, "narinfo_warm", "p50_ms")
-        cold = _get(by, key, "narinfo", "c1", "p50_ms")
+        cold = _get(by, key, "narinfo", lo_c, "p50_ms")
         refused = p.get("markers_total", {}).get("narinfo_not_cacheable", 0)
         if warm is not None and cold is not None and refused and 2 * warm >= cold:
             findings.append(
@@ -992,12 +996,10 @@ def make_grid(full: bool, large: int, arms: tuple[str, ...]) -> Grid:
         points += [(a, 0) for a in LAN_ARMS] + [(a, large) for a in LAN_ARMS]
         g = Grid("full", (1, 4, 16, 32), (1, 16), tuple(points))
     else:
-        # Kept under ~10 min: unreachable waits out 20 s timeouts and busy needs the loader,
-        # so both run at the small store only; --full adds them at the large one.
-        points = [("direct", 0), ("control", 0)]
-        points += [(a, 0) for a in LAN_ARMS]
-        points += [(a, large) for a in ("absent", "healthy")]
-        g = Grid("quick", (1, 16), (16,), tuple(points))
+        # The minimum that shows the stall in ~3 minutes: control vs the production chain
+        # with a healthy and an unreachable peer, at Nix's default 16 jobs only.
+        points = (("control", 0), ("healthy", 0), ("unreachable", 0))
+        g = Grid("quick", (16,), (16,), points)
     if arms:
         g = Grid(
             g.name, g.narinfo_c, g.realise_c, tuple(p for p in g.points if p[0] in arms)
@@ -1006,7 +1008,7 @@ def make_grid(full: bool, large: int, arms: tuple[str, ...]) -> Grid:
 
 
 def requests_for(c: int) -> int:
-    return max(2 * c, 4)
+    return max(c, 4)
 
 
 @dataclass
@@ -1614,14 +1616,18 @@ def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads best
 
     # Grid sizes.
     q = make_grid(False, 50000, ())
-    check(16 in q.narinfo_c and 16 in q.realise_c, "quick grid includes 16", q)
-    check(("unreachable", 50000) not in q.points, "quick: unreachable small only")
+    check(q.narinfo_c == (16,) and q.realise_c == (16,), "quick grid is c16 only", q)
+    check(
+        {a for a, _ in q.points} == {"control", "healthy", "unreachable"},
+        "quick arms",
+        q,
+    )
     f = make_grid(True, 50000, ())
     check(("unreachable", 50000) in f.points and 1 in f.realise_c, "full grid", f)
     check(
-        make_grid(False, 50000, ("direct",)).points == (("direct", 0),), "--arm filter"
+        make_grid(True, 50000, ("direct",)).points == (("direct", 0),), "--arm filter"
     )
-    check(requests_for(1) == 4 and requests_for(16) == 32, "requests per c")
+    check(requests_for(1) == 4 and requests_for(16) == 16, "requests per c")
 
     # The driver is valid Python.
     compile(DRIVER, "driver.py", "exec")
