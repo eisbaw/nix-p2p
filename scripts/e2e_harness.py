@@ -1093,6 +1093,10 @@ class Pod:
                 f"/ip4/127.0.0.1/tcp/{LIBP2P_BASE_PORT + 2}",
                 "--libp2p-bootstrap",
                 f"{LIBP2P_DUMMY_PEER}@/ip4/127.0.0.1/tcp/1",
+                # A kad SERVER that holds no content (the composite BOOT was a kad server;
+                # a profile-less daemon-libp2p is a consume-only kad CLIENT, which cannot
+                # satisfy a provider's put quorum).
+                "--libp2p-router",
                 "--libp2p-identity-seed",
                 LIBP2P_BOOT_SEED_HEX,
                 "--libp2p-scope",
@@ -1971,6 +1975,10 @@ class Libp2pNetnsTopology:
                 f"/ip4/{self.IP_BOOT}/tcp/{LIBP2P_BASE_PORT + 2}",
                 "--libp2p-bootstrap",
                 f"{LIBP2P_DUMMY_PEER}@/ip4/127.0.0.1/tcp/1",
+                # A kad SERVER that holds no content (the composite BOOT was a kad server;
+                # a profile-less daemon-libp2p is a consume-only kad CLIENT, which cannot
+                # satisfy a provider's put quorum).
+                "--libp2p-router",
                 "--libp2p-identity-seed",
                 LIBP2P_BOOT_SEED_HEX,
                 "--libp2p-scope",
@@ -3358,7 +3366,7 @@ class Libp2pIsolationBridgeTopology:
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
                 lan_proxy_url,
-                "--libp2p-leech",
+                "--libp2p-router",  # quorum peer: a kad SERVER holding no content
                 "--libp2p-mdns",
                 "--libp2p-listen",
                 f"/ip4/{self.IP_H}/tcp/{LIBP2P_BASE_PORT}",
@@ -3405,6 +3413,10 @@ class Libp2pIsolationBridgeTopology:
                 f"/ip4/0.0.0.0/tcp/{LIBP2P_BASE_PORT}",
                 "--libp2p-bootstrap",
                 f"{LIBP2P_DUMMY_PEER}@/ip4/127.0.0.1/tcp/1",
+                # A kad SERVER that holds no content (the composite BOOT was a kad server;
+                # a profile-less daemon-libp2p is a consume-only kad CLIENT, which cannot
+                # satisfy a provider's put quorum).
+                "--libp2p-router",
                 "--libp2p-identity-seed",
                 LIBP2P_BOOT_SEED_HEX,
                 "--libp2p-scope",
