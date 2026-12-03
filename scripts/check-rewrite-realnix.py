@@ -79,7 +79,9 @@ def daemon_rewrite(daemon_bin: Path, narinfo_bytes: bytes) -> bytes:
         capture_output=True,
     )
     if proc.returncode != 0:
-        fail(f"daemon-libp2p rewrite-narinfo exited {proc.returncode}: {proc.stderr.decode()}")
+        fail(
+            f"daemon-libp2p rewrite-narinfo exited {proc.returncode}: {proc.stderr.decode()}"
+        )
     return proc.stdout
 
 

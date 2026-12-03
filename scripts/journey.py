@@ -35,7 +35,7 @@ from pathlib import Path
 import e2e_harness as e2e
 import fixturelib as fx
 
-# The exact line `daemon/src/server.rs::log_substitution` emits per served NAR.
+# The exact line `daemon-core/src/server.rs::log_substitution` emits per served NAR.
 # Anchored on all four operator-facing facts so a regression that drops any one
 # of them (path, source, bytes, duration) fails the grep rather than passing on
 # a partial line.

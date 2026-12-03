@@ -57,7 +57,7 @@ can never disagree.
 
 - **The daemon's self-reported counters.** The daemon emits one
   `daemon: substituted path=… bytes=… duration_ms=…` line per served NAR
-  (`daemon/src/server.rs::log_substitution`). This is *narration*, and it is
+  (`daemon-core/src/server.rs::log_substitution`). This is *narration*, and it is
   *measured against* the testproxy — never substituted for it. See §6.
 - **The client's view** (`nix path-info`, download progress). The client sits
   downstream of the daemon; its view includes decompression and local-store
@@ -234,7 +234,7 @@ the task-12 handoff — this instrument does not silently stand in for them.
   representative of real nixpkgs closures; the baseline text must say so.
 - **The gap histogram's LARGE-gap regime is unvalidated.** The gap-oracle bite
   synthesizes a known narinfo→nar gap by delaying the NAR *response*; the daemon's
-  1000 ms upstream `header_timeout` (`daemon/src/upstream.rs`) caps that technique
+  1000 ms upstream `header_timeout` (`daemon-core/src/upstream.rs`) caps that technique
   at `< ~950 ms`, so the instrument is only *proven to bite* for sub-second gaps.
   This bounds the SYNTHESIS technique, not the measurement: a genuine
   client-side narinfo→nar gap of any size would still be recorded on a real run

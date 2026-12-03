@@ -4,7 +4,7 @@
 The task-48 freeze pins the addressed unit: RawNarV1 = the exact
 `nix-store --dump <path>` byte stream (the uncompressed NAR), and the addressed
 unit is BLAKE3(RawNarV1) with NO domain separation, encoded `blake3:<hex>`. The
-committed golden file (daemon/tests/golden/raw_nar_v1.json) records that digest
+committed golden file (daemon-core/tests/golden/raw_nar_v1.json) records that digest
 for a fixed fixture path. This script is the "a second implementation matches
 byte-for-byte" half of AC#1: it INDEPENDENTLY recomputes BLAKE3 over the actual
 fixture bytes with the stock `blake3` module and asserts equality with the
@@ -15,7 +15,7 @@ Why this is a script and not a cargo test: it needs the generated fixture NAR
 bytes, which are absent in the Nix build sandbox and which a `.rs` may not even
 name (scripts/check-source-guard.py). The sandbox-safe half - that our own
 hasher reproduces the recipe vectors, and that the committed strings are
-canonical - lives in daemon/tests/golden_vectors.rs. Both halves read the SAME
+canonical - lives in daemon-core/tests/golden_vectors.rs. Both halves read the SAME
 golden JSON, so they cannot disagree about what the golden value is.
 
 The recipe vectors are checked too (empty input -> the published af1349b9...
@@ -52,7 +52,7 @@ import blake3
 
 import fixturelib as fx
 
-GOLDEN_PATH = Path("daemon") / "tests" / "golden" / "raw_nar_v1.json"
+GOLDEN_PATH = Path("daemon-core") / "tests" / "golden" / "raw_nar_v1.json"
 
 
 def fail(message: str, code: int = 1) -> None:
