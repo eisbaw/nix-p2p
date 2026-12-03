@@ -9,9 +9,8 @@ name = "peer_fabric"
 path = "src/lib.rs"
 
 # THE WHOLE POINT of this crate (AC#8): the seam names WHAT the daemon wants of a
-# peer substrate, never HOW a stack does it, so it carries NO p2p stack. iroh and
-# libp2p live only in the future `fabric-iroh` / `fabric-libp2p` backend crates
-# (TASK-141+), never here. `just independence`'s HTTP-stack denylist is unaffected
+# peer substrate, never HOW a stack does it, so it carries NO p2p stack. A p2p stack
+# lives only in a `fabric-*` backend crate (today `fabric-libp2p`), never here. `just independence`'s HTTP-stack denylist is unaffected
 # (this is neither an HTTP-stack crate nor reachable from testproxy).
 [dependencies]
 # The traits are async and object-safe (`Arc<dyn ProviderDirectory>`), exactly like

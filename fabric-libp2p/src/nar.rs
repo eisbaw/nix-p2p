@@ -1969,18 +1969,17 @@ async fn serve_stream_with_process_pools<S>(
 }
 
 // -------------------------------------------------------------------------
-// The substrate-internal supply seam (below the peer_fabric seam, mirroring the
-// fabric-iroh SEALED supplier decision from TASK-150).
+// The substrate-internal supply seam (below the peer_fabric seam; a SEALED,
+// plan-based supplier, TASK-150).
 // -------------------------------------------------------------------------
 
 /// Where the server REGENERATES a raw NAR from (the task-61 "hold nothing at rest"
-/// supply model, mirroring `fabric-iroh`'s `SupplySource`). Kept private so the source
+/// supply model). Kept private so the source
 /// shape stays a backend-internal detail, never crossing the `peer_fabric` seam.
 ///
 /// A raw-NAR REGULAR FILE is deliberately NOT its own variant: it collapses into
-/// [`NarSource::Process`] running a daemon-supplied helper (see [`CatalogNarSupplier`]),
-/// exactly as `fabric-iroh`'s `IndexNarSupplier` folds `ProbedSource::RegularFile` into
-/// a helper process. The reason is cancellation-safety, not taste: a plain in-process
+/// [`NarSource::Process`] running a daemon-supplied helper (see [`CatalogNarSupplier`]).
+/// The reason is cancellation-safety, not taste: a plain in-process
 /// file read can wedge uninterruptibly (D-state) on a broken FUSE/NFS mount, which no
 /// userspace shutdown deadline can defeat, whereas an owned process group is killed and
 /// reaped on shutdown.
@@ -2000,8 +1999,7 @@ enum NarSource {
 }
 
 /// An inert supply plan: the admission `declared_size` learned WITHOUT producing bytes,
-/// plus the source production is deferred to. Mirrors `fabric-iroh`'s `SupplyPlan`: the
-/// declared size answers "how big, and do we have it?" so the budget can decline a huge
+/// plus the source production is deferred to. The declared size answers "how big, and do we have it?" so the budget can decline a huge
 /// request having allocated nothing (task-72 GAP-1).
 #[derive(Clone)]
 pub struct NarSupplyPlan {
@@ -2193,8 +2191,7 @@ impl Libp2pNarSupplier for MemoryNarSupplier {
 /// The daemon-internal argument that marks the raw-NAR helper invocation, and the env
 /// guard that authorizes it. A [`ProbedSource::RegularFile`] is served by running the
 /// daemon's own helper program (supplied to [`CatalogNarSupplier::new`]) as
-/// `helper __dump-raw-nar <path>`, mirroring `fabric-iroh`'s convention so the two
-/// backends drive the same daemon helper. The helper BINARY itself lives with the
+/// `helper __dump-raw-nar <path>`. The helper BINARY itself lives with the
 /// daemon (this crate never dumps a file in-process - see [`NarSource`]); the daemon
 /// end-to-end wiring is the follow-up that consumes this seam.
 pub const RAW_NAR_HELPER_ARG: &str = "__dump-raw-nar";
@@ -2205,8 +2202,8 @@ const RAW_NAR_HELPER_VALUE: &str = "v1";
 /// <path>`) by a [`CatalogNarSupplier`] serving a [`ProbedSource::RegularFile`] - i.e. the
 /// authorizing env guard set by [`raw_nar_helper_environment`] is present. A thin binary's
 /// `fn main` calls this to gate its `__dump-raw-nar` subcommand, so the raw-file dumper can
-/// only be reached through the supervised supply path, never as a user-invokable mode
-/// (mirrors `fabric-iroh`'s `raw_nar_helper_authorized`). Store paths are served by a
+/// only be reached through the supervised supply path, never as a user-invokable mode.
+/// Store paths are served by a
 /// [`ProbedSource::Process`] (`nix-store --dump`) and never spawn this helper.
 pub fn raw_nar_helper_authorized() -> bool {
     std::env::var(RAW_NAR_HELPER_ENV).ok().as_deref() == Some(RAW_NAR_HELPER_VALUE)
@@ -2223,7 +2220,7 @@ fn raw_nar_helper_environment() -> Vec<(OsString, OsString)> {
 /// admission `declared_size` (learned WITHOUT producing bytes) and a source the node can
 /// regenerate from on demand. The PUBLIC, substrate-neutral shape the daemon's catalog
 /// fills; it deliberately mirrors the private [`NarSupplyPlan`]/[`NarSource`] without
-/// exposing them (the same sealed decision `fabric-iroh` took with `ProbedSupply`).
+/// exposing them (the sealed-supplier decision).
 pub struct ProbedSupply {
     /// Uncompressed NAR size for admission (task-72 GAP-1: size before production). For
     /// a store path this is the daemon's persisted `NarSize` (TASK-82); NOT a compressed
@@ -2264,8 +2261,7 @@ pub trait CatalogProbe: Send + Sync {
 }
 
 /// The [`Libp2pNarSupplier`] a REAL node uses: an inert read-only supply catalog reached
-/// through the [`CatalogProbe`] seam. Mirrors `fabric-iroh`'s `IndexNarSupplier`. The
-/// provider can only serve what the availability writer already published; it cannot
+/// through the [`CatalogProbe`] seam. The provider can only serve what the availability writer already published; it cannot
 /// derive, persist, announce, or enumerate the index.
 ///
 /// The daemon end-to-end wiring that builds this over its `AvailabilityIndex` and serves
@@ -2570,8 +2566,7 @@ impl ServeGate {
         supplier: Arc<dyn Libp2pNarSupplier>,
         supervisor: TaskSupervisorHandle,
     ) -> Self {
-        // Destructure the seam budget EXHAUSTIVELY (mirroring fabric-iroh's
-        // ServeBudget::from_seam) so a new `peer_fabric::ServeBudget` field fails THIS
+        // Destructure the seam budget EXHAUSTIVELY so a new `peer_fabric::ServeBudget` field fails THIS
         // build rather than being silently unenforced by the gate. All three are now
         // enforced: the per-NAR and in-flight ceilings in `admit_plan`, and (TASK-157)
         // `max_serve_duration` as one absolute deadline around the complete exchange.

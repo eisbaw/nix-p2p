@@ -1,14 +1,11 @@
 //! [`TaskSupervisor`] - bounded ownership of daemon-side asynchronous work and
 //! killable subprocesses, extracted stack-neutral (TASK-146).
 //!
-//! This is the generic process/task supervisor that used to live inside
-//! `fabric_iroh::iroh_runtime`. It is NOT iroh-specific: it owns async tasks and
-//! OS process groups bounded to a runtime owner's lifetime, and it rode in
-//! `fabric-iroh` only so `iroh_runtime` and the daemon's serving core could share
-//! it while keeping the crate cut acyclic. It now lives in its own leaf crate so
-//! BOTH the stack-neutral `daemon-core` frontend (its HTTP accept loop + NAR
-//! production) and `fabric-iroh` (its endpoint runtime) depend on it WITHOUT
-//! either depending on the other (docs/peer-fabric-seam.md crate topology).
+//! The generic process/task supervisor: it owns async tasks and OS process groups
+//! bounded to a runtime owner's lifetime. It lives in its own leaf crate so the
+//! stack-neutral `daemon-core` frontend (its HTTP accept loop + NAR production) and
+//! a backend (`fabric-libp2p`'s NAR supplier) depend on it WITHOUT either depending
+//! on the other (docs/peer-fabric-seam.md crate topology).
 //!
 //! Handles ([`TaskSupervisorHandle`]) are weak capabilities: they register work
 //! while the owner is alive but cannot keep the supervisor alive or detach work
@@ -44,8 +41,7 @@ pub const MAX_OWNED_TASKS: usize = 1024;
 const TASK_COMMAND_CAPACITY: usize = MAX_OWNED_TASKS + 1;
 
 /// Fail-fast supervisor admission / shutdown errors. Stack-neutral: it carries no
-/// iroh (or any backend) type. `fabric_iroh::IrohRuntimeError` maps from this via
-/// `From` so the endpoint runtime keeps its own richer error surface.
+/// backend type; a backend may map it into its own richer error surface via `From`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisorError {
     /// The supervisor is shut down (or was never started / already dropped).

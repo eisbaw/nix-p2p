@@ -1,9 +1,8 @@
 //! `proc-supervisor` - stack-neutral supervision of daemon-owned work.
 //!
-//! Two coupled primitives, neither iroh- nor libp2p-specific, extracted from
-//! `fabric_iroh::iroh_runtime` (TASK-146) so the stack-neutral `daemon-core`
-//! frontend and the `fabric-iroh` backend can BOTH build on them without a crate
-//! cycle (docs/peer-fabric-seam.md "Crate topology"):
+//! Two coupled primitives, not specific to any p2p stack, so the stack-neutral
+//! `daemon-core` frontend and a backend (`fabric-libp2p`) can BOTH build on them
+//! without a crate cycle (docs/peer-fabric-seam.md "Crate topology"):
 //!
 //!   * [`process_group`] - a non-abortable OS subprocess job on its own process
 //!     group, owned by a dedicated waiter thread; the daemon's NAR producers and

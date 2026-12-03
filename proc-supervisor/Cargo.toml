@@ -1,6 +1,6 @@
 [package]
 name = "proc-supervisor"
-description = "Stack-neutral supervision of daemon-owned async tasks and killable OS subprocess groups (TaskSupervisor + process_group), extracted from fabric-iroh so daemon-core and fabric-iroh both depend on it without either depending on the other (docs/peer-fabric-seam.md). ZERO p2p deps."
+description = "Stack-neutral supervision of daemon-owned async tasks and killable OS subprocess groups (TaskSupervisor + process_group), shared by daemon-core and fabric-libp2p without either depending on the other (docs/peer-fabric-seam.md). ZERO p2p deps."
 version.workspace = true
 edition.workspace = true
 
@@ -14,7 +14,7 @@ path = "src/lib.rs"
 # the crate. No p2p, no iroh, no libp2p - this is a generic runtime primitive.
 tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
 # process_group uses openat/renameat2/waitpid + process-group signalling without
-# unsafe code; rustix is the same dep the code used inside fabric-iroh.
+# unsafe code.
 rustix = { version = "1", features = ["fs", "process"] }
 
 [lints]

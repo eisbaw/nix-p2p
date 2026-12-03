@@ -25,9 +25,8 @@
 //!
 //! This crate delivers the trait + the `Option<Arc<dyn>>` shape + a
 //! [`FakeFabric`](crate::FakeFabric). It does NOT deliver:
-//!   * the feature-gated `type Fabric = ...` alias / the two `daemon-iroh` and
-//!     `daemon-libp2p` binaries (the binary IS the backend choice);
-//!   * the concrete `IrohFabric`/`Libp2pFabric` backend structs;
+//!   * the per-backend binary (`daemon-libp2p`; the binary IS the backend choice);
+//!   * the concrete backend struct (`Libp2pFabric`);
 //!   * the composition-root assertion of a profile's required axes.
 //!
 //! All of that is TASK-141, which also deletes the daemon's duplicate value types
