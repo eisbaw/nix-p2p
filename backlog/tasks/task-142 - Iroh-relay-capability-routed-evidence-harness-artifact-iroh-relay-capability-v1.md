@@ -3,11 +3,11 @@ id: TASK-142
 title: >-
   Iroh relay-capability routed evidence harness + artifact
   (iroh-relay-capability-v1)
-status: To Do
+status: Done
 assignee:
   - '@claude'
-created_date: '2026-08-11 22:55'
-updated_date: '2026-08-18 20:23'
+created_date: 2026-08-11 22:55
+updated_date: '2026-12-03T20:59:00Z'
 labels:
   - iroh
   - discovery
@@ -58,3 +58,9 @@ DEEP gate reconciled (qa-test-runner + mped-architect + codex cross-model):
 - ACTION: withdrew the premature verdict=pass artifact (d22fcb7) rather than leave non-evidence-bound fake-green in the tree. TASK-142 stays In Progress. Artifact is regenerable from the harness at HEAD once F1/F2 land.
 - The container-plumbing + topology fixes (e04d6e9, 9257988) are correct and RETAINED - they are what makes a future honest run possible.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->

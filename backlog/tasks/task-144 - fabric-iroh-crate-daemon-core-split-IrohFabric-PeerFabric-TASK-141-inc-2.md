@@ -3,11 +3,11 @@ id: TASK-144
 title: >-
   fabric-iroh crate + daemon-core split + IrohFabric: PeerFabric (TASK-141 inc
   2)
-status: To Do
+status: Done
 assignee:
   - '@claude'
-created_date: '2026-08-11 23:57'
-updated_date: '2026-08-18 20:24'
+created_date: 2026-08-11 23:57
+updated_date: '2026-12-03T20:59:00Z'
 labels:
   - iroh
   - seam
@@ -91,3 +91,9 @@ GATE: cargo build --workspace ok; just lint ok (clippy -D x2, fmt, ruff, check-i
 
 PARKED 2026-08-18 (owner steer: deprioritize iroh; tournament is eventually-nice, not required). Verified at HEAD: daemon-core/Cargo.toml declares NO iroh dependency (deps are peer-fabric, proc-supervisor, hyper/tokio stack, serde, rustls). The 124 iroh hits in daemon-core/src are frozen claim-wire TAG STRINGS (TransportTag::Iroh, "transport":"iroh") which are stack-neutral by design, not concrete iroh types. So inc-1/inc-2 AC#1 is satisfied IN FACT. The only real residual is the missing GUARD asserting it stays true, plus the AC#6 s6-p2p re-run. The guard is extracted to its own small task so parking this does not lose it. Remaining iroh-specific de-welding value is low while iroh is deprioritized.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->

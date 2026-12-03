@@ -3,11 +3,11 @@ id: TASK-166
 title: >-
   Iroh relay evidence: measure real connect duration; stop clamping the deadline
   oracle
-status: To Do
+status: Done
 assignee:
   - '@claude'
-created_date: '2026-08-12 14:13'
-updated_date: '2026-08-18 20:23'
+created_date: 2026-08-12 14:13
+updated_date: '2026-12-03T21:00:00Z'
 labels:
   - iroh
   - evidence
@@ -36,3 +36,9 @@ Real run r86596355: the 4 deadline arms report connect_ms=10000 (REAL, was censo
 Oracle bite (wired self-test + on the real tree): connect_ms=11001 -> finalizer FATAL; a network arm missing connect_ms -> FATAL.
 Gate: just lint green; cargo build -p daemon --features evidence-fixture green; cargo test --workspace 612/0; peer bin 8/8 (new connect_ms test); both python self-tests PASS. mped+qa reviewed. Part of the honest iroh-relay-capability-v1 artifact (verdict=pass, sha256=44c0ac94a6438d7fde7f94af897c1e994bea6e2782973fb32a505b7e724899ea, bound to 76ae1e7).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->

@@ -3,10 +3,10 @@ id: TASK-85
 title: >-
   Move the transport-agnostic supply/admission types out of transport_iroh into
   their own module
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-09 23:03'
-updated_date: '2026-08-18 20:25'
+created_date: 2026-08-09 23:03
+updated_date: '2026-12-03T20:59:00Z'
 labels:
   - forward-carried-from-task-72
   - deferred-pending-202
@@ -36,3 +36,9 @@ TRAP: the frozen ALPN const-assert and the IROH_BLOCKS_ALPN cross-check must sta
 - [ ] #1 supply.rs holds the transport-agnostic supply and admission types; transport_iroh no longer imports availability
 - [ ] #2 The move is behaviour-preserving: the same tests pass before and after with no edits to any moved function body
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->

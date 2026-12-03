@@ -3,11 +3,11 @@ id: TASK-165
 title: >-
   Evidence finalizers re-derive packet counts from bound pcaps (not
   self-reported run.json)
-status: To Do
+status: Done
 assignee:
   - '@claude'
-created_date: '2026-08-12 14:12'
-updated_date: '2026-08-18 20:23'
+created_date: 2026-08-12 14:12
+updated_date: '2026-12-03T21:00:00Z'
 labels:
   - iroh
   - evidence
@@ -35,3 +35,9 @@ GOTCHA content-tag/load: build .#iroh-relay-evidence-image; tag=store-hash prefi
 Oracle bites (wired self-tests + demonstrated on the real tree/forge): wrong count vs pcap -> FATAL; missing pcap -> FATAL; kernel-drop capture.log -> FATAL; text-file-as-pcap -> FATAL; acceptor_ip relocated (the forge) -> FATAL; relay_ip off-offset / relay_url mismatch / non-canonical subnet -> FATAL; direct-positive 0 direct -> FATAL; non-IPv4 record -> FATAL.
 Gate: just lint green; both self-tests PASS; deterministic reproduce of the artifact (44c0ac94...). qa green; mped: B1 CLOSED (ship it). Genuine verdict=pass artifact bound to 76ae1e7. Systemic note: the lookup/publication finalizers still only hash pcaps (not re-parsed) - a follow-up task should extend this pattern to them.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+obsolete: iroh removed in TASK-327
+<!-- SECTION:FINAL_SUMMARY:END -->
