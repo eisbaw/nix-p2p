@@ -77,9 +77,11 @@ ORIGIN_PORT = 8080
 PROXY_PORT = 8081
 DAEMON_PORT = 8082
 # Host-published ports for host-side oracles (proxy admin, daemon cache-info).
-HOST_ORIGIN = 18080
-HOST_PROXY = 18081
-HOST_DAEMON = 18082
+# NIX_P2P_E2E_HOST_PORT_BASE moves all three (default 18080), e.g. on a host whose own
+# deployed nix-p2p daemon already listens on 127.0.0.1:18082.
+HOST_ORIGIN = int(os.environ.get("NIX_P2P_E2E_HOST_PORT_BASE", "18080"))
+HOST_PROXY = HOST_ORIGIN + 1
+HOST_DAEMON = HOST_ORIGIN + 2
 # Ceiling on `daemon_chain=N` (task-11): daemon i takes in-pod port DAEMON_PORT+i
 # and host port HOST_DAEMON+i, so an unbounded N would eventually collide with
 # other host services. Depth-3 is the standing test; 32 is a generous band
