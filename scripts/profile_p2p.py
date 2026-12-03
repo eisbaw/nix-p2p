@@ -4892,6 +4892,16 @@ def main() -> int:
             print(f"profile: DISCOVERY ARM INVALID: {problem}", file=sys.stderr)
         return 1 if block.get("problems") else 0
 
+    # The swarm, speedup and size arms ran on the e2e harness's iroh holder
+    # topology, which was removed with the iroh backend. Refuse loudly rather than
+    # fail deep inside a pod; re-porting the arms onto the libp2p topology is a
+    # filed follow-up. The arm code, self-tests and the upstream-shaping helpers
+    # stay importable.
+    e2e.die(
+        "profile: the swarm/speedup/size arms need the iroh holder topology, which "
+        "was removed with the iroh backend; they are not yet ported to libp2p. "
+        "Only `--discovery-only` and `--self-test` run today."
+    )
     # Reused, not re-declared: `scale_sweep` already owns the SIGTERM->teardown
     # contract, and two copies of "how a sweep cleans up when killed" is two
     # things to forget to update.

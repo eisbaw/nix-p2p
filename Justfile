@@ -603,9 +603,12 @@ measure *ARGS: _headroom _python fixtures-large
 scale-sweep *ARGS: _headroom _python fixtures-large
     "${NIX_P2P_PYTHON}/bin/python3" scripts/scale_sweep.py {{ ARGS }}
 
+# CURRENTLY REFUSES (exit non-zero, before any pod): the swarm/speedup/size arms
+# below ran on the removed iroh holder topology and are not yet ported to libp2p.
+# `just discovery` (--discovery-only) still runs. Original design:
 # The owner-goal profiling instrument (task-42): RAM / disk / latency /
 # throughput / speedup over the p2p testbed. Two arms. (1) A real SWARM of n
-# holder peers (n+1 daemon processes in one pod, each an iroh provider) swept
+# holder peers (n+1 daemon processes in one pod, each a peer provider) swept
 # over 1,2,4,8,16 - the peer axis with REAL points, since two nodes cannot
 # discriminate O(n) from O(n log n) - fitted by scripts/scalefit.py and
 # extrapolated to 10/100/1000 as labelled MODEL OUTPUT. (2) A peers-ON vs
