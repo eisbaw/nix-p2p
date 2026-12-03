@@ -117,9 +117,18 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
         all.push(dynamic_raw);
         Arc::new(AnyRawServe::new(all))
     };
+    // Reuse each decision briefly and single-flight concurrent asks (a DHT lookup otherwise
+    // runs on every narinfo response, cache hits included).
+    let raw_serve: Arc<dyn RawServeDecision> =
+        Arc::new(crate::prefetch::MemoRawServe::new(raw_serve));
 
     let app = Arc::new(App {
-        narinfo: cfg.narinfo,
+        // TASK-336: prefetch each served narinfo's references through the same chain, so
+        // Nix's next closure level is already in the disk cache.
+        narinfo: Arc::new(
+            crate::prefetch::PrefetchingNarinfoSource::new(cfg.narinfo, "/nix/store")
+                .with_raw_serve(raw_serve.clone()),
+        ),
         nar,
         passthrough: cfg.passthrough,
         cache_info: cfg.cache_info,

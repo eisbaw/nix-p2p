@@ -514,15 +514,19 @@ impl Default for ResourceCaps {
             // the real work: a responder hold-answer is ONE execution, but a libp2p `/nar` SERVE is
             // TWO (bao pass-1 outboard + pass-2 authenticate), charged as 2 executions + 2x bytes -
             // so the numbers below are the true work a peer can induce. In steady state a peer may
-            // cost us ~1 GiB of hashing / minute and ~64 dump executions / minute (~32 serves;
-            // tumbling window: up to 2x across a boundary); the global backstop is 4 GiB and 256
+            // cost us ~1 GiB of hashing / minute and ~4096 dump executions / minute (~2048 serves;
+            // tumbling window: up to 2x across a boundary); the global backstop is 4 GiB and 16384
             // executions / minute, i.e. ~4 fully-busy peers (or, via the global dump ceiling, a
-            // rotating-PeerId flood of tiny NARs) before biting. Tune per deployment.
+            // rotating-PeerId flood of tiny NARs) before biting. The BYTE caps bound the hashing
+            // work; the COUNT caps only bound per-spawn overhead. They were 64 / 256, which let a
+            // peer fetch just 32 store paths a minute: an ordinary Nix closure (hundreds of small
+            // paths) hit it and fell back to upstream with Busy declines (lan-overhead, 2026-12-03).
+            // Tune per deployment.
             derive_max_bytes_per_peer_uncompressed: 1024 * 1024 * 1024, // 1 GiB / window / peer
-            derive_max_dumps_per_peer: 64,
+            derive_max_dumps_per_peer: 4096,
             derive_max_bytes_global_uncompressed: 4 * 1024 * 1024 * 1024, // 4 GiB / window
-            derive_max_dumps_global: 256, // 4x the per-peer dump cap
-            derive_window_ms: 60_000,     // 1 min window
+            derive_max_dumps_global: 16384, // 4x the per-peer dump cap
+            derive_window_ms: 60_000,       // 1 min window
             announce_distinct_paths_budget: 256, // matches DEFAULT_LIBP2P_ANNOUNCE_BUDGET
             announce_deadline_ms: 10_000,
             // The value the disk cache actually enforces (imported, cannot drift).
@@ -1906,12 +1910,12 @@ mod tests {
         // TASK-229: the responder-derivation budget the caps drive.
         let der = caps.derive_budget();
         assert_eq!(der.max_bytes_per_peer_uncompressed_nar, 1024 * 1024 * 1024);
-        assert_eq!(der.max_dumps_per_peer, 64);
+        assert_eq!(der.max_dumps_per_peer, 4096);
         assert_eq!(
             der.max_bytes_global_uncompressed_nar,
             4 * 1024 * 1024 * 1024
         );
-        assert_eq!(der.max_dumps_global, 256);
+        assert_eq!(der.max_dumps_global, 16384);
         assert_eq!(der.window, Duration::from_millis(60_000));
         // The global ceilings are the Sybil floors: >= a single peer's cap (bytes AND dumps).
         // (announce SSOT bite lives in its own test below.)

@@ -36,6 +36,7 @@ pub mod observ;
 pub mod operator;
 pub mod peer_source;
 pub mod post_fetch;
+pub mod prefetch;
 pub mod profile_budget;
 pub mod upload_ledger;
 pub mod window;

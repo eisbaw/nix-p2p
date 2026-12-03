@@ -21,10 +21,14 @@
 //!   * VALIDATE-THEN-ATOMIC-RENAME (AC#4). An upstream narinfo is validated
 //!     ([`is_well_formed_narinfo`]) BEFORE it is written; a truncated/short body
 //!     fails validation and never enters the cache. The entry is written to a
-//!     unique tmp file under `<root>/.tmp`, fsynced, then atomically renamed into
-//!     place, so a reader (or a crash - task-7) never sees a partial file. A
-//!     cache entry that fails to parse or re-validate on READ is discarded and
-//!     refetched, never served. Fail-closed: an incomplete input resolves to
+//!     unique tmp file under `<root>/.tmp`, then atomically renamed into place, so
+//!     a reader never sees a partial file. There is deliberately NO fsync (lan-share
+//!     overhead goal, 2026-12-03): four fsyncs per miss, serialised under the
+//!     bookkeeping lock, made every cold narinfo slower than fetching upstream
+//!     directly. This is a cache, so after a crash a lost or torn entry is a miss:
+//!     the frame's `body_len` guard rejects a truncated or zero-length file on READ,
+//!     which is then discarded and refetched, never served; Nix still checks the
+//!     narinfo signature itself. Fail-closed: an incomplete input resolves to
 //!     refetch, never to a "valid" entry.
 //!
 //! Correlation persistence (task-4's deferred steady-state, implemented here):
@@ -88,16 +92,10 @@
 //! periodic reconciliation (e.g. rescan when a cheap dir-entry count disagrees
 //! with `book`), deliberately not added here.
 //!
-//! I/O note (filed follow-up): reads/writes use blocking `std::fs` on the async
-//! fetch path. The reads and small writes are cheap; the sharp edge is the
-//! `sync_all()` fsync in [`write_durably`], which can stall a Tokio worker for
-//! milliseconds under load - so the `spawn_blocking`/`tokio::fs` move should land
-//! before the cache is enabled by default, not after. Sharper still: the MISS-path
-//! sidecar rewrite (one bounded atomic write + fsync + a dir fsync) runs while
-//! holding the EXCLUSIVE bookkeeping lock, so it serialises other installs and
-//! blocks `meta_for_token` correlation readers for that fsync. Serving HITs are
-//! lock-free and unaffected; still, this is the first thing to move off-worker
-//! before the cache is enabled by default.
+//! I/O note: reads and writes run on `spawn_blocking` threads. The MISS-path sidecar
+//! rewrite (one atomic tmp write + rename, no fsync) still runs while holding the
+//! EXCLUSIVE bookkeeping lock, so it serialises other installs; it is small but grows
+//! with the entry count.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
@@ -477,7 +475,7 @@ impl Bookkeeping {
 }
 
 /// Disk + bookkeeping state, split out of [`NarinfoDiskCache`] so the blocking
-/// `std::fs` work - ESPECIALLY the fsync-heavy `write_durably`/sidecar path - can
+/// `std::fs` work - ESPECIALLY the install/sidecar path - can
 /// be handed to [`tokio::task::spawn_blocking`] and never runs on a Tokio worker
 /// thread (TASK-28). Every method on `Shared` is synchronous blocking I/O; the
 /// async [`NarinfoSource`]/[`CorrelationStore`] layer on [`NarinfoDiskCache`] owns
@@ -501,8 +499,8 @@ struct Shared {
 
 /// Persistent narinfo cache over an inner source. The async facade: it fronts the
 /// blocking [`Shared`] disk state, dispatching every disk touch (read+validate,
-/// the durable install, the correlation re-parse) onto
-/// [`tokio::task::spawn_blocking`] so the `sync_all` fsync never stalls a Tokio
+/// the install, the correlation re-parse) onto
+/// [`tokio::task::spawn_blocking`] so disk I/O never stalls a Tokio
 /// worker (TASK-28). The `inner` async source stays here (it is `.await`ed, not
 /// blocking), so only the pure-disk state moves behind the `Arc`.
 pub struct NarinfoDiskCache {
@@ -681,14 +679,14 @@ impl Shared {
         self.write_sidecar_bytes(&bytes);
     }
 
-    /// Atomically install sidecar `bytes` via tmp + fsync + rename.
+    /// Atomically install sidecar `bytes` via tmp + rename (no fsync; see the module doc).
     fn write_sidecar_bytes(&self, bytes: &[u8]) {
         let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .root
             .join(".tmp")
             .join(format!("index.{}.{}.tmp", std::process::id(), seq));
-        if let Err(err) = write_durably(&tmp, bytes) {
+        if let Err(err) = write_file(&tmp, bytes) {
             eprintln!("narinfo-cache: write sidecar tmp {tmp:?}: {err}");
             let _ = std::fs::remove_file(&tmp);
             return;
@@ -699,10 +697,7 @@ impl Shared {
                 self.index_path()
             );
             let _ = std::fs::remove_file(&tmp);
-            return;
         }
-        // Make the sidecar rename durable across a crash (task-7).
-        fsync_dir(&self.root);
     }
 
     /// Path of the entry file for a store hash, or `None` if the hash is not a
@@ -757,7 +752,7 @@ impl Shared {
 
     /// Validate then atomically install an entry. The body is validated by the
     /// CALLER before this is reached; here we only guarantee the write is atomic
-    /// and durable. Best-effort: a write failure is logged and the fetch still
+    /// (not durable; see the module doc). Best-effort: a write failure is logged and the fetch still
     /// serves the upstream bytes (caching is an optimisation, never a hard
     /// dependency of correctness).
     fn install(&self, store_hash: &str, entry: &Entry) {
@@ -774,7 +769,7 @@ impl Shared {
             .join(".tmp")
             .join(format!("{key}.{}.{}.tmp", std::process::id(), seq));
         let bytes = entry.encode();
-        if let Err(err) = write_durably(&tmp, &bytes) {
+        if let Err(err) = write_file(&tmp, &bytes) {
             eprintln!("narinfo-cache: write tmp {tmp:?}: {err}");
             // A mid-write failure (e.g. ENOSPC) leaves a partial tmp; remove it
             // now rather than wait for the next startup reap (task-13 hygiene).
@@ -786,8 +781,6 @@ impl Shared {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        // Make the rename itself durable (task-7): fsync the directory it landed in.
-        fsync_dir(&self.root);
         // Record the freshly-installed entry, evict the oldest over-cap entries,
         // and mirror the result to the sidecar. Serving never consults this
         // bookkeeping, so an eviction can only turn a later request into a MISS
@@ -972,7 +965,7 @@ impl NarinfoSource for NarinfoDiskCache {
         let status = resp.status;
 
         if status == 404 {
-            // Negative cache the absence off-worker (the install fsyncs), then
+            // Negative cache the absence off-worker (the install touches disk), then
             // return a fresh 404. The `fetched_at` stamp is read here (cheap, in
             // memory) BEFORE the blocking install so ordering is unchanged.
             let entry = Entry {
@@ -1027,9 +1020,8 @@ impl NarinfoSource for NarinfoDiskCache {
             && !crate::source::connection_header_is_malformed(&headers)
             && !crate::source::has_ambiguous_framing(&headers);
         if cacheable {
-            // The durable install (tmp write + `sync_all` fsync + rename + parent-
-            // dir fsync + the sidecar rewrite under the book lock) is the sharp
-            // edge TASK-28 targets: run it OFF the worker. The exact same ordered
+            // The install (tmp write + rename + the sidecar rewrite under the
+            // book lock) is disk I/O: run it OFF the worker (TASK-28). The exact same ordered
             // sequence executes inside the closure - only the THREAD changes.
             let entry = Entry {
                 kind: EntryKind::Positive,
@@ -1134,32 +1126,12 @@ fn safe_key(store_hash: &str) -> Option<String> {
     }
 }
 
-/// Write `bytes` to `path` and fsync the FILE's contents, so a rename that
-/// follows can never publish a name pointing at unflushed (zero/garbage) bytes.
-/// The caller must [`fsync_dir`] the parent directory AFTER the rename to make the
-/// rename itself durable across a crash - this is the same task-7 recipe the rest
-/// of the crate uses (see `availability.rs`/`public_allowlist.rs`).
-fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Write `bytes` to a fresh tmp `path` for a following atomic rename. No fsync: a torn
+/// entry after a crash fails `Entry::decode`'s length guard and is refetched (module doc).
+fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::File::create(path)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
     Ok(())
-}
-
-/// fsync a directory so a rename INTO it survives a crash: opening the dir
-/// read-only and `sync_all`ing it is the portable way to fsync a directory. This
-/// completes the durable-rename recipe [`write_durably`] starts. Best-effort - a
-/// failure is logged, never fatal, since the cache is an optimisation and a lost
-/// entry after a crash is a miss (refetch), never a wrong serve.
-fn fsync_dir(dir: &Path) {
-    match std::fs::File::open(dir) {
-        Ok(handle) => {
-            if let Err(err) = handle.sync_all() {
-                eprintln!("narinfo-cache: fsync dir {dir:?}: {err}");
-            }
-        }
-        Err(err) => eprintln!("narinfo-cache: open dir {dir:?} to fsync: {err}"),
-    }
 }
 
 /// Evict the oldest entries (smallest `(fetched_at, store_hash)`) from `book`
