@@ -135,8 +135,7 @@ struct Config {
     // Setting `--libp2p-public-allowlist-path` puts a PROVIDER into PUBLIC-announce mode: its
     // seeds/store paths are announced over a (bootstrapped) public substrate ONLY after each is
     // proven public through a trusted narinfo signature. The allowlist IS the enforcement,
-    // replacing the isolated-LAN `lan_share_or_refuse` stopgap for the bootstrapped case. This
-    // mirrors the composite `daemon` binary's wiring (TASK-204: parity, one policy source).
+    // replacing the isolated-LAN `lan_share_or_refuse` stopgap for the bootstrapped case.
     /// Trusted narinfo-signing keys in the Nix `trusted-public-keys` format
     /// (`name:<base64 ed25519 pubkey>`, repeatable). A NAR is proven public ONLY by a signature
     /// from one of THESE keys; the operator naming a path does not make it public.
@@ -158,7 +157,7 @@ struct Config {
     /// discoverable HOLDER (register the realised store path, then announce it through the
     /// verification-gated + eligibility-gated door). Puts the node into provider mode (serve axis
     /// and announcer) even with an EMPTY initial supply set. DEFAULT OFF = consume-only / leech
-    /// (TASK-78). Mirrors the composite `daemon` binary.
+    /// (TASK-78).
     libp2p_announce_after_fetch: bool,
     /// The INTEGER announce-after-fetch BUDGET (TASK-77 AC#2): max DISTINCT fetched paths this
     /// process announces. Past it, announcing STOPS. Never a float.
@@ -229,7 +228,6 @@ fn default_libp2p_announce_budget() -> u64 {
 /// The default SIGNED provider-record TTL, in seconds (TASK-285): 1h, a generous refresh cadence
 /// well below the `MAX_RECORD_TTL_SECS` (24h) announcer cap. The durable seed leg is re-signed at
 /// half this before it lapses. `--libp2p-record-ttl-secs` overrides it (bounded) so an e2e can use a
-/// short TTL. Kept equal to the composite `daemon` binary's default so the two do not drift.
 const DEFAULT_LIBP2P_RECORD_TTL_SECS: u64 = 3600;
 
 /// TASK-240: if invoked as `daemon-libp2p --status <addr>` / `--metrics <addr>`, QUERY a running
@@ -342,7 +340,7 @@ fn build_contract(cfg: &Config) -> Result<OperatorContract, String> {
         advertises_public_reachability: !cfg.libp2p_external_addresses.is_empty(),
         // TASK-303 HIGH#2: libp2p is the ONLY substrate of the thin binary, so the SERVE/ANNOUNCE axes
         // track the profile — a serving profile installs the libp2p serve gate, an announcing profile the
-        // announce limiter. (The composite `daemon` sets these independently when it serves over iroh.)
+        // announce limiter.
         libp2p_serve_installed: cfg.profile.serves(),
         libp2p_announce_installed: cfg.profile.announces(),
     };
@@ -394,7 +392,7 @@ fn parse_libp2p_seed_nar(raw: &str) -> Result<(daemon_core::NarHashKey, String),
 /// Parse `--libp2p-prove-public-narinfo <requested-store-hash>=<path/to/narinfo>`: the store hash
 /// the narinfo must correlate to (its signed StorePath's `<hash>`) and the narinfo file to prove
 /// public. The store hash is an opaque correlation token the allowlist compares against the signed
-/// StorePath; only its non-emptiness is checked here. Mirrors the composite `daemon` binary.
+/// StorePath; only its non-emptiness is checked here.
 fn parse_prove_public_narinfo(raw: &str) -> Result<(String, String), String> {
     let (store_hash, path) = raw.split_once('=').ok_or_else(|| {
         format!(
@@ -588,8 +586,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         }
     }
     // TASK-29: naming a narinfo cache dir AND opting out is contradictory; reject
-    // it at parse time (shares the error string with the composite `daemon` binary
-    // via NARINFO_CACHE_FLAG_CONFLICT so the two cannot drift).
+    // it at parse time (the error string is daemon-core's NARINFO_CACHE_FLAG_CONFLICT).
     if cfg.narinfo_cache_dir.is_some() && cfg.no_narinfo_cache {
         return Err(NARINFO_CACHE_FLAG_CONFLICT.into());
     }
@@ -751,8 +748,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
                 .into(),
         );
     }
-    // TASK-103/204 PUBLIC-announce allowlist companion validation, MIRRORING the composite `daemon`
-    // binary so the two cannot drift. Setting the allowlist path switches a provider into
+    // TASK-103/204 PUBLIC-announce allowlist companion validation. Setting the allowlist path switches a provider into
     // PUBLIC-announce mode (the allowlist gates each announce), so its companions are inert without
     // it, and it is inert without a provider - fail fast rather than silently ignore. A public
     // allowlist with no trusted key can prove NOTHING public (every announce would refuse), so
@@ -884,7 +880,7 @@ fn contract_request(cfg: &Config) -> ContractRequest {
         // TASK-257 (DEEP minor a): "reaches a peer substrate" - an explicit `--libp2p-bootstrap` OR
         // `--libp2p-mdns`. mDNS IS a consumer's DHT ENTRY PATH (a same-scope LAN neighbour is
         // discovered with zero config), exactly like a bootstrap peer, so a bare `--libp2p-mdns`
-        // node derives CONSUME-ONLY (not upstream-only) - consistent with the composite `daemon` and
+        // node derives CONSUME-ONLY (not upstream-only) - consistent
         // with the LIVE path (the swarm opens the mDNS socket). This also makes `--preflight
         // --libp2p-mdns` report consume-only instead of the old upstream-only/mDNS-active
         // inconsistency. An explicit `--profile upstream-only --libp2p-mdns` still fails CLOSED at
@@ -1835,7 +1831,7 @@ async fn main() -> ExitCode {
 
     // TASK-280 #3: hint a LAN-oriented consumer that is on the public v1 scope (it would silently
     // miss a lan-share.v1 pool). TASK-282 (e): key on the LIBP2P LEG (`libp2p_leg_consume_capable`),
-    // the SAME single-source predicate the composite uses. For this thin libp2p-only binary the leg IS
+    // the single-source predicate in daemon-libp2p's lib. For this thin libp2p-only binary the leg IS
     // the aggregate (no iroh transport to inflate the profile), so this is behaviour-identical to the
     // old `profile == ConsumeOnly` check — but it removes the divergent per-binary derivation.
     let consume_capable = libp2p_leg_consume_capable(
@@ -1986,8 +1982,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    // Build the node's ONE public-NAR allowlist (TASK-103/204) through the SHARED wiring the
-    // composite `daemon` binary also uses, so the two binaries' publication policy cannot drift.
+    // Build the node's ONE public-NAR allowlist (TASK-103/204) through the shared lib wiring.
     // Without `--libp2p-public-allowlist-path` this is a DISABLED allowlist (learns nothing,
     // `contains` always false) - the pre-TASK-103 behaviour. WITH a path it opens the
     // MAC-integrity-protected file (key from the durable identity seed) and proves each
@@ -2333,7 +2328,7 @@ async fn main() -> ExitCode {
     // TASK-29: narinfo disk cache ON BY DEFAULT (a default XDG state dir is resolved
     // when no `--narinfo-cache-dir` is given; `--no-narinfo-cache` opts out). The
     // choice→source policy (soft-fail default vs fatal explicit) lives ONCE in
-    // `daemon_core::build_narinfo_layer`, shared with the composite `daemon` binary;
+    // `daemon_core::build_narinfo_layer`;
     // here we only log the outcome and decide whether to abort.
     let mut choice = resolve_narinfo_cache_dir(
         cfg.narinfo_cache_dir.as_deref(),
@@ -2412,7 +2407,7 @@ async fn main() -> ExitCode {
         extra_raw_serve: Vec::new(),
         // TASK-103/204: the SAME allowlist instance the provider announce gate consulted above -
         // one source of truth (a disabled allowlist without `--libp2p-public-allowlist-path`, a
-        // populated file-backed one with it), matching the composite `daemon` binary.
+        // populated file-backed one with it).
         public_allowlist,
         // TASK-77: the announce-after-fetch hook the provider install built (present only with
         // `--libp2p-announce-after-fetch`); `None` = consume-only (leech). Shared with the
@@ -2920,9 +2915,8 @@ mod bootstrap_guard_tests {
 
 #[cfg(test)]
 mod public_allowlist_parity_tests {
-    //! TASK-204: the thin `daemon-libp2p` binary must expose the SAME public-NAR allowlist door
-    //! config surface + fail-closed companion validation as the composite `daemon` binary, so the
-    //! two cannot drift into two divergent publication policies. These drive the binary's OWN
+    //! TASK-204: the public-NAR allowlist door config surface + fail-closed companion
+    //! validation. These drive the binary's OWN
     //! `parse_config` (not a lib helper), so a missing flag or a dropped validation is caught here.
     use super::parse_config;
 
@@ -2991,7 +2985,7 @@ mod public_allowlist_parity_tests {
     }
 
     /// The allowlist path gates a PROVIDER's public announce, so it is inert (and rejected) without
-    /// `--libp2p-provider` - exactly the composite binary's rule.
+    /// `--libp2p-provider`.
     #[test]
     fn allowlist_path_without_provider_is_refused() {
         let Err(err) = parse_config(args(&[
@@ -3009,7 +3003,7 @@ mod public_allowlist_parity_tests {
     }
 
     /// The trusted-key / prove-narinfo companions POPULATE the on-disk allowlist, so they are inert
-    /// (and rejected) without the path - the composite binary's rule.
+    /// (and rejected) without the path.
     #[test]
     fn companions_without_the_allowlist_path_are_refused() {
         let Err(err) = parse_config(args(&[
@@ -3030,7 +3024,7 @@ mod public_allowlist_parity_tests {
     }
 
     /// A public allowlist with no trusted key can prove NOTHING public (every announce would
-    /// refuse), so it is rejected up front - fail-closed, matching the composite binary.
+    /// refuse), so it is rejected up front - fail-closed.
     #[test]
     fn allowlist_path_without_a_trusted_key_is_refused() {
         let Err(err) = parse_config(args(&[

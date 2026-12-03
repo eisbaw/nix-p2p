@@ -8,11 +8,8 @@
 //! `require_axes` gate), and WRAP the running fabric in the daemon-core source. It re-exports
 //! the daemon-core source types under their historical `Libp2p*` names.
 //!
-//! It is the single source of truth for the libp2p construction: BOTH the `daemon-libp2p`
-//! BINARY (the clean primary, `daemon_core::run(Libp2pFabric::…)`) and the interim `daemon`
-//! composite (which re-exports these) build the libp2p path through here, so they cannot
-//! drift. The binary's dependency closure contains NO iroh (a build guard proves it); the
-//! `daemon` composite additionally links `fabric-iroh` for its retained iroh path.
+//! The `daemon-libp2p` BINARY (`daemon_core::run(Libp2pFabric::…)`) builds its libp2p path
+//! through here. Its dependency closure contains NO iroh (a build guard proves it).
 //!
 //! ## The flow (matching the FROZEN recipe)
 //!
@@ -211,9 +208,8 @@ pub fn wire_provider_upload_shaper(
 /// (TASK-297), returning the [`PeerDeriveLedger`] the composition root threads into its `--status`
 /// derive-budget figure (one `Arc`, one source of truth for the enforced policy AND its live use).
 ///
-/// This is the ONE production wiring both shipped provider binaries use - the thin `daemon-libp2p`
-/// and the composite `daemon` (the flake DEFAULT) - so neither can silently ship an UNCAPPED serve
-/// path, and an oracle that drives a real serve through this helper reddens if it is neutered.
+/// This is the ONE production provider wiring, so the binary cannot silently ship an UNCAPPED
+/// serve path, and an oracle that drives a real serve through this helper reddens if it is neutered.
 /// Call it ONCE, BEFORE activating the serve gate (`fabric.server().serve(budget)`). `budget` is
 /// the authoritative `ResourceCaps::derive_budget()`. Returns `None` (nothing wired) only for a
 /// non-serving fabric - a hard internal error the caller should surface, since a provider MUST have
@@ -491,10 +487,7 @@ impl ProviderRelayReadiness {
 /// `RUST_LOG` installs no subscriber - the daemon stays quiet and its existing `println!` status
 /// lines are unchanged, so no test or deployment behaviour shifts.
 ///
-/// SINGLE SOURCE OF TRUTH: this is the one wiring, called by BOTH the thin `daemon-libp2p`
-/// binary AND the interim `daemon` composite (which links this lib), so the composite cannot
-/// silently swallow `RUST_LOG` while the thin binary honours it (the TASK-272 divergence). The
-/// `try_init` is idempotent: a second call is a no-op, never a panic.
+/// SINGLE SOURCE OF TRUTH for the binary's tracing wiring (TASK-272). The `try_init` is idempotent: a second call is a no-op, never a panic.
 pub fn init_tracing() {
     if let Ok(v) = std::env::var("RUST_LOG") {
         let level = if v.eq_ignore_ascii_case("debug") || v.eq_ignore_ascii_case("trace") {
@@ -1016,7 +1009,7 @@ async fn announce_seed_records(
 ) -> Result<Vec<ProviderRecord>, String> {
     // TASK-56: verify every seed's bytes hash to its declared NarHash BEFORE signing or
     // announcing ANY record. This is the shipped SSOT where the provider CLAIM is minted
-    // (both thin binaries and the composite daemon call this exact loop), so a
+    // (the binary calls this exact loop), so a
     // mis-specified `--libp2p-seed-nar <X>=/path/to/Y.nar` is refused here instead of
     // advertising a false claim. Refusing the whole batch up front means no partial
     // announce leaves a false record behind a later mismatch.
@@ -3185,8 +3178,7 @@ mod seed_resign_supervision_tests {
 /// Build the node's ONE public-NAR allowlist (TASK-103), the single authority the PUBLIC announce
 /// door ([`announce_public_seeds`] / [`announce_public_provisions`]) consults AND the serving
 /// daemon learns into (`App::public_allowlist`). This is the SINGLE SOURCE OF TRUTH for the
-/// config->allowlist wiring: BOTH the composite `daemon` binary and the thin `daemon-libp2p`
-/// binary call it from their parsed CLI, so their publication policy cannot drift (TASK-204).
+/// config->allowlist wiring; the binary calls it from its parsed CLI (TASK-204).
 ///
 /// Without `allowlist_path` this returns a DISABLED allowlist (no trusted keys, in-memory,
 /// `contains` always false) - the pre-TASK-103 behaviour, so a non-public node is unchanged. WITH
@@ -4112,7 +4104,7 @@ mod lan_isolation_tests {
 
     #[test]
     fn mixed_mode_libp2p_consumer_leg_still_warns_despite_a_provider_aggregate_profile() {
-        // codex TASK-282 (e): the composite derives ONE aggregate profile from BOTH transports, so an
+        // codex TASK-282 (e): a dual-stack binary derives ONE aggregate profile from BOTH transports, so an
         // iroh give-side inflates it to a PROVIDER mode. The OLD `consume_capable =
         // matches!(contract.profile, ConsumeOnly)` then read `false` for a node whose LIBP2P leg is a
         // pure consumer (leech / bare mDNS) and SUPPRESSED the scope hint. `libp2p_leg_consume_capable`

@@ -1,6 +1,6 @@
 [package]
 name = "daemon-libp2p"
-description = "The PRIMARY per-backend thin binary (docs/peer-fabric-seam.md): daemon-libp2p = daemon-core + fabric-libp2p, a pure single-stack libp2p node (libp2p-kad discovery + libp2p NAR transfer) with HTTP-upstream fallback. Its fn main constructs a Libp2pFabric and calls daemon_core::run - the binary IS the backend choice, no features, no cfg. Its dependency closure contains NO iroh (a build guard proves it). The lib holds the shared libp2p CONSTRUCTION (also re-used by the interim `daemon` composite)."
+description = "The PRIMARY per-backend thin binary (docs/peer-fabric-seam.md): daemon-libp2p = daemon-core + fabric-libp2p, a pure single-stack libp2p node (libp2p-kad discovery + libp2p NAR transfer) with HTTP-upstream fallback. Its fn main constructs a Libp2pFabric and calls daemon_core::run - the binary IS the backend choice, no features, no cfg. Its dependency closure contains NO iroh (a build guard proves it). The lib holds the libp2p CONSTRUCTION."
 version.workspace = true
 edition.workspace = true
 
