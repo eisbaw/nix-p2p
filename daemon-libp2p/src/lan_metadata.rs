@@ -1496,6 +1496,7 @@ impl NarinfoSource for LanNarinfoSource {
             .min(LAN_METADATA_TIMEOUT);
         let started = std::time::Instant::now();
         let (candidates, skipped) = self.candidates(hash).await;
+        let candidates_ms = started.elapsed().as_millis() as u64;
         let holders = candidates.len();
         // TASK-341: a public path whose every holder is known slower goes upstream at once.
         let skip_head_start = self.holders_public_and_slower(hash, &candidates);
@@ -1561,6 +1562,7 @@ impl NarinfoSource for LanNarinfoSource {
                 holders,
                 head_start_ms = head_start.as_millis() as u64,
                 overruled,
+                candidates_ms,
                 "NARINFO-RACE"
             );
         }
