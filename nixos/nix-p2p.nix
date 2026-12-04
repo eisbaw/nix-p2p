@@ -243,6 +243,12 @@ in
         description = "Announce-after-fetch (`--libp2p-announce-after-fetch`): become a discoverable holder of what you fetch, within an integer budget. Requires `provider`. Usually set via `profile = \"public-share\"`.";
       };
 
+      announceBudget = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        description = "Distinct store paths this node announces/serves from its store (`--libp2p-announce-budget`; lan-share caps it at 4096). `null` keeps the daemon default (256).";
+      };
+
       relayServer = lib.mkOption {
         type = lib.types.bool;
         default = true;
@@ -544,6 +550,7 @@ in
             ++ lib.optionals isLeech [ "--libp2p-leech" ]
             ++ lib.optionals isRouter [ "--libp2p-router" ]
             ++ lib.optionals wantsAnnounceAfterFetch [ "--libp2p-announce-after-fetch" ]
+            ++ lib.optionals (lcfg.announceBudget != null) [ "--libp2p-announce-budget" (toString lcfg.announceBudget) ]
             ++ lib.optionals lcfg.customBuilds.enable [ "--lan-share-custom-builds" "--lan-signing-key-file" "%d/lan-signing-key" ]
             ++ lib.concatMap (k: [ "--lan-trusted-public-key" k ]) lcfg.customBuilds.trustedPublicKeys
             ++ lib.optionals (!lcfg.relayServer) [ "--libp2p-no-relay-server" ]

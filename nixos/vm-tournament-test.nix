@@ -135,6 +135,8 @@ let
       libp2p = {
         enable = true;
         profile = "lan-share";
+        # Above the default 256 paths, so the large closure (texliveSmall) fits.
+        announceBudget = 4096;
         stateDir = "/var/lib/nix-p2p/state";
         listen = [ "/ip4/${ipLan n}/tcp/4001" ];
         customBuilds = {
