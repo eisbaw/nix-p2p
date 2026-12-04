@@ -4983,7 +4983,7 @@ mod tests {
     }
 
     async fn wait_for_process_cleanup(supervisor: &TaskSupervisor, gate: &ServeGate, pids: &[u32]) {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if supervisor.process_jobs().active_len() == 0
                     && gate.inflight_bytes.load(Ordering::Acquire) == 0
@@ -5080,7 +5080,8 @@ mod tests {
         fixture: &BackpressuredProcessFixture,
         blocked: &AtomicBool,
     ) -> (u32, u32) {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        // Liveness bound only: callers assert their own timing against the serve deadline.
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let pid = std::fs::read_to_string(&fixture.pass2_pid)
                     .ok()
@@ -5304,8 +5305,15 @@ mod tests {
 
     #[tokio::test]
     async fn absolute_deadline_reaps_a_backpressured_pass2_and_releases_its_reservation() {
-        let serve_limit = Duration::from_millis(500);
-        let fixture = backpressured_process_fixture(serve_limit, "0.05");
+        // Each pass sleeps `pass_delay` before emitting, so pass 2 starts no earlier than
+        // `pass_delay` after the serve. A deadline re-armed at pass 2 (or at the blocked write)
+        // therefore ends no earlier than `serve_limit + pass_delay`; one absolute deadline ends
+        // just after `serve_limit`. The delay is also the slack for the post-deadline reap, and
+        // `serve_limit` leaves room for both passes to reach backpressure on a loaded host.
+        let pass_delay = Duration::from_millis(500);
+        let serve_limit = Duration::from_secs(6);
+        let fixture =
+            backpressured_process_fixture(serve_limit, &pass_delay.as_secs_f64().to_string());
         let proof_bytes = bao_tree::BaoTree::new(fixture.raw_size as u64, nar_v4::BAO_BLOCK_SIZE)
             .outboard_size() as usize;
         let accepted_before_block = 10 + proof_bytes + (64 * 1024);
@@ -5319,6 +5327,11 @@ mod tests {
             test_peer(),
         ));
         let (pass2_pid, pass2_grandchild) = observe_backpressured_pass2(&fixture, &blocked).await;
+        let backpressured_after = started.elapsed();
+        assert!(
+            backpressured_after < serve_limit,
+            "precondition: pass 2 must reach backpressure before the deadline, took {backpressured_after:?}"
+        );
         assert_eq!(
             written.lock().unwrap().len(),
             accepted_before_block,
@@ -5327,12 +5340,12 @@ mod tests {
         serve.await.expect("deadline-bounded serve task joins");
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= Duration::from_millis(400),
+            elapsed >= serve_limit,
             "serve returned before its configured absolute deadline: {elapsed:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(900),
-            "pass delays plus blocked write must share one 500-ms absolute deadline: {elapsed:?}"
+            elapsed < serve_limit + pass_delay,
+            "pass delays plus blocked write must share one {serve_limit:?} absolute deadline: {elapsed:?}"
         );
         assert_eq!(
             std::fs::read_to_string(&fixture.counter).unwrap().trim(),
