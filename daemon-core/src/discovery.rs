@@ -1294,7 +1294,16 @@ impl NarSource for FallbackNarSource {
                 // p2p could not serve it here: fall back to upstream (S2). The miss
                 // is already bounded upstream of here (DirectDiscovery / the
                 // transport timeout), so this does not re-introduce a hang.
-                eprintln!("daemon: p2p miss ({err}); falling back to upstream");
+                // Only a RAW key can be served by a peer, so only its miss is news. A key whose
+                // narinfo was passed through as-is is refused by the peer source before any
+                // lookup (TASK-338); logging that for every such NAR was noise.
+                if matches!(
+                    key,
+                    NarKey::SignedNarHash { transport, .. }
+                        if transport.compression == crate::source::NarCompression::Raw
+                ) {
+                    eprintln!("daemon: p2p miss ({err}); falling back to upstream");
+                }
                 // Forward the budget MINUS what the primary attempt consumed. `None`
                 // (chain entry) stays `None` so the secondary seeds from its own
                 // local timeout; a `Some` budget already spent by the primary

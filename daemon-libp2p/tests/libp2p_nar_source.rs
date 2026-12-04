@@ -144,13 +144,16 @@ fn nar_hash_string(bytes: [u8; 32]) -> String {
     NarHashKey::from_sha256_bytes(bytes).to_string()
 }
 
+/// A raw (`Compression: none`) narinfo: a peer may serve a NAR only under a raw narinfo, so
+/// the correlated key carries the raw transport and the libp2p source is consulted (a
+/// compressed narinfo goes straight upstream).
 fn narinfo_body(token: &str, nar_hash: &str, nar_size: usize) -> Vec<u8> {
     format!(
         "StorePath: /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x\n\
          URL: nar/{token}\n\
-         Compression: xz\n\
-         FileHash: sha256:0000000000000000000000000000000000000000000000000000\n\
-         FileSize: 100\n\
+         Compression: none\n\
+         FileHash: {nar_hash}\n\
+         FileSize: {nar_size}\n\
          NarHash: {nar_hash}\n\
          NarSize: {nar_size}\n\
          References: \n\
@@ -373,8 +376,8 @@ async fn daemon_discovers_via_libp2p_kad_and_serves_byte_identical_nar_with_clea
     let nar_source: Arc<dyn NarSource> =
         Arc::new(FallbackNarSource::new(libp2p_source, upstream_secondary));
 
-    let hit_token = "1hitnaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar.xz";
-    let miss_token = "1missnaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar.xz";
+    let hit_token = "1hitnaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar";
+    let miss_token = "1missnaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar";
     let app = Arc::new(App {
         narinfo: Arc::new(TwoNarinfos {
             // The HIT narinfo's NarSize is the served NAR's true byte length.

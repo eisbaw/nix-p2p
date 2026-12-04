@@ -39,15 +39,10 @@
 //! production fetch transport consults `node_locator` inside the fabric and it resolves
 //! `P`'s address independently. A full podman multi-daemon libp2p e2e is TASK-161.
 //!
-//! This test does NOT model the Nix client's transport gate. The consumer uses
-//! `NoRawServe` and an `.nar.xz` token with `Compression: xz`, yet asserts the served
-//! bytes equal the RAW NAR - because `common::get` is a plain HTTP client, not a Nix
-//! client checking FileHash/Compression. A real Nix client would REJECT raw bytes under
-//! a compressed narinfo. That mismatch (libp2p's dynamic kad discovery is decoupled from
-//! the iroh-claim-keyed raw-serve allowlist, so a libp2p HIT under a compressed upstream
-//! narinfo serves raw bytes without the narinfo being rewritten to raw) is a BLOCKING
-//! correctness follow-up: TASK-164. What THIS test proves is the discover->fetch->serve
-//! plumbing of the production config path, not real-Nix compression-domain correctness.
+//! The canned narinfos are raw (`Compression: none`, FileHash == NarHash): a peer may serve
+//! a NAR only under a raw narinfo, and the consumer uses `NoRawServe`, so no rewrite is
+//! needed for the correlated key to reach the libp2p source. Compression-domain correctness
+//! under a compressed upstream narinfo is covered by `libp2p_raw_serve.rs`.
 
 #[path = "../../daemon-core/tests/common/mod.rs"]
 mod common;
@@ -161,9 +156,9 @@ fn narinfo_body(token: &str, nar_hash: &str, nar_size: usize) -> Vec<u8> {
     format!(
         "StorePath: /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x\n\
          URL: nar/{token}\n\
-         Compression: xz\n\
-         FileHash: sha256:0000000000000000000000000000000000000000000000000000\n\
-         FileSize: 100\n\
+         Compression: none\n\
+         FileHash: {nar_hash}\n\
+         FileSize: {nar_size}\n\
          NarHash: {nar_hash}\n\
          NarSize: {nar_size}\n\
          References: \n\
@@ -409,8 +404,8 @@ async fn production_config_builds_libp2p_source_that_discovers_and_serves_with_c
     let nar_source: Arc<dyn NarSource> =
         Arc::new(FallbackNarSource::new(libp2p_source, upstream_secondary));
 
-    let hit_token = "1hitnaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar.xz";
-    let miss_token = "1missnaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar.xz";
+    let hit_token = "1hitnaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar";
+    let miss_token = "1missnaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar";
     let app = Arc::new(App {
         narinfo: Arc::new(TwoNarinfos {
             hit: narinfo_body(hit_token, &hit_nar_hash, nar.len()),
