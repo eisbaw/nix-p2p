@@ -833,6 +833,18 @@ impl NarinfoSource for LanNarinfoSource {
         let lan = async move { task.await.ok().flatten() };
         let started = std::time::Instant::now();
         let answer = race_lan_upstream(lan, self.upstream.fetch_within(hash, budget)).await;
+        // NIX_P2P_NARINFO_TIMING=1 logs every race outcome at info (measurement runs).
+        if std::env::var_os("NIX_P2P_NARINFO_TIMING").is_some() {
+            tracing::info!(
+                hash = hash.as_str(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                status = answer.as_ref().map(|r| r.status).unwrap_or(0),
+                from_lan = answer
+                    .as_ref()
+                    .is_ok_and(|r| r.headers.is_empty() && r.status == 200),
+                "NARINFO-RACE"
+            );
+        }
         tracing::debug!(
             hash = hash.as_str(),
             elapsed_ms = started.elapsed().as_millis() as u64,
