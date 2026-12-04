@@ -61,6 +61,8 @@ struct Config {
     /// Explicit opt-out of the (default-on, TASK-29) narinfo disk cache.
     no_narinfo_cache: bool,
     lan_share_custom_builds: bool,
+    /// The LAN holdings encoding (`--lan-holdings-encoding exact|bloom`, TASK-335).
+    lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding,
     lan_signing_key_file: Option<String>,
     lan_trusted_public_keys: Vec<String>,
     store_dir: String,
@@ -420,6 +422,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         narinfo_cache_dir: None,
         no_narinfo_cache: false,
         lan_share_custom_builds: false,
+        lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
         lan_signing_key_file: None,
         lan_trusted_public_keys: Vec::new(),
         store_dir: "/nix/store".to_string(),
@@ -480,6 +483,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
             "--narinfo-cache-dir" => cfg.narinfo_cache_dir = Some(value()?),
             "--no-narinfo-cache" => cfg.no_narinfo_cache = true,
             "--lan-share-custom-builds" => cfg.lan_share_custom_builds = true,
+            "--lan-holdings-encoding" => cfg.lan_holdings_encoding = value()?.parse()?,
             "--lan-signing-key-file" => cfg.lan_signing_key_file = Some(value()?),
             "--lan-trusted-public-key" => cfg.lan_trusted_public_keys.push(value()?),
             "--store-dir" => cfg.store_dir = value()?,
@@ -1099,6 +1103,10 @@ struct ProviderGuard {
     lan_metadata: Option<Arc<daemon_libp2p::lan_metadata::LocalLanMetadata>>,
     _metadata_serve: Option<fabric_libp2p::metadata::LanMetadataServer>,
     _metadata_refresh: Option<fabric_libp2p::metadata::LanMetadataServer>,
+    /// The incremental store index + background admission of new paths (TASK-335).
+    _store_index: Option<fabric_libp2p::metadata::LanMetadataServer>,
+    /// The LAN holdings exchange (TASK-335); only on a LAN-confined node.
+    _holdings: Option<fabric_libp2p::holdings::LanHoldingsTask>,
     _serve: ServeHandle,
     _index: Option<Arc<AvailabilityIndex>>,
     /// The ANNOUNCE-AFTER-FETCH hook (TASK-77), present with `--libp2p-announce-after-fetch`. It
@@ -1643,6 +1651,27 @@ async fn install_provider(
         );
     }
     let metadata_refresh = lan_metadata.as_ref().map(|source| source.start_refresh());
+    let store_index = lan_metadata
+        .as_ref()
+        .map(|source| source.start_store_index());
+    // TASK-335: the holdings list exists ONLY inside the LAN-confined lan-share pool; a
+    // public (allowlist) plan never runs it, and the swarm refuses it without confinement.
+    let holdings = if matches!(plan, PublicationPlan::Lan(_)) {
+        let encoding = cfg.lan_holdings_encoding;
+        let source = lan_metadata.as_ref().map(|source| {
+            (
+                encoding,
+                source.clone() as Arc<dyn fabric_libp2p::holdings::HoldingsSource>,
+            )
+        });
+        println!(
+            "LAN holdings exchange enabled (encoding {encoding:?}, publishing: {})",
+            source.is_some()
+        );
+        Some(fabric.handle().run_lan_holdings(source)?)
+    } else {
+        None
+    };
     if cfg.libp2p_announce_after_fetch
         && let Some(source) = &lan_metadata
     {
@@ -1687,6 +1716,8 @@ async fn install_provider(
             lan_metadata,
             _metadata_serve: metadata_serve,
             _metadata_refresh: metadata_refresh,
+            _store_index: store_index,
+            _holdings: holdings,
             _serve: serve,
             _index: index,
             post_fetch_announce,
@@ -2742,6 +2773,7 @@ mod bootstrap_guard_tests {
             narinfo_cache_dir: None,
             no_narinfo_cache: false,
             lan_share_custom_builds: false,
+            lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
             lan_signing_key_file: None,
             lan_trusted_public_keys: Vec::new(),
             store_dir: "/nix/store".to_string(),
@@ -4178,6 +4210,7 @@ mod additive_supply_tests {
             narinfo_cache_dir: None,
             no_narinfo_cache: false,
             lan_share_custom_builds: false,
+            lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
             lan_signing_key_file: None,
             lan_trusted_public_keys: Vec::new(),
             store_dir: "/nix/store".to_string(),
@@ -4334,6 +4367,18 @@ mod lan_custom_config_tests {
     fn config(flags: &[&str]) -> Result<Config, String> {
         parse_config(flags.iter().map(|flag| (*flag).to_owned()))
     }
+    #[test]
+    fn lan_holdings_encoding_defaults_to_exact_and_rejects_unknown_values() {
+        use fabric_libp2p::holdings::HoldingsEncoding;
+        assert_eq!(
+            config(&[]).unwrap().lan_holdings_encoding,
+            HoldingsEncoding::Exact
+        );
+        let bloom = config(&["--lan-holdings-encoding", "bloom"]).unwrap();
+        assert_eq!(bloom.lan_holdings_encoding, HoldingsEncoding::Bloom);
+        assert!(config(&["--lan-holdings-encoding", "cuckoo"]).is_err());
+    }
+
     #[test]
     fn custom_sharing_defaults_off_and_requires_explicit_enable_and_key() {
         let cfg = config(&[]).unwrap();

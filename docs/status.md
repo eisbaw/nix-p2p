@@ -11,7 +11,9 @@ code disagree, the code wins and this document is the defect.
 **Decentralized content discovery.** A node announces a signed provider record under a
 NarHash-derived key; another node resolves "who has this NAR?" through the libp2p-kad
 DHT with no injected answer. The *found / miss / unavailable* outcomes are distinct,
-and there is no "list my holdings" call at all — no enumeration, by construction.
+and on the public DHT there is no "list my holdings" call at all — no enumeration, by
+construction. The one exception is the LAN-confined lan-share pool, whose members push
+each other the fingerprints of what they can serve (TASK-335, docs/lan-holdings.md).
 
 **Decentralized address discovery — nothing injected.** A discovered provider's dial
 address is resolved through libp2p-kad peer-routing; the shipped path is never handed

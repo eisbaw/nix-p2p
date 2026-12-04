@@ -1,0 +1,1163 @@
+//! LAN holdings exchange (TASK-335): inside the trusted, LAN-confined lan-share pool each
+//! node pushes the set of paths it can serve right now, then deltas, so "which live LAN
+//! peer holds X?" is a local memory probe instead of a network round trip per narinfo.
+//!
+//! Owner decision: a holdings list is allowed ONLY between LAN-confined lan-share nodes.
+//! The protocol is never installed without LAN confinement (public-share keeps the
+//! no-enumeration rule: kad yes/no per key, no list), and an accepted push is authorised
+//! by its actual LAN connection, like the LAN metadata protocol.
+//!
+//! A set holds 64-bit fingerprints of two item kinds: the store hash (narinfo lookups,
+//! keyed by store path) and the signed NarHash (the raw-serve decision, keyed by content).
+//! Two encodings sit behind [`HoldingsSet`] so they can be compared:
+//!   * [`HoldingsEncoding::Exact`]: sorted fingerprints, 8 bytes per item; a false
+//!     positive needs a 64-bit collision.
+//!   * [`HoldingsEncoding::Bloom`]: a Bloom filter at [`BLOOM_BITS_PER_ITEM`] bits and
+//!     [`BLOOM_HASHES`] probes per item, about 1% false positives; removals are not
+//!     applied (a stale bit is one more false positive) until the next full snapshot.
+//!
+//! Correctness never rests on the set: a positive only selects which peer to ask. The
+//! narinfo is still LAN-signature verified, the NAR still Bao-verified against the peer's
+//! signed provider record, and a "not held" answer or a failed fetch falls back upstream.
+//!
+//! Wire (big endian), one message per stream, answered by an 8-byte ack:
+//!   message := version:u8=1 kind:u8 generation:u64 body
+//!   kind 0 (full)  body := set(store) set(nar)
+//!   kind 1 (delta) body := base:u64 list(store+) list(store-) list(nar+) list(nar-)
+//!   set  := 0:u8 list                      (exact)
+//!         | 1:u8 hashes:u8 words:u32 u64*  (bloom)
+//!   list := n:u32 u64*n
+//!   ack  := generation:u64 the receiver holds after applying (0: nothing; send full).
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
+use libp2p::swarm::ConnectionId;
+use libp2p::{PeerId, StreamProtocol};
+use tokio::sync::Semaphore;
+
+use crate::swarm::SwarmHandle;
+
+/// Largest holdings message accepted (a full exact set of ~500k items).
+pub const MAX_HOLDINGS_MESSAGE: usize = 8 * 1024 * 1024;
+/// Largest number of fingerprints in one list or exact set.
+const MAX_ITEMS: usize = MAX_HOLDINGS_MESSAGE / 8;
+/// Bloom sizing: ~1% false positives at 10 bits and 7 probes per item.
+pub const BLOOM_BITS_PER_ITEM: usize = 10;
+pub const BLOOM_HASHES: u8 = 7;
+/// Most LAN peers whose holdings are kept; a push from one more is not stored (ack 0).
+pub const MAX_HOLDINGS_PEERS: usize = 64;
+
+const VERSION: u8 = 1;
+const KIND_FULL: u8 = 0;
+const KIND_DELTA: u8 = 1;
+const SET_EXACT: u8 = 0;
+const SET_BLOOM: u8 = 1;
+
+/// Domain-separated 64-bit fingerprint of one item.
+fn fingerprint(domain: u8, item: &[u8]) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[domain]);
+    hasher.update(item);
+    let digest = hasher.finalize();
+    u64::from_be_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+/// Fingerprint of a 32-character nixbase32 store hash.
+pub fn store_fingerprint(store_hash: &str) -> u64 {
+    fingerprint(b's', store_hash.as_bytes())
+}
+
+/// Fingerprint of a signed NarHash (its 32 raw sha256 bytes).
+pub fn nar_fingerprint(nar_hash_sha256: &[u8; 32]) -> u64 {
+    fingerprint(b'n', nar_hash_sha256)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldingsEncoding {
+    Exact,
+    Bloom,
+}
+
+impl std::str::FromStr for HoldingsEncoding {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "exact" => Ok(Self::Exact),
+            "bloom" => Ok(Self::Bloom),
+            other => Err(format!(
+                "unknown LAN holdings encoding {other:?} (exact|bloom)"
+            )),
+        }
+    }
+}
+
+/// One peer's set of fingerprints, in either encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldingsSet {
+    /// Sorted, deduplicated.
+    Exact(Vec<u64>),
+    Bloom {
+        hashes: u8,
+        words: Vec<u64>,
+    },
+}
+
+impl HoldingsSet {
+    pub fn build(encoding: HoldingsEncoding, items: &BTreeSet<u64>) -> Self {
+        match encoding {
+            HoldingsEncoding::Exact => Self::Exact(items.iter().copied().collect()),
+            HoldingsEncoding::Bloom => {
+                let bits = (items.len() * BLOOM_BITS_PER_ITEM).max(64);
+                let mut set = Self::Bloom {
+                    hashes: BLOOM_HASHES,
+                    words: vec![0; bits.div_ceil(64)],
+                };
+                for item in items {
+                    set.insert(*item);
+                }
+                set
+            }
+        }
+    }
+
+    /// Bit positions of `item` in a filter of `bits` bits (double hashing).
+    fn bloom_positions(item: u64, hashes: u8, bits: u64) -> impl Iterator<Item = u64> {
+        let step = item.rotate_left(32) | 1;
+        (0..u64::from(hashes)).map(move |i| item.wrapping_add(i.wrapping_mul(step)) % bits)
+    }
+
+    pub fn contains(&self, item: u64) -> bool {
+        match self {
+            Self::Exact(items) => items.binary_search(&item).is_ok(),
+            Self::Bloom { hashes, words } => {
+                let bits = words.len() as u64 * 64;
+                Self::bloom_positions(item, *hashes, bits)
+                    .all(|bit| words[(bit / 64) as usize] & (1 << (bit % 64)) != 0)
+            }
+        }
+    }
+
+    /// Bloom only; exact sets are built sorted and changed by [`Self::apply`].
+    fn insert(&mut self, item: u64) {
+        if let Self::Bloom { hashes, words } = self {
+            let bits = words.len() as u64 * 64;
+            for bit in Self::bloom_positions(item, *hashes, bits) {
+                words[(bit / 64) as usize] |= 1 << (bit % 64);
+            }
+        }
+    }
+
+    /// Apply a delta. Exact sets merge in one pass (O(n + k log k)); a Bloom filter cannot
+    /// forget, so a removed item stays a false positive until the sender's next full set.
+    fn apply(&mut self, added: &[u64], removed: &[u64]) {
+        match self {
+            Self::Exact(items) => {
+                let removed: BTreeSet<u64> = removed.iter().copied().collect();
+                let mut added: Vec<u64> = added.to_vec();
+                added.sort_unstable();
+                added.dedup();
+                let mut merged = Vec::with_capacity(items.len() + added.len());
+                let mut new = added.into_iter().peekable();
+                for item in items.iter().copied() {
+                    while let Some(next) = new.next_if(|n| *n < item) {
+                        merged.push(next);
+                    }
+                    new.next_if_eq(&item);
+                    merged.push(item);
+                }
+                merged.extend(new);
+                merged.retain(|item| !removed.contains(item));
+                *items = merged;
+            }
+            Self::Bloom { .. } => {
+                for item in added {
+                    self.insert(*item);
+                }
+            }
+        }
+    }
+
+    /// Bytes held in memory for this set (the payload, not the container overhead).
+    pub fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Exact(items) => items.len() * 8,
+            Self::Bloom { words, .. } => words.len() * 8,
+        }
+    }
+}
+
+/// The net change between two generations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HoldingsDelta {
+    pub store_added: Vec<u64>,
+    pub store_removed: Vec<u64>,
+    pub nar_added: Vec<u64>,
+    pub nar_removed: Vec<u64>,
+}
+
+impl HoldingsDelta {
+    fn is_empty(&self) -> bool {
+        self.store_added.is_empty()
+            && self.store_removed.is_empty()
+            && self.nar_added.is_empty()
+            && self.nar_removed.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldingsMessage {
+    Full {
+        generation: u64,
+        store: HoldingsSet,
+        nar: HoldingsSet,
+    },
+    Delta {
+        base: u64,
+        generation: u64,
+        delta: HoldingsDelta,
+    },
+}
+
+fn put_list(out: &mut Vec<u8>, items: &[u64]) {
+    out.extend_from_slice(&(items.len() as u32).to_be_bytes());
+    for item in items {
+        out.extend_from_slice(&item.to_be_bytes());
+    }
+}
+
+fn put_set(out: &mut Vec<u8>, set: &HoldingsSet) {
+    match set {
+        HoldingsSet::Exact(items) => {
+            out.push(SET_EXACT);
+            put_list(out, items);
+        }
+        HoldingsSet::Bloom { hashes, words } => {
+            out.push(SET_BLOOM);
+            out.push(*hashes);
+            put_list(out, words);
+        }
+    }
+}
+
+impl HoldingsMessage {
+    pub fn generation(&self) -> u64 {
+        match self {
+            Self::Full { generation, .. } | Self::Delta { generation, .. } => *generation,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![VERSION];
+        match self {
+            Self::Full {
+                generation,
+                store,
+                nar,
+            } => {
+                out.push(KIND_FULL);
+                out.extend_from_slice(&generation.to_be_bytes());
+                put_set(&mut out, store);
+                put_set(&mut out, nar);
+            }
+            Self::Delta {
+                base,
+                generation,
+                delta,
+            } => {
+                out.push(KIND_DELTA);
+                out.extend_from_slice(&generation.to_be_bytes());
+                out.extend_from_slice(&base.to_be_bytes());
+                for list in [
+                    &delta.store_added,
+                    &delta.store_removed,
+                    &delta.nar_added,
+                    &delta.nar_removed,
+                ] {
+                    put_list(&mut out, list);
+                }
+            }
+        }
+        out
+    }
+
+    /// Strict decode: unknown version/kind/set tag, an exact set that is not strictly
+    /// increasing, a malformed Bloom filter, or trailing bytes are all rejected.
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_HOLDINGS_MESSAGE {
+            return Err("holdings message too large".into());
+        }
+        let mut reader = Reader { bytes, at: 0 };
+        if reader.u8()? != VERSION {
+            return Err("unknown holdings version".into());
+        }
+        let kind = reader.u8()?;
+        let generation = reader.u64()?;
+        if generation == 0 {
+            return Err("holdings generation 0 is reserved".into());
+        }
+        let message = match kind {
+            KIND_FULL => Self::Full {
+                generation,
+                store: reader.set()?,
+                nar: reader.set()?,
+            },
+            KIND_DELTA => {
+                let base = reader.u64()?;
+                let delta = HoldingsDelta {
+                    store_added: reader.list()?,
+                    store_removed: reader.list()?,
+                    nar_added: reader.list()?,
+                    nar_removed: reader.list()?,
+                };
+                // base == generation is the empty "are we in sync?" probe.
+                if base > generation || (base == generation && !delta.is_empty()) {
+                    return Err("holdings delta does not move forward".into());
+                }
+                Self::Delta {
+                    base,
+                    generation,
+                    delta,
+                }
+            }
+            _ => return Err("unknown holdings message kind".into()),
+        };
+        if reader.at != bytes.len() {
+            return Err("trailing bytes after holdings message".into());
+        }
+        Ok(message)
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        let end = self
+            .at
+            .checked_add(n)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or("truncated holdings message")?;
+        let out = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(out)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_be_bytes(self.take(4)?.try_into().expect("4")))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().expect("8")))
+    }
+    fn list(&mut self) -> Result<Vec<u64>, String> {
+        let n = self.u32()? as usize;
+        if n > MAX_ITEMS {
+            return Err("holdings list too long".into());
+        }
+        (0..n).map(|_| self.u64()).collect()
+    }
+    fn set(&mut self) -> Result<HoldingsSet, String> {
+        match self.u8()? {
+            SET_EXACT => {
+                let items = self.list()?;
+                if items.windows(2).any(|w| w[0] >= w[1]) {
+                    return Err("exact holdings set not strictly sorted".into());
+                }
+                Ok(HoldingsSet::Exact(items))
+            }
+            SET_BLOOM => {
+                let hashes = self.u8()?;
+                let words = self.list()?;
+                if hashes == 0 || hashes > 32 || words.is_empty() {
+                    return Err("malformed Bloom holdings filter".into());
+                }
+                Ok(HoldingsSet::Bloom { hashes, words })
+            }
+            _ => Err("unknown holdings set encoding".into()),
+        }
+    }
+}
+
+/// What one remote peer told us it holds.
+#[derive(Debug, Clone)]
+struct PeerState {
+    generation: u64,
+    store: HoldingsSet,
+    nar: HoldingsSet,
+}
+
+/// Consumer side: the latest holdings of every LAN peer that pushed one. Callers combine
+/// it with liveness and connection state; this only answers set membership.
+#[derive(Debug, Default)]
+pub struct PeerHoldings {
+    peers: Mutex<HashMap<PeerId, PeerState>>,
+}
+
+impl PeerHoldings {
+    /// Apply a pushed message from `peer`; returns the generation now held (the ack).
+    pub fn apply(&self, peer: PeerId, message: HoldingsMessage) -> u64 {
+        let mut peers = self.peers.lock().expect("peer holdings poisoned");
+        if peers.len() >= MAX_HOLDINGS_PEERS && !peers.contains_key(&peer) {
+            return 0;
+        }
+        match message {
+            HoldingsMessage::Full {
+                generation,
+                store,
+                nar,
+            } => {
+                peers.insert(
+                    peer,
+                    PeerState {
+                        generation,
+                        store,
+                        nar,
+                    },
+                );
+                generation
+            }
+            HoldingsMessage::Delta {
+                base,
+                generation,
+                delta,
+            } => {
+                let Some(state) = peers.get_mut(&peer) else {
+                    return 0;
+                };
+                if state.generation != base || base == generation {
+                    return state.generation;
+                }
+                state.store.apply(&delta.store_added, &delta.store_removed);
+                state.nar.apply(&delta.nar_added, &delta.nar_removed);
+                state.generation = generation;
+                generation
+            }
+        }
+    }
+
+    /// The generation held for `peer`, if it ever pushed (an ack for an empty delta).
+    pub fn generation(&self, peer: &PeerId) -> Option<u64> {
+        let peers = self.peers.lock().expect("peer holdings poisoned");
+        peers.get(peer).map(|s| s.generation)
+    }
+
+    /// `None`: `peer` never pushed holdings (an older node; ask it the old way).
+    pub fn may_hold_store(&self, peer: &PeerId, store_hash: &str) -> Option<bool> {
+        let item = store_fingerprint(store_hash);
+        let peers = self.peers.lock().expect("peer holdings poisoned");
+        peers.get(peer).map(|s| s.store.contains(item))
+    }
+
+    /// `None`: `peer` never pushed holdings.
+    pub fn may_hold_nar(&self, peer: &PeerId, nar_hash_sha256: &[u8; 32]) -> Option<bool> {
+        let item = nar_fingerprint(nar_hash_sha256);
+        let peers = self.peers.lock().expect("peer holdings poisoned");
+        peers.get(peer).map(|s| s.nar.contains(item))
+    }
+
+    /// Forget peers for which `keep` is false (disconnected ones).
+    pub fn retain(&self, mut keep: impl FnMut(&PeerId) -> bool) {
+        self.peers
+            .lock()
+            .expect("peer holdings poisoned")
+            .retain(|peer, _| keep(peer));
+    }
+
+    /// (peers, bytes of set payload held) for observability.
+    pub fn footprint(&self) -> (usize, usize) {
+        let peers = self.peers.lock().expect("peer holdings poisoned");
+        let bytes = peers
+            .values()
+            .map(|s| s.store.memory_bytes() + s.nar.memory_bytes())
+            .sum();
+        (peers.len(), bytes)
+    }
+}
+
+/// What this node can serve right now, as fingerprints.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalHoldings {
+    pub store: BTreeSet<u64>,
+    pub nar: BTreeSet<u64>,
+}
+
+impl LocalHoldings {
+    pub fn len(&self) -> usize {
+        self.store.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.store.is_empty()
+    }
+}
+
+/// How many generations of deltas the publisher keeps; a peer further behind gets a full set.
+const HISTORY: usize = 64;
+
+/// Sender side: turns successive snapshots of [`LocalHoldings`] into generations and
+/// decides, per receiver ack, whether a delta or a full set goes out. Pure; the push
+/// loop owns the IO.
+#[derive(Debug)]
+pub struct HoldingsPublisher {
+    encoding: HoldingsEncoding,
+    generation: u64,
+    current: LocalHoldings,
+    /// (generation reached, delta that reached it), oldest first.
+    history: VecDeque<(u64, HoldingsDelta)>,
+    /// Items removed since the last full snapshot a Bloom receiver could have built on.
+    removed_since_full: usize,
+    /// Set size at the last full snapshot (a Bloom filter sized for it saturates as it grows).
+    len_at_full: usize,
+}
+
+fn diff(old: &BTreeSet<u64>, new: &BTreeSet<u64>) -> (Vec<u64>, Vec<u64>) {
+    (
+        new.difference(old).copied().collect(),
+        old.difference(new).copied().collect(),
+    )
+}
+
+impl HoldingsPublisher {
+    pub fn new(encoding: HoldingsEncoding) -> Self {
+        Self {
+            encoding,
+            generation: 1,
+            current: LocalHoldings::default(),
+            history: VecDeque::new(),
+            removed_since_full: 0,
+            len_at_full: 0,
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn encoding(&self) -> HoldingsEncoding {
+        self.encoding
+    }
+
+    /// Record a new snapshot; returns whether it changed anything.
+    pub fn update(&mut self, next: LocalHoldings) -> bool {
+        let (store_added, store_removed) = diff(&self.current.store, &next.store);
+        let (nar_added, nar_removed) = diff(&self.current.nar, &next.nar);
+        let delta = HoldingsDelta {
+            store_added,
+            store_removed,
+            nar_added,
+            nar_removed,
+        };
+        if delta.is_empty() {
+            return false;
+        }
+        self.removed_since_full += delta.store_removed.len() + delta.nar_removed.len();
+        self.generation += 1;
+        self.history.push_back((self.generation, delta));
+        while self.history.len() > HISTORY {
+            self.history.pop_front();
+        }
+        self.current = next;
+        true
+    }
+
+    /// Bloom receivers keep removed items and a filter sized for the last full set, so
+    /// after enough churn everyone gets a fresh full filter.
+    fn bloom_stale(&self) -> bool {
+        self.encoding == HoldingsEncoding::Bloom
+            && (self.removed_since_full * 4 > self.len_at_full.max(16)
+                || self.current.len() > self.len_at_full.max(16) * 3 / 2)
+    }
+
+    pub fn full(&mut self) -> HoldingsMessage {
+        self.removed_since_full = 0;
+        self.len_at_full = self.current.len();
+        HoldingsMessage::Full {
+            generation: self.generation,
+            store: HoldingsSet::build(self.encoding, &self.current.store),
+            nar: HoldingsSet::build(self.encoding, &self.current.nar),
+        }
+    }
+
+    /// The message for a receiver that acked `acked` (0: nothing). `None`: it is current.
+    pub fn message_for(&mut self, acked: u64) -> Option<HoldingsMessage> {
+        if acked == self.generation {
+            return None;
+        }
+        if acked == 0 || acked > self.generation || self.bloom_stale() {
+            return Some(self.full());
+        }
+        let Some(oldest_base) = self.history.front().map(|(g, _)| g - 1) else {
+            return Some(self.full());
+        };
+        if acked < oldest_base {
+            return Some(self.full());
+        }
+        // Net change since `acked`: replay the deltas after it.
+        let mut store = (BTreeSet::new(), BTreeSet::new());
+        let mut nar = (BTreeSet::new(), BTreeSet::new());
+        for (_, delta) in self.history.iter().filter(|(g, _)| *g > acked) {
+            for (net, added, removed) in [
+                (&mut store, &delta.store_added, &delta.store_removed),
+                (&mut nar, &delta.nar_added, &delta.nar_removed),
+            ] {
+                for item in added {
+                    net.1.remove(item);
+                    net.0.insert(*item);
+                }
+                for item in removed {
+                    net.0.remove(item);
+                    net.1.insert(*item);
+                }
+            }
+        }
+        Some(HoldingsMessage::Delta {
+            base: acked,
+            generation: self.generation,
+            delta: HoldingsDelta {
+                store_added: store.0.into_iter().collect(),
+                store_removed: store.1.into_iter().collect(),
+                nar_added: nar.0.into_iter().collect(),
+                nar_removed: nar.1.into_iter().collect(),
+            },
+        })
+    }
+
+    /// An empty delta at the current generation: a cheap "are we in sync?" probe that
+    /// never changes the receiver's state; its ack says what the receiver holds.
+    pub fn keepalive(&self) -> HoldingsMessage {
+        HoldingsMessage::Delta {
+            base: self.generation,
+            generation: self.generation,
+            delta: HoldingsDelta::default(),
+        }
+    }
+}
+
+// ---- IO: the push protocol over libp2p streams ----------------------------------------
+
+/// Implemented by the composition root: what this node can serve right now. Called once
+/// per [`PUSH_TICK`]; must be cheap (an in-memory snapshot).
+pub trait HoldingsSource: Send + Sync {
+    fn holdings(&self) -> LocalHoldings;
+}
+
+/// How often the local snapshot is diffed and out-of-step peers are pushed to.
+pub const PUSH_TICK: Duration = Duration::from_millis(200);
+/// How often an in-sync peer gets an empty probe, so a receiver that lost its state
+/// (restart without a new connection) is noticed and re-sent a full set.
+pub const KEEPALIVE: Duration = Duration::from_secs(10);
+/// Bound on one push exchange (open, write, ack).
+pub const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
+/// A peer that does not speak the protocol (an older node) is retried this late.
+const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60);
+
+/// The receive + push loops; dropping it stops both.
+pub use crate::swarm::abort::AbortOnDropHandle as LanHoldingsTask;
+
+#[derive(Debug)]
+struct PushTarget {
+    connection: ConnectionId,
+    acked: u64,
+    last_push: Instant,
+    in_flight: bool,
+}
+
+async fn read_message(stream: &mut libp2p::Stream) -> Result<HoldingsMessage, String> {
+    let mut size = [0u8; 4];
+    stream
+        .read_exact(&mut size)
+        .await
+        .map_err(|e| e.to_string())?;
+    let size = u32::from_be_bytes(size) as usize;
+    if size > MAX_HOLDINGS_MESSAGE {
+        return Err("holdings message too large".into());
+    }
+    let mut bytes = vec![0u8; size];
+    stream
+        .read_exact(&mut bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    HoldingsMessage::decode(&bytes)
+}
+
+/// One push: write the framed message, read the receiver's ack.
+async fn push_once(
+    mut control: libp2p_stream::Control,
+    peer: PeerId,
+    connection: ConnectionId,
+    protocol: StreamProtocol,
+    bytes: Vec<u8>,
+) -> Result<u64, PushError> {
+    let exchange = async {
+        let mut stream = control
+            .open_stream_on_connection(peer, connection, protocol)
+            .await
+            .map_err(|e| match e {
+                libp2p_stream::OpenStreamError::UnsupportedProtocol(_) => PushError::Unsupported,
+                other => PushError::Failed(other.to_string()),
+            })?;
+        let io = |e: std::io::Error| PushError::Failed(e.to_string());
+        stream
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .await
+            .map_err(io)?;
+        stream.write_all(&bytes).await.map_err(io)?;
+        stream.flush().await.map_err(io)?;
+        let mut ack = [0u8; 8];
+        stream.read_exact(&mut ack).await.map_err(io)?;
+        let _ = stream.close().await;
+        Ok(u64::from_be_bytes(ack))
+    };
+    tokio::time::timeout(PUSH_TIMEOUT, exchange)
+        .await
+        .unwrap_or_else(|_| Err(PushError::Failed("push timed out".into())))
+}
+
+#[derive(Debug)]
+enum PushError {
+    Unsupported,
+    Failed(String),
+}
+
+impl SwarmHandle {
+    /// Run the LAN holdings exchange: accept pushes from LAN peers into
+    /// [`SwarmHandle::lan_holdings`] and, with a `source`, push this node's holdings to
+    /// every LAN-connected peer. Refused without LAN confinement.
+    pub fn run_lan_holdings(
+        &self,
+        source: Option<(HoldingsEncoding, Arc<dyn HoldingsSource>)>,
+    ) -> Result<LanHoldingsTask, String> {
+        let protocol = self.lan_holdings_protocol()?;
+        let mut incoming = self
+            .metadata_control()
+            .accept(protocol.clone())
+            .map_err(|e| e.to_string())?;
+        let handle = self.clone();
+        let slots = Arc::new(Semaphore::new(4));
+        Ok(LanHoldingsTask::new(tokio::spawn(async move {
+            let mut publisher = source
+                .as_ref()
+                .map(|(encoding, _)| HoldingsPublisher::new(*encoding));
+            let mut targets: HashMap<PeerId, PushTarget> = HashMap::new();
+            let mut unsupported: HashMap<PeerId, Instant> = HashMap::new();
+            let mut receives = tokio::task::JoinSet::new();
+            let mut pushes = tokio::task::JoinSet::new();
+            let mut tick = tokio::time::interval(PUSH_TICK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    Some(_) = receives.join_next(), if !receives.is_empty() => {}
+                    Some(done) = pushes.join_next(), if !pushes.is_empty() => {
+                        let Ok((peer, connection, sent, result)) = done else { continue };
+                        let Some(target) = targets.get_mut(&peer) else { continue };
+                        if target.connection != connection { continue; }
+                        target.in_flight = false;
+                        match result {
+                            Ok(ack) => {
+                                tracing::debug!(%peer, sent, ack, "LAN holdings pushed");
+                                target.acked = ack;
+                            }
+                            Err(PushError::Unsupported) => {
+                                tracing::info!(%peer, "LAN peer does not speak the holdings protocol");
+                                unsupported.insert(peer, Instant::now() + UNSUPPORTED_RETRY);
+                                targets.remove(&peer);
+                            }
+                            Err(PushError::Failed(why)) => {
+                                tracing::debug!(%peer, %why, "LAN holdings push failed; will retry");
+                                target.acked = 0;
+                            }
+                        }
+                    }
+                    item = incoming.next() => {
+                        let Some((peer, connection, mut stream)) = item else { break };
+                        if !handle.metadata_connection_permitted(peer, connection) { continue; }
+                        let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                        let holdings = handle.lan_holdings().clone();
+                        receives.spawn(async move {
+                            let _permit = permit;
+                            let exchange = async {
+                                let message = read_message(&mut stream).await?;
+                                let generation = message.generation();
+                                let ack = holdings.apply(peer, message);
+                                tracing::debug!(%peer, generation, ack, "LAN holdings received");
+                                stream.write_all(&ack.to_be_bytes()).await.map_err(|e| e.to_string())?;
+                                stream.close().await.map_err(|e| e.to_string())
+                            };
+                            match tokio::time::timeout(PUSH_TIMEOUT, exchange).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(why)) => tracing::debug!(%peer, %why, "LAN holdings push rejected"),
+                                Err(_) => tracing::debug!(%peer, "LAN holdings push timed out"),
+                            }
+                        });
+                    }
+                    _ = tick.tick() => {
+                        let connected = handle.lan_connected_peers();
+                        let live: HashMap<PeerId, ConnectionId> = connected.iter().copied().collect();
+                        // Holdings of a peer we are no longer LAN-connected to are dropped; it
+                        // pushes a full set again on its next connection.
+                        handle.lan_holdings().retain(|peer| live.contains_key(peer));
+                        targets.retain(|peer, _| live.contains_key(peer));
+                        let (Some(publisher), Some((_, source))) = (publisher.as_mut(), source.as_ref()) else {
+                            continue;
+                        };
+                        let snapshot = source.holdings();
+                        if publisher.update(snapshot) {
+                            tracing::debug!(
+                                generation = publisher.generation(),
+                                encoding = ?publisher.encoding(),
+                                "LAN holdings changed"
+                            );
+                        }
+                        let now = Instant::now();
+                        unsupported.retain(|_, until| *until > now);
+                        for (peer, connection) in connected {
+                            if unsupported.contains_key(&peer) { continue; }
+                            let target = targets.entry(peer).or_insert(PushTarget {
+                                connection,
+                                acked: 0,
+                                last_push: now,
+                                in_flight: false,
+                            });
+                            if target.connection != connection {
+                                // A new connection: the receiver may have restarted.
+                                *target = PushTarget { connection, acked: 0, last_push: now, in_flight: false };
+                            }
+                            if target.in_flight { continue; }
+                            let message = match publisher.message_for(target.acked) {
+                                Some(message) => message,
+                                None if now.duration_since(target.last_push) >= KEEPALIVE => publisher.keepalive(),
+                                None => continue,
+                            };
+                            let bytes = message.encode();
+                            let sent = bytes.len();
+                            if matches!(message, HoldingsMessage::Full { .. }) {
+                                tracing::info!(%peer, bytes = sent, generation = message.generation(), "LAN holdings full set pushed");
+                            }
+                            target.in_flight = true;
+                            target.last_push = now;
+                            let control = handle.metadata_control();
+                            let protocol = protocol.clone();
+                            pushes.spawn(async move {
+                                (peer, connection, sent, push_once(control, peer, connection, protocol, bytes).await)
+                            });
+                        }
+                    }
+                }
+            }
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items(range: std::ops::Range<u64>) -> BTreeSet<u64> {
+        range.map(|i| fingerprint(b'x', &i.to_be_bytes())).collect()
+    }
+
+    fn holdings(range: std::ops::Range<u64>) -> LocalHoldings {
+        LocalHoldings {
+            store: items(range.clone()),
+            nar: range.map(|i| fingerprint(b'y', &i.to_be_bytes())).collect(),
+        }
+    }
+
+    #[test]
+    fn both_encodings_have_no_false_negatives_and_bloom_stays_near_one_percent() {
+        let held = items(0..5000);
+        let absent = items(5000..25_000);
+        for encoding in [HoldingsEncoding::Exact, HoldingsEncoding::Bloom] {
+            let set = HoldingsSet::build(encoding, &held);
+            assert!(held.iter().all(|i| set.contains(*i)), "{encoding:?}");
+            let false_positives = absent.iter().filter(|i| set.contains(**i)).count();
+            match encoding {
+                HoldingsEncoding::Exact => assert_eq!(false_positives, 0),
+                // 1% of 20000 is 200; allow sampling noise but catch a broken filter.
+                HoldingsEncoding::Bloom => assert!(false_positives < 400, "{false_positives}"),
+            }
+        }
+    }
+
+    #[test]
+    fn messages_round_trip_and_reject_malformed_input() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..10));
+        for encoding in [HoldingsEncoding::Exact, HoldingsEncoding::Bloom] {
+            let mut p = HoldingsPublisher::new(encoding);
+            p.update(holdings(0..10));
+            let full = p.full();
+            assert_eq!(HoldingsMessage::decode(&full.encode()).unwrap(), full);
+        }
+        p_round_trip_delta(&mut publisher);
+        let bytes = publisher.full().encode();
+        assert!(HoldingsMessage::decode(&bytes[..bytes.len() - 1]).is_err());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(HoldingsMessage::decode(&trailing).is_err());
+        let mut version = bytes.clone();
+        version[0] = 2;
+        assert!(HoldingsMessage::decode(&version).is_err());
+        // An exact set out of order is rejected (a receiver relies on binary search).
+        let unsorted = HoldingsMessage::Full {
+            generation: 3,
+            store: HoldingsSet::Exact(vec![2, 1]),
+            nar: HoldingsSet::Exact(vec![]),
+        };
+        assert!(HoldingsMessage::decode(&unsorted.encode()).is_err());
+    }
+
+    fn p_round_trip_delta(publisher: &mut HoldingsPublisher) {
+        let acked = publisher.generation();
+        publisher.update(holdings(5..12));
+        let delta = publisher.message_for(acked).unwrap();
+        assert!(matches!(delta, HoldingsMessage::Delta { .. }));
+        assert_eq!(HoldingsMessage::decode(&delta.encode()).unwrap(), delta);
+    }
+
+    #[test]
+    fn receiver_follows_full_then_deltas_and_asks_for_full_when_out_of_step() {
+        for encoding in [HoldingsEncoding::Exact, HoldingsEncoding::Bloom] {
+            let peer = PeerId::random();
+            let receiver = PeerHoldings::default();
+            let mut publisher = HoldingsPublisher::new(encoding);
+            publisher.update(holdings(0..100));
+            let mut acked = 0;
+            for next in [0..150, 10..150, 10..151] {
+                publisher.update(holdings(next));
+                let message = publisher.message_for(acked).unwrap();
+                acked = receiver.apply(peer, message);
+                assert_eq!(acked, publisher.generation());
+                assert!(publisher.message_for(acked).is_none(), "in sync");
+            }
+            let held = holdings(10..151);
+            let state = receiver.peers.lock().unwrap().get(&peer).unwrap().clone();
+            assert!(held.store.iter().all(|item| state.store.contains(*item)));
+            if encoding == HoldingsEncoding::Exact {
+                let removed = items(0..10);
+                let state = receiver.peers.lock().unwrap().get(&peer).unwrap().clone();
+                assert!(removed.iter().all(|i| !state.store.contains(*i)));
+            }
+            // A receiver that restarted (no state) acks 0 to a delta: the sender goes full.
+            let fresh = PeerHoldings::default();
+            assert_eq!(fresh.apply(peer, publisher.keepalive()), 0);
+            assert!(matches!(
+                publisher.message_for(0),
+                Some(HoldingsMessage::Full { .. })
+            ));
+            assert_eq!(fresh.may_hold_store(&PeerId::random(), "x"), None);
+        }
+    }
+
+    /// Random snapshot evolution, random ack loss: an exact receiver always converges to
+    /// the publisher's set, a Bloom one never misses a held item.
+    #[test]
+    fn receiver_converges_under_random_churn_and_lost_acks() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for encoding in [HoldingsEncoding::Exact, HoldingsEncoding::Bloom] {
+            let peer = PeerId::random();
+            let receiver = PeerHoldings::default();
+            let mut publisher = HoldingsPublisher::new(encoding);
+            let mut live: BTreeSet<u64> = BTreeSet::new();
+            let mut acked = 0;
+            for _ in 0..500 {
+                for _ in 0..(next() % 5) {
+                    let item = next() % 300;
+                    if next() % 3 == 0 {
+                        live.remove(&item);
+                    } else {
+                        live.insert(item);
+                    }
+                }
+                publisher.update(LocalHoldings {
+                    store: live.clone(),
+                    nar: live.iter().map(|i| i + 1000).collect(),
+                });
+                let Some(message) = publisher.message_for(acked) else {
+                    continue;
+                };
+                let message = HoldingsMessage::decode(&message.encode()).unwrap();
+                let ack = receiver.apply(peer, message);
+                if next() % 4 != 0 {
+                    acked = ack; // otherwise the ack is lost; the sender keeps the old one
+                }
+                if ack == publisher.generation() {
+                    let state = receiver.peers.lock().unwrap().get(&peer).unwrap().clone();
+                    assert!(
+                        live.iter().all(|i| state.store.contains(*i)),
+                        "{encoding:?}"
+                    );
+                    assert!(live.iter().all(|i| state.nar.contains(i + 1000)));
+                    if encoding == HoldingsEncoding::Exact {
+                        assert_eq!(
+                            state.store,
+                            HoldingsSet::Exact(live.iter().copied().collect())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_receiver_far_behind_gets_a_full_set() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..1));
+        let old = publisher.generation();
+        for i in 1..(HISTORY as u64 + 5) {
+            publisher.update(holdings(0..i + 1));
+        }
+        assert!(matches!(
+            publisher.message_for(old),
+            Some(HoldingsMessage::Full { .. })
+        ));
+    }
+
+    #[test]
+    fn bloom_publisher_resends_full_after_heavy_churn() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        publisher.update(holdings(0..100));
+        let _ = publisher.full();
+        let acked = publisher.generation();
+        publisher.update(holdings(50..100));
+        assert!(matches!(
+            publisher.message_for(acked),
+            Some(HoldingsMessage::Full { .. })
+        ));
+    }
+
+    struct FixedSource(Mutex<LocalHoldings>);
+    impl HoldingsSource for FixedSource {
+        fn holdings(&self) -> LocalHoldings {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    fn node(seed: u8, confined: bool) -> crate::swarm::Node {
+        crate::swarm::Node::start(
+            crate::swarm::NodeConfig::new([seed; 32])
+                .with_network_scope("lan-holdings-test")
+                .with_lan_confinement(confined)
+                .with_relay_server(false),
+        )
+        .expect("test node")
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("condition within 10 s");
+    }
+
+    const HELD: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+    const LATER: &str = "zyxwvsrqpnmlkjihgfdcba9876543210";
+
+    fn local(store_hashes: &[&str]) -> LocalHoldings {
+        LocalHoldings {
+            store: store_hashes.iter().map(|h| store_fingerprint(h)).collect(),
+            nar: store_hashes
+                .iter()
+                .map(|h| nar_fingerprint(blake3::hash(h.as_bytes()).as_bytes()))
+                .collect(),
+        }
+    }
+
+    /// Two LAN-confined lan-share nodes: the publisher's full set and then its delta reach
+    /// the consumer, which answers membership locally.
+    #[tokio::test]
+    async fn lan_confined_nodes_exchange_full_holdings_then_deltas() {
+        for encoding in [HoldingsEncoding::Exact, HoldingsEncoding::Bloom] {
+            let publisher = node(141, true);
+            let consumer = node(142, true);
+            publisher
+                .handle
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = publisher.handle.listen_addrs().await.remove(0);
+            let source = Arc::new(FixedSource(Mutex::new(local(&[HELD]))));
+            let _push = publisher
+                .handle
+                .run_lan_holdings(Some((encoding, source.clone() as Arc<dyn HoldingsSource>)))
+                .unwrap();
+            let _accept = consumer.handle.run_lan_holdings(None).unwrap();
+            consumer.handle.dial(address).await.unwrap();
+            let peer = publisher.peer_id;
+            let holdings = consumer.handle.lan_holdings().clone();
+            wait_until(|| holdings.may_hold_store(&peer, HELD) == Some(true)).await;
+            assert_eq!(holdings.may_hold_store(&peer, LATER), Some(false));
+            *source.0.lock().unwrap() = local(&[HELD, LATER]);
+            wait_until(|| holdings.may_hold_store(&peer, LATER) == Some(true)).await;
+            let nar = blake3::hash(LATER.as_bytes());
+            assert_eq!(holdings.may_hold_nar(&peer, nar.as_bytes()), Some(true));
+        }
+    }
+
+    /// Public-share keeps the no-enumeration rule: a node without LAN confinement can neither
+    /// run the exchange nor accept a list, and a lan-share node's push to it is refused.
+    #[tokio::test]
+    async fn public_share_never_sends_or_accepts_a_holdings_list() {
+        let public = node(143, false);
+        let refused = public.handle.run_lan_holdings(Some((
+            HoldingsEncoding::Exact,
+            Arc::new(FixedSource(Mutex::new(local(&[HELD])))) as Arc<dyn HoldingsSource>,
+        )));
+        assert!(matches!(refused, Err(why) if why.contains("LAN confinement")));
+        assert!(public.handle.run_lan_holdings(None).is_err());
+        assert!(public.handle.lan_connected_peers().is_empty());
+
+        // A lan-share node connected to the public node: its push cannot land.
+        let lan = node(144, true);
+        lan.handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = lan.handle.listen_addrs().await.remove(0);
+        let _push = lan
+            .handle
+            .run_lan_holdings(Some((
+                HoldingsEncoding::Exact,
+                Arc::new(FixedSource(Mutex::new(local(&[HELD])))) as Arc<dyn HoldingsSource>,
+            )))
+            .unwrap();
+        let _ = public.handle.dial(address).await;
+        let public_peer = public.peer_id;
+        wait_until(|| {
+            lan.handle
+                .lan_connected_peers()
+                .iter()
+                .any(|(p, _)| *p == public_peer)
+        })
+        .await;
+        tokio::time::sleep(PUSH_TICK * 5).await;
+        assert_eq!(public.handle.lan_holdings().footprint(), (0, 0));
+        assert_eq!(public.handle.lan_holdings().generation(&lan.peer_id), None);
+    }
+
+    #[test]
+    fn peer_cap_refuses_one_more_peer() {
+        let receiver = PeerHoldings::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..3));
+        for _ in 0..MAX_HOLDINGS_PEERS {
+            assert_ne!(receiver.apply(PeerId::random(), publisher.full()), 0);
+        }
+        assert_eq!(receiver.apply(PeerId::random(), publisher.full()), 0);
+    }
+}

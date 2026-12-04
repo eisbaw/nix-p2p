@@ -101,6 +101,7 @@ SCANNED = [
     "task269_compression_sweep.py",
     "task269_crossover.py",
     "value_thesis.py",
+    "vm_tournament_cdn.py",
     "check-streaming-manifest.py",
 ]
 

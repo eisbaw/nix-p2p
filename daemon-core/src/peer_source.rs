@@ -85,6 +85,35 @@ pub struct PeerFabricNarSource {
 }
 
 impl PeerFabricNarSource {
+    /// Run `work` while at least one LAN holder of `nar_hash` is usable; `None` once every
+    /// known holder stopped answering (TASK-335). A frozen peer keeps its connection, so a
+    /// kad walk or a stream open to it would otherwise wait out its whole deadline; liveness
+    /// flags it within about one ping interval plus its RTT timeout. Without holdings
+    /// knowledge `work` simply runs to completion.
+    async fn while_a_holder_lives<T>(
+        &self,
+        nar_hash: &[u8; 32],
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        const RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+        let alive = || {
+            self.fabric
+                .known_holders(nar_hash)
+                .is_none_or(|holders| holders.iter().any(|h| self.fabric.peer_usable(h)))
+        };
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                done = &mut work => return Some(done),
+                () = tokio::time::sleep(RECHECK) => {
+                    if !alive() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
     /// A source discovering + fetching through `fabric`, under the given bounds. The
     /// composition root (TASK-120) owns the numbers; this only enforces them.
     pub fn new(
@@ -261,6 +290,20 @@ impl NarSource for PeerFabricNarSource {
         })?;
         let content_key = ContentKey::derive_from_signed_nar_hash(canonical.as_bytes());
 
+        // lan-share holdings exchange (TASK-335): when no live LAN peer lists this NAR, a
+        // kad walk cannot find a serving peer either; fall back at once (a frozen peer would
+        // otherwise cost the discovery deadline).
+        if self
+            .fabric
+            .known_holders(canonical.as_bytes())
+            .is_some_and(|holders| !holders.iter().any(|h| self.fabric.peer_usable(h)))
+        {
+            self.record(crate::operator::LookupOutcome::Miss, None);
+            return Err(SourceError::Unreachable(format!(
+                "no live LAN peer holds {content_key} (holdings)"
+            )));
+        }
+
         // Discovery must come from the directory: no directory axis means this fabric cannot
         // answer (a misconfiguration), not a healthy miss - fail closed to fallback.
         let directory = self.fabric.provider_directory().ok_or_else(|| {
@@ -272,13 +315,21 @@ impl NarSource for PeerFabricNarSource {
         // Exact-key directory lookup, through the BOUND choke-point (TASK-100 AC#4): a
         // record whose own key is not the queried `content_key` is DROPPED, so a hostile
         // adapter cannot hand this direct caller holders of a key it did not name.
-        let mut records = match peer_fabric::find_providers_bound(
+        let lookup = peer_fabric::find_providers_bound(
             directory.as_ref(),
             &content_key,
             &self.discovery_budget,
-        )
-        .await
-        {
+        );
+        let Some(lookup) = self
+            .while_a_holder_lives(canonical.as_bytes(), lookup)
+            .await
+        else {
+            self.record(crate::operator::LookupOutcome::Unavailable, None);
+            return Err(SourceError::Unreachable(format!(
+                "every LAN holder of {content_key} stopped answering during discovery"
+            )));
+        };
+        let mut records = match lookup {
             Lookup::Found(records) => records,
             // A healthy authoritative absence: fast, clean miss -> upstream fallback (S2).
             Lookup::Miss => {
@@ -340,10 +391,18 @@ impl NarSource for PeerFabricNarSource {
                 };
                 let attempt = std::time::Instant::now();
                 let source = record.provider.to_hex();
-                match transfer
-                    .fetch_stream(content, offer, expected_size, &self.envelope)
+                let opened = self
+                    .while_a_holder_lives(
+                        canonical.as_bytes(),
+                        transfer.fetch_stream(content, offer, expected_size, &self.envelope),
+                    )
                     .await
-                {
+                    .unwrap_or_else(|| {
+                        Err(TransferError::Unavailable(
+                            "the LAN holder stopped answering while the stream opened".into(),
+                        ))
+                    });
+                match opened {
                     // The header phase passed inside the transfer (NotHeld/Declined/TooLarge/
                     // size-mismatch are Err below, BEFORE any body byte), so a genuine size-agreed
                     // NAR body follows and the 200 may be committed. Each leaf is gate-1 verified
@@ -454,6 +513,16 @@ impl RawServeDecision for PeerFabricRawServe {
         let Ok(canonical) = NarHashKey::from_str(nar_hash) else {
             return false;
         };
+        let worth_asking = |provider: &peer_fabric::NodeId| {
+            self.fabric.peer_usable(provider)
+                && peer_fabric::transfer_stats::global()
+                    .peer_beats_upstream(&provider.to_hex(), nar_size)
+        };
+        // lan-share holdings exchange (TASK-335): a local memory probe, no kad query. A
+        // stale or false-positive holder only costs the NAR fetch's clean fallback.
+        if let Some(holders) = self.fabric.listed_holders(canonical.as_bytes()) {
+            return holders.iter().any(worth_asking);
+        }
         let content_key = ContentKey::derive_from_signed_nar_hash(canonical.as_bytes());
         // No directory axis: this fabric cannot answer, so do NOT rewrite (serve the
         // verbatim compressed narinfo, which the HTTP path can still back).
@@ -471,11 +540,7 @@ impl RawServeDecision for PeerFabricRawServe {
         )
         .await
         {
-            Lookup::Found(records) => records.iter().any(|r| {
-                self.fabric.peer_usable(&r.provider)
-                    && peer_fabric::transfer_stats::global()
-                        .peer_beats_upstream(&r.provider.to_hex(), nar_size)
-            }),
+            Lookup::Found(records) => records.iter().any(|r| worth_asking(&r.provider)),
             Lookup::Miss | Lookup::Unavailable(_) => false,
         }
     }
@@ -634,6 +699,115 @@ mod shipped_path_tests {
             m2.last_lookup(),
             Some(crate::operator::LookupOutcome::Unavailable)
         );
+    }
+
+    /// A fabric whose lan-share holdings answer `holders` (TASK-335).
+    struct HoldingsFabric {
+        inner: FakeFabric,
+        holders: Option<Vec<NodeId>>,
+        /// `listed_holders` when it differs (a LAN peer that never pushed holdings).
+        listed: Option<Vec<NodeId>>,
+    }
+
+    impl peer_fabric::PeerFabric for HoldingsFabric {
+        fn node_id(&self) -> NodeId {
+            self.inner.node_id()
+        }
+        fn provider_directory(&self) -> Option<&Arc<dyn peer_fabric::ProviderDirectory>> {
+            self.inner.provider_directory()
+        }
+        fn announcer(&self) -> Option<&Arc<dyn peer_fabric::AvailabilityAnnouncer>> {
+            self.inner.announcer()
+        }
+        fn node_locator(&self) -> Option<&Arc<dyn peer_fabric::NodeLocator>> {
+            self.inner.node_locator()
+        }
+        fn transfer(
+            &self,
+            tag: peer_fabric::TransportTag,
+        ) -> Option<&dyn peer_fabric::NarTransfer> {
+            self.inner.transfer(tag)
+        }
+        fn server(&self) -> Option<&Arc<dyn peer_fabric::NarServer>> {
+            self.inner.server()
+        }
+        fn hold_query(&self) -> Option<&Arc<dyn peer_fabric::PeerHoldQuery>> {
+            self.inner.hold_query()
+        }
+        fn local_peers(&self) -> Option<&Arc<dyn peer_fabric::LocalPeerDiscovery>> {
+            self.inner.local_peers()
+        }
+        fn exposure_ledger(&self) -> &ExposureLedger {
+            self.inner.exposure_ledger()
+        }
+        fn known_holders(&self, _: &[u8; 32]) -> Option<Vec<NodeId>> {
+            self.holders.clone()
+        }
+        fn listed_holders(&self, nar: &[u8; 32]) -> Option<Vec<NodeId>> {
+            self.listed.clone().or_else(|| self.known_holders(nar))
+        }
+    }
+
+    /// TASK-335 AC#2: with holdings known, the raw-serve decision and a "nobody holds it"
+    /// NAR resolve are local probes; the provider directory (kad) is never consulted.
+    #[tokio::test]
+    async fn known_holdings_answer_without_consulting_the_directory() {
+        use crate::rewrite::RawServeDecision;
+        let ledger = Arc::new(ExposureLedger::new());
+        let fabric = |holders| {
+            Arc::new(HoldingsFabric {
+                inner: FakeFabric::upstream_only(NodeId::from_bytes([0x01; 32]))
+                    .with_provider_directory(Arc::new(FakeProviderDirectory::new(
+                        Lookup::Found(Vec::new()),
+                        vec![peer_fabric::Exposure::new(
+                            peer_fabric::Recipient::DhtNode,
+                            peer_fabric::Disclosed::ContentKey,
+                        )],
+                        ExposureSurface::none(),
+                        ledger.clone(),
+                    ))),
+                holders,
+                listed: None,
+            })
+        };
+        let nar_hash = NarHashKey::from_sha256_bytes([0x11; 32]).to_string();
+        let holder = NodeId::from_bytes([0x07; 32]);
+        let yes =
+            super::PeerFabricRawServe::new(fabric(Some(vec![holder])), DiscoveryBudget::default());
+        assert!(
+            yes.will_serve_raw(&nar_hash).await,
+            "a live listed holder serves raw"
+        );
+        let no =
+            super::PeerFabricRawServe::new(fabric(Some(Vec::new())), DiscoveryBudget::default());
+        assert!(!no.will_serve_raw(&nar_hash).await);
+        let source = PeerFabricNarSource::new(
+            fabric(Some(Vec::new())),
+            DiscoveryBudget::default(),
+            SafetyEnvelope::default(),
+        );
+        match source.resolve(&signed_key(), None).await {
+            Err(SourceError::Unreachable(why)) => assert!(why.contains("holdings"), "{why}"),
+            _ => panic!("no listed holder must fall back at once"),
+        }
+        assert!(
+            ledger.is_empty(),
+            "the directory was consulted despite known holdings"
+        );
+        // A LAN peer that never pushed holdings (the content-free bootstrap router of the
+        // lan-overhead lab) makes the strict view unknown; the raw-serve decision still must
+        // not walk kad: that walk waited 5 s on a just-frozen peer (lan-overhead unreachable).
+        let router_connected = Arc::new(HoldingsFabric {
+            listed: Some(Vec::new()),
+            ..Arc::into_inner(fabric(None)).unwrap()
+        });
+        let probe = super::PeerFabricRawServe::new(router_connected, DiscoveryBudget::default());
+        assert!(!probe.will_serve_raw(&nar_hash).await);
+        assert!(ledger.is_empty(), "the raw-serve decision consulted kad");
+        // No holdings exchange at all (public-share): the directory is asked as before.
+        let unknown = super::PeerFabricRawServe::new(fabric(None), DiscoveryBudget::default());
+        let _ = unknown.will_serve_raw(&nar_hash).await;
+        assert_eq!(ledger.len(), 1);
     }
 
     /// The invariant itself, counted at the directory (not the metrics boundary): a key whose

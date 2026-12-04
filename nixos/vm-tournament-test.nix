@@ -1,0 +1,634 @@
+# The VM tournament (TASK-340): how long does `nix-store --realise` of a REAL nixpkgs
+# closure take through the deployed nix-p2p setup, against Nix fetching straight from
+# a cache.nixos.org-shaped upstream? Reports only; gates nothing.
+#
+# TOPOLOGY (driver numbering is alphabetical: consumer=1, peer=2, upstream=3)
+#   vlan 1 "LAN"  consumer, peer           netem delay lanRttMs/2 on each side
+#   vlan 2 "WAN"  consumer, peer, upstream netem delay rttMs + rate on upstream egress
+#   upstream  nginx serving the locked closure VERBATIM: cache.nixos.org's own narinfos
+#             (cache.nixos.org-1 signatures) and the real .nar.zst bodies, fetched at
+#             build time as fixed-output derivations (nixos/vm-tournament/closure.json).
+#   consumer  real multi-user nix-daemon; services.nix-p2p lan-share with custom builds,
+#             substituters = nix-p2p ?priority=10 + upstream ?priority=50, as deployed.
+#   peer      services.nix-p2p lan-share with custom builds (same LAN key); its Nix
+#             fetches straight from the upstream when it is given closure paths.
+#
+# ARMS, in this order (the peer's store only grows, so no provider record outlives
+# its content):
+#   direct  `--option substituters <upstream>`: Nix -> upstream only.
+#   none    nix-p2p chain; the peer is up but holds none of the closure.
+#   half    the peer holds the first half (by count) of the closure in dependency order.
+#   full    the peer holds the whole closure.
+#   frozen  full, but the peer daemon is SIGSTOPped right before each realise (after
+#           the consumer proved it can reach it); SIGCONT after.
+# Each arm: `runs` COLD realisations (fresh client store, Nix narinfo cache and nix-p2p
+# narinfo disk cache moved aside, nix-p2p restarted), then `runs` WARM ones (fresh
+# client store only). The client store is "fresh" in the sense that every closure path
+# that is not part of the consumer's own system closure is deleted and verified
+# invalid; system-closure paths stay valid, as on any real machine.
+#
+# Every number is integer milliseconds taken inside the consumer VM (`date +%s%N`
+# around the realise). Results: $out/results.json and $out/results.txt.
+#
+# The upstream shaping comes from nixos/vm-tournament/cdn-link.json, measured from the
+# build host (`just vm-tournament-measure`); it is recorded in the result.
+#
+# RUNTIME: about 20 min for the default (3 runs, 46 ms / 9.3 MB/s upstream, 14-core host
+# under load), dominated by 30 closure realisations of ~20-40 s each. Nix caches the
+# output, so a re-run needs a changed input or `nix store delete` of the last result.
+#
+# `closureFile` picks the closure (closure.json = mpv; closure-<attr>.json from
+# `just vm-tournament-lock --attr <attr>`); `minFetched` is the floor on how many of
+# its paths the consumer must actually fetch for the result to mean anything.
+# `holdingsEncoding` (exact|bloom, null = daemon default) picks the TASK-335 LAN holdings
+# encoding on both nodes; null passes no flag, so an older daemon runs unchanged.
+#
+# `arms` restricts the arm list; `probeLinks` adds a link probe after the arms
+# (iperf3 LAN and upstream, 1 and 8 streams; the daemon's peer NAR path for the largest
+# NAR alone and the 8 largest in parallel), recorded under "link_probe".
+{ pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
+, closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null
+, arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false }:
+
+let
+  lib = pkgs.lib;
+  module = ./nix-p2p.nix;
+
+  lock = lib.importJSON closureFile;
+  cdn = lib.importJSON ./vm-tournament/cdn-link.json;
+  rttMs = cdn.rtt_ms;
+  bandwidthBytesPerS = cdn.bandwidth_bytes_per_s;
+
+  # The lock is only meaningful for the nixpkgs it was taken from.
+  lockedRoot =
+    let current = builtins.unsafeDiscardStringContext pkgs.${lock.attr}.outPath; in
+    if lock.root == current then lock.root
+    else throw "vm-tournament: closure.json locks ${lock.root}, but nixpkgs#${lock.attr} is now ${current}; run `just vm-tournament-lock --attr ${lock.attr}`";
+
+  # `default` = null: the field is required. cache.nixos.org omits an empty References.
+  narinfoFieldOr = default: key: text:
+    let lines = lib.filter (lib.hasPrefix "${key}: ") (lib.splitString "\n" text); in
+    if builtins.length lines == 1 then lib.removePrefix "${key}: " (builtins.head lines)
+    else if lines == [ ] && default != null then default
+    else throw "vm-tournament: narinfo has ${toString (builtins.length lines)} '${key}' lines";
+  narinfoField = narinfoFieldOr null;
+
+  storeHashOf = p: builtins.substring 0 32 (lib.removePrefix "/nix/store/" p);
+
+  entries = lib.mapAttrsToList (path: text: rec {
+    inherit path text;
+    url = narinfoField "URL" text;
+    fileHash = narinfoField "FileHash" text;
+    fileSize = lib.toInt (narinfoField "FileSize" text);
+    narSize = lib.toInt (narinfoField "NarSize" text);
+    references = lib.filter (r: r != "" && r != baseNameOf path)
+      (lib.splitString " " (narinfoFieldOr "" "References" text));
+  }) lock.narinfos;
+
+  # The upstream's document root: narinfos as served by cache.nixos.org, NAR bodies
+  # as fixed-output fetches of the exact URL the narinfo names. builtins.fetchurl, not
+  # pkgs.fetchurl: a compressed NAR still contains store path literals, which a
+  # fixed-output derivation is not allowed to reference.
+  upstreamCache = pkgs.linkFarm "vm-tournament-upstream-cache" (
+    [{
+      name = "nix-cache-info";
+      path = pkgs.writeText "nix-cache-info" "StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n";
+    }]
+    ++ map (e: { name = "${storeHashOf e.path}.narinfo"; path = pkgs.writeText "narinfo" e.text; }) entries
+    ++ map (e: {
+      name = e.url;
+      path = builtins.fetchurl {
+        url = "https://cache.nixos.org/${e.url}";
+        sha256 = lib.removePrefix "sha256:" e.fileHash;
+        name = baseNameOf e.url;
+      };
+    }) entries
+  );
+
+  # One LAN signing key for every lan-share node, as in the podman lab. Test-only: the
+  # secret lives in the store; a real deployment keeps it out (docs/lan-custom-builds.md).
+  lanKey = pkgs.runCommand "vm-tournament-lan-key" { nativeBuildInputs = [ pkgs.nix ]; } ''
+    mkdir -p "$out"
+    export HOME="$TMPDIR" NIX_STATE_DIR="$TMPDIR/nix-state" NIX_CONF_DIR="$TMPDIR/nix-conf"
+    mkdir -p "$NIX_STATE_DIR" "$NIX_CONF_DIR"
+    nix-store --generate-binary-cache-key vm-tournament-lan-1 "$out/secret" "$out/public"
+  '';
+  lanPublicKey = lib.removeSuffix "\n" (builtins.readFile "${lanKey}/public");
+
+  ipLan = n: "192.168.1.${toString n}";
+  ipWan = n: "192.168.2.${toString n}";
+  upstreamUrl = "http://${ipWan 3}";
+
+  lanShareNode = n: { ... }: {
+    imports = [ module ];
+    virtualisation.vlans = [ 1 2 ];
+    virtualisation.memorySize = 2048;
+    virtualisation.cores = 4;
+    # Room for the system closure plus the largest locked closure (texliveSmall: 594 MiB NAR).
+    virtualisation.diskSize = 6144;
+    virtualisation.writableStore = true;
+    virtualisation.writableStoreUseTmpfs = false;
+    networking.firewall.enable = false;
+    environment.systemPackages = [ pkgs.iproute2 ] ++ lib.optional probeLinks pkgs.iperf3;
+    # Test-only: the cold reset restarts the daemon more often than the default limit.
+    systemd.services.nix-p2p-daemon.unitConfig.StartLimitIntervalSec = 0;
+    # Measurement-only: the module sets no RUST_LOG, and without it the daemon's tracing
+    # lines (serve completions, LAN publication, NARINFO-RACE) never reach the journal.
+    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info";
+    services.nix-p2p = {
+      enable = true;
+      package = daemonLibp2p;
+      upstream = upstreamUrl;
+      libp2p = {
+        enable = true;
+        profile = "lan-share";
+        # Above the default 256 paths, so the large closure (texliveSmall) fits.
+        announceBudget = 4096;
+        lanHoldingsEncoding = holdingsEncoding;
+        stateDir = "/var/lib/nix-p2p/state";
+        listen = [ "/ip4/${ipLan n}/tcp/4001" ];
+        customBuilds = {
+          enable = true;
+          signingKeyFile = "${lanKey}/secret";
+          trustedPublicKeys = [ lanPublicKey ];
+        };
+      };
+    };
+  };
+
+  closurePy = builtins.toJSON {
+    root = lockedRoot;
+    paths = map (e: {
+      inherit (e) path references;
+      file_size = e.fileSize;
+      nar_size = e.narSize;
+    }) entries;
+  };
+  paramsPy = builtins.toJSON {
+    closure_attr = lock.attr;
+    closure_root = lockedRoot;
+    closure_locked_at_utc = lock.locked_at_utc;
+    cdn_link = cdn;
+    upstream_rtt_ms = rttMs;
+    upstream_bandwidth_bytes_per_s = bandwidthBytesPerS;
+    lan_rtt_ms = lanRttMs;
+    runs = runs;
+    min_fetched = minFetched;
+    arms = arms;
+    probe_links = probeLinks;
+    holdings_encoding = holdingsEncoding;
+  };
+in
+assert runs >= 1 && minFetched >= 1 && rttMs >= 0 && bandwidthBytesPerS > 0 && lanRttMs >= 0;
+pkgs.testers.runNixOSTest {
+  name = "nix-p2p-vm-tournament-${lock.attr}-lan${toString lanRttMs}ms";
+
+  nodes = {
+    consumer = { ... }: {
+      imports = [ (lanShareNode 1) ];
+      # As deployed (the module's own wiring), minus the unreachable cache.nixos.org.
+      # Measurement-only: log which source won each narinfo race (NARINFO-RACE at info).
+      systemd.services.nix-p2p-daemon.environment.NIX_P2P_NARINFO_TIMING = "1";
+      nix.settings.substituters = lib.mkForce [
+        "http://127.0.0.1:8082?priority=10"
+        "${upstreamUrl}?priority=50"
+      ];
+    };
+
+    peer = { ... }: {
+      imports = [ (lanShareNode 2) ];
+      # The peer acquires its share straight from the upstream, not via a daemon.
+      nix.settings.substituters = lib.mkForce [ upstreamUrl ];
+    };
+
+    upstream = { ... }: {
+      virtualisation.vlans = [ 2 ];
+      virtualisation.memorySize = 1024;
+      virtualisation.cores = 2;
+      networking.firewall.enable = false;
+      environment.systemPackages = [ pkgs.iproute2 ] ++ lib.optional probeLinks pkgs.iperf3;
+      services.nginx = {
+        enable = true;
+        virtualHosts.cache = {
+          default = true;
+          root = upstreamCache;
+        };
+      };
+    };
+  };
+
+  testScript = ''
+    import json
+    import os
+    import pathlib
+    import time
+
+    P = json.loads(r"""${paramsPy}""")
+    C = json.loads(r"""${closurePy}""")
+    RUNS = P["runs"]
+    UPSTREAM = "${upstreamUrl}"
+    CONSUMER_WAN = "${ipWan 1}"
+    STATE = "/var/lib/private/nix-p2p"
+    ARMS = tuple(P["arms"])
+    assert ARMS[0] == "direct", "vs-direct percentages need the direct arm first"
+    # Journal substrings counted per run, to say where the time and the bytes went.
+    MARKERS = {
+        "consumer": {
+            "narinfo_lan_holder_known": "holders=1",
+            "narinfo_from_lan": "from_lan=true",
+            "narinfo_from_upstream": "from_lan=false",
+            "provider_discovered": "daemon: discovered",
+            "p2p_miss_fallback": "daemon: p2p miss (",
+            "nar_unreachable": "NAR fetch UNREACHABLE",
+            "substitution_aborted": "daemon: substitution-aborted",
+        },
+        "peer": {
+            "lan_metadata_published": "LAN custom metadata published",
+            # The two serve paths log different completion lines.
+            "nar_served_process": "two-pass bounded Bao regeneration completed",
+            "nar_served_memory": "in-memory NAR served",
+            "declined_busy": "in-flight budget is full",
+            "holdings_full_pushed": "LAN holdings full set pushed",
+        },
+    }
+
+    start_all()
+    upstream.wait_for_unit("nginx.service")
+    for m in (consumer, peer):
+        m.wait_for_unit("multi-user.target")
+        m.wait_for_unit("nix-p2p-daemon.service")
+        m.wait_until_succeeds("curl -sf http://127.0.0.1:8082/nix-cache-info", timeout=120)
+    consumer.wait_until_succeeds(f"curl -sf {UPSTREAM}/nix-cache-info", timeout=60)
+
+    def iface(m, prefix):
+        out = m.succeed(f"ip -o -4 addr show | awk '$4 ~ /^{prefix}/ {{print $2}}'").split()
+        assert len(out) == 1, f"{m.name}: want one interface on {prefix}, got {out}"
+        return out[0]
+
+    def ms(m, cmd):
+        """Run cmd on m; return its wall time in integer ms, measured inside the VM."""
+        out = m.succeed(
+            f"s=$(date +%s%N); {cmd}; e=$(date +%s%N); echo $(( (e - s) / 1000000 ))"
+        )
+        return int(out.strip().splitlines()[-1])
+
+    with subtest("shape the links"):
+        rate_bit = P["upstream_bandwidth_bytes_per_s"] * 8
+        upstream.succeed(
+            f"tc qdisc replace dev {iface(upstream, '192.168.2.')} root netem "
+            f"delay {P['upstream_rtt_ms']}ms rate {rate_bit}bit limit 1000000"
+        )
+        half_rtt_us = P["lan_rtt_ms"] * 500
+        if half_rtt_us > 0:
+            for m in (consumer, peer):
+                m.succeed(f"tc qdisc replace dev {iface(m, '192.168.1.')} root netem delay {half_rtt_us}us")
+        # Shaping is checked, not assumed: one narinfo-sized GET pays connect + request
+        # (2 RTT), the biggest NAR is paced near the measured bandwidth.
+        probe_ms = ms(consumer, f"curl -sf -o /dev/null {UPSTREAM}/nix-cache-info")
+        assert probe_ms >= 2 * P["upstream_rtt_ms"], f"upstream RTT not applied: {probe_ms} ms"
+        big = max(C["paths"], key=lambda p: p["file_size"])
+        big_url = consumer.succeed(
+            f"curl -sf {UPSTREAM}/{big['path'][11:43]}.narinfo | sed -n 's/^URL: //p'"
+        ).strip()
+        big_ms = ms(consumer, f"curl -sf -o /dev/null {UPSTREAM}/{big_url}")
+        observed_bps = big["file_size"] * 1000 // max(big_ms, 1)
+        want_bps = P["upstream_bandwidth_bytes_per_s"]
+        assert observed_bps * 100 <= want_bps * 110, f"upstream faster than shaped: {observed_bps} B/s"
+        assert observed_bps * 100 >= want_bps * 50, f"upstream far slower than shaped: {observed_bps} B/s"
+        shaping_check = {
+            "nix_cache_info_get_ms": probe_ms,
+            "bandwidth_probe_bytes": big["file_size"],
+            "bandwidth_probe_ms": big_ms,
+            "bandwidth_observed_bytes_per_s": observed_bps,
+        }
+        lan_probe = consumer.succeed("ping -c 5 -q ${ipLan 2} | tail -1").strip()
+        print(f"shaping: {shaping_check}; LAN ping: {lan_probe}")
+
+    with subtest("the measured set: closure paths not in the consumer's system closure"):
+        all_paths = sorted(p["path"] for p in C["paths"])
+        for m in (consumer, peer):
+            m.succeed("cat > /tmp/closure <<'EOF'\n" + "\n".join(all_paths) + "\nEOF")
+        fetched = set(consumer.succeed(
+            "nix-store --check-validity --print-invalid $(cat /tmp/closure)"
+        ).split())
+        assert len(fetched) >= P["min_fetched"], f"only {len(fetched)} closure paths to fetch"
+        consumer.succeed("cat > /tmp/fetched <<'EOF'\n" + "\n".join(sorted(fetched)) + "\nEOF")
+        peer_missing = set(peer.succeed(
+            "nix-store --check-validity --print-invalid $(cat /tmp/closure)"
+        ).split())
+        assert peer_missing == fetched, "peer and consumer system closures differ on the closure"
+        by_path = {p["path"]: p for p in C["paths"]}
+        fetched_file_bytes = sum(by_path[p]["file_size"] for p in fetched)
+        fetched_nar_bytes = sum(by_path[p]["nar_size"] for p in fetched)
+
+        # Dependencies first; any prefix of this order is reference-closed.
+        def dependency_order(paths):
+            names = {pathlib.PurePath(p).name: p for p in paths}
+            deps = {p: {names[r] for r in by_path[p]["references"] if r in names} for p in paths}
+            order, done = [], set()
+            while len(order) < len(paths):
+                ready = sorted(p for p in paths if p not in done and deps[p] <= done)
+                assert ready, "reference cycle in the closure"
+                order += ready
+                done |= set(ready)
+            return order
+
+        order = dependency_order(fetched)
+        half = order[: len(order) // 2]
+        half_file_bytes = sum(by_path[p]["file_size"] for p in half)
+
+    def assert_store(want_valid):
+        invalid = consumer.succeed("nix-store --check-validity --print-invalid $(cat /tmp/fetched)").split()
+        if want_valid:
+            assert not invalid, f"{len(invalid)} closure paths missing after realise"
+        else:
+            assert len(invalid) == len(fetched), "consumer store not fresh before realise"
+
+    def fresh_store():
+        # Exit status is not the oracle (deleting already-invalid paths may fail);
+        # the validity check right after is. Nix keeps a path that a running process has
+        # open (a daemon verifying what was just fetched), so retry for a while.
+        for _ in range(60):
+            consumer.execute("NIX_REMOTE=daemon nix-store --delete $(cat /tmp/fetched) >/dev/null 2>&1")
+            invalid = consumer.succeed(
+                "nix-store --check-validity --print-invalid $(cat /tmp/fetched)"
+            ).split()
+            if len(invalid) == len(fetched):
+                break
+            consumer.sleep(2)
+        assert_store(False)
+
+    trash = [0]
+
+    def set_aside(m, path):
+        trash[0] += 1
+        m.succeed(f"mkdir -p /root/trash; if [ -e {path} ]; then mv {path} /root/trash/{trash[0]}; fi")
+
+    def fresh_nix_narinfo_cache():
+        consumer.succeed("systemctl stop nix-daemon.socket nix-daemon.service")
+        set_aside(consumer, "/root/.cache/nix")
+        consumer.succeed("systemctl start nix-daemon.socket")
+
+    def fresh_p2p_narinfo_cache():
+        consumer.succeed("systemctl stop nix-p2p-daemon.service")
+        set_aside(consumer, f"{STATE}/narinfo")
+        consumer.succeed("systemctl start nix-p2p-daemon.service")
+        consumer.wait_until_succeeds("curl -sf http://127.0.0.1:8082/nix-cache-info", timeout=60)
+
+    canary = [0]
+    REACHABLE_TIMEOUT_NS = 60 * 1_000_000_000
+
+    def wait_peer_reachable():
+        """ms until the consumer resolves a peer-only canary via the peer; None on timeout.
+
+        The canary is a store path only the peer holds, so its narinfo can only come from
+        the peer's LAN metadata. A fresh path per poll, because 404s are cached.
+        """
+        start = time.monotonic_ns()
+        while time.monotonic_ns() - start < REACHABLE_TIMEOUT_NS:
+            canary[0] += 1
+            path = peer.succeed(
+                f"echo canary-{canary[0]} > /tmp/canary && nix-store --add /tmp/canary"
+            ).strip()
+            rc, _ = consumer.execute(
+                f"curl -sf -o /dev/null --max-time 30 http://127.0.0.1:8082/{path[11:43]}.narinfo"
+            )
+            if rc == 0:
+                return (time.monotonic_ns() - start) // 1_000_000
+            consumer.sleep(1)
+        return None
+
+    def access_log_lines():
+        return int(upstream.succeed("wc -l < /var/log/nginx/access.log").strip())
+
+    def upstream_gets_since(start):
+        log = upstream.succeed(f"tail -n +{start + 1} /var/log/nginx/access.log")
+        lines = [l for l in log.splitlines() if l.startswith(CONSUMER_WAN + " ")]
+        return {
+            "narinfo": sum(".narinfo " in l for l in lines),
+            "nar": sum(" /nar/" in l for l in lines),
+        }
+
+    def journal_cursor(m):
+        out = m.succeed("journalctl -u nix-p2p-daemon -n 0 --show-cursor --no-pager")
+        return out.strip().rsplit("-- cursor: ", 1)[1]
+
+    def journal_counts(m, cursor):
+        log = m.succeed(
+            f"journalctl -u nix-p2p-daemon -o cat --no-pager --after-cursor='{cursor}'"
+        )
+        return {k: log.count(v) for k, v in MARKERS[m.name].items()}
+
+    def daemon_usage(m):
+        """(CPU ms, current bytes, peak bytes) of the nix-p2p daemon unit, from systemd."""
+        out = m.succeed(
+            "systemctl show nix-p2p-daemon -p CPUUsageNSec -p MemoryCurrent -p MemoryPeak"
+        )
+        props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        num = lambda k: int(props[k]) if props.get(k, "").isdigit() else -1
+        cpu = num("CPUUsageNSec")
+        return (cpu // 1_000_000 if cpu >= 0 else -1), num("MemoryCurrent"), num("MemoryPeak")
+
+    def realise_once(arm):
+        fresh_store()
+        reachable_ms = None
+        if arm != "direct":
+            reachable_ms = wait_peer_reachable()
+            # Only a peer that was frozen before may stay unreachable; that is a result.
+            if reachable_ms is None and arm != "frozen":
+                raise Exception(f"arm {arm}: consumer cannot reach the peer")
+            # The LAN shaping only holds if libp2p talks over vlan 1 (mDNS also
+            # advertises the peer's vlan-2 address).
+            links = consumer.succeed(
+                "ss -Htn state established '( sport = :4001 or dport = :4001 )' | awk '{print $4}'"
+            ).split()
+            assert all(a.startswith("192.168.1.") for a in links), f"libp2p off the LAN: {links}"
+        if arm == "frozen":
+            peer.succeed("systemctl kill --signal=SIGSTOP nix-p2p-daemon.service")
+        opt = f"--option substituters {UPSTREAM}" if arm == "direct" else ""
+        log_start = access_log_lines()
+        cursors = {m: journal_cursor(m) for m in (consumer, peer)}
+        usage_before = {m: daemon_usage(m) for m in (consumer, peer)}
+        try:
+            took = ms(consumer,
+                f"NIX_REMOTE=daemon nix-store --realise {opt} {C['root']} >/dev/null 2>/tmp/realise.log "
+                "|| { tail -50 /tmp/realise.log >&2; exit 1; }")
+        finally:
+            if arm == "frozen":
+                peer.succeed("systemctl kill --signal=SIGCONT nix-p2p-daemon.service")
+        assert_store(True)
+        usage = {}
+        for m in (consumer, peer):
+            cpu, mem, peak = daemon_usage(m)
+            usage[m.name] = {
+                "daemon_cpu_ms": cpu - usage_before[m][0] if cpu >= 0 else None,
+                "daemon_memory_bytes": mem,
+                "daemon_memory_peak_bytes": peak,
+            }
+        return {
+            "ms": took,
+            "daemon_usage": usage,
+            "peer_reachable_wait_ms": reachable_ms,
+            "upstream_gets": upstream_gets_since(log_start),
+            "journal": {m.name: journal_counts(m, c) for m, c in cursors.items()},
+        }
+
+    def median(values):
+        ordered = sorted(values)
+        return ordered[(len(ordered) - 1) // 2]
+
+    def published_count():
+        return int(peer.succeed(
+            "journalctl -u nix-p2p-daemon -o cat --no-pager | grep -c 'LAN custom metadata published' || true"
+        ).strip() or 0)
+
+    def peer_holds(paths):
+        """Give the peer `paths`; return ms until its daemon stops publishing (settled).
+
+        A real holder has had its paths for a while; this lets the peer's daemon finish
+        whatever it does on new store paths (TASK-335: index, verify, announce) before the
+        arm is measured, and records how long that took. A daemon that does nothing on its
+        own settles at once.
+        """
+        if not paths:
+            return 0
+        peer.succeed("nix-store --realise " + " ".join(paths) + " >/dev/null 2>&1")
+        start = time.monotonic_ns()
+        last, stable_since = published_count(), time.monotonic_ns()
+        # The daemon waits for a quiet store (2 s) before admitting; 6 s without a new
+        # publication means it is done.
+        while time.monotonic_ns() - stable_since < 6_000_000_000:
+            if time.monotonic_ns() - start > 180_000_000_000:
+                break
+            peer.sleep(1)
+            now = published_count()
+            if now != last:
+                last, stable_since = now, time.monotonic_ns()
+        return (stable_since - start) // 1_000_000
+
+    results = {}
+    settle_ms = {}
+    for arm in ARMS:
+        if arm == "half":
+            settle_ms[arm] = peer_holds(half)
+        elif arm == "full":
+            settle_ms[arm] = peer_holds([p for p in order if p not in set(half)])
+        with subtest(f"arm {arm}"):
+            cold, warm = [], []
+            for _ in range(RUNS):
+                fresh_nix_narinfo_cache()
+                if arm != "direct":
+                    fresh_p2p_narinfo_cache()
+                cold.append(realise_once(arm))
+            consumer.succeed("test -n \"$(find /root/.cache/nix -name 'binary-cache-v*.sqlite')\"")
+            for _ in range(RUNS):
+                warm.append(realise_once(arm))
+            results[arm] = {
+                "cold_runs": cold,
+                "warm_runs": warm,
+                "cold_median_ms": median([r["ms"] for r in cold]),
+                "warm_median_ms": median([r["ms"] for r in warm]),
+            }
+            print(f"arm {arm}: {results[arm]}")
+
+    link_probe = None
+    if P["probe_links"]:
+        with subtest("link probe"):
+            peer_holds(order)
+
+            def iperf(server, server_ip, streams):
+                server.succeed("iperf3 -s -D -1 >/dev/null 2>&1; sleep 1")
+                out = json.loads(consumer.succeed(
+                    f"iperf3 -c {server_ip} -R -t 5 -P {streams} -J"
+                ))
+                return int(out["end"]["sum_received"]["bits_per_second"]) // 8
+
+            def peer_nar_ms(paths):
+                """ms to pull these NARs through the consumer daemon's peer path, in parallel."""
+                urls = []
+                for p in paths:
+                    text = consumer.succeed(f"curl -sf http://127.0.0.1:8082/{p[11:43]}.narinfo")
+                    url = [l for l in text.splitlines() if l.startswith("URL: ")][0][5:]
+                    assert "Compression: none" in text, f"{p}: not a raw (peer) narinfo"
+                    urls.append(url)
+                fetches = " & ".join(
+                    f"curl -sf -o /dev/null http://127.0.0.1:8082/{u}" for u in urls
+                )
+                return ms(consumer, f"{fetches} & wait")
+
+            largest = sorted(fetched, key=lambda p: -by_path[p]["nar_size"])[:8]
+            fresh_p2p_narinfo_cache()
+            assert wait_peer_reachable() is not None, "probe: peer not reachable"
+            one_ms = peer_nar_ms(largest[:1])
+            eight_ms = peer_nar_ms(largest[1:])
+            link_probe = {
+                "lan_iperf_1_stream_bytes_per_s": iperf(peer, "${ipLan 2}", 1),
+                "lan_iperf_8_streams_bytes_per_s": iperf(peer, "${ipLan 2}", 8),
+                "upstream_iperf_1_stream_bytes_per_s": iperf(upstream, "${ipWan 3}", 1),
+                "upstream_iperf_8_streams_bytes_per_s": iperf(upstream, "${ipWan 3}", 8),
+                "peer_nar_largest_bytes": by_path[largest[0]]["nar_size"],
+                "peer_nar_largest_ms": one_ms,
+                "peer_nar_next7_bytes": sum(by_path[p]["nar_size"] for p in largest[1:]),
+                "peer_nar_next7_parallel_ms": eight_ms,
+            }
+            print(f"link probe: {link_probe}")
+
+    direct = results["direct"]
+    for arm, r in results.items():
+        r["cold_vs_direct_pct"] = r["cold_median_ms"] * 100 // direct["cold_median_ms"]
+        r["warm_vs_direct_pct"] = r["warm_median_ms"] * 100 // direct["warm_median_ms"]
+
+    report = {
+        "params": P,
+        "closure": {
+            "attr": P["closure_attr"],
+            "root": C["root"],
+            "paths_total": len(C["paths"]),
+            "paths_fetched": len(fetched),
+            "fetched_file_bytes": fetched_file_bytes,
+            "fetched_nar_bytes": fetched_nar_bytes,
+            "half_paths": len(half),
+            "half_file_bytes": half_file_bytes,
+        },
+        "shaping_check": shaping_check,
+        "link_probe": link_probe,
+        "peer_settle_ms": settle_ms,
+        "lan_ping_summary": lan_probe,
+        "arms": results,
+    }
+    rows = [
+        f"VM tournament: {P['closure_attr']} ({len(fetched)} paths fetched, "
+        f"{fetched_file_bytes // 2**20} MiB compressed); upstream RTT {P['upstream_rtt_ms']} ms, "
+        f"{P['upstream_bandwidth_bytes_per_s'] // 1000} kB/s; LAN RTT {P['lan_rtt_ms']} ms; "
+        f"median of {RUNS}",
+        f"{'arm':<8} {'cold ms':>9} {'warm ms':>9} {'cold vs direct':>15} {'warm vs direct':>15} "
+        f"{'NARs upstream c/w':>18} {'NARs peer c/w':>14} {'peer reachable c/w':>19}",
+    ]
+
+    def median_pair(r, pick):
+        return "/".join(str(median([pick(x) for x in r[k]])) for k in ("cold_runs", "warm_runs"))
+
+    for arm, r in results.items():
+        up = median_pair(r, lambda x: x["upstream_gets"]["nar"])
+        lan = median_pair(r, lambda x: x["journal"]["peer"]["nar_served_process"]
+                          + x["journal"]["peer"]["nar_served_memory"])
+        reach = "/".join(
+            str(sum(x["peer_reachable_wait_ms"] is not None for x in r[k])) + f" of {RUNS}"
+            for k in ("cold_runs", "warm_runs")
+        ) if arm != "direct" else "-"
+        rows.append(
+            f"{arm:<8} {r['cold_median_ms']:>9} {r['warm_median_ms']:>9} "
+            f"{str(r['cold_vs_direct_pct']) + '%':>15} {str(r['warm_vs_direct_pct']) + '%':>15} "
+            f"{up:>18} {lan:>14} {reach:>19}"
+        )
+    table = "\n".join(rows)
+    print(table)
+    out = pathlib.Path(os.environ["out"])
+    for m in (consumer, peer):
+        (out / f"{m.name}-nix-p2p.log").write_text(
+            m.succeed("journalctl -u nix-p2p-daemon -o short-monotonic --no-pager")
+        )
+    (out / "results.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
+    (out / "results.txt").write_text(table + "\n")
+  '';
+}

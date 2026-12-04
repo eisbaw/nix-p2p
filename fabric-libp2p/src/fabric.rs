@@ -500,10 +500,45 @@ impl PeerFabric for Libp2pFabric {
         self.ledger.as_ref()
     }
 
-    /// A provider that stopped answering LAN pings is not usable (TASK-337).
+    /// A provider that stopped answering LAN pings (TASK-337), or is overdue on one
+    /// (TASK-335), is not usable.
     fn peer_usable(&self, provider: &NodeId) -> bool {
         crate::keys::peer_id_of_provider(provider)
-            .is_none_or(|peer| !self.handle().peer_down(&peer))
+            .is_none_or(|peer| !self.handle().peer_unusable(&peer))
+    }
+
+    /// From the LAN holdings exchange (TASK-335). Authoritative only when every LAN-connected
+    /// peer that is up has pushed its holdings; one that has not (an older node, or the
+    /// first push still in flight) makes this `None`, so the caller asks kad as before.
+    fn listed_holders(&self, nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>> {
+        let handle = self.handle();
+        handle.lan_holdings_protocol().ok()?;
+        Some(
+            handle
+                .lan_connected_peers()
+                .into_iter()
+                .filter(|(peer, _)| {
+                    !handle.peer_unusable(peer)
+                        && handle.lan_holdings().may_hold_nar(peer, nar_hash_sha256) == Some(true)
+                })
+                .filter_map(|(peer, _)| crate::keys::node_id_of_peer_id(&peer))
+                .collect(),
+        )
+    }
+
+    fn known_holders(&self, nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>> {
+        let handle = self.handle();
+        handle.lan_holdings_protocol().ok()?;
+        let mut holders = Vec::new();
+        for (peer, _) in handle.lan_connected_peers() {
+            if handle.peer_unusable(&peer) {
+                continue;
+            }
+            if handle.lan_holdings().may_hold_nar(&peer, nar_hash_sha256)? {
+                holders.push(crate::keys::node_id_of_peer_id(&peer)?);
+            }
+        }
+        Some(holders)
     }
 }
 

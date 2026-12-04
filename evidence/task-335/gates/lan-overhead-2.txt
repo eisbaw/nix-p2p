@@ -1,0 +1,18 @@
+lan-overhead 20261204T161131Z (quick grid) - upstream RTT 50 ms, cap 20 MiB/s, shaping ASSERTED
+narinfo: p50/p90/p99/max ms, >1s count; realise: wall ms (rc, nix 404s, upstream NARs/closure)
+  direct@0          c16 66/67/69/69 >1s=0 | realise j16 706[770, 702, 706] (rc=0 404=0 up=99/99) | warm j16 340[345, 340, 331] (up=99/99 reqs=99)
+  control@0         c16 67/70/71/71 >1s=0 | warm p50=0 | realise j16 692[708, 680, 692] (rc=0 404=0 up=99/99) | warm j16 328[336, 328, 318] (up=99/99 reqs=99)
+  full@0            c16 78/85/86/86 >1s=0 | warm p50=0 | realise j16 248[249, 235, 248] (rc=0 404=0 up=0/99) | warm j16 156[314, 156, 113] (up=1/99 reqs=3)
+                    markers {'p2p_miss_fallback': 1, 'provider_discovered': 198}
+  healthy@0         c16 64/68/68/68 >1s=0 | warm p50=0 | realise j16 518[548, 494, 518] (rc=0 404=0 up=51/99) | warm j16 274[264, 280, 274] (up=51/99 reqs=51)
+                    markers {'provider_discovered': 96}
+  unreachable@0     c16 62/72/73/73 >1s=0 | warm p50=0 | realise j16 712[794, 712, 699] (rc=0 404=0 up=99/99) | warm j16 356[365, 356, 353] (up=99/99 reqs=99)
+vs direct (arm / direct, fail if > max(5%, 10 ms)):
+  control@0         ok         narinfo_c16_p50_ms 67/66 | narinfo_c16_p99_ms 71/69 | realise_j16_ms 692/706 | realise_warm_j16_ms 328/340
+  full@0            FAIL narinfo_c16_p50_ms,narinfo_c16_p99_ms narinfo_c16_p50_ms 78/66 | narinfo_c16_p99_ms 86/69 | realise_j16_ms 248/706 | realise_warm_j16_ms 156/340
+  healthy@0         ok         narinfo_c16_p50_ms 64/66 | narinfo_c16_p99_ms 68/69 | realise_j16_ms 518/706 | realise_warm_j16_ms 274/340
+  unreachable@0     ok         narinfo_c16_p50_ms 62/66 | narinfo_c16_p99_ms 73/69 | realise_j16_ms 712/706 | realise_warm_j16_ms 356/340
+verdict: stall not reproduced; attribution: not reproduced
+
+lan-overhead: report /home/mpedersen/topics/nix-p2p-task-335/artifacts/lan-overhead/20261204T161131Z/report.json
+lan-overhead: GATE FAILED (slower than direct): ['full@0']

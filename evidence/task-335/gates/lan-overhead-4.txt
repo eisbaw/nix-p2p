@@ -1,0 +1,18 @@
+lan-overhead 20261204T171806Z (quick grid) - upstream RTT 50 ms, cap 20 MiB/s, shaping ASSERTED
+narinfo: p50/p90/p99/max ms, >1s count; realise: wall ms (rc, nix 404s, upstream NARs/closure)
+  direct@0          c16 63/65/65/65 >1s=0 | realise j16 673[669, 681, 673] (rc=0 404=0 up=99/99) | warm j16 335[335, 357, 329] (up=99/99 reqs=99)
+  control@0         c16 74/80/80/80 >1s=0 | warm p50=0 | realise j16 673[673, 668, 698] (rc=0 404=0 up=99/99) | warm j16 318[316, 318, 337] (up=99/99 reqs=99)
+  full@0            c16 89/91/91/91 >1s=0 | warm p50=0 | realise j16 216[203, 281, 216] (rc=0 404=0 up=0/99) | warm j16 104[101, 274, 104] (up=1/99 reqs=3)
+                    markers {'p2p_miss_fallback': 1, 'provider_discovered': 198}
+  healthy@0         c16 68/71/72/72 >1s=0 | warm p50=0 | realise j16 470[470, 497, 454] (rc=0 404=0 up=51/99) | warm j16 214[230, 212, 214] (up=51/99 reqs=51)
+                    markers {'provider_discovered': 96}
+  unreachable@0     c16 84/86/88/88 >1s=0 | warm p50=0 | realise j16 705[705, 728, 703] (rc=0 404=0 up=99/99) | warm j16 354[354, 355, 348] (up=99/99 reqs=99)
+vs direct (arm / direct, fail if > max(5%, 10 ms)):
+  control@0         FAIL narinfo_c16_p50_ms,narinfo_c16_p99_ms narinfo_c16_p50_ms 74/63 | narinfo_c16_p99_ms 80/65 | realise_j16_ms 673/673 | realise_warm_j16_ms 318/335
+  full@0            FAIL narinfo_c16_p50_ms,narinfo_c16_p99_ms narinfo_c16_p50_ms 89/63 | narinfo_c16_p99_ms 91/65 | realise_j16_ms 216/673 | realise_warm_j16_ms 104/335
+  healthy@0         ok         narinfo_c16_p50_ms 68/63 | narinfo_c16_p99_ms 72/65 | realise_j16_ms 470/673 | realise_warm_j16_ms 214/335
+  unreachable@0     FAIL narinfo_c16_p50_ms,narinfo_c16_p99_ms,realise_warm_j16_ms narinfo_c16_p50_ms 84/63 | narinfo_c16_p99_ms 88/65 | realise_j16_ms 705/673 | realise_warm_j16_ms 354/335
+verdict: stall not reproduced; attribution: not reproduced
+
+lan-overhead: report /home/mpedersen/topics/nix-p2p-task-335/artifacts/lan-overhead/20261204T171806Z/report.json
+lan-overhead: GATE FAILED (slower than direct): ['control@0', 'full@0', 'unreachable@0']

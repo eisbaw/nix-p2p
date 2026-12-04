@@ -1,0 +1,7 @@
+VM tournament: texliveSmall (413 paths fetched, 124 MiB compressed); upstream RTT 46 ms, 9256 kB/s; LAN RTT 1 ms; median of 3
+arm        cold ms   warm ms  cold vs direct  warm vs direct  NARs upstream c/w  NARs peer c/w  peer reachable c/w
+direct       16711     15574            100%            100%            413/413            0/0                   -
+none         27891     15766            166%            101%            413/413            0/0       3 of 3/3 of 3
+half         23795     12790            142%             82%            369/332          44/81       3 of 3/3 of 3
+full         19832     10521            118%             67%            245/194        168/220       3 of 3/3 of 3
+frozen       38941     15612            233%            100%            413/413            0/0       3 of 3/2 of 3

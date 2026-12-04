@@ -366,6 +366,66 @@
           inherit pkgs daemonLibp2p;
         };
 
+        # TASK-340: nix-p2p vs direct on the real mpv closure, cold and warm, through a
+        # real nix-daemon; upstream shaped to the host's measured cache.nixos.org link.
+        # PACKAGES, not checks (need /dev/kvm); `just vm-tournament [wg]` builds them.
+        vm-tournament = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+        };
+        # The same with a WireGuard-like 20 ms LAN round trip.
+        vm-tournament-wg = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          lanRttMs = 20;
+        };
+        # TASK-335 closure-size axis: small (graphviz) and large (texliveSmall, 496 paths).
+        vm-tournament-small = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+        };
+        vm-tournament-large = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-texliveSmall.json;
+          minFetched = 300;
+        };
+        # The small closure over WireGuard-like LAN round trips (TASK-335 AC#4).
+        vm-tournament-small-wg = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          lanRttMs = 20;
+        };
+        vm-tournament-small-wg100 = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          lanRttMs = 100;
+        };
+        # mpv, direct + full only, one run, plus the link probe (TASK-335 throughput question).
+        vm-tournament-probe = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          runs = 1;
+          arms = [ "direct" "full" ];
+          probeLinks = true;
+        };
+        # The same three closures with the Bloom holdings encoding (exact is the default).
+        vm-tournament-bloom = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          holdingsEncoding = "bloom";
+        };
+        vm-tournament-small-bloom = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          holdingsEncoding = "bloom";
+        };
+        vm-tournament-large-bloom = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-texliveSmall.json;
+          minFetched = 300;
+          holdingsEncoding = "bloom";
+        };
+
         # TASK-258 SPIKE: the Mainline peer-address rendezvous KVM VM e2e — two NAT'd VMs that
         # cannot connect directly + a LOCAL Mainline DHT node on the public segment; node A
         # announces, node B boots ~10s later and discovers A via BEP5 despite the NAT. A

@@ -159,6 +159,24 @@ pub trait PeerFabric: Send + Sync {
     fn peer_usable(&self, _provider: &NodeId) -> bool {
         true
     }
+
+    /// Which providers hold the NAR with this signed NarHash (32 raw sha256 bytes),
+    /// answered from local memory with no network round trip, when the backend knows
+    /// every relevant peer's holdings (the lan-share holdings exchange, TASK-335).
+    /// `None`: no such knowledge; ask the provider directory. A listed provider may still
+    /// fail to serve (stale or false-positive entry); the caller must fall back.
+    fn known_holders(&self, _nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>> {
+        None
+    }
+
+    /// Like [`known_holders`](Self::known_holders), but a peer that never pushed holdings
+    /// counts as not holding (a content-free router, an older node). Used where "no" is
+    /// always safe: the narinfo raw-serve decision, which then never consults the directory
+    /// (a "no" serves the verbatim narinfo and its NAR from the upstream). `None`: no
+    /// holdings exchange at all.
+    fn listed_holders(&self, nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>> {
+        self.known_holders(nar_hash_sha256)
+    }
 }
 
 #[cfg(test)]

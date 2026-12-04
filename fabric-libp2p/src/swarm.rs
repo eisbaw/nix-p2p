@@ -652,6 +652,11 @@ pub struct SwarmHandle {
     /// The Bao-authenticated NAR protocol name (`/nix-p2p/<scope>/nar/4`).
     nar_protocol: StreamProtocol,
     metadata_protocol: StreamProtocol,
+    /// The LAN holdings push protocol (`/nix-p2p/<scope>/lan-holdings/1`, TASK-335). Only
+    /// ever served or opened on a LAN-confined node (see [`crate::holdings`]).
+    holdings_protocol: StreamProtocol,
+    /// What each LAN peer last pushed as its holdings; read by the narinfo and raw-serve probes.
+    lan_holdings: Arc<crate::holdings::PeerHoldings>,
     metadata_lan_conns: Option<LanServeConns>,
     metadata_cursor: Arc<std::sync::atomic::AtomicUsize>,
     /// LAN metadata peers that recently failed to answer (dial, stream or timeout), and until
@@ -815,6 +820,40 @@ impl SwarmHandle {
         }
         Ok(self.metadata_protocol.clone())
     }
+    /// The holdings protocol, refused without LAN confinement: public-share never sends or
+    /// accepts a holdings list (no-enumeration rule).
+    pub(crate) fn lan_holdings_protocol(&self) -> Result<StreamProtocol, String> {
+        if self.metadata_lan_conns.is_none() {
+            return Err("LAN holdings require LAN confinement".into());
+        }
+        Ok(self.holdings_protocol.clone())
+    }
+
+    /// What LAN peers pushed as their holdings (empty on a node without LAN confinement).
+    pub fn lan_holdings(&self) -> &Arc<crate::holdings::PeerHoldings> {
+        &self.lan_holdings
+    }
+
+    /// Peers with a live LAN-provenance connection, each with its lowest connection id.
+    /// Empty without LAN confinement. Synchronous: no worker round trip.
+    pub(crate) fn lan_connected_peers(&self) -> Vec<(PeerId, ConnectionId)> {
+        let Some(connections) = &self.metadata_lan_conns else {
+            return Vec::new();
+        };
+        connections
+            .lock()
+            .expect("LAN connections poisoned")
+            .iter()
+            .filter_map(|(peer, ids)| ids.iter().copied().min().map(|id| (*peer, id)))
+            .collect()
+    }
+
+    /// The per-peer LAN timeout from measured ping RTT, max(20 ms, 4 x smoothed RTT);
+    /// `None` before the first answered ping.
+    pub fn lan_rtt_timeout(&self, peer: &PeerId) -> Option<Duration> {
+        self.liveness.srtt(peer).map(crate::liveness::rtt_timeout)
+    }
+
     pub(crate) fn metadata_connection_permitted(
         &self,
         peer: PeerId,
@@ -855,8 +894,18 @@ impl SwarmHandle {
         self.liveness.is_down(peer)
     }
 
+    /// Down, or overdue on its pings (see [`crate::liveness::PeerLiveness::overdue`]): not a
+    /// provider or LAN metadata candidate right now.
+    pub fn peer_unusable(&self, peer: &PeerId) -> bool {
+        self.liveness.is_down(peer) || self.liveness.overdue(peer) || self.liveness.is_suspect(peer)
+    }
+
+    pub(crate) fn liveness(&self) -> &crate::liveness::PeerLiveness {
+        &self.liveness
+    }
+
     pub(crate) fn metadata_peer_backed_off(&self, peer: PeerId) -> bool {
-        if self.liveness.is_down(&peer) {
+        if self.peer_unusable(&peer) {
             return true;
         }
         let mut backoff = self
@@ -2784,8 +2833,14 @@ impl Worker {
             SwarmEvent::ConnectionClosed {
                 peer_id,
                 connection_id,
+                num_established,
                 ..
             } => {
+                // No connection, no pings: "overdue" means nothing for this peer until the
+                // next connection answers one (a retained LAN route stays a candidate).
+                if num_established == 0 {
+                    self.liveness.disconnected(peer_id);
+                }
                 if let Some(PendingExactDial::Active { reply, .. }) =
                     self.pending_exact_dials.remove(&connection_id)
                 {
@@ -4162,6 +4217,9 @@ impl Node {
         let metadata_protocol =
             StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/narinfo/1"))
                 .map_err(|e| NodeError::Build(format!("invalid metadata protocol name: {e:?}")))?;
+        let holdings_protocol =
+            StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/lan-holdings/1"))
+                .map_err(|e| NodeError::Build(format!("invalid holdings protocol name: {e:?}")))?;
         let id_protocol = format!("/nix-p2p/{scope}/id/1.0.0");
         // Same string, kept for the worker's identify receive-gate (the closure below moves
         // `id_protocol` into `identify::Config`). One formula, so the advertised and the
@@ -4361,6 +4419,8 @@ impl Node {
                 control,
                 nar_protocol,
                 metadata_protocol,
+                holdings_protocol,
+                lan_holdings: Arc::default(),
                 metadata_lan_conns: lan_serve_conns,
                 metadata_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 metadata_backoff: Arc::default(),
