@@ -430,7 +430,13 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             hashes[0] == hashes[1], "custom LAN: producer and consumer NarHash match"
         )
         expect(
-            "two-pass bounded Bao regeneration completed" in logs("producer"),
+            any(
+                marker in logs("producer")
+                for marker in (
+                    "two-pass bounded Bao regeneration completed",
+                    "in-memory NAR served",
+                )
+            ),
             "custom LAN: producer completed actual libp2p store-backed payload serve",
             logs("producer"),
         )
@@ -548,7 +554,13 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             logs("producer"),
         )
         expect(
-            "two-pass bounded Bao regeneration completed" in logs("producer"),
+            any(
+                marker in logs("producer")
+                for marker in (
+                    "two-pass bounded Bao regeneration completed",
+                    "in-memory NAR served",
+                )
+            ),
             "custom LAN: surviving alias is freshly served by the restarted provider",
             logs("producer"),
         )
@@ -679,9 +691,17 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         )
         corruption_log = logs("producer")[len(producer_log_before_tamper) :]
         expect(
-            "two-pass regeneration failed closed" in corruption_log
-            and "has root" in corruption_log
-            and "refusing before STATUS_NAR" in corruption_log,
+            (
+                "two-pass regeneration failed closed" in corruption_log
+                and "has root" in corruption_log
+                and "refusing before STATUS_NAR" in corruption_log
+            )
+            # A small path is served from an in-process NAR (daemon_core::nar_dump): the same
+            # BLAKE3 content-root check rejects it before any NAR byte is sent.
+            or (
+                "admitted memory supply failed" in corruption_log
+                and "does not match requested" in corruption_log
+            ),
             "custom LAN: payload rejection is the provider's content-root verification",
             corruption_log,
         )

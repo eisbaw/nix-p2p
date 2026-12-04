@@ -1952,6 +1952,9 @@ async fn serve_stream_with_process_pools<S>(
             if served_nar && let Some(gate) = &immediate_gate {
                 gate.admitted.fetch_add(1, Ordering::Relaxed);
             }
+            if served_nar {
+                tracing::info!(%content, "libp2p serve: in-memory NAR served");
+            }
         }
         Ok(Err(ResponseWriteError::Supply(why))) => {
             if served_nar && let Some(gate) = &immediate_gate {

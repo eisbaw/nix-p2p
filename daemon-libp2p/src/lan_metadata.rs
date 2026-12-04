@@ -816,6 +816,10 @@ impl NarinfoSource for LanNarinfoSource {
         // TASK-309: the LAN lookup and the upstream fetch run CONCURRENTLY. A frozen or asleep
         // LAN peer keeps its connection open, so a serial "LAN first, then upstream" made every
         // cold narinfo wait out LAN_METADATA_TIMEOUT. Which answer is used:
+        //   * the LAN lookup gets a LAN_HEAD_START: upstream is not asked until it expires or
+        //     the LAN answers "not held". A LAN-held path (a custom build above all) is then
+        //     answered without its store hash ever reaching the upstream cache, as with the
+        //     old LAN-first order; only a LAN slower than the head start leaks it;
         //   * a valid LAN answer that arrives first wins (it carries the LAN signature);
         //   * an upstream 200 that arrives first wins at once (the upstream signature). Both
         //     signatures are trusted, so for a public path the consumer may get either. The LAN
@@ -864,6 +868,10 @@ impl NarinfoSource for LanNarinfoSource {
     }
 }
 
+/// How long the LAN lookup runs alone before the upstream is asked too. A peer answers from
+/// its answer cache in a few ms; a frozen one would otherwise cost LAN_METADATA_TIMEOUT.
+const LAN_HEAD_START: Duration = Duration::from_millis(250);
+
 /// The TASK-309 race policy described in [`LanNarinfoSource::fetch_within`], over plain futures
 /// so it is testable without a swarm.
 async fn race_lan_upstream(
@@ -871,7 +879,10 @@ async fn race_lan_upstream(
     upstream: impl std::future::Future<Output = Result<UpstreamResponse, SourceError>>,
 ) -> Result<UpstreamResponse, SourceError> {
     tokio::pin!(lan, upstream);
+    let head_start = tokio::time::sleep(LAN_HEAD_START);
+    tokio::pin!(head_start);
     let mut lan_done = false;
+    let mut upstream_started = false;
     let mut upstream_miss = None;
     loop {
         tokio::select! {
@@ -889,8 +900,12 @@ async fn race_lan_upstream(
                     return response;
                 }
                 lan_done = true;
+                upstream_started = true;
             }
-            response = &mut upstream, if upstream_miss.is_none() => {
+            () = &mut head_start, if !upstream_started => {
+                upstream_started = true;
+            }
+            response = &mut upstream, if upstream_started && upstream_miss.is_none() => {
                 if lan_done || matches!(&response, Ok(r) if r.status == 200) {
                     return response;
                 }
@@ -1053,6 +1068,24 @@ mod tests {
         .await
         .expect("must not wait for the LAN peer");
         assert_eq!(body(answer).await, (200, b"upstream".to_vec()));
+    }
+
+    /// Privacy: a LAN answer inside the head start means the upstream is never asked.
+    #[tokio::test]
+    async fn lan_answer_within_the_head_start_never_asks_upstream() {
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        let lan = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Some(b"lan".to_vec())
+        };
+        let upstream = async move {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            upstream_status(200)
+        };
+        let answer = race_lan_upstream(lan, upstream).await;
+        assert_eq!(body(answer).await, (200, b"lan".to_vec()));
+        assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     /// A LAN-only custom build: upstream 404s first, the LAN answer arrives later and wins.
