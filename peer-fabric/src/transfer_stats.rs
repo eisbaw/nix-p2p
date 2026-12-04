@@ -39,6 +39,11 @@ pub const UPSTREAM: &str = "upstream";
 pub const SAMPLES_PER_SOURCE: usize = 64;
 /// Most sources tracked; past this the table is cleared (peers come and go).
 pub const MAX_SOURCES: usize = 1024;
+/// Smallest transfer whose rate counts as a bandwidth measurement. A smaller body arrives
+/// from socket buffers in one burst and reads as several times the link rate (VM
+/// tournament: 17 MB/s "upstream" on a 9.3 MB/s link), which made a 1 ms LAN peer look
+/// slower than the upstream for the largest NARs. The 1 MB calibration probe is above it.
+pub const BULK_SAMPLE_BYTES: u64 = 512 * 1024;
 /// Round trips before a peer NAR's first byte, for a peer with an RTT but no transfer
 /// sample yet: provider lookup, stream open and request, first verified chunk.
 pub const PEER_FETCH_ROUND_TRIPS: u64 = 3;
@@ -78,18 +83,19 @@ impl LinkEstimate {
         transfers.map(LinkEstimate::of)
     }
 
-    /// Latency is the median TTFB. Bandwidth is the best rate in the window: the link's
-    /// capacity, comparable with a calibration (which runs alone) and with the other side
-    /// (concurrent transfers share either link); 0 when most transfers failed.
+    /// Latency is the median TTFB. Bandwidth is the best rate among bulk transfers (at
+    /// least [`BULK_SAMPLE_BYTES`]): the link's capacity, comparable with a calibration
+    /// (which runs alone) and with the other side (concurrent transfers share either link);
+    /// 0 when most transfers failed; `None` (not measured) with no bulk transfer.
     fn of(s: &Summary) -> LinkEstimate {
         let bytes_per_s = if s.bytes_per_s.median == 0 {
-            0
+            Some(0)
         } else {
-            s.bytes_per_s.max
+            s.bulk_bytes_per_s
         };
         LinkEstimate {
             latency_ms: s.ttfb_ms.median,
-            bytes_per_s: Some(bytes_per_s),
+            bytes_per_s,
         }
     }
 
@@ -181,6 +187,8 @@ pub struct Summary {
     pub samples: usize,
     pub ttfb_ms: Spread,
     pub bytes_per_s: Spread,
+    /// Best rate among transfers of at least [`BULK_SAMPLE_BYTES`]; `None` without one.
+    pub bulk_bytes_per_s: Option<u64>,
 }
 
 /// Recent transfer samples per source. Cheap to share (`Arc`); every method takes a short lock.
@@ -346,10 +354,12 @@ impl TransferStats {
             match fields.first().copied() {
                 Some("upstream") if fields.len() == 3 => {
                     let (ttfb_ms, bytes_per_s) = (num(1)? as u64, num(2)? as u64);
+                    // Seconds of body at that rate, enough to count as a bulk transfer.
+                    let secs = BULK_SAMPLE_BYTES.div_ceil(bytes_per_s.max(1)).max(1);
                     upstream = Some(Sample {
                         ttfb_ms,
-                        bytes: bytes_per_s,
-                        total_ms: ttfb_ms + 1000,
+                        bytes: bytes_per_s.saturating_mul(secs),
+                        total_ms: ttfb_ms + 1000 * secs,
                     });
                 }
                 Some("ratio") if fields.len() == 3 => ratio = Some((num(1)?, num(2)?)),
@@ -411,6 +421,11 @@ fn summarize(table: &Mutex<HashMap<String, VecDeque<Sample>>>, source: &str) -> 
         samples: window.len(),
         ttfb_ms: Spread::of(window.iter().map(|s| s.ttfb_ms).collect()),
         bytes_per_s: Spread::of(window.iter().map(Sample::bytes_per_s).collect()),
+        bulk_bytes_per_s: window
+            .iter()
+            .filter(|s| s.bytes >= BULK_SAMPLE_BYTES)
+            .map(Sample::bytes_per_s)
+            .max(),
     })
 }
 
@@ -608,6 +623,42 @@ mod tests {
             assert!(fresh.restore(bad).is_err(), "{bad:?}");
             assert_eq!(fresh.memory(), None);
         }
+    }
+
+    /// The 1 ms VM tournament regression: small upstream bodies read as 17 MB/s on a
+    /// 9.3 MB/s link and made the 40 MB/s calibrated peer "known slower" for the largest
+    /// NARs. Only bulk transfers measure bandwidth.
+    #[test]
+    fn small_bodies_do_not_measure_bandwidth() {
+        let stats = TransferStats::new();
+        // 64 KiB arriving 4 ms after the headers: "16 MB/s".
+        for _ in 0..10 {
+            stats.record(UPSTREAM, sample(52, 65_536, 56));
+        }
+        assert_eq!(
+            LinkEstimate::upstream(stats.summary(UPSTREAM).as_ref())
+                .unwrap()
+                .bytes_per_s,
+            None
+        );
+        stats.record(UPSTREAM, sample(52, 9_300_000, 1052));
+        let upstream = LinkEstimate::upstream(stats.summary(UPSTREAM).as_ref()).unwrap();
+        assert_eq!(upstream.bytes_per_s, Some(9_300_000));
+        stats.record_calibration("p", sample(4, 1_000_000, 29));
+        stats.observe_upstream_narinfo(NAR, 20_000_000, 6_800_000);
+        // 3 ms + 0.5 s from the peer vs 52 ms + 0.73 s from the upstream.
+        assert!(!stats.peer_known_slower("p", Some(1), &NAR, 20_000_000));
+        assert!(!stats.peer_known_slower_any_size("p", Some(1)));
+    }
+
+    /// A remembered slow upstream still restores as a bulk measurement.
+    #[test]
+    fn a_slow_upstream_restores_as_measured() {
+        let stats = TransferStats::new();
+        stats.restore("upstream 80 200000\nratio 0 0\n").unwrap();
+        let upstream = LinkEstimate::upstream(stats.summary(UPSTREAM).as_ref()).unwrap();
+        assert_eq!(upstream.bytes_per_s, Some(200_000));
+        assert_eq!(upstream.latency_ms, 80);
     }
 
     /// The remembered FileSize decides a NAR the peer would win raw-for-raw.
