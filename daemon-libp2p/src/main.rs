@@ -1682,7 +1682,7 @@ async fn install_provider(
             source.is_some()
         );
         if let Some(state_dir) = &cfg.libp2p_state_dir {
-            remember_upstream_link(state_dir);
+            remember_links(state_dir);
         }
         Some((
             fabric.handle().run_lan_holdings(source)?,
@@ -1840,29 +1840,22 @@ fn first_libp2p_tcp_port(listen_addrs: &[Multiaddr]) -> Option<u16> {
     })
 }
 
-/// How often the upstream link summary is written to `<state>/upstream-link` (when changed).
-const UPSTREAM_LINK_SAVE_EVERY: Duration = Duration::from_secs(2);
+/// How often the link memory is written to `<state>/link-memory` (when changed).
+const LINK_MEMORY_SAVE_EVERY: Duration = Duration::from_secs(2);
 
-/// Seed the upstream's transfer stats from `<state>/upstream-link` and keep that file
-/// current (TASK-341), so a restarted daemon knows its upstream's speed before its first
-/// NAR. Best effort: a missing or bad file only means an unmeasured upstream; write errors
-/// are logged once per change.
-fn remember_upstream_link(state_dir: &std::path::Path) {
-    use peer_fabric::transfer_stats::{
-        UPSTREAM, global, parse_remembered_upstream, remembered_upstream_line,
-    };
-    let path = state_dir.join("upstream-link");
+/// Restore the upstream link estimate and compression ratio from `<state>/link-memory` and
+/// keep that file current (TASK-341), so a restarted daemon knows its upstream before its
+/// first NAR. Best effort: a missing or bad file only means an unmeasured upstream.
+fn remember_links(state_dir: &std::path::Path) {
+    let stats = peer_fabric::transfer_stats::global();
+    let path = state_dir.join("link-memory");
     match std::fs::read_to_string(&path) {
-        Ok(text) => match parse_remembered_upstream(&text) {
-            Some(sample) => {
-                println!(
-                    "daemon-libp2p: upstream link remembered: ttfb {} ms, {} B/s",
-                    sample.ttfb_ms,
-                    sample.bytes_per_s()
-                );
-                global().record(UPSTREAM, sample);
-            }
-            None => eprintln!("daemon-libp2p: ignoring malformed {}", path.display()),
+        Ok(text) => match stats.restore(&text) {
+            Ok(()) => println!(
+                "daemon-libp2p: link memory restored: {}",
+                text.trim().replace('\n', ", ")
+            ),
+            Err(err) => eprintln!("daemon-libp2p: ignoring {}: {err}", path.display()),
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => eprintln!("daemon-libp2p: reading {}: {err}", path.display()),
@@ -1870,22 +1863,20 @@ fn remember_upstream_link(state_dir: &std::path::Path) {
     tokio::spawn(async move {
         let mut saved = String::new();
         loop {
-            tokio::time::sleep(UPSTREAM_LINK_SAVE_EVERY).await;
-            let Some(summary) = global().summary(UPSTREAM) else {
+            tokio::time::sleep(LINK_MEMORY_SAVE_EVERY).await;
+            let Some(text) = stats.memory() else {
                 continue;
             };
-            let line = remembered_upstream_line(&summary);
-            if line == saved {
+            if text == saved {
                 continue;
             }
             let tmp = path.with_extension("tmp");
-            match std::fs::write(&tmp, &line).and_then(|()| std::fs::rename(&tmp, &path)) {
-                Ok(()) => saved = line,
-                Err(err) => {
-                    eprintln!("daemon-libp2p: writing {}: {err}", path.display());
-                    saved = line;
-                }
+            if let Err(err) =
+                std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &path))
+            {
+                eprintln!("daemon-libp2p: writing {}: {err}", path.display());
             }
+            saved = text;
         }
     });
 }

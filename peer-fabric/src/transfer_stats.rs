@@ -23,11 +23,12 @@
 //! upstream; without a bandwidth measurement a peer is not known slower (RTT alone is no
 //! measure of bandwidth). Inputs ([`LinkEstimate`]): peer latency is its median NAR TTFB,
 //! else [`PEER_FETCH_ROUND_TRIPS`] x its ping RTT (or x its calibration TTFB); peer
-//! bandwidth is its median NAR bandwidth, else its calibrated one (a 1 MB probe, see
-//! `fabric_libp2p::calibration`); the upstream's are the medians of real NAR fetches (the
-//! daemon may seed one remembered sample at startup). FileSize comes from the upstream
-//! narinfo when one was seen for that NarHash, else the raw size scaled by the compression
-//! ratio of the upstream narinfos seen so far ([`TransferStats::upstream_wire_bytes`]).
+//! bandwidth is its best NAR rate in the window (link capacity; see [`LinkEstimate`]),
+//! else its calibrated rate (a 1 MB probe alone on the link, `fabric_libp2p::calibration`);
+//! the upstream's come from real NAR fetches, restored across restarts by
+//! [`TransferStats::memory`]. FileSize comes from the upstream narinfo when one was seen
+//! for that NarHash, else the raw size scaled by the compression ratio of the upstream
+//! narinfos seen so far ([`TransferStats::upstream_wire_bytes`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -77,10 +78,18 @@ impl LinkEstimate {
         transfers.map(LinkEstimate::of)
     }
 
+    /// Latency is the median TTFB. Bandwidth is the best rate in the window: the link's
+    /// capacity, comparable with a calibration (which runs alone) and with the other side
+    /// (concurrent transfers share either link); 0 when most transfers failed.
     fn of(s: &Summary) -> LinkEstimate {
+        let bytes_per_s = if s.bytes_per_s.median == 0 {
+            0
+        } else {
+            s.bytes_per_s.max
+        };
         LinkEstimate {
             latency_ms: s.ttfb_ms.median,
-            bytes_per_s: Some(s.bytes_per_s.median),
+            bytes_per_s: Some(bytes_per_s),
         }
     }
 
@@ -303,6 +312,63 @@ impl TransferStats {
         estimate(1) && estimate(LARGE)
     }
 
+    /// What a restarted daemon should still know (TASK-341): the upstream's estimate and the
+    /// compression ratio, as text. A restarted daemon decides a closure's narinfos before
+    /// its first NAR arrives, so without this the upstream would be unmeasured after every
+    /// restart. `None` before anything was measured.
+    pub fn memory(&self) -> Option<String> {
+        let upstream = LinkEstimate::upstream(self.summary(UPSTREAM).as_ref())?;
+        let (file_total, nar_total) = {
+            let wire = self.wire.lock().expect("transfer stats poisoned");
+            (wire.file_total, wire.nar_total)
+        };
+        Some(format!(
+            "upstream {} {}\nratio {file_total} {nar_total}\n",
+            upstream.latency_ms,
+            upstream.bytes_per_s.unwrap_or(0)
+        ))
+    }
+
+    /// Restore what [`memory`](Self::memory) wrote: one upstream sample with that latency
+    /// and bandwidth, and the ratio totals (unless some were seen already). Rejects
+    /// malformed text without applying any of it.
+    pub fn restore(&self, text: &str) -> Result<(), String> {
+        let mut upstream = None;
+        let mut ratio = None;
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let num = |i: usize| -> Result<u128, String> {
+                fields
+                    .get(i)
+                    .and_then(|f| f.parse().ok())
+                    .ok_or_else(|| format!("bad link memory line {line:?}"))
+            };
+            match fields.first().copied() {
+                Some("upstream") if fields.len() == 3 => {
+                    let (ttfb_ms, bytes_per_s) = (num(1)? as u64, num(2)? as u64);
+                    upstream = Some(Sample {
+                        ttfb_ms,
+                        bytes: bytes_per_s,
+                        total_ms: ttfb_ms + 1000,
+                    });
+                }
+                Some("ratio") if fields.len() == 3 => ratio = Some((num(1)?, num(2)?)),
+                _ => return Err(format!("bad link memory line {line:?}")),
+            }
+        }
+        if let Some(sample) = upstream {
+            self.record(UPSTREAM, sample);
+        }
+        if let Some((file_total, nar_total)) = ratio {
+            let mut wire = self.wire.lock().expect("transfer stats poisoned");
+            if wire.nar_total == 0 {
+                wire.file_total = file_total;
+                wire.nar_total = nar_total;
+            }
+        }
+        Ok(())
+    }
+
     /// [`peer_known_slower`] from this table: `peer`'s samples, calibration and
     /// `peer_rtt_ms` against the upstream's, for the NAR with this NarHash and NarSize.
     pub fn peer_known_slower(
@@ -354,26 +420,6 @@ fn summarize(table: &Mutex<HashMap<String, VecDeque<Sample>>>, source: &str) -> 
 pub fn global() -> &'static TransferStats {
     static STATS: std::sync::OnceLock<TransferStats> = std::sync::OnceLock::new();
     STATS.get_or_init(TransferStats::new)
-}
-
-/// The upstream link remembered across daemon restarts (TASK-341): `ttfb_ms bytes_per_s`
-/// of a summary's medians. A restarted daemon decides its first narinfos before any NAR
-/// arrives, so without this the upstream would be unmeasured after every restart.
-pub fn remembered_upstream_line(s: &Summary) -> String {
-    format!("{} {}\n", s.ttfb_ms.median, s.bytes_per_s.median)
-}
-
-/// The seed sample for a remembered upstream line: one transfer with those medians.
-/// `None` for anything malformed or a zero bandwidth.
-pub fn parse_remembered_upstream(line: &str) -> Option<Sample> {
-    let mut fields = line.split_whitespace();
-    let ttfb_ms: u64 = fields.next()?.parse().ok()?;
-    let bytes_per_s: u64 = fields.next()?.parse().ok()?;
-    (fields.next().is_none() && bytes_per_s > 0).then_some(Sample {
-        ttfb_ms,
-        bytes: bytes_per_s,
-        total_ms: ttfb_ms + 1000,
-    })
 }
 
 /// One `key=value` log line for a summary, for operators and measurement runs.
@@ -546,16 +592,21 @@ mod tests {
     }
 
     #[test]
-    fn remembered_upstream_round_trips() {
+    fn memory_round_trips_and_rejects_garbage() {
         let stats = TransferStats::new();
+        assert_eq!(stats.memory(), None);
         stats.record(UPSTREAM, sample(46, 925_600, 146));
-        let line = remembered_upstream_line(&stats.summary(UPSTREAM).unwrap());
-        assert_eq!(line, "46 9256000\n");
-        let seeded = TransferStats::new();
-        seeded.record(UPSTREAM, parse_remembered_upstream(&line).unwrap());
-        assert_eq!(seeded.summary(UPSTREAM), stats.summary(UPSTREAM));
-        for bad in ["", "46", "46 0", "x 1", "1 2 3"] {
-            assert_eq!(parse_remembered_upstream(bad), None, "{bad:?}");
+        stats.observe_upstream_narinfo(NAR, 3_000, 1_000);
+        let text = stats.memory().unwrap();
+        assert_eq!(text, "upstream 46 9256000\nratio 1000 3000\n");
+        let restored = TransferStats::new();
+        restored.restore(&text).unwrap();
+        assert_eq!(restored.memory().as_deref(), Some(text.as_str()));
+        assert_eq!(restored.estimated_wire_bytes(3_000), 1_000);
+        for bad in ["upstream 46", "upstream x 1\n", "speed 1 2\n"] {
+            let fresh = TransferStats::new();
+            assert!(fresh.restore(bad).is_err(), "{bad:?}");
+            assert_eq!(fresh.memory(), None);
         }
     }
 
