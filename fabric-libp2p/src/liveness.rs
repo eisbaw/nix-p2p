@@ -1,0 +1,110 @@
+//! LAN peer liveness from libp2p ping (TASK-337, owner 2026-12-04).
+//!
+//! A frozen or asleep LAN peer keeps its TCP connection, so without this every lookup that
+//! touched it waited out the 5 s discovery deadline. On a LAN-confined node every connected
+//! peer is pinged every [`PING_INTERVAL`] with a [`PING_TIMEOUT`]; after
+//! [`DOWN_AFTER_MISSED_PINGS`] misses in a row the peer is DOWN: the swarm worker removes it
+//! from the kad routing table and the fabric reports it unusable as a provider. One answered
+//! ping makes it UP again and its last known address goes back into kad.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use libp2p::{Multiaddr, PeerId};
+
+/// How often each LAN peer is pinged.
+pub const PING_INTERVAL: Duration = Duration::from_millis(1000);
+/// How long a ping may take on a LAN before it counts as missed.
+pub const PING_TIMEOUT: Duration = Duration::from_millis(500);
+/// Missed pings in a row before a peer is considered down (one miss can be a load spike).
+pub const DOWN_AFTER_MISSED_PINGS: u32 = 2;
+/// Most peers tracked; past this the table is cleared.
+const MAX_PEERS: usize = 4096;
+
+#[derive(Debug, Default)]
+struct State {
+    missed: u32,
+    down: bool,
+    addr: Option<Multiaddr>,
+    rtt: Option<Duration>,
+}
+
+/// Shared between the swarm worker (which feeds it ping results) and the fabric (which reads
+/// it when choosing providers).
+#[derive(Debug, Default)]
+pub struct PeerLiveness {
+    peers: Mutex<HashMap<PeerId, State>>,
+}
+
+impl PeerLiveness {
+    fn with<R>(&self, peer: PeerId, f: impl FnOnce(&mut State) -> R) -> R {
+        let mut peers = self.peers.lock().expect("peer liveness poisoned");
+        if peers.len() >= MAX_PEERS && !peers.contains_key(&peer) {
+            peers.clear();
+        }
+        f(peers.entry(peer).or_default())
+    }
+
+    /// A ping was answered. Returns `true` when this brings a DOWN peer back UP.
+    pub fn ping_ok(&self, peer: PeerId, rtt: Duration) -> bool {
+        self.with(peer, |s| {
+            s.missed = 0;
+            s.rtt = Some(rtt);
+            std::mem::replace(&mut s.down, false)
+        })
+    }
+
+    /// A ping failed or timed out. Returns `true` when this makes the peer DOWN.
+    pub fn ping_failed(&self, peer: PeerId) -> bool {
+        self.with(peer, |s| {
+            s.missed = s.missed.saturating_add(1);
+            let now_down = s.missed >= DOWN_AFTER_MISSED_PINGS;
+            let went_down = now_down && !s.down;
+            s.down = now_down;
+            went_down
+        })
+    }
+
+    /// Remember the address a connection to `peer` used, to re-add it to kad on recovery.
+    pub fn remember_addr(&self, peer: PeerId, addr: Multiaddr) {
+        self.with(peer, |s| s.addr = Some(addr));
+    }
+
+    pub fn addr(&self, peer: &PeerId) -> Option<Multiaddr> {
+        let peers = self.peers.lock().expect("peer liveness poisoned");
+        peers.get(peer).and_then(|s| s.addr.clone())
+    }
+
+    /// Is `peer` currently down? Unknown peers are not.
+    pub fn is_down(&self, peer: &PeerId) -> bool {
+        let peers = self.peers.lock().expect("peer liveness poisoned");
+        peers.get(peer).is_some_and(|s| s.down)
+    }
+
+    /// Last answered ping round trip, if any.
+    pub fn rtt(&self, peer: &PeerId) -> Option<Duration> {
+        let peers = self.peers.lock().expect("peer liveness poisoned");
+        peers.get(peer).and_then(|s| s.rtt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn down_after_two_misses_and_up_on_the_next_answer() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        assert!(!live.is_down(&p));
+        assert!(!live.ping_failed(p), "one miss is not down");
+        assert!(!live.is_down(&p));
+        assert!(live.ping_failed(p), "second miss: down");
+        assert!(live.is_down(&p));
+        assert!(!live.ping_failed(p), "already down: no new transition");
+        assert!(live.ping_ok(p, Duration::from_millis(1)), "answer: back up");
+        assert!(!live.is_down(&p));
+        assert!(!live.ping_ok(p, Duration::from_millis(1)));
+    }
+}

@@ -106,6 +106,7 @@ mod floor_store;
 mod fuzz;
 mod keys;
 mod lan;
+pub mod liveness;
 mod locator;
 pub mod metadata;
 mod nar;

@@ -55,6 +55,7 @@ mod record_store;
 mod require;
 mod resolve;
 mod stream;
+pub mod transfer_stats;
 
 pub use budget::{
     ANNOUNCE_REPLICAS_UNENFORCED, AnnounceBudget, DeriveBudget, DiscoveryBudget, SafetyEnvelope,

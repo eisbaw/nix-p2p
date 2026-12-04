@@ -54,6 +54,7 @@ pub mod rewrite;
 pub mod run;
 pub mod server;
 pub mod source;
+pub mod stats_body;
 mod supply_catalog;
 pub mod transport;
 pub mod upstream;

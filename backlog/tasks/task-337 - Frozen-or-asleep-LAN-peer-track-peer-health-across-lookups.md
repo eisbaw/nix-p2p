@@ -1,9 +1,10 @@
 ---
 id: TASK-337
 title: 'Frozen or asleep LAN peer: track peer health across lookups'
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-04T01:52:00Z'
+updated_date: '2026-12-04T07:30:00Z'
 labels:
   - performance
   - lan-share
@@ -23,3 +24,9 @@ Remaining lan-overhead failure: a SIGSTOPped peer keeps its TCP connection, so e
 - [ ] #1 lan-overhead unreachable arm within the gate margin of direct, or within one detection interval
 - [ ] #2 full and healthy arms do not regress
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Design (owner, 2026-12-04): one PeerHealth record per peer shared by kad routing, provider selection and LAN metadata. Inputs: (1) liveness from libp2p ping on LAN-confined nodes (~1 s interval, ~500 ms timeout; down after 2 misses, up on the next answer); (2) transfer stats from real NAR fetches (EWMA TTFB and throughput, recent failures). Policy: skip down peers, order providers fastest first, treat a peer slower than the LAN head start as not worth asking. Other policies can be added on the same record.
+<!-- SECTION:NOTES:END -->

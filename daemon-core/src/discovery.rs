@@ -1301,10 +1301,18 @@ impl NarSource for FallbackNarSource {
                 // saturates to zero, so the CDN fetch fails fast rather than
                 // starting a fresh full wait the chain has no time for.
                 let remaining = budget.map(|b| b.saturating_sub(started.elapsed()));
+                let secondary_started = Instant::now();
                 let served = self
                     .secondary
                     .resolve_within(key, expected_size, remaining)
-                    .await;
+                    .await
+                    .map(|resp| {
+                        crate::stats_body::measured(
+                            resp,
+                            peer_fabric::transfer_stats::UPSTREAM.to_string(),
+                            secondary_started,
+                        )
+                    });
                 // The upstream served the bytes (the S2 fallback hit): record it ONCE here — the
                 // single serve-source boundary for the upstream path. A secondary error (a genuine
                 // absence, or a size abort surfaced through) is NOT a hit and is not recorded.

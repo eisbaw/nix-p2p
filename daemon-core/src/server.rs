@@ -408,7 +408,11 @@ async fn respond_narinfo(
     // raw?" is a discovery probe (TASK-164), not a static lookup. Await it only when
     // the narinfo actually correlated (a malformed narinfo is never rewritten).
     let rewrite_to_raw = match correlation.as_ref() {
-        Some(c) => raw_serve.will_serve_raw(c.nar_hash.as_str()).await,
+        Some(c) => {
+            raw_serve
+                .will_serve_raw_sized(c.nar_hash.as_str(), c.nar_size)
+                .await
+        }
         None => false,
     };
     // TASK-77: the signed StorePath survives a rewrite unchanged (rewrite only touches the

@@ -378,6 +378,12 @@ pub trait RawServeDecision: Send + Sync {
     /// `true` iff the daemon will serve `nar_hash`'s raw nar, so its narinfo
     /// should be rewritten to raw transport fields.
     async fn will_serve_raw(&self, nar_hash: &str) -> bool;
+
+    /// As [`will_serve_raw`](Self::will_serve_raw), knowing the signed NarSize, so a decision
+    /// can compare the expected transfer time from a peer with the upstream's (TASK-337).
+    async fn will_serve_raw_sized(&self, nar_hash: &str, _nar_size: u64) -> bool {
+        self.will_serve_raw(nar_hash).await
+    }
 }
 
 /// The wave-1 default: never serve raw, so every narinfo is relayed verbatim and
@@ -420,6 +426,15 @@ impl RawServeDecision for AnyRawServe {
     async fn will_serve_raw(&self, nar_hash: &str) -> bool {
         for decision in &self.0 {
             if decision.will_serve_raw(nar_hash).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn will_serve_raw_sized(&self, nar_hash: &str, nar_size: u64) -> bool {
+        for decision in &self.0 {
+            if decision.will_serve_raw_sized(nar_hash, nar_size).await {
                 return true;
             }
         }

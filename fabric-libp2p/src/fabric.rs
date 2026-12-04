@@ -499,6 +499,12 @@ impl PeerFabric for Libp2pFabric {
     fn exposure_ledger(&self) -> &ExposureLedger {
         self.ledger.as_ref()
     }
+
+    /// A provider that stopped answering LAN pings is not usable (TASK-337).
+    fn peer_usable(&self, provider: &NodeId) -> bool {
+        crate::keys::peer_id_of_provider(provider)
+            .is_none_or(|peer| !self.handle().peer_down(&peer))
+    }
 }
 
 #[cfg(test)]

@@ -48,6 +48,9 @@ libp2p = { version = "0.56", default-features = false, features = [
     "autonat",
     "dcutr",
     "relay",
+    # LAN peer liveness (TASK-337): a frozen or asleep LAN peer is detected by ping in about a
+    # second, instead of every lookup waiting out the 5 s discovery deadline.
+    "ping",
     # LAN peer-ADDRESS bootstrap (TASK-257): mDNS link-local multicast so two
     # same-scope nodes on one LAN segment discover each other's dial ADDRESS with
     # NO --libp2p-bootstrap. DEFAULT OFF (a disabled `Toggle`, emits zero

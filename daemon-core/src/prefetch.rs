@@ -184,7 +184,9 @@ impl State {
         if let (Some(decision), Some(c)) =
             (&self.raw_serve, crate::catalog::parse_correlation(&bytes))
         {
-            decision.will_serve_raw(c.nar_hash.as_str()).await;
+            decision
+                .will_serve_raw_sized(c.nar_hash.as_str(), c.nar_size)
+                .await;
         }
     }
 
@@ -284,6 +286,10 @@ impl MemoRawServe {
 #[async_trait]
 impl RawServeDecision for MemoRawServe {
     async fn will_serve_raw(&self, nar_hash: &str) -> bool {
+        self.will_serve_raw_sized(nar_hash, 0).await
+    }
+
+    async fn will_serve_raw_sized(&self, nar_hash: &str, nar_size: u64) -> bool {
         if let Some(v) = self.fresh(nar_hash) {
             return v;
         }
@@ -309,10 +315,10 @@ impl RawServeDecision for MemoRawServe {
             return match answer {
                 Some(v) => v,
                 // The deciding task ended without an answer (or took too long): decide here.
-                None => self.inner.will_serve_raw(nar_hash).await,
+                None => self.inner.will_serve_raw_sized(nar_hash, nar_size).await,
             };
         };
-        let v = self.inner.will_serve_raw(nar_hash).await;
+        let v = self.inner.will_serve_raw_sized(nar_hash, nar_size).await;
         {
             let mut memo = self.memo.lock().expect("raw memo poisoned");
             if memo.len() >= MAX_SEEN {

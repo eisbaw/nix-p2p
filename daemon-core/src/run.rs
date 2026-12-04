@@ -33,6 +33,9 @@ use crate::{CacheInfo, TaskSupervisor};
 /// Everything the stack-neutral serving frontend needs, assembled by the binary. The p2p
 /// NAR source + raw-serve decision are NOT here - [`run`] derives them from the fabric, so a
 /// binary cannot wire a discover/fetch path that disagrees with the fabric it passed.
+/// How often the per-source transfer stats are logged (TASK-337).
+pub const TRANSFER_STATS_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub struct RunConfig {
     /// The already-bound listener (the binary binds so a test can grab `127.0.0.1:0`).
     pub listener: TcpListener,
@@ -143,6 +146,25 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
     // A standalone supervisor: its drop cancels/aborts every in-flight HTTP connection task,
     // giving the same no-detach shutdown property the iroh path gets from its node runtime.
     let supervisor = TaskSupervisor::new();
+
+    // TASK-337: log the per-source transfer stats (min / median / avg / max of TTFB and
+    // bandwidth) that decide whether a LAN peer is worth asking instead of the upstream.
+    let registration = supervisor.handle().spawn("transfer-stats-log", async {
+        let mut tick = tokio::time::interval(TRANSFER_STATS_LOG_INTERVAL);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            for (source, summary) in peer_fabric::transfer_stats::global().summaries() {
+                eprintln!(
+                    "daemon: {}",
+                    peer_fabric::transfer_stats::summary_line(&source, &summary)
+                );
+            }
+        }
+    });
+    if let Err(error) = registration {
+        return Err(format!("could not start the transfer stats log: {error}"));
+    }
 
     // TASK-240: the operator admin surface (`--status`/`--metrics`) on its DEDICATED loopback
     // listener, served under the SAME supervisor so it is torn down with `run` (no detached task).

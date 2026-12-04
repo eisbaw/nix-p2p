@@ -253,7 +253,7 @@ impl NarSource for PeerFabricNarSource {
         // Exact-key directory lookup, through the BOUND choke-point (TASK-100 AC#4): a
         // record whose own key is not the queried `content_key` is DROPPED, so a hostile
         // adapter cannot hand this direct caller holders of a key it did not name.
-        let records = match peer_fabric::find_providers_bound(
+        let mut records = match peer_fabric::find_providers_bound(
             directory.as_ref(),
             &content_key,
             &self.discovery_budget,
@@ -288,6 +288,16 @@ impl NarSource for PeerFabricNarSource {
             records.len()
         );
 
+        // TASK-337: skip providers the fabric knows are down, and try the one expected to be
+        // fastest first (a provider without samples counts as 0 ms, so it gets measured).
+        let stats = peer_fabric::transfer_stats::global();
+        records.retain(|r| self.fabric.peer_usable(&r.provider));
+        records.sort_by_key(|r| {
+            stats
+                .estimate_ms(&r.provider.to_hex(), expected_size.unwrap_or(0))
+                .unwrap_or(0)
+        });
+
         // Try each discovered provider's offers in order, returning the first gate-1
         // verified bytes. A per-offer failure (holder absent, integrity gate fired, dial
         // failed) is recorded and the next offer/record is tried - fail closed, try next.
@@ -309,6 +319,8 @@ impl NarSource for PeerFabricNarSource {
                     last_failure = Some(format!("no transfer backend for offer tag {tag}"));
                     continue;
                 };
+                let attempt = std::time::Instant::now();
+                let source = record.provider.to_hex();
                 match transfer
                     .fetch_stream(content, offer, expected_size, &self.envelope)
                     .await
@@ -333,7 +345,11 @@ impl NarSource for PeerFabricNarSource {
                         if let Some(m) = &self.metrics {
                             m.record_peer_serve();
                         }
-                        return Ok(streaming_response(stream, expected_size));
+                        return Ok(crate::stats_body::measured(
+                            streaming_response(stream, expected_size),
+                            source,
+                            attempt,
+                        ));
                     }
                     // A deliberate size abort PROPAGATES (never an upstream fallback): every
                     // offer addresses the same oversized content, so trying more is pointless
@@ -345,7 +361,10 @@ impl NarSource for PeerFabricNarSource {
                         });
                     }
                     // Any other per-offer failure: record it and try the next offer.
-                    Err(err) => last_failure = Some(err.to_string()),
+                    Err(err) => {
+                        crate::stats_body::record_failure(&source, attempt);
+                        last_failure = Some(err.to_string());
+                    }
                 }
             }
         }
@@ -406,6 +425,12 @@ impl PeerFabricRawServe {
 #[async_trait]
 impl RawServeDecision for PeerFabricRawServe {
     async fn will_serve_raw(&self, nar_hash: &str) -> bool {
+        self.will_serve_raw_sized(nar_hash, 0).await
+    }
+
+    /// Rewrite to raw only when a provider is alive and expected to be FASTER than the
+    /// upstream for a NAR of `nar_size` (TASK-337): a slow or busy peer is not worth asking.
+    async fn will_serve_raw_sized(&self, nar_hash: &str, nar_size: u64) -> bool {
         // Not a canonical NarHash -> cannot be a p2p key -> never rewrite to raw.
         let Ok(canonical) = NarHashKey::from_str(nar_hash) else {
             return false;
@@ -427,7 +452,11 @@ impl RawServeDecision for PeerFabricRawServe {
         )
         .await
         {
-            Lookup::Found(records) => !records.is_empty(),
+            Lookup::Found(records) => records.iter().any(|r| {
+                self.fabric.peer_usable(&r.provider)
+                    && peer_fabric::transfer_stats::global()
+                        .peer_beats_upstream(&r.provider.to_hex(), nar_size)
+            }),
             Lookup::Miss | Lookup::Unavailable(_) => false,
         }
     }

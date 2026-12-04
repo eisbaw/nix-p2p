@@ -18,8 +18,8 @@ use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{ConnectionId, SwarmEvent};
 use libp2p::{
-    Multiaddr, PeerId, StreamProtocol, Swarm, autonat, dcutr, identify, kad, mdns, noise, relay,
-    tcp, yamux,
+    Multiaddr, PeerId, StreamProtocol, Swarm, autonat, dcutr, identify, kad, mdns, noise, ping,
+    relay, tcp, yamux,
 };
 use libp2p_stream::{Control, IncomingStreams};
 use tokio::sync::{mpsc, oneshot};
@@ -362,6 +362,10 @@ pub struct Behaviour {
     /// `check-discovery-no-shortcut.py` bites if an mDNS event is ever wired to
     /// `find_providers`/`get_providers`.
     pub mdns: Toggle<mdns::tokio::Behaviour>,
+    /// LAN peer liveness (TASK-337): ping every connected peer on a LAN-confined node, so a
+    /// frozen or asleep peer is known DOWN in about a second (see [`crate::liveness`]). Absent
+    /// on other profiles, where peers are WAN-distant and libp2p's own timeouts apply.
+    pub ping: Toggle<ping::Behaviour>,
 }
 
 /// The live transport path to a peer, derived from the swarm's own `ConnectionEstablished` /
@@ -653,6 +657,8 @@ pub struct SwarmHandle {
     /// LAN metadata peers that recently failed to answer (dial, stream or timeout), and until
     /// when they are skipped as lookup candidates (TASK-309). Shared by every handle clone.
     metadata_backoff: Arc<std::sync::Mutex<std::collections::HashMap<PeerId, std::time::Instant>>>,
+    /// LAN peer liveness from ping (TASK-337), shared with the worker.
+    liveness: Arc<crate::liveness::PeerLiveness>,
     /// The installed serve gate (or `None`); read by the accept loop, written by install /
     /// uninstall. See [`ServeSlot`].
     serve_slot: ServeSlot,
@@ -844,7 +850,15 @@ impl SwarmHandle {
 
     /// Whether `peer` is currently skipped as a LAN metadata candidate. Expired entries are
     /// dropped here, so the map holds only peers inside their backoff window.
+    /// Is `peer` known DOWN (it stopped answering LAN pings, TASK-337)?
+    pub fn peer_down(&self, peer: &PeerId) -> bool {
+        self.liveness.is_down(peer)
+    }
+
     pub(crate) fn metadata_peer_backed_off(&self, peer: PeerId) -> bool {
+        if self.liveness.is_down(&peer) {
+            return true;
+        }
         let mut backoff = self
             .metadata_backoff
             .lock()
@@ -1943,6 +1957,8 @@ struct Worker {
     /// and (b) records each connection's LAN provenance for the accept loop's serve gate. `None` for
     /// every other profile (unrestricted dialing + serving).
     lan_serve_conns: Option<LanServeConns>,
+    /// LAN peer liveness, fed by ping events here and read by the fabric (TASK-337).
+    liveness: Arc<crate::liveness::PeerLiveness>,
     /// This node's scoped identify `protocol_version` string (`/nix-p2p/<scope>/id/1.0.0`). Identify
     /// negotiates the FIXED libp2p name `/ipfs/id/1.0.0`, so the scope split alone does NOT stop a
     /// cross-scope peer from completing identify — the scope rides only in this metadata string. Under
@@ -2707,6 +2723,10 @@ impl Worker {
                 ..
             } => {
                 let route = connection_route(&endpoint);
+                if self.lan_serve_conns.is_some() {
+                    self.liveness
+                        .remember_addr(peer_id, endpoint.get_remote_address().clone());
+                }
                 if let ConnectionEstablishedTransition::Close(reason) = apply_connection_established(
                     &mut self.pending_exact_dials,
                     &mut self.conn_routes,
@@ -2956,6 +2976,30 @@ impl Worker {
                         "fabric-libp2p: mDNS record expired (TTL); leaving kad routing to its own \
                          liveness + the scope-verification sweep"
                     );
+                }
+            }
+            // TASK-337: LAN peer liveness. A peer that stops answering pings leaves the kad
+            // routing table (so lookups stop waiting on it) and is reported unusable as a
+            // provider; one answer brings it back with its last known address.
+            SwarmEvent::Behaviour(BehaviourEvent::Ping(ping::Event { peer, result, .. })) => {
+                match result {
+                    Ok(rtt) => {
+                        if self.liveness.ping_ok(peer, rtt) {
+                            tracing::info!(%peer, ?rtt, "fabric-libp2p: LAN peer answers pings again");
+                            if let Some(addr) = self.liveness.addr(&peer) {
+                                self.swarm.behaviour_mut().kad.add_address(&peer, addr);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if self.liveness.ping_failed(peer) {
+                            tracing::info!(
+                                %peer, %error,
+                                "fabric-libp2p: LAN peer stopped answering pings; skipping it until it does"
+                            );
+                            self.swarm.behaviour_mut().kad.remove_peer(&peer);
+                        }
+                    }
                 }
             }
             // The stream behaviour emits no events we act on (its `ToSwarm` is `()`); the
@@ -4225,6 +4269,13 @@ impl Node {
                         dcutr,
                         mdns,
                         lan_dial_guard,
+                        ping: Toggle::from(lan_confinement.then(|| {
+                            ping::Behaviour::new(
+                                ping::Config::new()
+                                    .with_interval(crate::liveness::PING_INTERVAL)
+                                    .with_timeout(crate::liveness::PING_TIMEOUT),
+                            )
+                        })),
                     })
                 },
             )
@@ -4270,6 +4321,7 @@ impl Node {
         // backpressure.
         let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
         let (exact_dial_cancel_tx, exact_dial_cancel_rx) = mpsc::unbounded_channel();
+        let liveness = Arc::new(crate::liveness::PeerLiveness::default());
         let worker = Worker {
             swarm,
             commands: rx,
@@ -4285,6 +4337,7 @@ impl Node {
                 Instant::now(),
             ),
             lan_serve_conns: lan_serve_conns.clone(),
+            liveness: liveness.clone(),
             id_protocol: worker_id_protocol,
             started_at: Instant::now(),
             first_mdns_reported: false,
@@ -4302,6 +4355,7 @@ impl Node {
                 metadata_lan_conns: lan_serve_conns,
                 metadata_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 metadata_backoff: Arc::default(),
+                liveness,
                 serve_slot,
             },
             node_id,

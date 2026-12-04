@@ -153,6 +153,12 @@ pub trait PeerFabric: Send + Sync {
 
     /// The single exposure sink for this fabric (AC#3).
     fn exposure_ledger(&self) -> &ExposureLedger;
+
+    /// Is `provider` worth asking now? `false` for a peer the backend knows is down (e.g. it
+    /// stopped answering pings, TASK-337). Default: every provider is usable.
+    fn peer_usable(&self, _provider: &NodeId) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

@@ -120,6 +120,10 @@ impl PeerFabric for LeechFabric {
         // disclosures still land here, so status/preflight reads them honestly (AC#5).
         self.inner.exposure_ledger()
     }
+
+    fn peer_usable(&self, provider: &NodeId) -> bool {
+        self.inner.peer_usable(provider)
+    }
 }
 
 #[cfg(test)]
