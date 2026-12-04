@@ -1,0 +1,1967 @@
+error (ignored): SQLite database '/home/mpedersen/.cache/nix/eval-cache-v6/5eb89f270cd82a29277d5c932ccbda2a0f0356419de4be0bcff791ce261a66ba.sqlite' is busy
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+   Compiling peer-fabric v0.0.1 (/home/mpedersen/topics/nix-p2p-task-341/peer-fabric)
+   Compiling daemon-core v0.0.1 (/home/mpedersen/topics/nix-p2p-task-341/daemon-core)
+   Compiling fabric-libp2p v0.0.1 (/home/mpedersen/topics/nix-p2p-task-341/fabric-libp2p)
+   Compiling daemon-libp2p v0.0.1 (/home/mpedersen/topics/nix-p2p-task-341/daemon-libp2p)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 09s
+     Running unittests src/lib.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/daemon_core-36c6f125eadd8437)
+
+running 366 tests
+test cacheinfo::tests::default_advertises_a_preferred_priority_below_the_cdn ... ok
+test cacheinfo::tests::render_writes_all_three_fields_explicitly ... ok
+test cacheinfo::tests::want_mass_query_zero_renders_zero ... ok
+test availability::tests::prune_if_gone_drops_a_gc_removed_registration ... ok
+test catalog::tests::compression_is_authoritative_not_the_url_suffix ... ok
+test availability::tests::prune_if_gone_keeps_a_live_registration ... ok
+test catalog::tests::absent_store_path_yields_none_but_still_correlates ... ok
+test catalog::tests::missing_field_skips_recording ... ok
+test catalog::tests::duplicate_store_path_is_ambiguous_and_yields_no_store_path ... ok
+test catalog::tests::file_size_is_first_and_unambiguous ... ok
+test catalog::tests::records_and_looks_up_by_token ... ok
+test catalog::tests::two_tokens_sharing_a_nar_hash_are_both_retained_distinctly ... ok
+test availability::tests::batch_fault_logging_is_aggregated_not_one_line_per_key ... ok
+test catalog::tests::parses_the_three_correlation_fields_and_strips_nar_prefix ... ok
+test availability::tests::rejected_registration_does_not_retain_a_binding_or_replace_live_supply ... ok
+test catalog::tests::duplicate_field_skips_recording ... ok
+test claim::properties::example_claim_with_payload_and_transport_roundtrips ... ok
+test claim::properties::example_have_with_both_offers_roundtrips ... ok
+test claim::properties::example_minimal_cap_breaches_are_rejected ... ok
+test claim::tests::a_batch_response_with_an_under_cap_unknown_offer_is_accepted ... ok
+test claim::tests::a_batch_response_of_the_wrong_length_is_rejected ... ok
+test claim::tests::a_claim_names_exactly_one_content_identity ... ok
+test claim::tests::a_batch_answer_can_never_name_a_key_the_asker_did_not ... ok
+test claim::tests::a_canonical_dup_free_claim_still_decodes ... ok
+test claim::tests::a_batch_response_tolerates_an_unknown_transport_inertly ... ok
+test claim::tests::a_have_answer_rejects_a_second_identity_like_field ... ok
+test claim::tests::a_legit_sized_offer_under_the_byte_cap_is_still_accepted ... ok
+test claim::tests::a_repeated_offer_index_inside_one_answer_is_rejected ... ok
+test claim::tests::a_second_payload_via_a_stray_top_level_field_is_rejected ... ok
+test claim::tests::a_single_key_have_still_drops_unknown_transports_inertly ... ok
+test claim::tests::a_single_key_have_rejects_two_offers_of_the_same_kind ... ok
+test claim::tests::an_absent_batch_answer_rejects_any_field_attached_to_it ... ok
+test claim::tests::a_stray_offer_blake3_cannot_introduce_a_second_identity ... ok
+test claim::tests::an_empty_or_duplicate_bearing_batch_is_rejected ... ok
+test claim::tests::an_offer_bound_to_no_answered_key_is_rejected ... ok
+test claim::tests::an_offer_index_outside_the_dictionary_is_rejected ... ok
+test claim::tests::an_offer_of_exactly_the_cap_is_accepted ... ok
+test claim::tests::a_padded_unknown_kind_offer_is_rejected_on_the_batch_path_too ... ok
+test claim::tests::an_offer_one_byte_over_the_cap_is_rejected ... ok
+test claim::properties::prop_hold_response_roundtrips ... ok
+test claim::tests::an_oversize_batch_wire_is_rejected_before_parse ... ok
+test claim::tests::an_unknown_kind_offer_text_residual_is_documented_not_closed ... ok
+test claim::tests::an_unknown_kind_offer_cannot_name_content_ids_on_the_wire_on_both_paths ... ok
+test claim::tests::a_padded_unknown_kind_have_is_rejected_by_the_per_offer_byte_cap ... ok
+test claim::tests::an_unknown_offer_carrying_a_digest_is_rejected_not_dropped ... ok
+test claim::tests::an_over_cap_batch_is_rejected_not_truncated ... ok
+test claim::tests::an_unknown_offer_with_a_non_string_tag_is_rejected ... ok
+test claim::tests::batch_envelope_version_is_checked_on_both_directions ... ok
+test claim::tests::batch_query_round_trips_and_names_every_key ... ok
+test claim::tests::bittorrent_transport_is_representable_without_a_fork ... ok
+test claim::tests::batch_response_round_trips_against_the_asked_count ... ok
+test claim::tests::claim_round_trips_through_the_codec ... ok
+test claim::tests::claim_with_a_non_canonical_key_is_rejected ... ok
+test claim::tests::duplicate_kind_key_is_rejected ... ok
+test claim::tests::duplicate_top_level_and_nested_offer_keys_are_rejected ... ok
+test claim::tests::duplicate_payload_digest_key_is_rejected ... ok
+test claim::tests::have_response_carries_exactly_one_content_identity ... ok
+test claim::tests::hold_query_round_trips_and_names_one_hash ... ok
+test claim::tests::hold_query_wrong_version_is_rejected_cleanly ... ok
+test claim::tests::hold_response_is_yes_no_only_and_scoped_to_the_query ... ok
+test claim::tests::iroh_offer_is_a_pure_node_locator ... ok
+test claim::tests::hold_response_have_and_absent_round_trip ... ok
+test claim::tests::known_transport_tags_agree_with_the_wire_tags ... ok
+test claim::tests::malformed_bytes_are_a_clean_error_not_a_panic ... ok
+test claim::tests::malformed_known_payload_in_a_claim_errors ... ok
+test claim::tests::nar_hash_key_bridges_the_seam_type_by_construction ... ok
+test claim::tests::nar_hash_key_parse_rejects_non_canonical ... ok
+test claim::tests::malformed_known_transport_in_a_claim_errors ... ok
+test claim::tests::the_bound_counts_raw_offers_before_unknown_kinds_are_dropped ... ok
+test claim::tests::reserved_v2_fields_survive_round_trip ... ok
+test claim::tests::oversize_input_is_rejected_before_parse ... ok
+test claim::tests::the_frozen_single_key_types_are_untouched_by_the_batch_addition ... ok
+test claim::tests::the_per_offer_cap_constant_is_pinned ... ok
+test claim::tests::wire_strings_match_typed ... ok
+test claim::tests::unknown_kind_is_tolerated_inert_and_not_carried ... ok
+test content_id::tests::digest_string_round_trips_and_is_canonical ... ok
+test content_id::tests::from_raw_nar_equals_from_bytes_of_the_same_hash ... ok
+test claim::tests::wrong_schema_version_is_rejected_cleanly ... ok
+test content_id::tests::parse_rejects_missing_prefix_and_bad_length ... ok
+test content_id::tests::serde_is_the_canonical_string ... ok
+test derive_ledger::tests::global_ceiling_bites_across_distinct_peers ... ok
+test derive_ledger::tests::global_dump_ceiling_bounds_a_rotating_peerid_flood_of_tiny_nars ... ok
+test derive_ledger::tests::global_refusal_charges_no_per_peer_budget ... ok
+test derive_ledger::tests::overflow_of_the_accumulator_is_refused_not_admitted_at_max_cap ... ok
+test derive_ledger::tests::per_peer_byte_ceiling_refuses_and_charges_nothing ... ok
+test claim::tests::the_slot_and_drop_transport_decoders_agree ... ok
+test derive_ledger::tests::per_peer_dump_count_ceiling_bounds_many_small_nars ... ok
+test derive_ledger::tests::per_peer_dump_count_counts_multi_dump_work ... ok
+test derive_ledger::tests::per_peer_windows_are_independent_across_peers ... ok
+test derive_ledger::tests::refused_per_peer_on_first_request_inserts_no_map_entry ... ok
+test claim::tests::the_decoder_applies_the_key_cap_to_the_caller_too ... ok
+test derive_ledger::tests::try_admit_work_charges_all_dumps_and_bytes_atomically ... ok
+test derive_ledger::tests::unlimited_ledger_admits_everything ... ok
+test derive_ledger::tests::window_rolls_over_and_resets_usage ... ok
+test derive_ledger::tests::zero_window_is_clamped_not_silently_disabling_aggregation ... ok
+test claim::properties::prop_over_count_offers_are_rejected ... ok
+test claim::tests::a_full_batch_fits_the_wire_cap_with_headroom ... ok
+test derive_ledger::tests::stale_identities_are_evicted_across_window_rolls ... ok
+test claim::tests::a_single_key_have_cannot_amplify_past_one_per_kind ... ok
+test discovery::tests::a_batch_never_reveals_a_holding_the_asker_did_not_name ... ok
+test discovery::tests::a_holder_past_the_ttl_is_evicted_not_dialed_forever ... ok
+test discovery::tests::a_holder_reannouncing_an_updated_offer_set_retracts_its_stale_locator ... ok
+test discovery::tests::a_misaligned_batch_answer_is_discarded_whole ... ok
+test discovery::tests::a_poisoning_announce_is_partitioned_off_not_merged_into_honest_holders ... ok
+test claim::tests::an_encoder_refuses_to_emit_what_no_decoder_would_accept ... ok
+test discovery::tests::a_p2p_miss_falls_back_to_upstream ... ok
+test discovery::tests::a_size_abort_does_not_fall_back ... ok
+test discovery::tests::a_refreshing_holder_stays_live_across_the_ttl ... ok
+test discovery::tests::announce_accumulates_holders_instead_of_replacing_them ... ok
+test discovery::tests::a_faulting_peer_abandons_its_remaining_chunks ... ok
+test discovery::tests::each_key_keeps_its_own_content_specific_locator ... ok
+test discovery::tests::merge_takes_the_content_id_from_the_first_holder_that_carries_one ... ok
+test discovery::tests::re_announcing_an_existing_holder_does_not_duplicate_it ... ok
+test discovery::tests::in_process_query_round_trips_the_envelope_and_answers_from_the_index ... ok
+test claim::properties::prop_over_byte_cap_offer_is_rejected ... ok
+test discovery::tests::probing_one_key_never_reveals_another_holding ... ok
+test discovery::tests::resolve_misses_an_unannounced_key ... ok
+test claim::tests::a_single_have_cannot_legitimise_a_pile_of_content_locators ... ok
+test discovery::tests::resolve_returns_the_complete_offer_from_the_holder ... ok
+test discovery::tests::repeated_keys_in_a_closure_are_asked_once_and_answered_everywhere ... ok
+test discovery::tests::shim_batch_fault_logging_is_aggregated_not_one_line_per_key ... ok
+test discovery::tests::a_batched_resolve_agrees_with_the_serial_one_key_for_key ... ok
+test fuzz::fuzz_narinfo_to_raw ... ignored, BROAD fuzz tier (TASK-282 AC#4) — run via `just fuzz-smoke`, never the fast loop
+test discovery::tests::the_shim_interns_a_shared_locator_instead_of_repeating_it ... ok
+test discovery::tests::the_default_batch_shim_answers_correctly_at_n_round_trips ... ok
+test nar_dump::tests::refuses_past_the_limit ... ok
+test discovery::tests::the_responder_enforces_the_key_cap_itself ... ok
+test narinfo_cache::tests::build_layer_default_dir_that_cannot_open_soft_fails ... ok
+test narinfo_cache::tests::build_layer_disabled_and_no_default_pass_through ... ok
+test narinfo_cache::tests::build_layer_explicit_dir_that_cannot_open_is_fatal ... ok
+test narinfo_cache::tests::example_safe_key_rejects_overlong_and_slash ... ok
+test discovery::tests::the_in_process_batch_is_encoded_once_not_looped_per_key ... ok
+test narinfo_cache::tests::frame_rejects_a_length_mismatch ... ok
+test narinfo_cache::tests::frame_roundtrips_verbatim_including_the_body ... ok
+test discovery::tests::batching_collapses_n_round_trips_into_one ... ok
+test narinfo_cache::tests::load_index_warms_book_from_sidecar_without_any_nic_file ... ok
+test claim::properties::prop_claim_wire_roundtrips ... ok
+test narinfo_cache::tests::prop_safe_key_containment_and_acceptance ... ok
+test narinfo_cache::tests::resolve_default_falls_back_to_home_local_state ... ok
+test narinfo_cache::tests::resolve_default_prefers_xdg_state_home ... ok
+test narinfo_cache::tests::resolve_disabled_beats_an_explicit_dir_and_the_env ... ok
+test narinfo_cache::tests::resolve_explicit_dir_is_honoured_verbatim ... ok
+test narinfo_cache::tests::resolve_ignores_relative_or_empty_xdg_state_home ... ok
+test narinfo_cache::tests::resolve_no_home_no_xdg_yields_no_default ... ok
+test narinfo_cache::tests::resolve_relative_home_yields_no_default ... ok
+test narinfo_cache::tests::safe_key_enforces_nix_base32_alphabet_and_length ... ok
+test narinfo_cache::tests::safe_key_rejects_traversal ... ok
+test narinfo_cache::tests::well_formed_accepts_a_complete_narinfo ... ok
+test narinfo_cache::tests::well_formed_rejects_a_mid_body_truncation ... ok
+test nixbase32::tests::matches_nix_known_vector ... ok
+test nixbase32::tests::rejects_uppercase_and_off_alphabet ... ok
+test nixbase32::tests::rejects_wrong_length ... ok
+test observ::tests::counters_increment_and_render_integers ... ok
+test observ::tests::fallback_reason_attributes_each_cause ... ok
+test observ::tests::metric_labels_are_only_the_fixed_vocabulary ... ok
+test observ::tests::metrics_redact_node_id_by_default_reveal_under_diagnostics ... ok
+test observ::tests::render_status_reports_live_state_redacted ... ok
+test operator::tests::announce_budget_ssot_deadline ... ok
+test operator::tests::caps_default_drive_the_peer_fabric_budgets ... ok
+test operator::tests::derive_fails_closed_on_announce_without_provider ... ok
+test operator::tests::derive_fails_closed_on_leech_that_serves ... ok
+test operator::tests::derive_fails_closed_on_public_address_without_allowlist ... ok
+test operator::tests::derive_maps_each_intent_to_its_mode ... ok
+test discovery::tests::a_closure_larger_than_the_cap_is_chunked_not_rejected ... ok
+test operator::tests::fresh_install_default_is_not_a_give_side_mode ... ok
+test operator::tests::fresh_install_is_upstream_only_and_gives_nothing ... ok
+test operator::tests::invalid_combo_never_yields_a_mode ... ok
+test operator::tests::dht_role_renders_in_status_and_preflight ... ok
+test operator::tests::libp2p_not_active_reason_names_the_actual_transport ... ok
+test operator::tests::libp2p_pair_and_mdns_enabled_everything_else_pending ... ok
+test operator::tests::iroh_only_composite_render_claims_no_libp2p_mechanism ... ok
+test operator::tests::metric_labels_are_a_fixed_bounded_set ... ok
+test operator::tests::mixed_iroh_mdns_composite_renders_libp2p_serve_announce_not_installed ... ok
+test operator::tests::peer_path_tokens_are_four_distinct_states ... ok
+test operator::tests::mdns_is_surfaced_only_when_enabled_on_this_node ... ok
+test operator::tests::preflight_lists_pending_mechanisms_and_effective_controls ... ok
+test operator::tests::privacy_redacts_by_default_and_reveals_under_opt_in ... ok
+test operator::tests::profile_token_round_trips ... ok
+test operator::tests::router_is_a_kad_server_that_gives_nothing ... ok
+test operator::tests::router_with_a_give_side_fails_closed ... ok
+test operator::tests::public_router_reports_public_dht_participation_lan_router_does_not ... ok
+test operator::tests::status_reports_miss_vs_unavailable_and_budget ... ok
+test narinfo_cache::tests::fuzz_hostile_cache_keys_never_escape_root ... ok
+test operator::tests::status_omits_derive_budget_line_when_no_live_ledger ... ok
+test operator::tests::validate_accepts_selected_enabled_mechanisms ... ok
+test operator::tests::validate_fails_closed_when_a_pending_mechanism_is_selected ... ok
+test operator::tests::upstream_only_preflight_declares_no_p2p ... ok
+test peer_source::narstreambody_tests::a_clean_stream_ends_in_eof_with_the_exact_bytes ... ok
+test peer_source::narstreambody_tests::correlated_path_content_length_is_the_signed_size_not_the_collected_len ... ok
+test peer_source::narstreambody_tests::midbody_err_becomes_a_client_visible_body_error_never_a_clean_eof ... ok
+test peer_source::shipped_path_tests::a_compressed_key_never_calls_the_provider_directory ... ok
+test peer_source::shipped_path_tests::a_directory_fault_folds_to_fallback_never_a_false_serve ... ok
+test peer_source::shipped_path_tests::a_directory_miss_folds_to_fallback_too ... ok
+test peer_source::shipped_path_tests::discovery_outcome_recorded_once_never_by_the_raw_serve_probe ... ok
+test peer_source::shipped_path_tests::known_holdings_answer_without_consulting_the_directory ... ok
+test peer_source::shipped_path_tests::only_a_raw_transport_key_reaches_the_peer_directory ... ok
+test prefetch::tests::references_skip_self_and_malformed_entries ... ok
+test claim::properties::prop_decoders_never_panic_on_arbitrary_bytes ... ok
+test profile_budget::tests::a_float_field_fails_to_parse ... ok
+test profile_budget::tests::an_unknown_field_fails_closed ... ok
+test profile_budget::tests::artifact_announce_count_matches_the_code_default ... ok
+test profile_budget::tests::canonicalization_is_whitespace_and_key_order_invariant ... ok
+test profile_budget::tests::consume_only_and_router_claim_no_serve_or_announce_mechanism ... ok
+test profile_budget::tests::declared_only_dispositions_are_terminal ... ok
+test profile_budget::tests::declared_only_routing_is_locked ... ok
+test profile_budget::tests::discovery_budget_is_ssot_wired_from_resource_caps ... ok
+test profile_budget::tests::effective_serve_override_over_envelope_fails_closed ... ok
+test profile_budget::tests::embedded_artifact_hash_is_frozen ... ok
+test profile_budget::tests::embedded_artifact_loads_and_covers_every_profile ... ok
+test profile_budget::tests::embedded_artifact_parity_holds_with_default_caps ... ok
+test profile_budget::tests::embedded_envelope_is_normative_and_within_ceilings ... ok
+test profile_budget::tests::envelope_bites_on_300s_serve_duration ... ok
+test profile_budget::tests::envelope_bites_on_512mib_single ... ok
+test profile_budget::tests::envelope_bites_on_declared_envelope_weakening ... ok
+test profile_budget::tests::every_field_is_an_integer_no_floats ... ok
+test profile_budget::tests::full_verify_of_embedded_artifact_succeeds ... ok
+test profile_budget::tests::hash_drift_is_fail_closed ... ok
+test profile_budget::tests::iroh_only_composite_does_not_claim_libp2p_mechanisms_enforced ... ok
+test profile_budget::tests::missing_artifact_is_fail_closed ... ok
+test profile_budget::tests::operator_announce_budget_override_does_not_trip_parity ... ok
+test profile_budget::tests::parity_bites_when_runtime_caps_diverge ... ok
+test profile_budget::tests::preflight_lines_mark_enforced_vs_declared_only ... ok
+test profile_budget::tests::upstream_only_preflight_claims_no_serve_mechanism ... ok
+test public_allowlist::tests::a_different_mac_key_derives_from_a_different_seed ... ok
+test public_allowlist::tests::a_flipped_mac_covered_char_is_rejected_on_load ... ok
+test public_allowlist::tests::a_line_from_another_nodes_key_is_rejected_on_load ... ok
+test public_allowlist::tests::a_mac_reused_under_a_different_size_is_rejected_on_load ... ok
+test public_allowlist::tests::a_narinfo_missing_url_does_not_learn ... ok
+test public_allowlist::tests::a_positionally_swapped_record_is_rejected_on_load ... ok
+test public_allowlist::tests::a_replayed_valid_line_dedups_and_fabricates_no_new_eligibility ... ok
+test public_allowlist::tests::a_symlinked_file_is_refused ... ok
+test public_allowlist::tests::allowlist_lock_is_explicitly_released_while_duplicate_fd_remains_open ... ok
+test public_allowlist::tests::an_operator_seeded_local_fixture_cannot_be_published ... ok
+test public_allowlist::tests::approve_mints_a_claim_only_for_allowlisted_nars ... ok
+test nar_dump::tests::matches_nix_store_dump ... ok
+test public_allowlist::tests::corrupt_committed_record_fails_loud ... ok
+test public_allowlist::tests::disabled_allowlist_learns_nothing ... ok
+test public_allowlist::tests::group_or_other_accessible_file_is_refused ... ok
+test public_allowlist::tests::contains_content_key_matches_the_derived_key_of_an_allowlisted_nar ... ok
+test public_allowlist::tests::guard_bad_signature_bites_a_tampered_narhash ... ok
+test public_allowlist::tests::guard_bad_signature_bites_forged_sig_bytes ... ok
+test public_allowlist::tests::guard_bad_signature_bites_a_tampered_narsize ... ok
+test public_allowlist::tests::guard_duplicate_field_bites ... ok
+test public_allowlist::tests::guard_malformed_narhash_bites ... ok
+test public_allowlist::tests::guard_malformed_narsize_bites ... ok
+test public_allowlist::tests::guard_malformed_sig_bites_non_base64 ... ok
+test public_allowlist::tests::guard_missing_field_bites_absent_references ... ok
+test public_allowlist::tests::guard_missing_field_bites_absent_url ... ok
+test public_allowlist::tests::guard_missing_final_newline_bites ... ok
+test public_allowlist::tests::guard_unsigned_narinfo_is_untrusted_not_appended ... ok
+test public_allowlist::tests::guard_untrusted_key_bites_a_valid_but_untrusted_signer ... ok
+test public_allowlist::tests::guard_untrusted_key_bites_wrong_authority ... ok
+test public_allowlist::tests::guard_zero_narsize_bites ... ok
+test public_allowlist::tests::leading_zero_narsize_canonicalises_to_decimal ... ok
+test public_allowlist::tests::guard_bad_signature_bites_tampered_references ... ok
+test public_allowlist::tests::learn_rejects_a_mismatched_request_correlation ... ok
+test narinfo_cache::tests::fuzz_well_formed_narinfos_roundtrip_byte_identical ... ok
+test public_allowlist::tests::learn_appends_once_and_is_idempotent ... ok
+test public_allowlist::tests::rejected_narinfo_appends_nothing ... ok
+test public_allowlist::tests::reordered_references_do_not_change_the_fingerprint ... ok
+test public_allowlist::tests::real_fixture_narinfo_with_empty_references_proves_public ... ok
+test prefetch::tests::prefetches_the_closure_once_and_single_flights_requests ... ok
+test public_allowlist::tests::real_fixture_narinfo_with_references_proves_public ... ok
+test rewrite::tests::a_tampered_narhash_flows_through_and_drags_filehash_with_it ... ok
+test rewrite::tests::allowlist_is_exactly_the_four_transport_fields ... ok
+test rewrite::tests::allowlist_never_touches_signed_fields ... ok
+test rewrite::tests::allowlist_serves_only_configured_hashes ... ok
+test rewrite::tests::any_raw_serve_is_the_or_of_its_decisions ... ok
+test rewrite::tests::ca_survives_and_the_changed_set_is_exactly_the_allowlist ... ok
+test rewrite::tests::compressed_narinfo_missing_filehash_still_errors_no_unit_trap ... ok
+test rewrite::tests::crlf_line_endings_are_preserved_on_untouched_lines ... ok
+test rewrite::tests::gnarly_narinfo_keeps_unknown_fields_and_multiple_sigs ... ok
+test rewrite::tests::malformed_narsize_is_rejected ... ok
+test rewrite::tests::missing_required_field_is_unrewritable ... ok
+test rewrite::tests::no_raw_serve_never_rewrites ... ok
+test rewrite::tests::none_narinfo_rewrite_is_byte_for_byte_identity ... ok
+test rewrite::tests::none_narinfo_without_filehash_or_filesize_rewrites_to_raw ... ok
+test rewrite::tests::signed_fields_are_byte_identical_and_only_transport_lines_change ... ok
+test rewrite::tests::xz_rewrite_describes_the_raw_nar ... ok
+test rewrite::tests::zstd_rewrite_uses_raw_size_not_compressed ... ok
+test server::tests::ac1_logs_actual_drained_bytes_not_content_length ... ok
+test prefetch::tests::memo_single_flights_and_reuses_decisions ... ok
+test server::tests::ac3_truncated_stream_is_aborted_not_substituted ... ok
+test server::tests::authoritative_final_frame_or_empty_body_completes_without_another_poll ... ok
+test server::tests::classify_covers_the_cache_api ... ok
+test server::tests::client_hangup_midstream_is_aborted_not_substituted ... ok
+test server::tests::declared_length_with_pending_terminal_error_is_not_completion ... ok
+test server::tests::hop_by_hop_headers_are_dropped ... ok
+test server::tests::nar_locator_keeps_its_suffix ... ok
+test server::tests::narinfo_hash_is_extracted_without_extension ... ok
+test server::tests::none_narinfo_without_filehash_correlates_and_dispatches_p2p ... ok
+test stats_body::tests::a_completed_body_is_recorded_and_a_short_drop_is_not ... ok
+test supply_catalog::tests::a_gc_removed_store_path_is_declined_at_probe ... ok
+test supply_catalog::tests::a_retired_registration_cannot_publish ... ok
+test supply_catalog::tests::retiring_one_same_digest_owner_preserves_its_sibling ... ok
+test transport::tests::infohash_rejects_a_length_that_is_neither_form ... ok
+test transport::tests::infohash_serde_round_trips_both_forms ... ok
+test transport::tests::infohash_v1_and_v2_disambiguate_by_length ... ok
+test transport::tests::node_id_rejects_wrong_length ... ok
+test transport::tests::node_id_round_trips_as_64_hex ... ok
+test transport::tests::node_id_serde_is_bare_hex ... ok
+test upload_ledger::tests::admits_until_the_window_is_spent_then_declines ... ok
+test upload_ledger::tests::charge_saturates_fail_closed_never_wraps ... ok
+test upload_ledger::tests::partial_charge_below_cap_still_admits ... ok
+test upload_ledger::tests::unlimited_admits_everything_and_charges_nothing ... ok
+test upload_ledger::tests::window_rolls_over_and_resets_usage ... ok
+test upload_ledger::tests::zero_window_is_clamped_not_silently_disabling_the_bound ... ok
+test narinfo_cache::tests::build_layer_default_dir_opens_to_cached ... ok
+test narinfo_cache::tests::read_sidecar_rejects_a_duplicate_hash_line ... ok
+test availability::tests::rejected_verified_replacement_preserves_the_previous_backing ... ok
+test upstream::budget_tests::down_upstream_fails_fast_even_with_a_generous_budget ... ok
+test upstream::budget_tests::inner_hop_caps_to_incoming_budget_and_forwards_remainder ... ok
+test upstream::budget_tests::entry_hop_seeds_and_propagates_its_header_timeout ... ok
+test upstream::streaming_bounds_tests::bounded_body_exact_cap_in_memory_streams_uncut ... ok
+test upstream::streaming_bounds_tests::bounded_body_paced_in_memory_resets_idle_deadline_per_frame ... ok
+test upstream::streaming_bounds_tests::cancelling_checked_server_finish_aborts_the_owned_task ... ok
+test upstream::streaming_bounds_tests::checked_request_reader_rejects_eof_before_header_terminator ... ok
+test upstream::streaming_bounds_tests::checked_fetch_reports_causal_fetch_error_before_cleanup_error ... ok
+test upstream::streaming_bounds_tests::checked_server_without_a_client_times_out_aborts_and_joins ... ok
+test upstream::streaming_bounds_tests::compressed_nar_body_is_not_bounded_by_uncompressed_narsize ... ok
+test upstream::streaming_bounds_tests::final_frame_over_cap_is_rejected_before_exposing_completion ... ok
+test upstream::streaming_bounds_tests::fetch_streaming_http_integration_wires_bounded_body_transport_cap ... ok
+test upstream::streaming_bounds_tests::fixed_length_http_eof_survives_bounds_without_another_poll ... ok
+test upstream::streaming_bounds_tests::nar_suffix_url_with_compression_xz_is_not_capped_by_narsize ... ok
+test claim::properties::prop_oversize_valid_claim_is_rejected_by_the_size_cap ... ok
+test upstream::streaming_bounds_tests::short_fixed_length_http_body_remains_an_error ... ok
+test discovery::tests::a_hanging_peer_yields_a_bounded_miss_not_a_hang ... ok
+test discovery::tests::a_hanging_peer_yields_a_bounded_batched_miss ... ok
+test upstream::tests::composed_connect_cap_keeps_dead_hops_fast ... ok
+test upstream::tests::bare_public_authority_defaults_to_https_not_plaintext ... ok
+test upstream::tests::composed_header_wait_seeds_and_shrinks_across_hops ... ok
+test upstream::tests::connect_and_header_defaults_are_distinct_and_wan_sane ... ok
+test upstream::tests::host_privacy_classification ... ok
+test upstream::tests::loopback_and_private_stay_plaintext_http ... ok
+test upstream::tests::https_base_defaults_to_443_and_is_accepted ... ok
+test upstream::tests::min_opt_takes_the_tighter_present_cap ... ok
+test upstream::tests::parses_upstream_forms ... ok
+test upstream::tests::rejects_bad_port ... ok
+test upstream::tests::stage_budget_caps_by_stage_and_by_total ... ok
+test upstream::tests::tls_upstream_v1_budget_is_frozen ... ok
+test upstream::tests::transport_cap_admits_narsize_only_for_a_raw_body ... ok
+test upstream::tests::transport_cap_never_uses_narsize_on_a_compressed_body ... ok
+test upstream::tests::transport_cap_rejects_narsize_when_a_raw_narinfo_is_http_content_encoded ... ok
+test upstream::tests::with_connect_timeout_is_tunable_like_header ... ok
+test upstream::tls_tests::tls_client_sends_host_as_sni ... ok
+test upstream::streaming_bounds_tests::oversize_abort_forwards_the_valid_prefix_then_drops_the_crossing_frame ... ok
+test upstream::tls_tests::tls_expired_cert_is_rejected ... ok
+test upstream::tls_tests::tls_real_cache_nixos_org_over_https ... ignored, network: hits the real cache.nixos.org; run with --ignored
+test prefetch::tests::skips_paths_already_in_the_local_store ... ok
+test upstream::tls_tests::tls_valid_hostname_forwards_bytes_verbatim_like_plain_http ... ok
+test upstream::tls_tests::tls_untrusted_self_signed_is_rejected ... ok
+test window::tests::clamp_raises_a_sub_floor_window_and_leaves_a_large_one ... ok
+test window::tests::expiry_is_saturating_and_boundary_inclusive ... ok
+test upstream::tls_tests::tls_wrong_hostname_is_rejected ... ok
+test upstream::streaming_bounds_tests::sequential_requests_reuse_one_keep_alive_connection ... ok
+test server::tests::ac2_duration_covers_full_body_transfer ... ok
+test public_allowlist::tests::torn_final_append_is_truncated_and_next_append_is_clean ... ok
+test public_allowlist::tests::the_file_contains_no_store_path ... ok
+test discovery::tests::resolve_many_is_bounded_in_total_not_per_probe ... ok
+test public_allowlist::tests::survives_restart_via_file_store ... ok
+test upstream::streaming_bounds_tests::body_idle_timeout_bounds_a_midstream_stall ... ok
+test upstream::tls_tests::dead_tls_upstream_fails_within_the_inbound_budget_not_the_frozen_5s ... ok
+test upstream::tls_tests::tls_handshake_stall_fails_within_budget_and_preserves_fallback ... ok
+test upstream::budget_tests::a_tighter_downstream_budget_bounds_the_wait_below_the_local_timeout ... ok
+test narinfo_cache::tests::ac1_cache_read_runs_off_the_tokio_worker ... ok
+test upstream::streaming_bounds_tests::without_the_idle_timeout_the_same_stall_would_hang ... ok
+
+test result: ok. 364 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.97s
+
+     Running tests/availability_batch_budget.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/availability_batch_budget-a03996ac4d6377a0)
+
+running 1 test
+test one_batch_message_is_bounded_to_the_derivation_budget_and_self_heals ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/availability_cancellation.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/availability_cancellation-35d6299c17bd6af5)
+
+running 1 test
+test metadata_verification_deadline_kills_and_reaps_the_dump ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.04s
+
+     Running tests/availability_index.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/availability_index-4167dc76749f76c3)
+
+running 11 tests
+test unregistered_key_is_absent_and_there_is_no_listing_call ... ok
+test retiring_one_registration_preserves_a_distinct_sibling ... ok
+test a_held_key_yields_the_complete_offer_from_the_real_store ... ok
+test computed_digest_reproduces_the_task48_golden_recipe_vectors ... ok
+test publish_announces_the_complete_claim_only_when_held ... ok
+test command_dumper_cancellation_kills_and_reaps_its_process_group ... ok
+test concurrent_probes_hash_the_nar_exactly_once ... ok
+test a_corrupt_index_file_fails_loud_not_silently_empty ... ok
+test stale_derivation_cannot_resurrect_a_replaced_registration ... ok
+test registrations_survive_a_restart ... ok
+test a_removed_store_path_drops_from_availability_and_is_pruned ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s
+
+     Running tests/availability_narhash_verify.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/availability_narhash_verify-7bb82b460fbb4722)
+
+running 5 tests
+test computed_narhash_matches_the_standard_sha256_representation ... ok
+test a_correctly_registered_path_passes_verification_and_serves ... ok
+test a_quarantined_key_answers_absent_in_a_batch ... ok
+test mis_registration_is_quarantined_not_answered_as_have ... ok
+test a_quarantined_key_is_single_flight_under_concurrent_probes ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/availability_persisted_digest.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/availability_persisted_digest-c3e4acd576cb7ff4)
+
+running 6 tests
+test a_corrupt_persisted_blake3_fails_loud_with_the_real_cause ... ok
+test save_is_atomic_and_leaves_no_temp_litter ... ok
+test restart_without_persisted_digest_is_undiallable_until_a_redump ... ok
+test restart_with_persisted_digest_serves_without_redump ... ok
+test measure_persisted_derived_on_disk_cost ... ok
+test a_changed_raw_file_backed_path_never_serves_stale_persisted_bytes ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.62s
+
+     Running tests/claim_wire_golden.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/claim_wire_golden-eb67dd7bf600ae16)
+
+running 16 tests
+test an_unknown_transport_slot_is_dropped_and_the_indices_are_rewritten ... ok
+test an_all_absent_batch_response_encoding_is_pinned_with_an_empty_dictionary ... ok
+test batch_hold_response_have_empty_offer_indices_is_pinned ... ok
+test accepted_legacy_claim_inputs_still_decode ... ok
+test an_accepted_hold_response_with_offers_omitted_still_decodes ... ok
+test every_golden_vector_is_exercised ... ok
+test each_have_keeps_its_own_content_specific_locator ... ok
+test batch_hold_response_encoding_is_pinned ... ok
+test batch_hold_query_encoding_is_pinned ... ok
+test frozen_claim_encoding_is_byte_for_byte_pinned ... ok
+test frozen_hold_query_encoding_is_byte_for_byte_pinned ... ok
+test every_reject_vector_is_refused ... ok
+test the_reserved_v2_claim_fields_are_pinned_populated ... ok
+test frozen_hold_response_encodings_are_byte_for_byte_pinned ... ok
+test batch_hold_response_carries_no_keys_of_its_own ... ok
+test golden_identities_match_our_typed_encodings ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/doc_citations.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/doc_citations-70d64bb230c72d31)
+
+running 3 tests
+test ordinary_identifiers_are_not_mistaken_for_citations ... ok
+test the_scanner_catches_a_citation_that_does_not_resolve ... ok
+test every_cited_test_name_exists ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/fault_loop.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/fault_loop-b9a069c6b7a2dcf7)
+
+running 1 test
+test fault_mode_loop ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.87s
+
+     Running tests/golden_vectors.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/golden_vectors-05bac94f628b921a)
+
+running 2 tests
+test committed_fixture_digest_is_canonical ... ok
+test recipe_vectors_are_reproduced_by_our_hasher ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/header_hygiene.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/header_hygiene-e64bfcf3580576c2)
+
+running 8 tests
+test h2_only_upstream_fails_closed_not_hang ... ok
+test forwarded_and_stripped_header_allowlist_is_pinned ... ok
+test transfer_encoding_with_conflicting_content_length_fails_closed ... ok
+test malformed_connection_value_fails_closed ... ok
+test plumbing_is_not_vacuous_plain_header_forwards ... ok
+test connection_listed_token_is_stripped_but_survives_when_unlisted ... ok
+test multi_coding_transfer_encoding_fails_closed ... ok
+test oversized_narinfo_is_rejected_not_buffered ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/hop_budget_propagation.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/hop_budget_propagation-53edfb36c6f43e6e)
+
+running 4 tests
+test hostile_large_inbound_budget_is_capped_to_local_header_timeout ... ok
+test small_downstream_budget_shrinks_the_outbound_header_through_server_and_p2p_fallback ... ok
+test entry_hop_seeds_full_local_budget_on_the_wire ... ok
+test budget_is_non_increasing_across_two_live_daemon_hops ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/nar_hash_collision.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/nar_hash_collision-35bf01f5d147b5ef)
+
+running 1 test
+test shared_nar_hash_still_serves_each_tokens_own_bytes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests/nar_size_filesize_e2e_anti_trap.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/nar_size_filesize_e2e_anti_trap-f649e2e254ecc490)
+
+running 1 test
+test compressed_body_over_uncompressed_narsize_streams_end_to_end ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/nar_source_seam.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/nar_source_seam-6738a7928732128a)
+
+running 2 tests
+test uncorrelated_nar_request_falls_back_to_upstream_path_which_the_p2p_source_rejects ... ok
+test signed_nar_hash_reaches_a_url_free_p2p_source_on_the_correlated_path ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/narinfo_disk_cache.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/narinfo_disk_cache-540dfc4891f5aa8c)
+
+running 16 tests
+test malformed_connection_200_is_not_cached ... ok
+test narinfo_cache_write_failure_degrades_to_passthrough_never_poisons ... ok
+test cache_layer_bounds_oversized_narinfo_body ... ok
+test unsupported_transfer_coding_200_is_not_cached ... ok
+test without_persisted_correlation_the_same_request_falls_back_to_upstream_path ... ok
+test ac4_corrupt_cache_entry_is_discarded_and_refetched_never_served ... ok
+test ac2_negative_then_positive_caching_with_ttl_expiry ... ok
+test warm_on_disk_correlation_survives_past_positive_ttl ... ok
+test ac1_repeat_lookup_is_served_from_disk_not_upstream ... ok
+test ac3_eviction_caps_entry_count_and_drops_the_oldest ... ok
+test ac3_evicted_key_refetches_never_serves_stale ... ok
+test ac2_restart_warms_live_set_from_sidecar_not_a_nic_rescan ... ok
+test ac4_truncated_narinfo_never_enters_the_cache ... ok
+test ac3_verbatim_bytes_through_cache_and_across_restart ... ok
+test ac2_lowered_cap_on_restart_trims_the_oldest ... ok
+test warm_on_disk_daemon_dispatches_signed_nar_hash_after_in_memory_cold_restart ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+
+     Running tests/narinfo_rewrite.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/narinfo_rewrite-ab986f9a21b332a6)
+
+running 3 tests
+test decision_no_relays_the_upstream_narinfo_verbatim ... ok
+test rewritten_narinfo_is_raw_signed_fields_preserved_and_raw_nar_served ... ok
+test peer_miss_midtransfer_yields_502_for_nix_fallback ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/no_direct_upstream.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/no_direct_upstream-e2dcd6945d5ce203)
+
+running 1 test
+test cache_http_client_calls_are_confined_to_upstream ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+     Running tests/no_enumeration.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/no_enumeration-9338ce364d857134)
+
+running 11 tests
+test a_new_wrapper_type_must_be_declared ... ok
+test a_vec_of_batch_answers_is_a_holdings_listing ... ok
+test an_exemption_does_not_leak_across_files_or_impl_blocks ... ok
+test every_function_form_is_seen_not_just_the_listed_prefixes ... ok
+test the_guard_bites_on_an_enumeration_hidden_in_a_wrapper_type ... ok
+test the_guard_bites_on_an_enumeration_of_the_persisted_registration_set ... ok
+test the_parser_reads_the_shapes_it_claims_to ... ok
+test the_parser_is_not_truncated_by_a_cfg_test_item ... ok
+test the_guard_bites_on_a_synthetic_enumeration_api ... ok
+test every_source_clears_the_per_file_floor_and_an_unparsed_one_does_not ... ok
+test no_function_returns_plural_holdings_it_was_not_given ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/ordering_flip.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/ordering_flip-9fc0111f47cad6ae)
+
+running 2 tests
+test ordering_flips_on_url_priority_override ... ok
+test ordering_flips_on_advertised_priority ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+
+     Running tests/passthrough.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/passthrough-b7a8769e8830d9f8)
+
+running 8 tests
+test cache_info_is_served_locally_not_proxied ... ok
+test upstream_unreachable_fails_fast_and_clean ... ok
+test head_returns_headers_without_a_body ... ok
+test narinfo_passthrough_is_byte_identical ... ok
+test gzip_nar_is_forwarded_verbatim_no_auto_decompression ... ok
+test mutated_signed_field_is_forwarded_verbatim_not_repaired ... ok
+test upstream_404_stays_404_and_403_stays_403 ... ok
+test unknown_path_kinds_pass_through_unchanged ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/public_allowlist_learn.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/public_allowlist_learn-a6a10900fc4548ec)
+
+running 3 tests
+test serving_an_unsigned_narinfo_appends_nothing ... ok
+test a_response_for_a_different_path_than_requested_appends_nothing ... ok
+test serving_a_trusted_signed_narinfo_appends_to_the_allowlist ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/real_corpus_narinfo.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/real_corpus_narinfo-01c9607681b30082)
+
+running 5 tests
+test every_real_narinfo_parses_and_classifies_compressed ... ok
+test mock_vs_real_no_behavioural_divergence ... ok
+test real_compressed_narinfos_have_distinct_filesize_and_narsize ... ok
+test real_rewrite_preserves_signed_fields_byte_for_byte ... ok
+test real_rewrite_uses_raw_size_never_compressed ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/responder_derive_budget.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/responder_derive_budget-5e8ab8d1c046382f)
+
+running 6 tests
+test refuses_an_oversize_cold_probe_before_dumping ... ok
+test status_reports_derive_budget_used_over_cap_as_integers ... ok
+test per_peer_budget_bounds_probes_spread_across_messages ... ok
+test batch_answer_is_bounded_by_the_per_peer_ledger ... ok
+test global_ceiling_bounds_a_many_peer_flood ... ok
+test single_key_hold_flood_is_bounded_not_unlimited ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/run_gate.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/run_gate-98dfd2e7e17168b5)
+
+running 2 tests
+test run_fails_fast_naming_every_missing_required_axis ... ok
+test run_gate_passes_when_no_axes_are_required ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/upstream_header_timeout_default.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/upstream_header_timeout_default-98c0cd248dc1ed01)
+
+running 3 tests
+test header_default_is_wan_sane_and_distinct_from_connect ... ok
+test healthy_slow_upstream_at_1500ms_is_served_not_502d ... ok
+test dead_after_accept_upstream_fails_within_bound ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.00s
+
+     Running unittests src/lib.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/daemon_libp2p-5d4e457b7183fd0a)
+
+running 69 tests
+test announce_after_fetch_tests::announce_error_classification_discriminates_clean_pre_publication_from_ambiguous ... ok
+test announce_after_fetch_tests::a_seed_owned_key_is_classified_seedowned_and_never_reserved ... ok
+test announce_after_fetch_tests::a_failed_withdraw_is_retained_and_retried ... ok
+test announce_after_fetch_tests::a_seed_owned_key_is_never_withdrawn_after_a_store_gc ... ok
+test announce_after_fetch_tests::budget_used_tracks_the_enforced_ledger ... ok
+test announce_after_fetch_tests::run_refunds_clean_failures_and_spends_plus_tracks_announced ... ok
+test announce_after_fetch_tests::budget_is_enforced_through_the_production_on_fetched_path ... ok
+test announce_after_fetch_tests::a_mis_registered_fetched_path_is_never_announced ... ok
+test announce_after_fetch_tests::validate_store_path_requires_the_real_store_dir ... ok
+test identity_seed_tests::no_state_dir_honours_explicit_and_is_session_scoped_otherwise ... ok
+test lan_isolation_tests::a_link_local_listen_only_node_is_permitted ... ok
+test lan_isolation_tests::a_private_lan_listen_is_now_permitted ... ok
+test lan_isolation_tests::a_global_or_wildcard_or_dns_listen_still_refuses ... ok
+test lan_isolation_tests::a_loopback_listen_only_node_is_permitted ... ok
+test lan_isolation_tests::a_public_bootstrapped_announce_is_refused ... ok
+test lan_isolation_tests::a_provider_addr_with_empty_bootstrap_is_refused ... ok
+test lan_isolation_tests::circuit_listen_is_refused ... ok
+test lan_isolation_tests::direct_private_bootstraps_are_permitted ... ok
+test lan_isolation_tests::effective_scope_is_audience_across_roles ... ok
+test lan_isolation_tests::disclosure_precedes_serve_gate ... ok
+test lan_isolation_tests::effective_scope_explicit_override_always_wins ... ok
+test lan_isolation_tests::effective_scope_lan_share_uses_the_frozen_constant ... ok
+test lan_isolation_tests::ip_is_provably_private_boundaries ... ok
+test lan_isolation_tests::isolated_node_with_no_reach_signals_is_permitted ... ok
+test lan_isolation_tests::lan_share_scope_hint_fires_only_for_a_lan_oriented_consumer_on_public_v1 ... ok
+test lan_isolation_tests::mixed_mode_libp2p_consumer_leg_still_warns_despite_a_provider_aggregate_profile ... ok
+test lan_isolation_tests::lan_serving_disclosures_are_honest_and_full_multiaddr ... ok
+test lan_isolation_tests::an_unsafe_bootstrap_invalidates_the_entire_set ... ok
+test lan_isolation_tests::multiaddr_is_lan_only_classifies_correctly ... ok
+test lan_isolation_tests::relay_hop_listen_is_refused ... ok
+test lan_metadata::tests::a_refused_custom_answer_never_asks_the_upstream ... ok
+test announce_after_fetch_tests::run_reconciles_and_withdraws_a_gc_d_holding_through_the_production_path ... ok
+test identity_seed_tests::a_malformed_persisted_seed_is_fail_closed_not_silently_regenerated ... ok
+test identity_seed_tests::a_floor_without_its_identity_is_fail_closed_corruption ... ok
+test announce_after_fetch_tests::public_door_refuses_an_unallowlisted_fetched_path_lan_admits_it ... ok
+test lan_metadata::tests::head_start_is_rtt_derived_per_candidate ... ok
+test lan_metadata::tests::lan_answer_that_arrives_first_wins ... ok
+test lan_metadata::tests::consuming_a_custom_output_does_not_enable_resharing ... ok
+test lan_metadata::tests::path_info_signatures_are_carried ... ok
+test lan_metadata::tests::untrusted_transport_url_cannot_redirect_a_verified_lan_request ... ok
+test lan_metadata::tests::an_upstream_signature_proves_a_lan_answer_public ... ok
+test lan_metadata::tests::lan_answer_within_the_head_start_never_asks_upstream ... ok
+test lan_metadata::tests::verdict_table ... ok
+test mainline_bootstrap::tests::discovered_addr_maps_to_a_bare_tcp_dial_multiaddr ... ok
+test provider_relay_readiness_tests::empty_legs_skip_the_fallible_phase2_readiness_capture ... ok
+test lan_metadata::tests::a_slower_lan_answer_asks_the_upstream_only_after_it_arrived ... ok
+test lan_metadata::tests::lan_signature_gate_rejects_tampering_wrong_authority_and_wrong_request ... ok
+test public_announce_gate_tests::a_seed_length_that_disagrees_with_the_proof_is_refused ... ok
+test public_announce_gate_tests::a_size_that_disagrees_with_the_proof_is_refused ... ok
+test lan_metadata::tests::a_slower_lan_answer_yields_to_an_upstream_200_only ... ok
+test lan_metadata::tests::both_missing_returns_the_upstream_answer ... ok
+test public_announce_gate_tests::all_or_nothing_one_unapproved_refuses_the_whole_batch ... ok
+test public_announce_gate_tests::allowlisted_seed_is_approved ... ok
+test public_announce_gate_tests::an_operator_named_local_seed_is_refused_from_public_announce ... ok
+test public_announce_gate_tests::an_operator_seeded_local_fixture_is_refused_from_public_announce ... ok
+test public_announce_gate_tests::allowlisted_provision_is_approved ... ok
+test public_announce_gate_tests::authorize_public_supply_refuses_the_whole_supply_on_one_unallowlisted_leg ... ok
+test public_announce_gate_tests::seed_all_or_nothing_one_unapproved_refuses_the_whole_batch ... ok
+test provider_relay_readiness_tests::provider_startup_refuses_a_requested_but_unaccepted_reservation ... ok
+test lan_metadata::tests::upstream_404_waits_for_the_lan_answer ... ok
+test lan_metadata::tests::a_slow_lan_peer_is_not_cut_off_by_the_head_start ... ok
+test seed_resign_supervision_tests::supervisor_survives_a_panicking_cycle ... ok
+test lan_metadata::tests::upstream_200_wins_over_a_lan_peer_that_never_answers ... ok
+test identity_seed_tests::identity_present_without_a_floor_is_a_normal_boot_not_corruption ... ok
+test identity_seed_tests::explicit_seed_conflicting_with_persisted_is_fail_closed ... ok
+test identity_seed_tests::explicit_seed_is_persisted_then_reused_by_a_state_dir_only_restart ... ok
+test identity_seed_tests::state_dir_only_is_stable_across_boots ... ok
+test lan_metadata::tests::alias_budget_rejects_new_path_without_replacing_healthy_backing ... ok
+test lan_metadata::tests::equal_nar_alias_survives_restart_and_gc_of_either_path ... ok
+
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.12s
+
+     Running unittests src/main.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/daemon_libp2p-7c6ffff55d99a36e)
+
+running 64 tests
+test bootstrap_guard_tests::a_public_listen_provider_is_refused ... ok
+test bootstrap_guard_tests::bare_lan_share_without_listen_fails_loud ... ok
+test bootstrap_guard_tests::isolated_loopback_provider_is_permitted_as_a_lan_announce ... ok
+test additive_supply_tests::seed_plus_announce_after_fetch_serves_the_seed_and_opens_the_growth_index ... ok
+test bootstrap_guard_tests::source_config_wires_lan_confinement_and_scope_by_profile ... ok
+test lan_custom_config_tests::custom_sharing_defaults_off_and_requires_explicit_enable_and_key ... ok
+test lan_custom_config_tests::lan_holdings_encoding_defaults_to_exact_and_rejects_unknown_values ... ok
+test lan_custom_config_tests::lan_metadata_cannot_be_enabled_in_a_public_scope ... ok
+test lan_custom_config_tests::lan_min_peer_bandwidth_defaults_off_and_parses_bytes_per_second ... ok
+test bootstrap_guard_tests::source_config_scope_confine_pair_is_consistent_across_every_role ... ok
+test leech_flag_tests::a_leech_consumer_parses ... ok
+test leech_flag_tests::a_leech_without_a_bootstrap_is_refused ... ok
+test leech_flag_tests::leech_with_a_give_side_flag_is_refused ... ok
+test leech_flag_tests::leech_with_announce_after_fetch_is_refused ... ok
+test leech_flag_tests::leech_with_provider_is_refused ... ok
+test nat_flags_tests::bad_external_address_multiaddr_fails_fast ... ok
+test nat_flags_tests::external_address_is_repeatable_on_a_consumer ... ok
+test nat_flags_tests::external_address_on_a_provider_without_allowlist_is_refused ... ok
+test nat_flags_tests::libp2p_listen_is_repeatable_and_ordered ... ok
+test nat_flags_tests::relay_server_defaults_on_and_no_relay_server_disables_it ... ok
+test operator_contract_tests::a_plain_consumer_is_consume_only ... ok
+test operator_contract_tests::announce_after_fetch_with_zero_growth_budget_is_rejected ... ok
+test operator_contract_tests::bare_mainline_rendezvous_is_consume_only ... ok
+test operator_contract_tests::bare_profile_lan_share_derives_but_fails_loud_on_missing_supply ... ok
+test operator_contract_tests::consume_only_requires_a_bootstrap_upstream_only_does_not ... ok
+test operator_contract_tests::consume_only_without_mdns_or_bootstrap_still_refused ... ok
+test operator_contract_tests::contradictory_mdns_flags_fail_closed ... ok
+test operator_contract_tests::duplicate_narhash_across_seed_and_store_is_rejected ... ok
+test operator_contract_tests::explicit_profile_must_agree_with_the_flags ... ok
+test operator_contract_tests::explicit_upstream_only_plus_mainline_rendezvous_is_refused ... ok
+test operator_contract_tests::explicit_upstream_only_plus_mdns_is_refused ... ok
+test operator_contract_tests::external_address_only_provider_is_refused ... ok
+test operator_contract_tests::fresh_no_flag_node_is_upstream_only_and_starts ... ok
+test operator_contract_tests::lan_share_no_discovery_path_fails_loud_naming_private_discovery ... ok
+test operator_contract_tests::lan_share_seed_plus_announce_after_fetch_parses_without_explicit_provider ... ok
+test operator_contract_tests::mainline_rendezvous_refused_under_lan_share ... ok
+test operator_contract_tests::mainline_rendezvous_requires_local_bootstrap ... ok
+test operator_contract_tests::mdns_default_does_not_feed_back_into_derivation ... ok
+test operator_contract_tests::provider_addr_only_public_share_is_permitted ... ok
+test operator_contract_tests::announce_budget_cap_follows_the_flag_for_the_surface ... ok
+test operator_contract_tests::bare_mdns_is_consume_only_and_preflight_matches ... ok
+test operator_contract_tests::provider_modes_map_to_lan_and_public_share ... ok
+test operator_contract_tests::consume_only_with_mdns_needs_no_bootstrap ... ok
+test operator_contract_tests::seed_nar_with_announce_after_fetch_is_accepted_as_additive ... ok
+test operator_contract_tests::shipped_budgets_equal_the_authoritative_caps ... ok
+test operator_contract_tests::static_provider_with_zero_announce_budget_is_accepted ... ok
+test operator_contract_tests::swarm_participation_mode_derives_from_the_profile ... ok
+test operator_contract_tests::preflight_needs_no_network_precondition ... ok
+test operator_contract_tests::upstream_only_refuses_swarm_flags ... ok
+test public_allowlist_parity_tests::a_public_provider_parses_with_the_door_flags ... ok
+test public_allowlist_parity_tests::allowlist_path_without_a_trusted_key_is_refused ... ok
+test public_allowlist_parity_tests::allowlist_path_without_provider_is_refused ... ok
+test public_allowlist_parity_tests::companions_without_the_allowlist_path_are_refused ... ok
+test public_allowlist_parity_tests::record_ttl_secs_defaults_and_is_bounded ... ok
+test operator_contract_tests::router_is_kad_server_relay_serving_nothing ... ok
+test bootstrap_guard_tests::a_private_bootstrapped_announce_is_permitted ... ok
+test bootstrap_guard_tests::direct_listener_readiness_wait_is_bounded ... ok
+test bootstrap_guard_tests::a_provider_addr_with_empty_bootstrap_is_refused ... ok
+test bootstrap_guard_tests::a_public_bootstrapped_announce_without_an_allowlist_is_refused ... ok
+test bootstrap_guard_tests::provider_source_config_confines_a_lan_plan ... ok
+test bootstrap_guard_tests::publication_decision_aborts_before_any_fabric_for_a_public_no_allowlist_provider ... ok
+test bootstrap_guard_tests::scope_is_audience_lan_leech_joins_the_pool_by_explicit_scope ... ok
+test bootstrap_guard_tests::source_config_lan_confinement_is_typed_from_the_publication_plan ... ok
+test additive_supply_tests::union_serves_seed_and_store_and_reports_both ... ok
+
+test result: ok. 64 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/init_tracing_bite.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/init_tracing_bite-704994c20655025d)
+
+running 1 test
+test init_tracing_surfaces_only_with_rust_log ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/lan_share_scope_hint.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/lan_share_scope_hint-389ab04c372af087)
+
+running 2 tests
+test router_on_public_v1_gets_the_lan_share_scope_hint ... ok
+test provider_does_not_get_the_consumer_scope_hint ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/libp2p_nar_source.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/libp2p_nar_source-861945116beae445)
+
+running 1 test
+test daemon_discovers_via_libp2p_kad_and_serves_byte_identical_nar_with_clean_miss_fallback ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+     Running tests/libp2p_production_path.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/libp2p_production_path-91a0d42148497f81)
+
+running 1 test
+test production_config_builds_libp2p_source_that_discovers_and_serves_with_clean_miss_fallback ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+     Running tests/libp2p_provider_path.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/libp2p_provider_path-35ad8ab8bebc3dff)
+
+running 1 test
+test provider_serves_and_announces_a_nar_a_consumer_discovers_and_fetches_without_injection ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+
+     Running tests/libp2p_raw_serve.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/libp2p_raw_serve-0c0c9ac36350c8ee)
+
+running 1 test
+test libp2p_hit_under_compressed_narinfo_is_rewritten_to_raw_and_a_nix_client_accepts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/mainline_rendezvous_join.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/mainline_rendezvous_join-7f609bfb950ada1a)
+
+running 1 test
+test fresh_consumer_joins_and_resolves_via_mainline_only ... ignored, spins a hermetic loopback Mainline DHT; run with --ignored (AC#6 mechanism evidence). The container-netns NAR-fetch + 0-egress arm is the e2e harness scenario.
+
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/multi_relay_hints.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/multi_relay_hints-f6b56a2f203fc0ad)
+
+running 1 test
+[2m2026-12-04T21:37:04.748342Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m
+[2m2026-12-04T21:37:04.751146Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828
+[2m2026-12-04T21:37:04.766998Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9
+[2m2026-12-04T21:37:04.786575Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mReservationReqAccepted { relay_peer_id: PeerId("12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828"), renewal: false, limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:04.825441Z[0m [32m INFO[0m [2mfabric_libp2p::server[0m[2m:[0m fabric-libp2p: NAR serve session started
+[2m2026-12-04T21:37:04.865335Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWGnJTo3CN65kbjriJFucXdwRaA24EMjaf4xxJCvdGYEkj
+[2m2026-12-04T21:37:04.998166Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mInboundCircuitEstablished { src_peer_id: PeerId("12D3KooWGnJTo3CN65kbjriJFucXdwRaA24EMjaf4xxJCvdGYEkj"), limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:05.000780Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mOutboundCircuitEstablished { relay_peer_id: PeerId("12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828"), limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:05.116093Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWGnJTo3CN65kbjriJFucXdwRaA24EMjaf4xxJCvdGYEkj [3mkey[0m[2m=[0m321e7258b737d950518505cabf0a4c84fb7230dbd671e07febf6eaff6bbb7dec [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m3 [3melapsed_ms[0m[2m=[0m14 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:05.209981Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/38021/p2p/12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9, /ip4/127.0.0.1/tcp/46461/p2p/12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3mdirect_candidates[0m[2m=[0m0 [3mtransient_circuit_candidates[0m[2m=[0m2
+[2m2026-12-04T21:37:05.220275Z[0m [32m INFO[0m [2mfabric_libp2p::nar[0m[2m:[0m libp2p serve: in-memory NAR served [3mcontent[0m[2m=[0mblake3:ae9d2a6c5356b8c016e0c7e322f9f3937f77aa26d81462cedb4bda0c8edc85de
+[2m2026-12-04T21:37:05.227688Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWQbb6k91VYokt5K45RdSVM4oyN3QhkCNwwfqy1L3DWbsz
+[2m2026-12-04T21:37:05.347025Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mInboundCircuitEstablished { src_peer_id: PeerId("12D3KooWQbb6k91VYokt5K45RdSVM4oyN3QhkCNwwfqy1L3DWbsz"), limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:05.349291Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mOutboundCircuitEstablished { relay_peer_id: PeerId("12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828"), limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:05.457033Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWQbb6k91VYokt5K45RdSVM4oyN3QhkCNwwfqy1L3DWbsz [3mkey[0m[2m=[0m321e7258b737d950518505cabf0a4c84fb7230dbd671e07febf6eaff6bbb7dec [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m24 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:05.533140Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWQbb6k91VYokt5K45RdSVM4oyN3QhkCNwwfqy1L3DWbsz [3mkey[0m[2m=[0m321e7258b737d950518505cabf0a4c84fb7230dbd671e07febf6eaff6bbb7dec [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m3 [3melapsed_ms[0m[2m=[0m23 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:05.618303Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mInboundCircuitEstablished { src_peer_id: PeerId("12D3KooWQbb6k91VYokt5K45RdSVM4oyN3QhkCNwwfqy1L3DWbsz"), limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:05.628653Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mOutboundCircuitEstablished { relay_peer_id: PeerId("12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828"), limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:05.644823Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/38021/p2p/12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3mdirect_candidates[0m[2m=[0m0 [3mtransient_circuit_candidates[0m[2m=[0m1
+[2m2026-12-04T21:37:05.663627Z[0m [33m WARN[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: NAR fetch UNREACHABLE - no exact authorized route established, so the NAR substream was NotOpened [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3mpeer[0m[2m=[0m12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3merror[0m[2m=[0mexact authorized dial 45 to 12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 failed: Failed to negotiate transport protocol(s): [(/ip4/127.0.0.1/tcp/38021/p2p/12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9: : Failed to connect to destination.: Failed to connect to destination.: Relay has no reservation for destination.)] [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/38021/p2p/12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9
+[2m2026-12-04T21:37:05.727718Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWQbb6k91VYokt5K45RdSVM4oyN3QhkCNwwfqy1L3DWbsz [3mkey[0m[2m=[0m321e7258b737d950518505cabf0a4c84fb7230dbd671e07febf6eaff6bbb7dec [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m3 [3melapsed_ms[0m[2m=[0m55 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:05.852564Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mInboundCircuitEstablished { src_peer_id: PeerId("12D3KooWQbb6k91VYokt5K45RdSVM4oyN3QhkCNwwfqy1L3DWbsz"), limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:05.857059Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mOutboundCircuitEstablished { relay_peer_id: PeerId("12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828"), limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:05.883991Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/38021/p2p/12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3mdirect_candidates[0m[2m=[0m0 [3mtransient_circuit_candidates[0m[2m=[0m1
+[2m2026-12-04T21:37:05.908272Z[0m [33m WARN[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: NAR fetch UNREACHABLE - no exact authorized route established, so the NAR substream was NotOpened [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3mpeer[0m[2m=[0m12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3merror[0m[2m=[0mexact authorized dial 59 to 12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 failed: Failed to negotiate transport protocol(s): [(/ip4/127.0.0.1/tcp/38021/p2p/12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9: : Failed to connect to destination.: Failed to connect to destination.: Relay has no reservation for destination.)] [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/38021/p2p/12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9
+[2m2026-12-04T21:37:05.973832Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWQbb6k91VYokt5K45RdSVM4oyN3QhkCNwwfqy1L3DWbsz [3mkey[0m[2m=[0m321e7258b737d950518505cabf0a4c84fb7230dbd671e07febf6eaff6bbb7dec [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m3 [3melapsed_ms[0m[2m=[0m59 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:06.073749Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/46461/p2p/12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3mdirect_candidates[0m[2m=[0m0 [3mtransient_circuit_candidates[0m[2m=[0m1
+[2m2026-12-04T21:37:06.091442Z[0m [32m INFO[0m [2mfabric_libp2p::nar[0m[2m:[0m libp2p serve: in-memory NAR served [3mcontent[0m[2m=[0mblake3:ae9d2a6c5356b8c016e0c7e322f9f3937f77aa26d81462cedb4bda0c8edc85de
+[2m2026-12-04T21:37:06.114945Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/46461/p2p/12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3mdirect_candidates[0m[2m=[0m0 [3mtransient_circuit_candidates[0m[2m=[0m1
+[2m2026-12-04T21:37:06.172245Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/46461/p2p/12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3mdirect_candidates[0m[2m=[0m0 [3mtransient_circuit_candidates[0m[2m=[0m1
+[2m2026-12-04T21:37:06.221832Z[0m [32m INFO[0m [2mfabric_libp2p::nar[0m[2m:[0m libp2p serve: two-pass bounded Bao regeneration completed [3mcontent[0m[2m=[0mblake3:ae9d2a6c5356b8c016e0c7e322f9f3937f77aa26d81462cedb4bda0c8edc85de [3mpass1_bytes[0m[2m=[0m61 [3mpass2_bytes[0m[2m=[0m61 [3mproof_bytes[0m[2m=[0m0 [3mleaf_count[0m[2m=[0m1 [3mleaf_length_prefix_bytes[0m[2m=[0m0 [3mencoded_leaf_bytes[0m[2m=[0m61 [3mresponse_protocol_bytes[0m[2m=[0m75 [3mexchange_protocol_bytes[0m[2m=[0m108 [3mproof_preparation_ns[0m[2m=[0m83393744 [3mtotal_serve_ns[0m[2m=[0m104799429
+[2m2026-12-04T21:37:06.289869Z[0m [32m INFO[0m [2mfabric_libp2p::nar[0m[2m:[0m libp2p serve: two-pass bounded Bao regeneration completed [3mcontent[0m[2m=[0mblake3:ae9d2a6c5356b8c016e0c7e322f9f3937f77aa26d81462cedb4bda0c8edc85de [3mpass1_bytes[0m[2m=[0m61 [3mpass2_bytes[0m[2m=[0m61 [3mproof_bytes[0m[2m=[0m0 [3mleaf_count[0m[2m=[0m1 [3mleaf_length_prefix_bytes[0m[2m=[0m0 [3mencoded_leaf_bytes[0m[2m=[0m61 [3mresponse_protocol_bytes[0m[2m=[0m75 [3mexchange_protocol_bytes[0m[2m=[0m108 [3mproof_preparation_ns[0m[2m=[0m84158448 [3mtotal_serve_ns[0m[2m=[0m114998813
+[2m2026-12-04T21:37:06.305275Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mReservationReqAccepted { relay_peer_id: PeerId("12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m"), renewal: false, limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:06.365544Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/46461/p2p/12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3mdirect_candidates[0m[2m=[0m0 [3mtransient_circuit_candidates[0m[2m=[0m1
+[2m2026-12-04T21:37:06.454687Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/38021/p2p/12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m/p2p-circuit/p2p/12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3mdirect_candidates[0m[2m=[0m0 [3mtransient_circuit_candidates[0m[2m=[0m1
+[2m2026-12-04T21:37:06.469553Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mInboundCircuitEstablished { src_peer_id: PeerId("12D3KooWQbb6k91VYokt5K45RdSVM4oyN3QhkCNwwfqy1L3DWbsz"), limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:06.477748Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mOutboundCircuitEstablished { relay_peer_id: PeerId("12D3KooWHQybjJddHJE61nFuqKGVPSasS2zDmrBAUiCwpXkYFE4m"), limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:06.623398Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: NAR fetch reached the provider on the exact authorized connection but the transfer failed - NOT an unreachability [3mprovider[0m[2m=[0m3f0dda81e6abbcc5f17c359df8517177769d2dfff3d4ce942e7ce9a82dfb0db2 [3mpeer[0m[2m=[0m12D3KooWE4W76Yq4pSXrAd1q7aPSHTgWupYspr4THPWbdNtvMHJ9 [3merror[0m[2m=[0mtransport unavailable: NAR stream for blake3:ae9d2a6c5356b8c016e0c7e322f9f3937f77aa26d81462cedb4bda0c8edc85de closed before its status byte: unexpected end of file [3mconnection[0m[2m=[0m34 [3mroute[0m[2m=[0mRelayed { relay: PeerId("12D3KooWSbmRDNRBMeufFMWpC9wwPrZVjVTLKuX2vhmn17NeZ828") }
+[2m2026-12-04T21:37:06.628657Z[0m [32m INFO[0m [2mfabric_libp2p::nar[0m[2m:[0m libp2p serve: consumer-hangup reap tail measured [3mcontent[0m[2m=[0mblake3:ae9d2a6c5356b8c016e0c7e322f9f3937f77aa26d81462cedb4bda0c8edc85de [3mreap_jobs[0m[2m=[0m1 [3mreap_tail_ns[0m[2m=[0m5009361 [3mreap_complete[0m[2m=[0mtrue
+[2m2026-12-04T21:37:06.720449Z[0m [32m INFO[0m [2mfabric_libp2p::nar[0m[2m:[0m libp2p serve: two-pass bounded Bao regeneration completed [3mcontent[0m[2m=[0mblake3:ae9d2a6c5356b8c016e0c7e322f9f3937f77aa26d81462cedb4bda0c8edc85de [3mpass1_bytes[0m[2m=[0m61 [3mpass2_bytes[0m[2m=[0m61 [3mproof_bytes[0m[2m=[0m0 [3mleaf_count[0m[2m=[0m1 [3mleaf_length_prefix_bytes[0m[2m=[0m0 [3mencoded_leaf_bytes[0m[2m=[0m61 [3mresponse_protocol_bytes[0m[2m=[0m75 [3mexchange_protocol_bytes[0m[2m=[0m108 [3mproof_preparation_ns[0m[2m=[0m147231085 [3mtotal_serve_ns[0m[2m=[0m184046698
+[2m2026-12-04T21:37:06.743630Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWQbb6k91VYokt5K45RdSVM4oyN3QhkCNwwfqy1L3DWbsz [3mkey[0m[2m=[0m321e7258b737d950518505cabf0a4c84fb7230dbd671e07febf6eaff6bbb7dec [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m21 [3moutcome[0m[2m=[0m"resolved"
+test production_signed_hint_resolves_unknown_r2_and_is_load_bearing ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.09s
+
+     Running tests/no_iroh_closure_guard.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/no_iroh_closure_guard-e29bb87e1fd9d9dc)
+
+running 1 test
+test daemon_libp2p_normal_closure_has_no_iroh ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.90s
+
+     Running tests/operator_drills.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/operator_drills-361c5209cae29f01)
+
+running 4 tests
+test drill_kill_switch_serves_nothing_and_s2_holds ... ok
+test drill_exhausted_budget_reports_and_s2_holds ... ok
+test drill_dependency_outage_reports_and_s2_holds ... ok
+test drill_restart_keeps_stable_node_id_and_s2_holds ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running tests/production_path_through_run.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/production_path_through_run-37cfda294ced793c)
+
+running 1 test
+test run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/provider_seed_verification.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/provider_seed_verification-8e4aa5e9c4ebba54)
+
+running 2 tests
+test verify_provider_seeds_refuses_a_mismatch_and_admits_honest_seeds ... ok
+test the_shipped_announce_path_refuses_a_mis_specified_seed ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+     Running tests/public_announce_door.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/public_announce_door-97dd65f9a1fc1e6b)
+
+running 2 tests
+test the_shared_builder_populates_a_file_allowlist_that_approves_only_proven_seeds ... ok
+test the_public_seed_door_refuses_an_unallowlisted_seed_on_a_real_fabric ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/restart_durable_sequence_through_run.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/restart_durable_sequence_through_run-51e906d1ac3d9de0)
+
+running 2 tests
+test a_partial_state_dir_with_lost_identity_fails_closed ... ok
+test restart_durable_sequence_serves_through_run ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+     Running tests/seed_resign_durable_sequence.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/seed_resign_durable_sequence-df369f9a0b3491f3)
+
+running 2 tests
+test resign_isolates_a_failing_seed_and_still_refreshes_the_healthy_one ... ok
+test resign_allocates_strictly_monotonic_sequences_and_floor_tracks_published ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+
+     Running tests/seed_resign_past_ttl.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/seed_resign_past_ttl-100d832b0ad03aad)
+
+running 2 tests
+test seed_goes_undiscoverable_past_ttl_without_resign ... ok
+test seed_stays_discoverable_and_fetchable_past_ttl_with_resign ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.36s
+
+     Running tests/serve_derive_budget.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/serve_derive_budget-bba535dcc1997e8c)
+
+running 5 tests
+test adapter_charge_stays_there_is_no_refund ... ok
+test adapter_byte_ceiling_binds_for_large_serves ... ok
+test adapter_refuses_a_per_peer_flood_and_isolates_distinct_peers ... ok
+test shipped_default_budget_admits_legitimate_use ... ok
+test unbounded_budget_admits_the_same_flood ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/serve_derive_wiring.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/serve_derive_wiring-70ad284359dbdf87)
+
+running 4 tests
+test a_node_side_start_failure_is_charged_at_spawn ... ok
+test a_stale_root_serve_that_produced_output_is_charged_not_refunded ... ok
+test production_wiring_caps_a_real_serve_flood_by_the_byte_ceiling ... ok
+test a_serve_cancelled_mid_dump_stays_charged ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+
+     Running tests/serve_upload_wiring.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/serve_upload_wiring-86a102e19eddb423)
+
+running 2 tests
+test production_wiring_bounds_concurrent_serves_by_the_wired_count ... ok
+test production_wiring_shapes_real_serve_egress_by_the_upload_window ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+
+     Running tests/store_supply_provision.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/store_supply_provision-8e271668cb4dc78d)
+
+running 3 tests
+test catalog_supplier_serves_a_verified_store_path_and_only_that ... ok
+test verify_store_provisions_accepts_verified_and_refuses_quarantined ... ok
+test shipped_store_announce_carries_verified_content_and_refuses_quarantined ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/swarm_status_facts_runtime.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/swarm_status_facts_runtime-0197f87c6ef5abc6)
+
+running 1 test
+test swarm_status_facts_report_live_bootstrap_health_and_path ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+     Running unittests src/lib.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/fabric_libp2p-627972dc8e50da43)
+
+running 204 tests
+test calibration::tests::a_sample_splits_latency_from_body_time ... ok
+test directory::tests::classify_empty_index_defers_to_reach_only_when_not_truncated ... ok
+test directory::tests::classify_miss_only_when_healthy_and_empty_and_not_truncated ... ok
+test directory::tests::classify_unavailable_when_consultation_failed_and_empty ... ok
+test directory::tests::classify_unavailable_when_truncated_and_all_retained_stale ... ok
+test announcer::tests::a_post_restart_tombstone_outlives_any_capped_record ... ok
+test directory::tests::classify_found_when_any_positive_record ... ok
+test announcer::tests::minted_withdrawal_for_unknown_key_is_fresh_and_not_expired ... ok
+test directory::tests::admit_rejects_a_foreign_provider_spoof ... ok
+test directory::tests::admit_rejects_a_replayed_or_rolled_back_record ... ok
+test directory::tests::admit_returns_a_fresh_provider_record ... ok
+test directory::tests::admit_is_idempotent_on_refresh ... ok
+test announcer::tests::minted_withdrawal_supersedes_the_last_announced_record ... ok
+test directory::tests::admit_tombstones_on_withdrawal_and_blocks_resurrection ... ok
+test fuzz::fuzz_multiaddr_lan_provenance ... ignored, BROAD fuzz tier (TASK-282 AC#4) — run via `just fuzz-smoke`, never the fast loop
+test fuzz::fuzz_nar_v4_decode_verified ... ignored, BROAD fuzz tier (TASK-282 AC#4) — run via `just fuzz-smoke`, never the fast loop
+test floor_store::tests::a_refresh_of_an_existing_slot_does_not_grow_the_set ... ok
+test floor_store::tests::expired_slots_are_swept_before_live_floors_are_evicted ... ok
+test calibration::tests::filler_is_deterministic_and_not_trivially_compressible ... ok
+test holdings::tests::peer_cap_refuses_one_more_peer ... ok
+test holdings::tests::bloom_publisher_resends_full_after_heavy_churn ... ok
+test holdings::tests::messages_round_trip_and_reject_malformed_input ... ok
+test holdings::tests::custom_bit_follows_full_and_delta ... ok
+test holdings::tests::a_receiver_far_behind_gets_a_full_set ... ok
+test holdings::tests::receiver_follows_full_then_deltas_and_asks_for_full_when_out_of_step ... ok
+test keys::tests::identity_node_id_and_peer_id_agree_across_the_seam ... ok
+test keys::tests::distinct_providers_get_distinct_value_keys ... ok
+test floor_store::tests::a_durable_floor_survives_a_restart_and_still_rejects_a_rollback ... ok
+test keys::tests::peer_id_inverse_rejects_an_identity_digest_that_is_not_an_ed25519_public_key ... ok
+test keys::tests::peer_id_of_provider_rejects_a_non_point ... ok
+test lan::tests::dial_guard_established_hook_denies_compound_lan_first_public_terminal ... ok
+test lan::tests::dial_guard_established_hook_vetoes_non_lan_admits_lan ... ok
+test lan::tests::dial_guard_pending_hook_denies_all_non_lan_but_passes_empty ... ok
+test lan::tests::ip_classifiers_ipv4_rfc1918_boundaries ... ok
+test lan::tests::ip_classifiers_ipv6_ula_and_link_local_boundaries ... ok
+test lan::tests::ip_lan_literal_adds_loopback_and_link_local ... ok
+test lan::tests::ip_provably_private_classifies_rfc1918_and_ula ... ok
+test keys::tests::more_than_two_distinct_live_relays_is_rejected_never_truncated ... ok
+test lan::tests::provenance_admits_ipv6_lan_across_transports_and_trailing_p2p ... ok
+test keys::tests::live_circuit_listeners_become_sorted_deduplicated_signed_hints ... ok
+test keys::tests::malformed_or_unrepresentable_live_circuit_listener_fails_closed ... ok
+test lan::tests::provenance_pins_the_exact_transport_grammar ... ok
+test lan::tests::provenance_admits_lan_dial_serve_addresses ... ok
+test lan::tests::provenance_refuses_global_relay_and_dns ... ok
+test lan::tests::provenance_rejects_ipv6_unspecified_and_dns_variants ... ok
+test lan::tests::provenance_rejects_compound_address_bypass ... ok
+test lan::tests::scope_constant_is_versioned_and_frozen ... ok
+test fabric::relay_hint_wait_tests::empty_request_still_bounds_a_stalled_listener_snapshot ... ok
+test lan::tests::provenance_table_private_accepted_global_rejected_across_transports ... ok
+test liveness::tests::a_suspect_peer_is_cleared_by_any_answer ... ok
+test liveness::tests::down_after_two_misses_and_up_on_the_next_answer ... ok
+test liveness::tests::rtt_timeout_is_four_smoothed_rtts_with_a_20_ms_floor ... ok
+test liveness::tests::a_peer_is_overdue_one_interval_plus_its_rtt_timeout_after_its_last_answer ... ok
+test locator::circuit_compose_tests::with_peer_id_appends_identity_once ... ok
+test locator::circuit_provenance_tests::probe_budget_is_a_short_integer_bound ... ok
+test locator::circuit_compose_tests::a_circuit_multiaddr_is_never_directly_reachable_even_with_a_public_relay_ip ... ok
+test lan::tests::provenance_rejects_ipv4_mapped_and_compat_ipv6_fail_closed ... ok
+test locator::circuit_compose_tests::compose_gates_on_reachability_and_known_relays ... ok
+test locator::ip_classification_tests::directly_reachable_excludes_loopback_and_public_but_not_private ... ok
+test locator::ip_classification_tests::v4_non_public_ranges_are_not_public ... ok
+test locator::ip_classification_tests::v4_public_ranges_are_public ... ok
+test locator::ip_classification_tests::v6_classification ... ok
+test floor_store::tests::resolving_many_distinct_keys_never_exceeds_the_cap ... ok
+test holdings::tests::both_encodings_have_no_false_negatives_and_bloom_stays_near_one_percent ... ok
+test nar::tests::a_declined_before_spawn_request_charges_nothing ... ok
+test locator::circuit_provenance_tests::directly_reachable_provider_suppresses_circuit_and_discloses_nothing ... ok
+test locator::circuit_provenance_tests::reachable_private_verdict_suppresses_circuit_and_discloses_nothing ... ok
+test locator::circuit_provenance_tests::unreachable_private_verdict_composes_without_disclosure_until_selected ... ok
+test calibration::tests::calibration_is_refused_without_lan_confinement ... ok
+test nar::tests::a_never_reading_memory_consumer_holds_the_inflight_ceiling_against_a_second_serve ... ok
+test nar::tests::admission_declines_over_per_nar_budget_before_producing ... ok
+test nar::tests::authenticated_first_leaf_timing_uses_request_origin ... ok
+test nar::tests::a_truncated_transfer_ends_in_a_terminal_error_never_a_clean_partial ... ok
+test fabric::relay_hint_wait_tests::timeout_reports_the_latest_observed_requested_relay_count ... ok
+test nar::tests::corrupt_zstd_frame_fails_the_fetch ... ok
+test nar::tests::disappearing_wire_sender_is_not_clean_fin_and_never_releases_final_leaf ... ok
+test nar::tests::clean_fin_wins_simultaneous_request_half_close_and_records_success ... ok
+test nar::tests::dropping_pass1_reaps_descendants_and_releases_reservation ... ok
+test nar::tests::fetch_verifier_starts_while_all_serve_worker_permits_are_occupied ... ok
+test nar::tests::blocked_socket_handoff_cannot_queue_a_second_owned_leaf ... ok
+test nar::tests::inflight_reservation_overflow_declines_busy_without_wrapping ... ok
+test nar::tests::max_response_cap_tracks_the_serve_default ... ok
+test nar::tests::memory_serve_counts_only_authenticated_cleanly_closed_delivery ... ok
+test nar::tests::memory_supply_must_match_declared_size_before_any_response ... ok
+test nar::tests::over_declared_body_aborts_before_any_body_byte_is_downloaded ... ok
+test nar::tests::prematurely_finished_verified_stream_cancels_without_deadlock ... ok
+test nar::tests::process_mid_body_transport_failure_unwinds_before_the_serve_deadline ... ok
+test nar::tests::process_no_common_codec_classifies_completed_and_failed_decline_writes ... ok
+test metadata::tests::metadata_reconnects_to_known_lan_peer_after_connection_loss ... ok
+test nar::tests::process_observation_emits_once_after_success_and_never_on_failure ... ok
+test nar::tests::process_transport_failure_is_not_counted_as_served_or_supply_failed ... ok
+test holdings::tests::receiver_converges_under_random_churn_and_lost_acks ... ok
+test nar::tests::process_v4_pass1_long_emits_no_status ... ok
+test nar::tests::process_v4_pass1_nonzero_after_exact_emits_no_status ... ok
+test nar::tests::process_v4_pass1_short_emits_no_status ... ok
+test nar::tests::process_v4_pass2_long_has_no_complete ... ok
+test nar::tests::dropping_a_backpressured_pass2_reaps_descendants_and_releases_reservation ... ok
+test nar::tests::process_v4_pass2_nonzero_after_exact_has_no_complete ... ok
+test nar::tests::process_no_common_codec_decline_write_expires_at_the_absolute_deadline ... ok
+test nar::tests::process_v4_pass2_short_has_no_complete ... ok
+test nar::tests::read_maps_notheld_and_declined_status_bytes ... ok
+test nar::tests::read_rejects_bytes_that_do_not_hash_to_the_requested_identity ... ok
+test nar::tests::read_rejects_declared_raw_size_above_signed_limit_before_body ... ok
+test nar::tests::read_without_expected_size_uses_the_floor_and_accepts_a_modest_body ... ok
+test nar::tests::respond_notheld_for_unknown_digest ... ok
+test nar::tests::respond_serves_a_held_nar ... ok
+test nar::tests::process_v4_same_size_nondeterminism_fails_pass2_authentication ... ok
+test nar::tests::serve_concurrency_ceiling_holds_across_session_handoff ... ok
+test nar::tests::serve_concurrency_semaphore_declines_the_n_plus_first_serve ... ok
+test nar::tests::process_v4_success_invokes_exactly_two_equal_replays ... ok
+test nar::tests::serve_stream_authenticates_a_large_multi_leaf_nar ... ok
+test nar::tests::serve_stream_falls_back_to_raw_when_server_disables_zstd ... ok
+test nar::tests::serve_stream_negotiates_zstd_when_offered ... ok
+test nar::tests::serve_stream_serves_raw_when_client_offers_only_raw ... ok
+test nar::tests::saturated_serve_pool_queues_before_process_start_and_cancels_cleanly ... ok
+test nar::tests::shaping_writer_charges_accepted_not_requested_on_short_writes ... ok
+test nar::tests::shaping_writer_charges_the_actual_octets_written ... ok
+test nar::tests::stopped_gate_refuses_admission ... ok
+test nar::tests::streaming_reader_exposes_first_chunk_before_the_whole_nar ... ok
+test nar::tests::truncated_zstd_frame_fails_at_the_codec ... ok
+test nar::tests::two_levels_serve_one_blob_id ... ok
+test nar::tests::unknown_codec_byte_fails_the_fetch ... ok
+test nar::tests::upload_shaper_declines_a_serve_when_the_window_is_spent ... ok
+test nar::tests::verified_stream_exposes_early_leaf_and_explicit_end_completes ... ok
+test nar::tests::verified_stream_waits_for_next_pull_before_allocating_the_next_leaf ... ok
+test calibration::tests::lan_peers_calibrate_each_other_after_connecting ... ok
+test nar::tests::zstd_body_round_trips_and_keeps_the_frozen_blob_id ... ok
+test nar::tests::wrong_content_never_yields_an_ok_chunk_only_a_terminal_error ... ok
+test nar_v4::tests::bad_content_fails_before_changed_leaf_is_exposed ... ok
+test nar::tests::zstd_response_above_signed_raw_size_rejects_before_decode ... ok
+test nar_v4::tests::byte_accounting_overflow_fails_with_context_before_state_advances ... ok
+test nar_v4::tests::duplicated_or_reordered_raw_leaves_fail_authentication ... ok
+test nar_v4::tests::exact_wire_accounting_holds_at_leaf_boundaries_for_both_codecs ... ok
+test nar_v4::tests::late_leaf_mutations_expose_only_authenticated_prefix_for_raw_and_zstd ... ok
+test nar_v4::tests::oversized_zstd_leaf_length_is_rejected_before_allocation ... ok
+test nar_v4::tests::boundary_round_trips_are_codec_identical ... ok
+test nar_v4::tests::proof_mutation_fails_before_any_leaf_is_exposed ... ok
+test nar_v4::tests::terminal_marker_and_clean_eof_are_mandatory ... ok
+test nar_v4::tests::wrong_raw_size_and_truncated_body_fail_closed ... ok
+test nar_v4::tests::zstd_bomb_and_trailing_frame_fail_at_the_leaf_codec ... ok
+test nar::tests::read_aborts_on_inter_chunk_stall_within_the_idle_bound ... ok
+test nar_v4::tests::zstd_leaf_window_is_bounded_by_leaf_geometry ... ok
+test persist::tests::a_corrupt_line_is_skipped_not_fatal ... ok
+test persist::tests::seq_floor_round_trips ... ok
+test persist::tests::unknown_header_is_ignored ... ok
+test announcer::tests::concurrent_persist_never_drops_a_key_floor ... ok
+test persist::tests::withdrawn_floor_round_trips ... ok
+test persist::tests::active_floor_round_trips_through_the_frozen_wire ... ok
+test swarm::tests::absence_from_reach_maps_answered_to_miss_and_zero_to_insufficient_routing ... ok
+test swarm::tests::accept_loop_count_gate_bounds_pre_admission_streams ... ok
+test swarm::tests::accept_loop_missing_gate_fails_closed_declines_all_streams ... ok
+test swarm::tests::accept_loop_serves_only_lan_provenance_connections ... ok
+test swarm::tests::abandoned_query_in_the_buffered_id_window_is_selected_for_reaping_not_the_live_one ... ok
+test swarm::tests::cancel_after_success_removes_only_its_exact_connection ... ok
+test swarm::tests::cancel_arm_finishing_a_live_and_unknown_query_never_panics ... ok
+test swarm::tests::cancel_on_drop_fires_when_armed_and_disarm_suppresses ... ok
+test swarm::tests::cancel_overtaking_exact_command_still_closes_late_success ... ok
+test swarm::tests::cancelled_exact_dial_closes_late_success_without_route_admission ... ok
+test swarm::tests::circuit_relay_parser_requires_the_immediate_peer_component ... ok
+test swarm::tests::closed_exact_waiter_send_failure_is_never_admitted ... ok
+test swarm::tests::decline_names_missing_gate_and_full_ceiling_distinctly ... ok
+test swarm::tests::exact_dial_cancel_guard_emits_only_while_armed ... ok
+test swarm::tests::exact_routes_classify_direct_dominant ... ok
+test swarm::tests::exact_selection_uses_authorized_relay_without_closing_conflicting_route ... ok
+test server::tests::serve_sessions_share_the_server_owned_serve_counter ... ok
+test swarm::tests::identify_config_disables_address_cache_under_confinement ... ok
+test swarm::tests::identify_gate_admits_only_lan_addresses_of_same_scope_under_confinement ... ok
+test swarm::tests::identify_gate_rejects_cross_scope_protocol_version_under_confinement ... ok
+test swarm::tests::kad_speaks_only_the_private_scoped_protocol_never_the_public_ipfs_dht ... ok
+test swarm::tests::fan_out_selection_varies_with_salt_not_grindable_to_a_fixed_subset ... ok
+test swarm::tests::lan_serve_gate_does_not_cross_authorize_between_peers ... ok
+test swarm::tests::lan_serve_gate_permits_only_lan_provenance_peers ... ok
+test swarm::tests::lan_serve_gate_refuses_a_non_lan_connection_of_a_lan_peer ... ok
+test swarm::tests::mdns_admission_caps_a_flood_and_refreshes_within_the_cap ... ok
+test swarm::tests::lan_confinement_dial_veto_is_wired_only_on_the_lan_share_path ... ok
+test swarm::tests::production_isolation_invariant_accepts_the_real_private_kad ... ok
+test swarm::tests::production_isolation_invariant_bites_the_default_preset_regression ... ok
+test swarm::tests::production_node_start_passes_the_public_dht_isolation_invariant ... ok
+test swarm::tests::production_serve_task_holds_permit_for_task_lifetime ... ok
+test nar::tests::inflight_hwm_is_bounded_and_size_independent_under_a_slow_reader ... ok
+test swarm::tests::relay_server_config_carries_explicit_bounds_not_library_defaults ... ok
+test swarm::tests::relay_server_opt_out_threads_through_node_config ... ok
+test swarm::tests::reply_is_closed_tracks_caller_abandonment_across_every_variant ... ok
+test swarm::tests::retain_bounded_provider_duplicate_is_not_a_discard ... ok
+test nar::tests::a_stalled_peer_is_cut_by_the_absolute_transfer_deadline_not_the_idle_timeout ... ok
+test swarm::tests::retain_bounded_provider_keeps_the_max_peers_smallest_by_rank_order_independently ... ok
+test swarm::tests::retain_bounded_provider_max_peers_zero_retains_none_but_marks_truncated ... ok
+test swarm::tests::route_authorization_allows_direct_or_exact_relay_only ... ok
+test swarm::tests::store_caps_providers_per_key_to_bound_a_sybil_flood ... ok
+test swarm::tests::store_config_carries_explicit_caps_not_blind_library_defaults ... ok
+test swarm::tests::store_rejects_oversized_value_but_accepts_a_legitimate_record ... ok
+test swarm::tests::out_competed_victim_self_heals_within_bounded_retries_but_never_under_a_pinned_salt ... ok
+test swarm::tests::real_two_node_process_serve_exposes_first_authenticated_leaf_before_later_eof ... ok
+test swarm::tests::retain_bounded_provider_holds_at_most_max_peers_regardless_of_flood ... ok
+test nar::tests::a_process_serve_cancelled_mid_dump_stays_charged_at_spawn ... ok
+test nar::tests::serve_streaming_zstd_stays_deadline_bounded_for_a_non_reading_consumer ... ok
+test nar::tests::absolute_deadline_reaps_a_backpressured_pass2_and_releases_its_reservation ... ok
+test swarm::tests::cancel_on_drop_is_lossless_even_when_many_cancels_queue_up ... ok
+test metadata::tests::an_unanswered_request_makes_the_peer_suspect_until_it_answers ... ok
+test nar::tests::serve_releases_the_reservation_when_the_consumer_never_reads_the_response ... ok
+test holdings::tests::lan_confined_nodes_exchange_full_holdings_then_deltas ... ok
+test nar_v4::tests::owned_full_range_codec_matches_bao_tree_canonical_oracles ... ok
+test holdings::tests::public_share_never_sends_or_accepts_a_holdings_list ... ok
+test locator::circuit_provenance_tests::unreachable_private_provider_composes_without_premature_disclosure ... ok
+
+test result: ok. 202 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.08s
+
+     Running tests/bootstrap_independence.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/bootstrap_independence-725227bf30d2eeea)
+
+running 2 tests
+[2m2026-12-04T21:37:29.520917Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWQAqQX2YQexMmQapfgrFV88PTtqkyiRo1LjpZoVbkjQYR
+[2m2026-12-04T21:37:29.520917Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5
+[2m2026-12-04T21:37:29.538101Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWFGz8vnyLNnHF9mReBwk6x3sjquP9k9eeqenkrqJP42G9
+[2m2026-12-04T21:37:29.539333Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWJWoaqZhDaoEFshF7Rh1bpY9ohihFhzcW6d69Lr2NASuq
+[2m2026-12-04T21:37:29.542391Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWDB39ABqkZQvyq72DjK7W41GQKqQKyFbaCyFPDDewU62P
+[2m2026-12-04T21:37:29.543386Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRndVhVZPCiQwHBBBdg769GyrPUW13zxwqQyf9r3ANaba
+[2m2026-12-04T21:37:29.547100Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWMT82VGUcv9obBMUhZrRfbagYkw4LsabgmGNsJTnD4ap9
+[2m2026-12-04T21:37:29.547100Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWENTLiCwwoVwYNbKFEfmNdyHG1jxNn9oPB29JeeZXWjAb
+[2m2026-12-04T21:37:29.550536Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWGjSE7eCu5f1Pa8pGxscmoEcdQ5BRMGqbyMvL2dhrPCS5
+[2m2026-12-04T21:37:29.673832Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWGjSE7eCu5f1Pa8pGxscmoEcdQ5BRMGqbyMvL2dhrPCS5 [3mkey[0m[2m=[0m4e61db15d59529f33ad8f264c93302500233a84605dc58cb2ac3b8f4a2ed007c [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m4 [3melapsed_ms[0m[2m=[0m5 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:29.888656Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWGjSE7eCu5f1Pa8pGxscmoEcdQ5BRMGqbyMvL2dhrPCS5 [3mkey[0m[2m=[0m4e61db15d59529f33ad8f264c93302500233a84605dc58cb2ac3b8f4a2ed007c [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m3 [3melapsed_ms[0m[2m=[0m7 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:29.911299Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq
+[2m2026-12-04T21:37:29.913096Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWAaYVakMyznsMrUbM1TPKUnduj2tCfQiM6zujqQmepeqr
+[2m2026-12-04T21:37:29.947606Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m2 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:29.988793Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWAaYVakMyznsMrUbM1TPKUnduj2tCfQiM6zujqQmepeqr [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m4 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+test resolves_after_any_single_bootstrap_is_lost ... ok
+[2m2026-12-04T21:37:30.152579Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:30.357582Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:30.562936Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:30.767684Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:30.972246Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m2 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:31.176841Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m2 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:31.381921Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:31.587210Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:31.793229Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:31.998221Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:32.203097Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:32.408712Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:32.614865Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:32.819849Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:33.024615Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:33.230248Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:33.435427Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:33.641321Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:33.845657Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:34.050709Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:34.255747Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:34.461093Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:34.666324Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:34.872007Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:35.076725Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:35.281514Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:35.487714Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:35.886240Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:36.090813Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:36.295884Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:36.753342Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:36.957115Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m2 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:37.162258Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:37.366895Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:37.572255Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:37.777050Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWEKyPsvgm7g8vyRA59466ph3t9VLxEUFzNqTXHJdfY2Wq [3mkey[0m[2m=[0m6a72924078f90ea9d81db32ee7a32a26663a0105e1905651409fbf5e1fe8a3a1 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+test single_bootstrap_join_does_not_survive_its_only_bootstrap ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.57s
+
+     Running tests/decentralized_discovery.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/decentralized_discovery-43c0fec09a05af67)
+
+running 1 test
+[2m2026-12-04T21:37:37.988307Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5
+[2m2026-12-04T21:37:37.993288Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWJWoaqZhDaoEFshF7Rh1bpY9ohihFhzcW6d69Lr2NASuq
+[2m2026-12-04T21:37:37.997214Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRndVhVZPCiQwHBBBdg769GyrPUW13zxwqQyf9r3ANaba
+[2m2026-12-04T21:37:38.000574Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw
+[2m2026-12-04T21:37:38.106543Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWSrKnMZUcSxK8G7wmBbXdU8nFEfWGhLu6H8xjn8LmCSJb
+[2m2026-12-04T21:37:38.138186Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m4e61db15d59529f33ad8f264c93302500233a84605dc58cb2ac3b8f4a2ed007c [3mproviders[0m[2m=[0m2 [3manswered[0m[2m=[0m3 [3melapsed_ms[0m[2m=[0m2 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:38.156212Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m3 [3melapsed_ms[0m[2m=[0m2 [3moutcome[0m[2m=[0m"resolved"
+test decentralized_discovery_found_miss_and_unavailable ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+     Running tests/direct_reachability_probe.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/direct_reachability_probe-adf4e7fd33ed703a)
+
+running 2 tests
+test probe_returns_true_for_a_directly_reachable_provider ... ok
+test probe_returns_false_bounded_for_an_unreachable_provider ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+
+     Running tests/kad_query_timeout.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/kad_query_timeout-5aff75773d0689d6)
+
+running 2 tests
+test default_kad_query_timeout_is_30s ... ok
+test configured_query_timeout_reaches_kad ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+     Running tests/leech_seam.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/leech_seam-40fb47726b792900)
+
+running 2 tests
+test leech_over_content_serves_nothing_until_unwrapped ... ok
+test leech_announces_nothing_until_unwrapped ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running tests/mdns_bootstrap.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/mdns_bootstrap-59bce827e94b0450)
+
+running 4 tests
+test mdns_bootstraps_and_is_load_bearing ... ignored, needs a host where each node reaches a distinct multicast interface; two mDNS sockets in one netns do not loop back (SO_REUSEPORT). The e2e libp2p-mdns-bootstrap scenario is the gating cross-node proof (separate netns on a shared bridge).
+test mdns_respects_scope_isolation ... ignored, needs a host where each node reaches a distinct multicast interface; the e2e libp2p-mdns-bootstrap scenario's scope-mismatch negative control is the gating proof.
+test mdns_toggle_default_off_and_enabled_node_starts ... ok
+test mdns_records_lan_exposure_in_the_ledger ... ok
+
+test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/nar_transport.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/nar_transport-3508eb8efc3562d1)
+
+running 20 tests
+test adversarial_provider_cannot_select_a_codec_the_request_did_not_offer ... ok
+test adversarial_unknown_codec_byte_fails_the_fetch ... ok
+test adversarial_truncated_zstd_frame_fails_the_fetch ... ok
+test fetch_attribution_distinguishes_dial_failure_from_post_open_not_held ... ok
+test compressed_fetch_is_byte_identical_over_the_link ... ok
+test corrupt_compressed_memory_provider_fails_before_shipping_a_v4_status ... ok
+test a_leech_serves_nothing_to_a_reachable_peer ... ok
+test corrupt_memory_provider_fails_before_shipping_a_v4_status ... ok
+test v3_only_peer_is_protocol_incompatible_and_v3_is_never_opened ... ok
+test fetch_is_byte_identical_and_blake3_verified_across_two_nodes ... ok
+test a_rebuilt_store_source_is_declined_and_never_ships_wrong_bytes ... ok
+test a_stale_teardown_does_not_clobber_a_live_successor_session ... ok
+test a_large_over_bound_v4_response_is_rejected_from_its_exact_size_header ... ok
+test two_servers_at_different_levels_serve_one_blob_id ... ok
+test process_source_is_served_across_two_nodes ... ok
+test serve_budget_declines_over_per_nar_request ... ok
+test signed_bound_smaller_than_served_bytes_trips_size_abort ... ok
+test dropping_the_serve_handle_stops_admission ... ok
+test serve_declines_a_per_peer_regenerate_flood_and_the_bound_is_load_bearing ... ok
+test a_slow_process_serve_does_not_block_the_poll_loop ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.31s
+
+     Running tests/nat_dht_resolve.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/nat_dht_resolve-462bb19e0a550956)
+
+running 2 tests
+[2m2026-12-04T21:37:43.845705Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWGqQXciXTKXn1RVyqrQfnsQySkt4QzYrmPsPFHhKoWWsu
+[2m2026-12-04T21:37:43.845705Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWMxnBignL5KrLCJUdjEDEUNQo2r9WB9YxQjGp1JeFHJzY
+[2m2026-12-04T21:37:43.850056Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRnHCHsPtw4uwYusF58pnp81uvmsk2WeuGzB8yisVxsAU
+[2m2026-12-04T21:37:43.850175Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWKKukqffamV34PwTwMEtUFAFDxCKRQ1ABjZFWTTBuLXh5
+[2m2026-12-04T21:37:43.851568Z[0m [32m INFO[0m [2mfabric_libp2p::server[0m[2m:[0m fabric-libp2p: NAR serve session started
+test known_relays_compose_distinct_circuits_for_different_providers ... ok
+[2m2026-12-04T21:37:43.882196Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m fabric-libp2p: relay client (circuit-v2) [3mev[0m[2m=[0mReservationReqAccepted { relay_peer_id: PeerId("12D3KooWMxnBignL5KrLCJUdjEDEUNQo2r9WB9YxQjGp1JeFHJzY"), renewal: false, limit: Some(Limit { duration: Some(120s), data_in_bytes: Some(131072) }) }
+[2m2026-12-04T21:37:43.898412Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWLfD3m1qU37CXVtJmFRxs5s41G88Exo6ZCA7i2LWrv5Zs
+[2m2026-12-04T21:37:43.939986Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWLfD3m1qU37CXVtJmFRxs5s41G88Exo6ZCA7i2LWrv5Zs [3mkey[0m[2m=[0mb98d2458f88f1dff2a420e47e71b454df3e67b7c5a49e3e776e1b7463eebe579 [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:43.957230Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0med3234b276d4ceda57d59bad14fbaf5a773c0f318c999de3a60d53c5a5b34c05 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/37849/p2p/12D3KooWRnHCHsPtw4uwYusF58pnp81uvmsk2WeuGzB8yisVxsAU [3mdirect_candidates[0m[2m=[0m1 [3mtransient_circuit_candidates[0m[2m=[0m0
+[2m2026-12-04T21:37:43.958556Z[0m [32m INFO[0m [2mfabric_libp2p::nar[0m[2m:[0m libp2p serve: in-memory NAR served [3mcontent[0m[2m=[0mblake3:5380c7c314ac217554afe44c0ab43999eb9740b2e3a4485d329e721e9ec674cc
+test discovery_only_consumer_resolves_loopback_provider_directly_and_composes_no_circuit ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/nat_traversal.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/nat_traversal-45dfeefcc4d3cc26)
+
+running 3 tests
+test swarm_builds_and_listens_with_nat_behaviours_active ... ok
+test relay_server_opt_out_declines_reservations ... ok
+test provider_reachable_only_via_relay_circuit_fetches_byte_identical ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/near_key_routing_bar.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/near_key_routing_bar-9f50411241ca1f96)
+
+running 1 test
+[2m2026-12-04T21:37:44.067427Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWJzQR9RTTdTAzupZmmqZcQkTqLVmpQQcknBe5aV9E9bWa
+[2m2026-12-04T21:37:44.069754Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWJzQR9RTTdTAzupZmmqZcQkTqLVmpQQcknBe5aV9E9bWa [3mkey[0m[2m=[0m5555555555555555555555555555555555555555555555555555555555555555 [3mproviders[0m[2m=[0m0 [3manswered[0m[2m=[0m0 [3melapsed_ms[0m[2m=[0m0 [3moutcome[0m[2m=[0m"resolved"
+test dead_routing_entry_is_insufficient_routing_not_miss ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/node_locator_discovery.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/node_locator_discovery-b6c9e94fca2ce3a5)
+
+running 2 tests
+[2m2026-12-04T21:37:44.077496Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWF84k1mETNdjWqZDy93UtQCFZ6H6yh8jwKqbfjTSgNSi3
+[2m2026-12-04T21:37:44.078070Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5
+test explicit_peers_only_resolves_from_static_book_with_zero_disclosure ... ok
+[2m2026-12-04T21:37:44.081487Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRndVhVZPCiQwHBBBdg769GyrPUW13zxwqQyf9r3ANaba
+[2m2026-12-04T21:37:44.084720Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw
+[2m2026-12-04T21:37:44.085639Z[0m [32m INFO[0m [2mfabric_libp2p::server[0m[2m:[0m fabric-libp2p: NAR serve session started
+[2m2026-12-04T21:37:44.145651Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWSrKnMZUcSxK8G7wmBbXdU8nFEfWGhLu6H8xjn8LmCSJb
+[2m2026-12-04T21:37:44.164265Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m4e61db15d59529f33ad8f264c93302500233a84605dc58cb2ac3b8f4a2ed007c [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m2 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:44.176998Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0med4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/32911/p2p/12D3KooWRndVhVZPCiQwHBBBdg769GyrPUW13zxwqQyf9r3ANaba [3mdirect_candidates[0m[2m=[0m1 [3mtransient_circuit_candidates[0m[2m=[0m0
+[2m2026-12-04T21:37:44.178566Z[0m [32m INFO[0m [2mfabric_libp2p::nar[0m[2m:[0m libp2p serve: in-memory NAR served [3mcontent[0m[2m=[0mblake3:c8db011575e68149eb3fe7b41a0d05e4c7225565968ba96ac2a430bf9c5ed94b
+[2m2026-12-04T21:37:44.182033Z[0m [32m INFO[0m [2mfabric_libp2p::transport[0m[2m:[0m fabric-libp2p: resolved provider dial address(es); establishing an exact authorized route [3mprovider[0m[2m=[0med4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1 [3maddresses[0m[2m=[0m/ip4/127.0.0.1/tcp/32911/p2p/12D3KooWRndVhVZPCiQwHBBBdg769GyrPUW13zxwqQyf9r3ANaba [3mdirect_candidates[0m[2m=[0m1 [3mtransient_circuit_candidates[0m[2m=[0m0
+[2m2026-12-04T21:37:44.183368Z[0m [32m INFO[0m [2mfabric_libp2p::nar[0m[2m:[0m libp2p serve: in-memory NAR served [3mcontent[0m[2m=[0mblake3:c8db011575e68149eb3fe7b41a0d05e4c7225565968ba96ac2a430bf9c5ed94b
+test node_locator_resolves_dial_address_via_kad_and_fetches_without_injection ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+     Running tests/publication_eligibility_adapter.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/publication_eligibility_adapter-cc056aca5cb33c78)
+
+running 3 tests
+[2m2026-12-04T21:37:44.201582Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWQAqQX2YQexMmQapfgrFV88PTtqkyiRo1LjpZoVbkjQYR
+[2m2026-12-04T21:37:44.201585Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWSrKnMZUcSxK8G7wmBbXdU8nFEfWGhLu6H8xjn8LmCSJb
+[2m2026-12-04T21:37:44.201706Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRawPbxPtP1eZaJpumGnyWX2DcUyd3RQnydr3eAto4Az7
+test withdraw_refuses_a_key_this_node_never_announced ... ok
+test announce_refuses_an_unallowlisted_record_before_reaching_the_dht ... ok
+[2m2026-12-04T21:37:44.704694Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWQAqQX2YQexMmQapfgrFV88PTtqkyiRo1LjpZoVbkjQYR
+test cross_mode_withdraw_of_an_unallowlisted_key_after_a_public_restart_is_refused ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+     Running tests/record_lifecycle.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/record_lifecycle-dab6c5b149480393)
+
+running 6 tests
+[2m2026-12-04T21:37:44.717555Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRawPbxPtP1eZaJpumGnyWX2DcUyd3RQnydr3eAto4Az7
+[2m2026-12-04T21:37:44.717549Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5
+[2m2026-12-04T21:37:44.717546Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5
+[2m2026-12-04T21:37:44.717561Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRawPbxPtP1eZaJpumGnyWX2DcUyd3RQnydr3eAto4Az7
+[2m2026-12-04T21:37:44.717683Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRawPbxPtP1eZaJpumGnyWX2DcUyd3RQnydr3eAto4Az7
+[2m2026-12-04T21:37:44.718265Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWK99VoVxNE7XzyBwXEzW7xhK7Gpv85r9F3V3fyKSUKPH5
+[2m2026-12-04T21:37:44.719097Z[0m [31mERROR[0m [2mfabric_libp2p::persist[0m[2m:[0m could not read provider floor; starting fresh [3mwhy[0m[2m=[0mNot a directory (os error 20) [3mpath[0m[2m=[0m/tmp/nix-shell.TS2UdA/nix-p2p-persist-blocker-624546-ThreadId(4)/state/provider-floor-v1.txt
+[2m2026-12-04T21:37:44.719152Z[0m [31mERROR[0m [2mfabric_libp2p::persist[0m[2m:[0m could not read announce sequence; starting fresh [3mwhy[0m[2m=[0mNot a directory (os error 20) [3mpath[0m[2m=[0m/tmp/nix-shell.TS2UdA/nix-p2p-persist-blocker-624546-ThreadId(4)/state/announce-seq-v1.txt
+[2m2026-12-04T21:37:44.721630Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRndVhVZPCiQwHBBBdg769GyrPUW13zxwqQyf9r3ANaba
+[2m2026-12-04T21:37:44.721888Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRndVhVZPCiQwHBBBdg769GyrPUW13zxwqQyf9r3ANaba
+[2m2026-12-04T21:37:44.722092Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw
+[2m2026-12-04T21:37:44.724649Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw
+[2m2026-12-04T21:37:44.725197Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWJWoaqZhDaoEFshF7Rh1bpY9ohihFhzcW6d69Lr2NASuq
+test announce_fails_closed_when_the_sequence_cannot_be_persisted ... ok
+test announce_rejects_an_over_cap_record_ttl ... ok
+test announce_rejects_a_zero_signature_record_before_reaching_the_dht ... ok
+[2m2026-12-04T21:37:44.729341Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw
+[2m2026-12-04T21:37:44.753269Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRndVhVZPCiQwHBBBdg769GyrPUW13zxwqQyf9r3ANaba
+[2m2026-12-04T21:37:44.819870Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m2 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:44.835781Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:44.843779Z[0m [32m INFO[0m [2mlibp2p_swarm[0m[2m:[0m [3mlocal_peer_id[0m[2m=[0m12D3KooWRndVhVZPCiQwHBBBdg769GyrPUW13zxwqQyf9r3ANaba
+[2m2026-12-04T21:37:44.906908Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m4e61db15d59529f33ad8f264c93302500233a84605dc58cb2ac3b8f4a2ed007c [3mproviders[0m[2m=[0m2 [3manswered[0m[2m=[0m3 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:44.927013Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m4e61db15d59529f33ad8f264c93302500233a84605dc58cb2ac3b8f4a2ed007c [3mproviders[0m[2m=[0m2 [3manswered[0m[2m=[0m3 [3melapsed_ms[0m[2m=[0m2 [3moutcome[0m[2m=[0m"resolved"
+test withdrawal_retracts_one_of_two_concurrent_providers ... ok
+[2m2026-12-04T21:37:46.860867Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:46.905507Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:47.069109Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:47.071726Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m2 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:47.230841Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:47.282338Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:47.392004Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:47.493591Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:47.551937Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:47.705272Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:47.916751Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:48.128549Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:48.339437Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:48.550328Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:48.762109Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:48.973940Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:49.185160Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:49.395052Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:49.606643Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:49.753056Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:49.817089Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:49.964936Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:50.029044Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:50.175523Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:50.241277Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:50.387977Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:50.452851Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:50.600320Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:50.665460Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:50.812391Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:50.877946Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:51.023830Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:51.090068Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:51.235582Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:51.301338Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:51.446039Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:51.515420Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:51.658024Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:51.725650Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:51.868268Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:51.938045Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:52.079675Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:52.150215Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:52.290922Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:52.362230Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:52.502380Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:52.573803Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:52.713796Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:52.785410Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m9dd1e610c8b2691aed34bb51c11458f2e93e20546ebfb682e4a3a226b2b0656a [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:52.923923Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+test a_rolled_back_record_is_rejected_by_the_durable_floor ... ok
+[2m2026-12-04T21:37:53.135362Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:53.347162Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:53.557440Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:53.768920Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:53.979944Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:54.190957Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:54.401422Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:54.612136Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:54.823709Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m4 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:55.035362Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:55.246222Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:55.457632Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+[2m2026-12-04T21:37:55.668348Z[0m [32m INFO[0m [2mfabric_libp2p::swarm[0m[2m:[0m DISCOVERY-LATENCY-KAD get_providers terminal (elapsed since query issued) [3mlocal_peer[0m[2m=[0m12D3KooWPT98FXMfDQYavZm66EeVjTqP9Nnehn1gyaydqV8L8BQw [3mkey[0m[2m=[0m3b1fdbcbb7321b532e6edbbea56b9bde7719c967162982ccb6da047c7e5802be [3mproviders[0m[2m=[0m1 [3manswered[0m[2m=[0m2 [3melapsed_ms[0m[2m=[0m3 [3moutcome[0m[2m=[0m"resolved"
+test a_restarted_provider_withdrawal_blocks_resurrection ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.17s
+
+     Running unittests src/lib.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/libp2p_stream-2aac84c90918b913)
+
+running 3 tests
+test shared::tests::dial_failure_reports_every_queued_open_request ... ok
+test shared::tests::exact_sender_targets_only_the_requested_connection ... ok
+test shared::tests::exact_sender_rejects_stale_and_wrong_peer_connection_ids ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/mainline_rendezvous-f009206170be1afb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/rendezvous_spike.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/rendezvous_spike-f33a767a38c81eb7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/rendezvous_spike.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/rendezvous_spike-0d9149ff7c81cb83)
+
+running 4 tests
+test disabling_rendezvous_makes_discovery_fail ... ignored, spins a hermetic loopback Mainline DHT; run with --ignored
+test rendezvous_discovery_across_local_dht ... ignored, spins a hermetic loopback Mainline DHT; run with --ignored
+test rendezvous_infohash_is_deterministic_and_20_bytes ... ok
+test client_and_server_self_report_serving_mode ... ok
+
+test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+     Running unittests src/lib.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/peer_fabric-200d6503013725f5)
+
+running 160 tests
+test budget::tests::derive_budget_defaults_are_integer_and_global_exceeds_per_peer ... ok
+test budget::tests::provisional_defaults_match_the_prd_v1_floors ... ok
+test codec::tests::measure_streamed_vs_bulk_compress_cpu ... ignored, wall-clock measurement; run explicitly with --ignored --nocapture
+test codec::tests::codec_wire_bytes_round_trip ... ok
+test codec::tests::negotiation_intersects_client_and_server ... ok
+test codec::tests::negotiation_rejects_an_offer_with_no_common_codec ... ok
+test codec::tests::an_empty_stream_fails_at_the_codec ... ok
+test codec::tests::a_skippable_frame_is_rejected_as_empty ... ok
+test codec::tests::an_empty_payload_frame_is_rejected_as_empty ... ok
+test codec::tests::one_byte_nar_round_trips ... ok
+test codec::tests::a_truncated_frame_fails_at_the_codec ... ok
+test codec::tests::a_corrupt_frame_byte_fails_decode ... ok
+test codec::tests::incompressible_nar_frame_larger_than_raw_still_decodes ... ok
+test codec::tests::streamed_frame_decodes_like_bulk ... ok
+test codec::tests::different_levels_same_blob_id ... ok
+test codec::tests::a_complete_frame_with_a_trailing_byte_fails_at_the_codec ... ok
+test codec::tests::round_trips_a_nar_body_chunked ... ok
+test codec::tests::streamed_one_byte_round_trips ... ok
+test codec::tests::compressed_input_over_the_cap_aborts ... ok
+test codec::tests::two_concatenated_frames_fail_at_the_codec ... ok
+test content::tests::content_key_context_bump_moves_every_key ... ok
+test content::tests::content_key_derivation_is_domain_separated_from_the_content_hash ... ok
+test content::tests::dial_info_is_opaque_locations ... ok
+test content::tests::content_key_renders_with_prefix ... ok
+test eligibility::tests::admit_all_admits_and_refuse_refuses ... ok
+test eligibility::tests::authorize_mints_a_witness_only_when_admit_passes ... ok
+test content::tests::provider_record_carries_signed_who_how_until_when ... ok
+test exposure::tests::ledger_is_a_single_append_only_sink ... ok
+test exposure::tests::surface_declares_recipients_without_disclosing ... ok
+test codec::tests::exact_block_multiple_sizes_round_trip ... ok
+test codec::tests::near_block_multiple_sizes_round_trip ... ok
+test fabric::tests::native_backend_always_wins_over_a_legacy_compatibility_fallback ... ok
+test fabric_leech::tests::leech_exposes_no_working_give_side_by_any_accessor ... ok
+test fabric_leech::tests::leech_keeps_every_consume_axis ... ok
+test fabric_leech::tests::leech_masks_announce_axis_independently ... ok
+test fabric::tests::registry_keeps_distinct_iroh_and_libp2p_backends ... ok
+test fabric_leech::tests::leech_masks_serve_and_announce_even_over_a_serving_fabric ... ok
+test fabric_leech::tests::leech_masks_serve_axis_independently ... ok
+test fabric_leech::tests::require_axes_rejects_serve_or_announce_on_a_leech ... ok
+test fabric::tests::compatibility_fallback_rejects_a_mismatched_key_and_adapter_tag - should panic ... ok
+test fabric_leech::tests::leech_shares_the_inner_exposure_ledger ... ok
+test codec::tests::decompression_bomb_aborts_at_the_output_cap ... ok
+test fabric_leech::tests::leech_lookups_are_recorded_in_the_shared_exposure_ledger ... ok
+test fake::tests::find_providers_returns_records_and_records_exposure ... ok
+test fake::tests::node_locator_exposure_depends_on_policy ... ok
+test fake::tests::a_directory_distinguishes_miss_from_unavailable ... ok
+test fake::tests::a_fully_enabled_fabric_unions_every_axis_surface ... ok
+test fuzz::fuzz_decode_provider_assertion ... ignored, BROAD fuzz tier (TASK-282 AC#4) — run via `just fuzz-smoke`, never the fast loop
+test fake::tests::peer_hold_reply_alignment_is_checked ... ok
+test fake::tests::upstream_only_fabric_exposes_no_axis ... ok
+test fake::tests::transfer_registry_dispatches_by_tag ... ok
+test hexfmt::tests::rejects_non_hex_and_reports_a_non_zero_index ... ok
+test hexfmt::tests::rejects_uppercase_so_canonical_is_lowercase_only ... ok
+test hexfmt::tests::rejects_wrong_length_before_content ... ok
+test hexfmt::tests::round_trips_fixed_width ... ok
+test ids::tests::a_domain_separated_recipe_would_be_caught ... ok
+test ids::tests::digest_parse_rejects_missing_prefix_and_bad_length ... ok
+test ids::tests::digest_serde_is_the_canonical_string ... ok
+test ids::tests::digest_string_round_trips_and_is_canonical ... ok
+test ids::tests::infohash_rejects_a_length_that_is_neither_form ... ok
+test ids::tests::infohash_serde_round_trips_both_forms ... ok
+test ids::tests::infohash_v1_and_v2_disambiguate_by_length ... ok
+test ids::tests::node_id_rejects_wrong_length ... ok
+test ids::tests::node_id_round_trips_as_64_lowercase_hex ... ok
+test ids::tests::node_id_serde_is_bare_hex ... ok
+test ids::tests::recipe_is_plain_unkeyed_blake3_lowercase_hex ... ok
+test ids::tests::transport_tag_dispatches_each_offer_variant ... ok
+test outcome::tests::miss_and_unavailable_are_distinct_representable_outcomes ... ok
+test outcome::tests::unavailable_reasons_cover_the_required_set ... ok
+test ids::tests::relay_hints_reject_invalid_and_small_order_ed25519_identities ... ok
+test codec::tests::streamed_exact_block_multiples_round_trip ... ok
+test record_codec::tests::bad_provider_key_is_rejected ... ok
+test record_codec::tests::bad_infohash_version_is_rejected ... ok
+test record_codec::tests::identity_forgery_small_order_key_is_rejected ... ok
+test ids::tests::relay_hints_are_bounded_strict_and_canonical ... ok
+test record_codec::tests::duplicate_offers_are_rejected_as_non_canonical ... ok
+test record_codec::tests::iroh_offer_node_not_provider_is_rejected ... ok
+test record_codec::tests::libp2p_encode_side_context_guards_return_exact_errors ... ok
+test record_codec::tests::libp2p_duplicate_and_descending_hints_are_rejected ... ok
+test record_codec::tests::libp2p_hint_count_over_cap_is_rejected_before_hint_reads ... ok
+test record_codec::tests::libp2p_hint_truncation_is_rejected ... ok
+test record_codec::tests::libp2p_invalid_relay_identity_is_rejected ... ok
+test ids::tests::streaming_recipe_equals_the_one_shot_recipe ... ok
+test record_codec::tests::libp2p_self_relay_and_non_provider_node_are_rejected ... ok
+test record_codec::tests::malleable_s_plus_l_signature_is_rejected_as_non_canonical ... ok
+test record_codec::tests::more_than_one_libp2p_offer_is_rejected ... ok
+test record_codec::tests::oversized_is_rejected_before_parse ... ok
+test record_codec::tests::offers_out_of_canonical_order_are_rejected ... ok
+test codec::tests::streamed_near_block_multiples_round_trip ... ok
+test record_codec::tests::sign_helpers_reject_a_mismatched_provider_in_debug ... ok
+test record_codec::tests::the_signing_domain_carries_the_schema_version ... ok
+test record_codec::tests::bittorrent_v1_offer_round_trips ... ok
+test record_codec::tests::the_wire_is_exactly_the_named_fields_and_nothing_else ... ok
+test codec::tests::streamed_frame_stays_fail_closed ... ok
+test record_codec::tests::trailing_bytes_are_rejected ... ok
+test record_codec::tests::too_many_offers_is_rejected ... ok
+test codec::tests::streamed_frame_corruption_fails_closed ... ok
+test record_codec::tests::truncated_is_rejected ... ok
+test record_codec::tests::unknown_kind_is_rejected ... ok
+test record_codec::tests::bad_signature_is_rejected ... ok
+test record_codec::tests::unknown_offer_tag_is_rejected ... ok
+test record_store::tests::a_fresh_provide_is_applied_and_found ... ok
+test record_store::tests::a_replayed_old_withdrawal_is_rejected ... ok
+test record_store::tests::a_signed_withdrawal_removes_the_provider ... ok
+test record_store::tests::a_strictly_newer_record_supersedes ... ok
+test record_store::tests::an_identical_re_broadcast_withdrawal_is_idempotent ... ok
+test record_store::tests::concurrent_providers_merge ... ok
+test record_store::tests::different_keys_are_independent ... ok
+test record_store::tests::evict_expired_drops_only_lapsed_slots ... ok
+test record_store::tests::expired_records_are_not_returned ... ok
+test record_store::tests::export_then_restore_reseeds_the_floor_and_still_rejects_rollback ... ok
+test record_store::tests::idempotent_refresh_is_a_no_op_but_a_same_seq_conflict_is_rejected ... ok
+test record_codec::tests::unknown_version_is_rejected ... ok
+test record_store::tests::monotonic_sequence_rejects_an_older_record ... ok
+test record_store::tests::no_expired_record_resurrection ... ok
+test record_store::tests::remove_slot_forgets_one_provider ... ok
+test record_store::tests::restore_a_withdrawn_floor_blocks_resurrection_after_restart ... ok
+test record_store::tests::slot_count_and_contains_track_the_set ... ok
+test require::tests::a_registered_axis_passes_and_only_genuine_gaps_are_reported ... ok
+test record_codec::tests::provide_round_trips_and_verifies ... ok
+test require::tests::missing_axes_are_all_named_in_order ... ok
+test resolve::tests::baseline_plan_is_versioned_named_and_preference_free ... ok
+test resolve::tests::control_bytes_not_instrumented_is_not_a_zero ... ok
+test resolve::tests::explicit_order_is_caller_supplied ... ok
+test record_codec::tests::libp2p_signed_body_tamper_is_rejected ... ok
+test resolve::tests::for_request_binds_found_to_the_queried_key ... ok
+test resolve::tests::for_request_rejects_empty_and_unasked_found ... ok
+test resolve::tests::key_acc_fold_is_exhaustive_over_observation_combinations ... ok
+test resolve::tests::key_acc_miss_requires_every_mechanism_to_authoritatively_miss ... ok
+test resolve::tests::key_resolution_variants_are_distinct_and_typed ... ok
+test resolve::tests::partial_is_observable ... ok
+test resolve::tests::classify_lookup_is_exhaustive_and_never_turns_a_fault_into_a_miss ... ok
+test resolve::tests::resolution_is_positional_and_alignment_is_checked ... ok
+test stream::tests::charge_release_tracks_current_and_peaks_hwm ... ok
+test stream::tests::collect_folds_a_terminal_error_to_unavailable ... ok
+test stream::tests::empty_collected_stream_is_immediately_eof ... ok
+test stream::tests::from_collected_emits_stream_chunk_sized_slices ... ok
+test stream::tests::meter_is_shareable_across_producer_and_consumer ... ok
+test transfer_stats::tests::a_failing_peer_is_known_slower ... ok
+test transfer_stats::tests::calibration_then_transfers ... ok
+test transfer_stats::tests::compressed_vs_raw_size_decides ... ok
+test transfer_stats::tests::memory_round_trips_and_rejects_garbage ... ok
+test transfer_stats::tests::no_measurements_yet ... ok
+test transfer_stats::tests::remembered_file_size_decides ... ok
+test transfer_stats::tests::slow_peer_known_slower_fast_peer_not ... ok
+test transfer_stats::tests::summary_has_min_max_avg_median ... ok
+test transfer_stats::tests::upstream_wire_bytes_from_narinfos_seen ... ok
+test transfer_stats::tests::window_keeps_the_most_recent_samples ... ok
+test stream::tests::hwm_is_the_bound_decision_input_as_an_integer ... ok
+test resolve::tests::finalize_batch_is_exhaustive_over_two_key_batches ... ok
+test record_codec::tests::stale_record_is_rejected ... ok
+test record_codec::tests::withdraw_round_trips_and_verifies ... ok
+test record_codec::tests::wrong_key_is_rejected ... ok
+test stream::tests::from_collected_round_trips_and_reports_declared_size ... ok
+test record_codec::tests::libp2p_offers_with_zero_one_and_two_hints_round_trip ... ok
+test codec::tests::streamed_frame_window_bound_bites ... ok
+test codec::tests::window_bound_bites ... ok
+test codec::tests::streamed_frame_size_matches_bulk_within_tolerance ... ok
+test codec::tests::multi_mib_exact_block_multiple_round_trips ... ok
+test codec::tests::streaming_emits_bytes_before_the_whole_nar_is_compressed ... ok
+
+test result: ok. 158 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.58s
+
+     Running tests/batch_resolution.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/batch_resolution-d0549c827584f432)
+
+running 9 tests
+test capabilities_are_declared_and_overridable ... ok
+test a_spent_total_deadline_yields_typed_partial_not_a_miss ... ok
+test a_dead_mechanism_is_distinguishable_from_a_genuine_miss ... ok
+test batch_resolves_named_keys_to_multiple_holders_with_single_key_compat ... ok
+test the_default_path_maps_an_unasked_key_answer_to_unavailable_not_miss ... ok
+test find_providers_bound_wrong_key_is_unavailable_not_miss_on_the_direct_path ... ok
+test a_batch_records_its_exposure_to_the_single_ledger ... ok
+test latency_is_a_measured_value_and_control_bytes_are_typed ... ok
+test an_overrunning_adapter_is_cut_at_the_deadline ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/execution_plan.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/execution_plan-260c29ac59ec0c20)
+
+running 14 tests
+test a_non_sequential_plan_is_refused_not_silently_degraded ... ok
+test a_not_attempted_plus_miss_across_mechanisms_is_not_a_miss ... ok
+test a_dead_mechanism_for_a_key_is_not_overwritten_by_a_later_miss ... ok
+test an_explicit_caller_order_is_honoured ... ok
+test an_unknown_mechanism_in_an_explicit_plan_is_skipped_not_fatal ... ok
+test an_unregistered_planned_mechanism_blocks_an_authoritative_miss ... ok
+test an_unregistered_planned_mechanism_does_not_clobber_a_found ... ok
+test first_holder_stops_at_the_first_answering_mechanism ... ok
+test the_registry_consults_in_registration_order_under_the_baseline ... ok
+test the_registry_resource_outcome_reflects_the_real_envelope ... ok
+test the_stop_condition_comes_from_the_plan_not_the_registry ... ok
+test the_no_production_default_guard_bites ... ok
+test the_plan_type_exposes_no_production_default ... ok
+test the_registry_deadline_cut_marks_pending_keys_unavailable_not_miss ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+     Running tests/no_enumeration_seam.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/no_enumeration_seam-0fa6a66678ee33a6)
+
+running 3 tests
+test the_seam_guard_bites_on_a_synthetic_inventory_api ... ok
+test the_seam_guard_passes_the_keyed_batch_form ... ok
+test no_seam_function_returns_plural_holdings_it_was_not_given ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/provider_record_golden.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/provider_record_golden-1839c9634782b4a6)
+
+running 8 tests
+test every_golden_vector_is_exercised ... ok
+test content_key_derivation_is_byte_for_byte_pinned ... ok
+test a_one_byte_namespace_change_lands_on_a_different_key ... ok
+test provider_record_bittorrent_v1_is_byte_for_byte_pinned ... ok
+test provider_record_full_is_byte_for_byte_pinned ... ok
+test provider_withdrawal_is_byte_for_byte_pinned ... ok
+test every_reject_vector_is_refused_with_its_exact_typed_error ... ok
+test provider_record_no_offers_is_byte_for_byte_pinned ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/provider_record_libp2p_tag2_golden.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/provider_record_libp2p_tag2_golden-2d6f07b20a75764d)
+
+running 5 tests
+test every_tag2_golden_vector_is_named_once_and_consumed ... ok
+test historical_unknown_offer_guard_bites_on_the_tag_discriminant ... ok
+test historical_v1_reader_fails_closed_on_every_tag2_positive ... ok
+test upgraded_codec_refuses_every_tag2_reject_vector_for_the_pinned_reason ... ok
+test upgraded_codec_emits_and_accepts_every_tag2_positive_vector ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/publication_eligibility.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/publication_eligibility-60b33cc0d4503da7)
+
+running 3 tests
+test an_admitting_authority_lets_the_publish_through ... ok
+test a_refusing_authority_blocks_the_publish_and_emits_nothing ... ok
+test the_default_announcer_consumes_an_explicit_admit_all_authority ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/proc_supervisor-f3b27c8774c0ca4c)
+
+running 8 tests
+test process_group::tests::a_cancel_before_spawn_never_consults_the_pre_spawn_gate ... ok
+test process_group::tests::a_pre_spawn_gate_admitting_runs_exactly_once_then_spawns ... ok
+test process_group::tests::post_spawn_panic_reaps_child_and_grandchild_before_unregistering ... ok
+test task_supervisor::streaming_process_tests::streaming_process_reports_nonzero_after_exact_stdout ... ok
+test process_group::tests::cancellation_reaps_with_a_full_stream_receiver ... ok
+test task_supervisor::streaming_process_tests::streaming_process_distinguishes_exact_from_exact_plus_one ... FAILED
+test task_supervisor::streaming_process_tests::cleanup_ticket_reaps_while_stdout_is_full_and_stderr_progresses ... ok
+test process_group::tests::a_declined_pre_spawn_gate_prevents_the_subprocess_spawn ... ok
+
+failures:
+
+---- task_supervisor::streaming_process_tests::streaming_process_distinguishes_exact_from_exact_plus_one stdout ----
+
+thread 'task_supervisor::streaming_process_tests::streaming_process_distinguishes_exact_from_exact_plus_one' (625169) panicked at proc-supervisor/src/task_supervisor.rs:848:9:
+assertion `left == right` failed: the crossing byte is never exposed
+  left: 61440
+ right: 65536
+
+
+failures:
+    task_supervisor::streaming_process_tests::streaming_process_distinguishes_exact_from_exact_plus_one
+
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+error: test failed, to rerun pass `-p proc-supervisor --lib`
+     Running unittests src/lib.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/testproxy-a7af3b9a4b12020b)
+
+running 34 tests
+test http::tests::request_splits_path_and_query ... ok
+test fault::tests::scope_matching ... ok
+test http::tests::https_authority_defaults_to_443 ... ok
+test fault::tests::corrupt_preserves_length_but_changes_bytes ... ok
+test config::tests::parses_all_flags ... ok
+test http::tests::authority_parses_forms ... ok
+test config::tests::invalid_write_idle_bound_fails_fast ... ok
+test fault::tests::wrong_narinfo_changes_the_hash_line ... ok
+test fault::tests::wrong_narinfo_still_bites_without_a_hash_line ... ok
+test http::tests::stage_budget_caps_by_stage_and_by_total ... ok
+test http::tests::tls_upstream_v1_budget_is_frozen ... ok
+test config::tests::unknown_flag_fails_fast ... ok
+test http::tests::status_line_parses ... ok
+test cache::tests::resolve_rejects_traversal ... ok
+test http::tls_tests::tls_real_cache_nixos_org_over_https ... ignored, network: hits the real cache.nixos.org; run with --ignored
+test cache::tests::resolve_rejects_control_bytes_and_reaps_tmp ... ok
+test json::tests::options_serialise_as_number_or_null ... ok
+test json::tests::quotes_escape_the_dangerous_characters ... ok
+test kind::tests::as_str_and_from_str_round_trip ... ok
+test kind::tests::classifies_the_three_cache_kinds ... ok
+test proxy::tests::extracts_nar_url ... ok
+test proxy::tests::parse_faults_reads_throttle_and_rejects_garbage ... ok
+test proxy::tests::parse_faults_roundtrips_and_rejects_unknown ... ok
+test record::tests::faults_are_counted_by_name ... ok
+test record::tests::stats_derive_received_and_upstream_separately ... ok
+test json::tests::object_and_array_assemble ... ok
+test cache::tests::commit_is_all_or_nothing ... ok
+test cache::tests::fuzz_request_paths_never_escape_cache_root ... ok
+test http::tls_tests::tls_valid_hostname_forwards_bytes_verbatim_like_plain_http ... ok
+test http::tls_tests::tls_wrong_hostname_is_rejected ... ok
+test http::tls_tests::tls_untrusted_self_signed_is_rejected ... ok
+test http::tls_tests::tls_expired_cert_is_rejected ... ok
+test http::tls_tests::tls_handshake_stall_fails_within_budget ... ok
+test http::tls_tests::tls_slow_drip_handshake_fails_at_absolute_deadline ... ok
+
+test result: ok. 33 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.59s
+
+     Running unittests src/main.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/testproxy-e75487b043905ee8)
+
+running 1 test
+test tests::banner_names_this_crate_and_a_version ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/enospc.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/enospc-806b263200579d2a)
+
+running 2 tests
+test narinfo_miss_with_cache_open_failure_fails_closed ... ok
+test nar_miss_with_cache_open_failure_fails_closed_no_partial ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/faults.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/faults-f49e4c5fd905480b)
+
+running 8 tests
+test unreachable_fault_fails_fast_with_502 ... ok
+test connection_reset_fault_yields_no_response ... ok
+test wrong_narinfo_fault_mutates_the_metadata ... ok
+test http_error_fault_returns_the_status ... ok
+test corrupt_nar_fault_alters_bytes_not_length ... ok
+test truncated_nar_fault_short_reads ... ok
+test latency_fault_delays_only_the_targeted_kind ... ok
+test in_flight_endpoint_tracks_only_unrecorded_non_admin_requests ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.02s
+
+     Running tests/passthrough_cache.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/passthrough_cache-dcdc34858bae4ce0)
+
+running 6 tests
+test cache_info_passthrough_is_verbatim ... ok
+test cold_request_hits_upstream ... ok
+test repeat_served_from_cache_with_zero_upstream_hits ... ok
+test concurrent_same_path_requests_are_never_torn ... ok
+test request_log_records_fields_and_gap ... ok
+test large_nar_streams_and_caches_intact ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests/premature_eof.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/premature_eof-662680151a08b4c4)
+
+running 1 test
+test premature_eof_nar_is_not_committed_or_served_complete ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/single_flight.rs (/home/mpedersen/.cache/nix-p2p-target-task341/debug/deps/single_flight-7106d950ddc49e9d)
+
+running 7 tests
+test failure_path_bounded_and_never_a_false_success ... ok
+test different_paths_fetch_independently_without_head_of_line_blocking ... ok
+test concurrent_same_path_misses_cause_exactly_one_upstream_fetch ... ok
+test corrupt_fault_reaches_every_coalesced_waiter ... ok
+test truncated_reader_does_not_throttle_shared_cache_fill ... ok
+test progressing_reader_can_run_longer_than_the_write_idle_bound ... ok
+test stalled_reader_does_not_block_single_flight_cache_completion ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.73s
+
+   Doc-tests daemon_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests daemon_libp2p
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests fabric_libp2p
+
+running 2 tests
+test fabric-libp2p/src/announcer.rs - announcer::Libp2pAvailabilityAnnouncer (line 110) - compile fail ... ok
+test fabric-libp2p/src/fabric.rs - fabric::Libp2pFabric::handle (line 449) - compile fail ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+
+   Doc-tests libp2p_stream
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests mainline_rendezvous
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests peer_fabric
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests proc_supervisor
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests testproxy
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 1 target failed:
+    `-p proc-supervisor --lib`
