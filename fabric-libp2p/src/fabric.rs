@@ -505,6 +505,24 @@ impl PeerFabric for Libp2pFabric {
         crate::keys::peer_id_of_provider(provider)
             .is_none_or(|peer| !self.handle().peer_down(&peer))
     }
+
+    /// From the LAN holdings exchange (TASK-335). Authoritative only when every LAN-connected
+    /// peer that is up has pushed its holdings; one that has not (an older node, or the
+    /// first push still in flight) makes this `None`, so the caller asks kad as before.
+    fn known_holders(&self, nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>> {
+        let handle = self.handle();
+        handle.lan_holdings_protocol().ok()?;
+        let mut holders = Vec::new();
+        for (peer, _) in handle.lan_connected_peers() {
+            if handle.peer_down(&peer) {
+                continue;
+            }
+            if handle.lan_holdings().may_hold_nar(&peer, nar_hash_sha256)? {
+                holders.push(crate::keys::node_id_of_peer_id(&peer)?);
+            }
+        }
+        Some(holders)
+    }
 }
 
 #[cfg(test)]

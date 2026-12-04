@@ -104,6 +104,7 @@ mod fabric;
 mod floor_store;
 #[cfg(test)]
 mod fuzz;
+pub mod holdings;
 mod keys;
 mod lan;
 pub mod liveness;

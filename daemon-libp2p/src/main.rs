@@ -1095,10 +1095,24 @@ fn provider_source_config(
 /// admission; the optional [`AvailabilityIndex`] is present in the STORE-supply mode (TASK-191)
 /// because the [`CatalogNarSupplier`] serves through the index's supply catalog and the index's
 /// `Drop` retires every registration - so the served reverse-map must outlive the process.
+/// The LAN holdings encoding, `NIX_P2P_LAN_HOLDINGS_ENCODING=exact|bloom` (default exact;
+/// the knob exists to compare the two, see docs/lan-holdings.md).
+fn lan_holdings_encoding() -> Result<fabric_libp2p::holdings::HoldingsEncoding, String> {
+    match std::env::var("NIX_P2P_LAN_HOLDINGS_ENCODING") {
+        Ok(value) => value.parse(),
+        Err(std::env::VarError::NotPresent) => Ok(fabric_libp2p::holdings::HoldingsEncoding::Exact),
+        Err(error) => Err(format!("NIX_P2P_LAN_HOLDINGS_ENCODING: {error}")),
+    }
+}
+
 struct ProviderGuard {
     lan_metadata: Option<Arc<daemon_libp2p::lan_metadata::LocalLanMetadata>>,
     _metadata_serve: Option<fabric_libp2p::metadata::LanMetadataServer>,
     _metadata_refresh: Option<fabric_libp2p::metadata::LanMetadataServer>,
+    /// The incremental store index + background admission of new paths (TASK-335).
+    _store_index: Option<fabric_libp2p::metadata::LanMetadataServer>,
+    /// The LAN holdings exchange (TASK-335); only on a LAN-confined node.
+    _holdings: Option<fabric_libp2p::holdings::LanHoldingsTask>,
     _serve: ServeHandle,
     _index: Option<Arc<AvailabilityIndex>>,
     /// The ANNOUNCE-AFTER-FETCH hook (TASK-77), present with `--libp2p-announce-after-fetch`. It
@@ -1643,6 +1657,27 @@ async fn install_provider(
         );
     }
     let metadata_refresh = lan_metadata.as_ref().map(|source| source.start_refresh());
+    let store_index = lan_metadata
+        .as_ref()
+        .map(|source| source.start_store_index());
+    // TASK-335: the holdings list exists ONLY inside the LAN-confined lan-share pool; a
+    // public (allowlist) plan never runs it, and the swarm refuses it without confinement.
+    let holdings = if matches!(plan, PublicationPlan::Lan(_)) {
+        let encoding = lan_holdings_encoding()?;
+        let source = lan_metadata.as_ref().map(|source| {
+            (
+                encoding,
+                source.clone() as Arc<dyn fabric_libp2p::holdings::HoldingsSource>,
+            )
+        });
+        println!(
+            "LAN holdings exchange enabled (encoding {encoding:?}, publishing: {})",
+            source.is_some()
+        );
+        Some(fabric.handle().run_lan_holdings(source)?)
+    } else {
+        None
+    };
     if cfg.libp2p_announce_after_fetch
         && let Some(source) = &lan_metadata
     {
@@ -1687,6 +1722,8 @@ async fn install_provider(
             lan_metadata,
             _metadata_serve: metadata_serve,
             _metadata_refresh: metadata_refresh,
+            _store_index: store_index,
+            _holdings: holdings,
             _serve: serve,
             _index: index,
             post_fetch_announce,

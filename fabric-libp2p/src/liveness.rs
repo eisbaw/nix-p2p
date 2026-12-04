@@ -33,6 +33,23 @@ struct State {
     down_since: Option<std::time::Instant>,
     addr: Option<Multiaddr>,
     rtt: Option<Duration>,
+    /// Smoothed RTT, srtt = 7/8 srtt + 1/8 sample (RFC 6298).
+    srtt: Option<Duration>,
+}
+
+/// Floor of a RTT-derived LAN timeout: a 1 ms LAN must still tolerate a scheduling hiccup.
+pub const RTT_TIMEOUT_FLOOR: Duration = Duration::from_millis(20);
+
+/// max([`RTT_TIMEOUT_FLOOR`], 4 x smoothed RTT): a 100 ms WireGuard peer gets 400 ms.
+pub fn rtt_timeout(srtt: Duration) -> Duration {
+    (srtt * 4).max(RTT_TIMEOUT_FLOOR)
+}
+
+fn smooth(previous: Option<Duration>, sample: Duration) -> Duration {
+    match previous {
+        None => sample,
+        Some(srtt) => (srtt * 7 + sample) / 8,
+    }
 }
 
 /// Shared between the swarm worker (which feeds it ping results) and the fabric (which reads
@@ -56,6 +73,7 @@ impl PeerLiveness {
         self.with(peer, |s| {
             s.missed = 0;
             s.rtt = Some(rtt);
+            s.srtt = Some(smooth(s.srtt, rtt));
             s.down_since = None;
             std::mem::replace(&mut s.down, false)
         })
@@ -101,6 +119,12 @@ impl PeerLiveness {
         })
     }
 
+    /// Smoothed ping round trip, if any ping was answered.
+    pub fn srtt(&self, peer: &PeerId) -> Option<Duration> {
+        let peers = self.peers.lock().expect("peer liveness poisoned");
+        peers.get(peer).and_then(|s| s.srtt)
+    }
+
     /// Last answered ping round trip, if any.
     pub fn rtt(&self, peer: &PeerId) -> Option<Duration> {
         let peers = self.peers.lock().expect("peer liveness poisoned");
@@ -127,5 +151,27 @@ mod tests {
         assert!(!live.is_down(&p));
         assert!(!live.refuse_dial(&p));
         assert!(!live.ping_ok(p, Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn rtt_timeout_is_four_smoothed_rtts_with_a_20_ms_floor() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        assert_eq!(live.srtt(&p), None);
+        live.ping_ok(p, Duration::from_millis(1));
+        assert_eq!(rtt_timeout(live.srtt(&p).unwrap()), RTT_TIMEOUT_FLOOR);
+        // A WireGuard peer at 100 ms: one 300 ms spike moves srtt by 1/8 of the gap.
+        let wg = PeerId::random();
+        live.ping_ok(wg, Duration::from_millis(100));
+        assert_eq!(
+            rtt_timeout(live.srtt(&wg).unwrap()),
+            Duration::from_millis(400)
+        );
+        live.ping_ok(wg, Duration::from_millis(300));
+        assert_eq!(live.srtt(&wg), Some(Duration::from_millis(125)));
+        assert_eq!(
+            rtt_timeout(Duration::from_millis(20)),
+            Duration::from_millis(80)
+        );
     }
 }
