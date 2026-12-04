@@ -1,10 +1,10 @@
 ---
 id: TASK-338
 title: Skip the peer lookup for NARs whose narinfo was passed through as-is
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-04T08:51:00Z'
-updated_date: '2026-12-04T08:58:00Z'
+updated_date: '2026-12-04T09:19:00Z'
 labels:
   - performance
   - lan-share
