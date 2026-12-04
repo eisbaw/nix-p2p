@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="760" viewBox="0 0 1100 760" font-family="DejaVu Sans, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c0392b"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1e8449"/>
+    </marker>
+    <style>
+      .title { font-size: 22px; font-weight: bold; fill: #222; }
+      .h { font-size: 18px; font-weight: bold; }
+      .t { font-size: 14px; fill: #222; }
+      .s { font-size: 12.5px; fill: #555; }
+      .box { fill: #ffffff; stroke: #444; stroke-width: 1.5; rx: 8; }
+      .peer { fill: #eeeeee; stroke: #999; stroke-width: 1.5; stroke-dasharray: 5 4; rx: 8; }
+      .line { stroke: #444; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+      .waste { stroke: #c0392b; stroke-width: 2; fill: none; marker-end: url(#arrow-red); }
+      .good { stroke: #1e8449; stroke-width: 2.2; fill: none; marker-end: url(#arrow-green); }
+    </style>
+  </defs>
+
+  <rect width="1100" height="760" fill="#fafafa"/>
+  <text x="550" y="34" text-anchor="middle" class="title">Warm fetch with a frozen LAN peer: why it is 19% slower, and the fix</text>
+  <text x="550" y="58" text-anchor="middle" class="s">Warm = Nix already has every narinfo, so it only asks for the NAR files. The peer is asleep; everything comes from cache.nixos.org anyway.</text>
+
+  <!-- ============ PROBLEM ============ -->
+  <rect x="20" y="78" width="1060" height="320" fill="#fdecea" stroke="#e6b0aa" rx="10"/>
+  <text x="40" y="106" class="h" fill="#c0392b">Today: every NAR first asks "does a peer have it?", although the answer was already "no"</text>
+
+  <!-- actors -->
+  <rect x="45"  y="150" width="120" height="56" class="box"/><text x="105" y="183" text-anchor="middle" class="t">Nix</text>
+  <rect x="245" y="150" width="150" height="56" class="box"/><text x="320" y="176" text-anchor="middle" class="t">nix-p2p daemon</text><text x="320" y="194" text-anchor="middle" class="s">(on your machine)</text>
+  <rect x="520" y="130" width="150" height="50" class="box"/><text x="595" y="152" text-anchor="middle" class="t">LAN directory</text><text x="595" y="170" text-anchor="middle" class="s">(kad: who has X?)</text>
+  <rect x="520" y="236" width="150" height="50" class="peer"/><text x="595" y="258" text-anchor="middle" class="t" fill="#777">frozen peer</text><text x="595" y="276" text-anchor="middle" class="s">(asleep, skipped)</text>
+  <rect x="860" y="150" width="190" height="56" class="box"/><text x="955" y="176" text-anchor="middle" class="t">cache.nixos.org</text><text x="955" y="194" text-anchor="middle" class="s">(where the bytes come from)</text>
+
+  <!-- flow -->
+  <path d="M165,170 L245,170" class="line"/><text x="205" y="162" text-anchor="middle" class="s">1 get NAR</text>
+  <path d="M395,160 L520,150" class="waste"/><text x="455" y="170" text-anchor="middle" class="s" fill="#c0392b">2 who has it?</text>
+  <path d="M595,180 L595,236" class="waste"/><text x="610" y="214" class="s" fill="#c0392b">3 "the frozen peer"</text>
+  <path d="M520,262 C440,262 400,240 380,206" class="waste"/><text x="390" y="258" text-anchor="end" class="s" fill="#c0392b">4 it's down: skip</text>
+  <path d="M360,206 C420,312 780,312 900,206" class="line"/><text x="800" y="300" text-anchor="middle" class="s">5 finally: fetch from upstream</text>
+  <path d="M880,150 C820,116 420,116 360,150" class="line"/><text x="790" y="126" text-anchor="middle" class="s">6 bytes</text>
+
+  <!-- cost -->
+  <rect x="45" y="322" width="1005" height="62" fill="#ffffff" stroke="#e6b0aa" rx="8"/>
+  <text x="65" y="346" class="t"><tspan font-weight="bold" fill="#c0392b">Wasted:</tspan> steps 2–4 cost ~10–15 ms per NAR. Nix fetches a closure level by level (5 levels),</text>
+  <text x="65" y="368" class="t">so the waste is paid ~6 times in a row: <tspan font-weight="bold">402 ms</tspan> vs <tspan font-weight="bold">337 ms</tspan> going direct (+19%).</text>
+
+  <!-- ============ SOLUTION ============ -->
+  <rect x="20" y="414" width="1060" height="330" fill="#e9f7ef" stroke="#a9dfbf" rx="10"/>
+  <text x="40" y="442" class="h" fill="#1e8449">Proposed: remember the earlier decision and go straight to upstream</text>
+
+  <rect x="45"  y="486" width="120" height="56" class="box"/><text x="105" y="519" text-anchor="middle" class="t">Nix</text>
+  <rect x="245" y="486" width="150" height="56" class="box"/><text x="320" y="512" text-anchor="middle" class="t">nix-p2p daemon</text><text x="320" y="530" text-anchor="middle" class="s">(on your machine)</text>
+  <rect x="860" y="486" width="190" height="56" class="box"/><text x="955" y="512" text-anchor="middle" class="t">cache.nixos.org</text><text x="955" y="530" text-anchor="middle" class="s">(where the bytes come from)</text>
+
+  <path d="M165,514 L245,514" class="line"/><text x="205" y="506" text-anchor="middle" class="s">1 get NAR</text>
+  <path d="M395,502 L860,502" class="good"/><text x="627" y="494" text-anchor="middle" class="s" fill="#1e8449">2 fetch from upstream at once</text>
+  <path d="M860,528 L395,528" class="line"/><text x="627" y="546" text-anchor="middle" class="s">3 bytes</text>
+
+  <rect x="245" y="566" width="805" height="72" fill="#ffffff" stroke="#1e8449" stroke-width="1.5" rx="8"/>
+  <text x="265" y="590" class="t" font-weight="bold" fill="#1e8449">Why this is safe: the daemon already decided it</text>
+  <text x="265" y="610" class="s">When it served this path's narinfo it chose "no peer" and pointed Nix at upstream's file.</text>
+  <text x="265" y="628" class="s">So when Nix asks for that file, there is nothing to look up: send it to upstream directly.</text>
+
+  <rect x="45" y="652" width="1005" height="78" fill="#ffffff" stroke="#a9dfbf" rx="8"/>
+  <text x="65" y="676" class="t"><tspan font-weight="bold" fill="#1e8449">Effect:</tspan> a NAR that the daemon did not route to a peer never pays the lookup, so this case should</text>
+  <text x="65" y="698" class="t">match going direct (~337 ms). NARs whose narinfo <tspan font-style="italic">was</tspan> pointed at a peer still go to the peer, so the</text>
+  <text x="65" y="720" class="t">wins (2.8–3.5× faster when a peer has the closure) are untouched.</text>
+</svg>
