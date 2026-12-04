@@ -636,6 +636,38 @@ mod shipped_path_tests {
         );
     }
 
+    /// The invariant itself, counted at the directory (not the metrics boundary): a key whose
+    /// narinfo was passed through as-is never reaches the provider directory, even when the
+    /// directory would answer, so no peer can be chosen and no raw bytes can follow under an
+    /// xz narinfo. The fake directory records one ledger entry per `find_providers` call.
+    /// MUTATION: dropping the transport guard makes the compressed key call the directory and
+    /// reddens the `is_empty` assertion.
+    #[tokio::test]
+    async fn a_compressed_key_never_calls_the_provider_directory() {
+        let ledger = Arc::new(ExposureLedger::new());
+        let directory = FakeProviderDirectory::new(
+            Lookup::Found(Vec::new()),
+            vec![peer_fabric::Exposure::new(
+                peer_fabric::Recipient::DhtNode,
+                peer_fabric::Disclosed::ContentKey,
+            )],
+            ExposureSurface::none(),
+            ledger.clone(),
+        );
+        let peer = source_over(directory);
+        match peer.resolve(&compressed_key(), None).await {
+            Err(SourceError::Unreachable(why)) => assert!(why.contains("not the raw NAR"), "{why}"),
+            Ok(_) => panic!("a compressed key must never be served by a peer"),
+            Err(other) => panic!("expected the transport refusal, got {other}"),
+        }
+        assert!(
+            ledger.is_empty(),
+            "the directory was called for a compressed key"
+        );
+        let _ = peer.resolve(&signed_key(), None).await;
+        assert_eq!(ledger.len(), 1, "a raw key still calls the directory");
+    }
+
     /// A NAR whose narinfo was passed through as-is (compressed or unstated
     /// transport) makes NO p2p lookup and is served by the upstream; a raw-transport key still
     /// consults the peer directory first. The directory lookup count is read off the metrics

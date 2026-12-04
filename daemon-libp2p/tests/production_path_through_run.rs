@@ -119,11 +119,11 @@ fn nar_hash_string(bytes: [u8; 32]) -> String {
     daemon_core::NarHashKey::from_sha256_bytes(bytes).to_string()
 }
 
-fn narinfo_body(token: &str, nar_hash: &str, nar_size: usize) -> Vec<u8> {
+fn narinfo_body(token: &str, compression: &str, nar_hash: &str, nar_size: usize) -> Vec<u8> {
     format!(
         "StorePath: /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x\n\
          URL: nar/{token}\n\
-         Compression: xz\n\
+         Compression: {compression}\n\
          FileHash: sha256:0000000000000000000000000000000000000000000000000000\n\
          FileSize: 100\n\
          NarHash: {nar_hash}\n\
@@ -393,7 +393,9 @@ async fn run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss() {
     let fallback_hits = Arc::new(AtomicUsize::new(0));
     let fallback_body = b"HTTP-UPSTREAM FALLBACK BYTES (must appear ONLY on the miss arm)".to_vec();
     let hit_token = "1hitnaaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar.xz";
-    let miss_token = "1missnaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar.xz";
+    // Raw (`Compression: none`), so the NAR request really consults kad and misses. A
+    // compressed narinfo would skip the peer source entirely (TASK-338) and test nothing here.
+    let miss_token = "1missnaaaaaaaaaaaaaaaaaaaaaaaaaaa.nar";
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -407,8 +409,8 @@ async fn run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss() {
             hits: fallback_hits.clone(),
         }) as Arc<dyn NarSource>,
         narinfo: Arc::new(TwoNarinfos {
-            hit: narinfo_body(hit_token, &hit_nar_hash, nar.len()),
-            miss: narinfo_body(miss_token, &miss_nar_hash, fallback_body.len()),
+            hit: narinfo_body(hit_token, "xz", &hit_nar_hash, nar.len()),
+            miss: narinfo_body(miss_token, "none", &miss_nar_hash, fallback_body.len()),
         }),
         passthrough: Arc::new(DeadPassthrough),
         correlation: Arc::new(NullCorrelation),
@@ -460,8 +462,8 @@ async fn run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss() {
     );
 
     // ---- MISS arm: clean kad miss -> run()'s fallback serves upstream bytes ----
-    // This NAR is NOT announced, so raw-serve leaves the narinfo verbatim; the NAR request
-    // then misses libp2p discovery and run falls back to the HTTP upstream.
+    // This NAR is NOT announced, so raw-serve leaves the (raw) narinfo verbatim; the NAR
+    // request then misses libp2p discovery and run falls back to the HTTP upstream.
     let miss_narinfo = get(addr, "/miss.narinfo").await;
     assert_eq!(
         miss_narinfo.status,

@@ -176,9 +176,10 @@ pub enum NarKey {
         /// deliberately NOT carried - see [`NarinfoTransport`]) the daemon
         /// learned when it served this NAR's narinfo. The HTTP-delivery path uses it
         /// to bound the on-wire body in the RIGHT unit (TASK-25): the AUTHORITATIVE
-        /// `Compression` decides raw-vs-compressed, never the URL suffix. A URL-less
-        /// p2p source ignores it (it streams the raw NAR and bounds by the signed
-        /// NarSize itself).
+        /// `Compression` decides raw-vs-compressed, never the URL suffix. The p2p
+        /// source serves only a `Raw` transport (it streams the raw NAR and bounds by
+        /// the signed NarSize itself) and refuses any other before a lookup, so raw
+        /// bytes are never served under a compressed narinfo (TASK-338).
         transport: NarinfoTransport,
     },
     /// Un-correlated cold-start fallback: the raw URL token. HTTP-only.
