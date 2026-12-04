@@ -506,17 +506,26 @@ impl RawServeDecision for PeerFabricRawServe {
         self.will_serve_raw_sized(nar_hash, 0).await
     }
 
-    /// Rewrite to raw only when a provider is alive and expected to be FASTER than the
-    /// upstream for a NAR of `nar_size` (TASK-337): a slow or busy peer is not worth asking.
+    /// Rewrite to raw only when a provider is alive and predicted FASTER than the upstream
+    /// for this NAR: its raw `nar_size` from the peer against the upstream's FileSize, from
+    /// measured RTT, TTFB and bandwidth (TASK-337, TASK-341; [`peer_fabric::transfer_stats`]).
     async fn will_serve_raw_sized(&self, nar_hash: &str, nar_size: u64) -> bool {
         // Not a canonical NarHash -> cannot be a p2p key -> never rewrite to raw.
         let Ok(canonical) = NarHashKey::from_str(nar_hash) else {
             return false;
         };
         let worth_asking = |provider: &peer_fabric::NodeId| {
+            let rtt_ms = self
+                .fabric
+                .peer_rtt(provider)
+                .map(|rtt| rtt.as_millis() as u64);
             self.fabric.peer_usable(provider)
-                && peer_fabric::transfer_stats::global()
-                    .peer_beats_upstream(&provider.to_hex(), nar_size)
+                && peer_fabric::transfer_stats::global().peer_beats_upstream(
+                    &provider.to_hex(),
+                    rtt_ms,
+                    canonical.as_bytes(),
+                    nar_size,
+                )
         };
         // lan-share holdings exchange (TASK-335): a local memory probe, no kad query. A
         // stale or false-positive holder only costs the NAR fetch's clean fallback.

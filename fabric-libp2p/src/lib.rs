@@ -120,7 +120,10 @@ mod transport;
 pub use announcer::{Libp2pAvailabilityAnnouncer, MAX_RECORD_TTL_SECS};
 pub use directory::Libp2pProviderDirectory;
 pub use fabric::{ANNOUNCE_SEQ_FILENAME, Libp2pFabric, PROVIDER_FLOOR_FILENAME};
-pub use keys::{RelayHintDerivationError, VALUE_KEY_CONTEXT, relay_hints_from_circuit_addresses};
+pub use keys::{
+    RelayHintDerivationError, VALUE_KEY_CONTEXT, node_id_of_peer_id,
+    relay_hints_from_circuit_addresses,
+};
 pub use lan::{
     LAN_SHARE_NETWORK_SCOPE, ip_is_lan_literal, ip_is_provably_private, multiaddr_lan_provenance,
 };

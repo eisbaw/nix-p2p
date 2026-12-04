@@ -507,6 +507,11 @@ impl PeerFabric for Libp2pFabric {
             .is_none_or(|peer| !self.handle().peer_unusable(&peer))
     }
 
+    fn peer_rtt(&self, provider: &NodeId) -> Option<Duration> {
+        self.handle()
+            .lan_srtt(&crate::keys::peer_id_of_provider(provider)?)
+    }
+
     /// From the LAN holdings exchange (TASK-335). Authoritative only when every LAN-connected
     /// peer that is up has pushed its holdings; one that has not (an older node, or the
     /// first push still in flight) makes this `None`, so the caller asks kad as before.

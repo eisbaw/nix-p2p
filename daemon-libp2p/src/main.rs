@@ -1821,6 +1821,20 @@ fn first_libp2p_tcp_port(listen_addrs: &[Multiaddr]) -> Option<u16> {
     })
 }
 
+/// cache.nixos.org's narinfo signing key: a path it signed is public.
+const CACHE_NIXOS_ORG_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
+
+/// Keys that prove a LAN-held path public, so preferring the upstream for it leaks no
+/// custom build (TASK-341): the configured `--libp2p-trusted-public-key`s, else
+/// cache.nixos.org's.
+fn lan_upstream_keys(configured: &[String]) -> TrustedNarKeys {
+    if configured.is_empty() {
+        TrustedNarKeys::from_lines([CACHE_NIXOS_ORG_KEY]).expect("built-in cache public key")
+    } else {
+        TrustedNarKeys::from_lines(configured).expect("validated --libp2p-trusted-public-key")
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     // Internal process-isolation boundary for raw-file supply, handled before configuration:
@@ -2038,10 +2052,7 @@ async fn main() -> ExitCode {
         !cfg.lan_trusted_public_keys.is_empty() && !cfg.lan_share_custom_builds;
     let public_allowlist = if upstream_only_sharing {
         Arc::new(PublicNarAllowlist::in_memory(
-            TrustedNarKeys::from_lines([
-                "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
-            ])
-            .expect("built-in cache public key"),
+            TrustedNarKeys::from_lines([CACHE_NIXOS_ORG_KEY]).expect("built-in cache public key"),
         ))
     } else {
         public_allowlist
@@ -2354,6 +2365,7 @@ async fn main() -> ExitCode {
                 .and_then(|guard| guard.lan_metadata.clone()),
             keys: TrustedNarKeys::from_lines(&cfg.lan_trusted_public_keys)
                 .expect("validated LAN keys"),
+            upstream_keys: lan_upstream_keys(&cfg.libp2p_trusted_public_keys),
         })
     };
     // TASK-29: narinfo disk cache ON BY DEFAULT (a default XDG state dir is resolved

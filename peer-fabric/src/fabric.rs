@@ -160,6 +160,12 @@ pub trait PeerFabric: Send + Sync {
         true
     }
 
+    /// The smoothed round trip to `provider` the backend measured (LAN ping, TASK-335), for
+    /// the peer-or-upstream cost estimate (TASK-341). Default: not measured.
+    fn peer_rtt(&self, _provider: &NodeId) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Which providers hold the NAR with this signed NarHash (32 raw sha256 bytes),
     /// answered from local memory with no network round trip, when the backend knows
     /// every relevant peer's holdings (the lan-share holdings exchange, TASK-335).

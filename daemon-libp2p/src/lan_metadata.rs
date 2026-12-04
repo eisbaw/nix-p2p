@@ -66,7 +66,17 @@ impl LanSigningKey {
         )
     }
 
-    fn sign(&self, path: &str, hash: NarHashKey, size: u64, refs: &[String]) -> Vec<u8> {
+    /// The LAN narinfo for a path, signed with the LAN key. `upstream_sigs` are the path's
+    /// other Nix signatures (`name:base64`, e.g. cache.nixos.org's), carried as extra `Sig:`
+    /// lines over the same fingerprint: they tell a consumer the path is public (TASK-341).
+    fn sign(
+        &self,
+        path: &str,
+        hash: NarHashKey,
+        size: u64,
+        refs: &[String],
+        upstream_sigs: &[String],
+    ) -> Vec<u8> {
         let fingerprint = format!("1;{path};{hash};{size};{}", refs.join(","));
         let signature = self.key.sign(fingerprint.as_bytes());
         let references = refs
@@ -76,12 +86,26 @@ impl LanSigningKey {
             .join(" ");
         let hash_text = hash.to_string();
         let digest = hash_text.strip_prefix("sha256:").expect("canonical sha256");
-        format!("StorePath: {path}\nURL: nar/{digest}.nar\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: {references}\nSig: {}:{}\n",
-            self.name, base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())).into_bytes()
+        let mut text = format!(
+            "StorePath: {path}\nURL: nar/{digest}.nar\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: {references}\nSig: {}:{}\n",
+            self.name,
+            base64::engine::general_purpose::STANDARD.encode(signature.to_bytes())
+        );
+        let own = format!("{}:", self.name);
+        for sig in upstream_sigs
+            .iter()
+            .filter(|sig| !sig.starts_with(&own))
+            .take(MAX_UPSTREAM_SIGS)
+        {
+            text.push_str(&format!("Sig: {sig}\n"));
+        }
+        text.into_bytes()
     }
 }
 
 const MAX_LAN_STATE_BYTES: usize = 4 * 1024 * 1024;
+/// Upstream signatures carried per LAN narinfo; one per trusted cache is the normal case.
+const MAX_UPSTREAM_SIGS: usize = 4;
 
 #[derive(Clone)]
 struct VerifiedAlias {
@@ -473,6 +497,8 @@ struct PathMeta {
     nar_hash: NarHashKey,
     size: u64,
     refs: Vec<String>,
+    /// Well-formed `name:base64` signatures Nix holds for the path.
+    sigs: Vec<String>,
 }
 
 fn parse_path_info(info: &serde_json::Value) -> Option<PathMeta> {
@@ -502,10 +528,26 @@ fn parse_path_info(info: &serde_json::Value) -> Option<PathMeta> {
     {
         return None;
     }
+    let sigs = info
+        .get("signatures")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .filter(|sig| {
+            sig.split_once(':').is_some_and(|(name, b64)| {
+                !name.is_empty()
+                    && !b64.is_empty()
+                    && !sig.contains(|c: char| c.is_whitespace() || c.is_control())
+            })
+        })
+        .map(str::to_owned)
+        .collect();
     Some(PathMeta {
         nar_hash,
         size,
         refs,
+        sigs,
     })
 }
 
@@ -683,11 +725,12 @@ impl LocalLanMetadata {
             nar_hash,
             size,
             refs,
+            sigs,
         } = parse_path_info(info).ok_or("unusable nix path-info metadata")?;
         if size == 0 || size > self.serve_budget.max_nar_bytes_uncompressed_nar {
             return Err("NAR size outside the serve budget");
         }
-        let bytes = self.signer.sign(&path_text, nar_hash, size, &refs);
+        let bytes = self.signer.sign(&path_text, nar_hash, size, &refs, &sigs);
         if bytes.len() > MAX_LAN_NARINFO {
             return Err("signed narinfo too large");
         }
@@ -969,9 +1012,9 @@ impl LocalLanMetadata {
                 else {
                     continue;
                 };
-                let bytes = self
-                    .signer
-                    .sign(&path, meta.nar_hash, meta.size, &meta.refs);
+                let bytes =
+                    self.signer
+                        .sign(&path, meta.nar_hash, meta.size, &meta.refs, &meta.sigs);
                 self.remember_answer(hash, std::path::Path::new(&path), meta.nar_hash, &bytes);
             }
         }
@@ -1293,6 +1336,9 @@ pub struct LanNarinfoSource {
     pub handle: SwarmHandle,
     pub local: Option<Arc<LocalLanMetadata>>,
     pub keys: TrustedNarKeys,
+    /// Keys whose signature proves a path public (substituted from a public cache), so
+    /// asking the upstream for it leaks nothing (TASK-341).
+    pub upstream_keys: TrustedNarKeys,
 }
 
 impl LanNarinfoSource {
@@ -1321,6 +1367,38 @@ impl LanNarinfoSource {
             return Some(bytes);
         }
         self.ask_peers(hash, candidates).await
+    }
+
+    /// Use this valid LAN answer, or prefer the upstream's narinfo (TASK-341)? The LAN
+    /// narinfo is raw, so it commits the NAR to a LAN holder. The upstream is preferred only
+    /// when no holder asked is predicted faster for this NAR
+    /// ([`peer_fabric::transfer_stats::peer_is_faster`]) AND the answer carries an upstream
+    /// signature (the holder substituted it from a public cache), so the hash of a LAN-only
+    /// custom build never reaches the upstream on account of this choice.
+    fn lan_answer_worth_using(&self, holders: &[PeerId], narinfo: &[u8]) -> bool {
+        let Some(c) = daemon_core::catalog::parse_correlation(narinfo) else {
+            return true;
+        };
+        let Ok(nar_hash) = c.nar_hash.as_str().parse::<NarHashKey>() else {
+            return true;
+        };
+        let stats = peer_fabric::transfer_stats::global();
+        let faster = holders.iter().any(|peer| {
+            let Some(node) = fabric_libp2p::node_id_of_peer_id(peer) else {
+                return true;
+            };
+            let rtt_ms = self.handle.lan_srtt(peer).map(|rtt| rtt.as_millis() as u64);
+            stats.peer_beats_upstream(&node.to_hex(), rtt_ms, nar_hash.as_bytes(), c.nar_size)
+        });
+        let keep = keep_lan_answer(faster, narinfo, &self.upstream_keys);
+        if !keep {
+            tracing::debug!(
+                nar_hash = c.nar_hash.as_str(),
+                nar_size = c.nar_size,
+                "no LAN holder predicted faster; preferring the upstream narinfo"
+            );
+        }
+        keep
     }
 
     /// Ask `peers` concurrently; the first valid LAN-signed answer wins.
@@ -1379,6 +1457,7 @@ impl NarinfoSource for LanNarinfoSource {
                 .iter()
                 .map(|peer| self.handle.lan_rtt_timeout(peer)),
         );
+        let holders_asked = candidates.clone();
         let me = self.clone();
         let wanted = hash.clone();
         let task = tokio::spawn(async move {
@@ -1389,8 +1468,20 @@ impl NarinfoSource for LanNarinfoSource {
         });
         // Dropping this future drops the JoinHandle, which detaches (does not abort) the task.
         let lan = async move { task.await.ok().flatten() };
-        let mut answer =
-            race_lan_upstream(lan, self.upstream.fetch_within(hash, budget), head_start).await;
+        let overruled = std::sync::atomic::AtomicBool::new(false);
+        let prefer_lan = |bytes: &[u8]| {
+            let keep = self.lan_answer_worth_using(&holders_asked, bytes);
+            overruled.store(!keep, std::sync::atomic::Ordering::Relaxed);
+            keep
+        };
+        let mut answer = race_lan_upstream(
+            lan,
+            self.upstream.fetch_within(hash, budget),
+            head_start,
+            prefer_lan,
+        )
+        .await;
+        let overruled = overruled.load(std::sync::atomic::Ordering::Relaxed);
         // Holdings lag a store change by up to one rescan plus one push. When the upstream
         // has no answer either (a LAN-only custom build asked for right after it finished),
         // ask the peers the holdings ruled out once, before reporting the miss.
@@ -1415,6 +1506,7 @@ impl NarinfoSource for LanNarinfoSource {
                     .is_ok_and(|r| r.headers.is_empty() && r.status == 200),
                 holders,
                 head_start_ms = head_start.as_millis() as u64,
+                overruled,
                 "NARINFO-RACE"
             );
         }
@@ -1449,6 +1541,12 @@ fn head_start(timeouts: impl Iterator<Item = Option<Duration>>) -> Duration {
         .unwrap_or(Duration::ZERO)
 }
 
+/// Keep a LAN answer unless no holder is predicted faster AND an upstream key signed it
+/// (public, so asking the upstream leaks no custom build).
+fn keep_lan_answer(holder_faster: bool, narinfo: &[u8], upstream_keys: &TrustedNarKeys) -> bool {
+    holder_faster || daemon_core::public_allowlist::prove_public(narinfo, upstream_keys).is_err()
+}
+
 /// A LAN answer as a response: no headers (that is how the race log tells it from upstream).
 fn lan_response(bytes: Vec<u8>) -> UpstreamResponse {
     UpstreamResponse {
@@ -1461,36 +1559,47 @@ fn lan_response(bytes: Vec<u8>) -> UpstreamResponse {
 }
 
 /// The TASK-309 race policy described in [`LanNarinfoSource::fetch_within`], over plain futures
-/// so it is testable without a swarm.
+/// so it is testable without a swarm. `prefer_lan` judges a LAN answer (TASK-341): `false`
+/// keeps it only as the fallback for an upstream that does not answer 200.
 async fn race_lan_upstream(
     lan: impl std::future::Future<Output = Option<Vec<u8>>>,
     upstream: impl std::future::Future<Output = Result<UpstreamResponse, SourceError>>,
     head_start: Duration,
+    prefer_lan: impl Fn(&[u8]) -> bool,
 ) -> Result<UpstreamResponse, SourceError> {
     tokio::pin!(lan, upstream);
     let head_start = tokio::time::sleep(head_start);
     tokio::pin!(head_start);
     let mut lan_done = false;
+    let mut lan_fallback = None;
     let mut upstream_started = false;
     let mut upstream_miss = None;
     loop {
         tokio::select! {
             answer = &mut lan, if !lan_done => {
-                if let Some(bytes) = answer {
-                    return Ok(lan_response(bytes));
-                }
-                if let Some(response) = upstream_miss.take() {
-                    return response;
-                }
                 lan_done = true;
                 upstream_started = true;
+                match answer {
+                    Some(bytes) if upstream_miss.is_some() || prefer_lan(&bytes) => {
+                        return Ok(lan_response(bytes));
+                    }
+                    Some(bytes) => lan_fallback = Some(bytes),
+                    None => {
+                        if let Some(response) = upstream_miss.take() {
+                            return response;
+                        }
+                    }
+                }
             }
             () = &mut head_start, if !upstream_started => {
                 upstream_started = true;
             }
             response = &mut upstream, if upstream_started && upstream_miss.is_none() => {
-                if lan_done || matches!(&response, Ok(r) if r.status == 200) {
+                if matches!(&response, Ok(r) if r.status == 200) {
                     return response;
+                }
+                if lan_done {
+                    return lan_fallback.map_or(response, |bytes| Ok(lan_response(bytes)));
                 }
                 upstream_miss = Some(response);
             }
@@ -1648,7 +1757,9 @@ mod tests {
         let lan = std::future::pending::<Option<Vec<u8>>>();
         let answer = tokio::time::timeout(
             Duration::from_secs(1),
-            race_lan_upstream(lan, async { upstream_status(200) }, LAN_HEAD_START),
+            race_lan_upstream(lan, async { upstream_status(200) }, LAN_HEAD_START, |_| {
+                true
+            }),
         )
         .await
         .expect("must not wait for the LAN peer");
@@ -1668,7 +1779,7 @@ mod tests {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
             upstream_status(200)
         };
-        let answer = race_lan_upstream(lan, upstream, LAN_HEAD_START).await;
+        let answer = race_lan_upstream(lan, upstream, LAN_HEAD_START, |_| true).await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
         assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
     }
@@ -1680,7 +1791,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             Some(b"lan".to_vec())
         };
-        let answer = race_lan_upstream(lan, async { upstream_status(404) }, LAN_HEAD_START).await;
+        let answer = race_lan_upstream(lan, async { upstream_status(404) }, LAN_HEAD_START, |_| {
+            true
+        })
+        .await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
     }
 
@@ -1690,8 +1804,13 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             upstream_status(200)
         };
-        let answer =
-            race_lan_upstream(async { Some(b"lan".to_vec()) }, upstream, LAN_HEAD_START).await;
+        let answer = race_lan_upstream(
+            async { Some(b"lan".to_vec()) },
+            upstream,
+            LAN_HEAD_START,
+            |_| true,
+        )
+        .await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
     }
 
@@ -1705,6 +1824,7 @@ mod tests {
                 upstream_status(404)
             },
             LAN_HEAD_START,
+            |_| true,
         )
         .await;
         assert_eq!(body(early_lan).await.0, 404);
@@ -1715,9 +1835,127 @@ mod tests {
             },
             async { upstream_status(404) },
             LAN_HEAD_START,
+            |_| true,
         )
         .await;
         assert_eq!(body(late_lan).await.0, 404);
+    }
+
+    /// TASK-341: a LAN answer judged slower is only the fallback: an upstream 200 replaces
+    /// it, an upstream miss keeps it, and an upstream that missed first keeps it too.
+    #[tokio::test]
+    async fn a_slower_lan_answer_yields_to_an_upstream_200_only() {
+        let slower = |_: &[u8]| false;
+        let lan = async { Some(b"lan".to_vec()) };
+        let upstream = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            upstream_status(200)
+        };
+        let answer = race_lan_upstream(lan, upstream, LAN_HEAD_START, slower).await;
+        assert_eq!(body(answer).await, (200, b"upstream".to_vec()));
+        let lan = async { Some(b"lan".to_vec()) };
+        let answer =
+            race_lan_upstream(lan, async { upstream_status(404) }, LAN_HEAD_START, slower).await;
+        assert_eq!(body(answer).await, (200, b"lan".to_vec()));
+        let late_lan = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Some(b"lan".to_vec())
+        };
+        let answer = race_lan_upstream(
+            late_lan,
+            async { upstream_status(404) },
+            Duration::ZERO,
+            slower,
+        )
+        .await;
+        assert_eq!(body(answer).await, (200, b"lan".to_vec()));
+    }
+
+    /// The upstream is not asked before the LAN answer arrives when the answer is judged
+    /// slower: the head start still protects the hash until then.
+    #[tokio::test]
+    async fn a_slower_lan_answer_asks_the_upstream_only_after_it_arrived() {
+        let asked_at = Arc::new(Mutex::new(None));
+        let flag = asked_at.clone();
+        let started = tokio::time::Instant::now();
+        let lan = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Some(b"lan".to_vec())
+        };
+        let upstream = async move {
+            *flag.lock().unwrap() = Some(started.elapsed());
+            upstream_status(200)
+        };
+        let answer = race_lan_upstream(lan, upstream, LAN_HEAD_START, |_| false).await;
+        assert_eq!(body(answer).await, (200, b"upstream".to_vec()));
+        assert!(asked_at.lock().unwrap().unwrap() >= Duration::from_millis(30));
+    }
+
+    /// Privacy (TASK-341): only an upstream-signed (public) LAN answer is ever given up for
+    /// the upstream; a custom build signed by the LAN key alone is kept even when slower.
+    #[test]
+    fn only_a_public_lan_answer_yields_to_the_upstream() {
+        let lan = LanSigningKey {
+            name: "lan".into(),
+            key: SigningKey::from_bytes(&[7; 32]),
+        };
+        let upstream = LanSigningKey {
+            name: "cache.example-1".into(),
+            key: SigningKey::from_bytes(&[9; 32]),
+        };
+        let upstream_keys = TrustedNarKeys::from_lines([upstream.public_key()]).unwrap();
+        let path = "/nix/store/00000000000000000000000000000000-output";
+        let hash = NarHashKey::from_raw_nar(b"test");
+        let upstream_sig = {
+            let narinfo = String::from_utf8(upstream.sign(path, hash, 120, &[], &[])).unwrap();
+            let line = narinfo.lines().find(|l| l.starts_with("Sig: ")).unwrap();
+            line.trim_start_matches("Sig: ").to_owned()
+        };
+        let custom = lan.sign(path, hash, 120, &[], &[]);
+        let public = lan.sign(path, hash, 120, &[], std::slice::from_ref(&upstream_sig));
+        assert!(keep_lan_answer(false, &custom, &upstream_keys));
+        assert!(!keep_lan_answer(false, &public, &upstream_keys));
+        assert!(keep_lan_answer(true, &public, &upstream_keys));
+        // The extra signature keeps the LAN narinfo valid under the LAN key.
+        let store = StoreHash::new("00000000000000000000000000000000");
+        let lan_keys = TrustedNarKeys::from_lines([lan.public_key()]).unwrap();
+        assert!(validate_lan_metadata(&public, &store, &lan_keys).is_some());
+        // A forged upstream signature proves nothing.
+        let forged = lan.sign(
+            path,
+            hash,
+            120,
+            &[],
+            &[format!("cache.example-1:{}", "A".repeat(88))],
+        );
+        assert!(keep_lan_answer(false, &forged, &upstream_keys));
+    }
+
+    /// The peer side carries the path's other signatures, never its own key's twice.
+    #[test]
+    fn path_info_signatures_are_carried() {
+        let info = serde_json::json!({
+            "narHash": NarHashKey::from_raw_nar(b"x").to_string(),
+            "narSize": 1,
+            "references": [],
+            "signatures": ["cache.nixos.org-1:abc=", "bad sig", "nocolon", "lan:own="],
+        });
+        let meta = parse_path_info(&info).unwrap();
+        assert_eq!(meta.sigs, vec!["cache.nixos.org-1:abc=", "lan:own="]);
+        let lan = LanSigningKey {
+            name: "lan".into(),
+            key: SigningKey::from_bytes(&[7; 32]),
+        };
+        let text = String::from_utf8(lan.sign(
+            "/nix/store/00000000000000000000000000000000-o",
+            NarHashKey::from_raw_nar(b"x"),
+            1,
+            &[],
+            &meta.sigs,
+        ))
+        .unwrap();
+        assert_eq!(text.matches("Sig: ").count(), 2);
+        assert!(text.contains("Sig: cache.nixos.org-1:abc=\n"));
     }
 
     /// TASK-335 AC#4: the head start follows the slowest candidate's RTT timeout; a
@@ -1750,6 +1988,7 @@ mod tests {
             lan,
             async { upstream_status(404) },
             Duration::from_millis(20),
+            |_| true,
         )
         .await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
@@ -1974,10 +2213,10 @@ mod tests {
         let requested = StoreHash::new("00000000000000000000000000000000");
         let hash = NarHashKey::from_raw_nar(b"payload");
         let nar_hash = daemon_core::source::NarHash::new(hash.to_string());
-        allowed.learn(&requested, &custom.sign(path, hash, 7, &[]));
+        allowed.learn(&requested, &custom.sign(path, hash, 7, &[], &[]));
         hook.on_fetched(&nar_hash, path);
         assert_eq!(counter.0.load(Ordering::Relaxed), 0);
-        allowed.learn(&requested, &upstream.sign(path, hash, 7, &[]));
+        allowed.learn(&requested, &upstream.sign(path, hash, 7, &[], &[]));
         hook.on_fetched(&nar_hash, path);
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
     }
@@ -1994,6 +2233,7 @@ mod tests {
             "/nix/store/00000000000000000000000000000000-output",
             NarHashKey::from_raw_nar(b"test"),
             120,
+            &[],
             &[],
         );
         assert!(validate_lan_metadata(&metadata, &hash, &keys).is_some());
@@ -2029,6 +2269,7 @@ mod tests {
             "/nix/store/00000000000000000000000000000000-output",
             NarHashKey::from_raw_nar(b"test"),
             120,
+            &[],
             &[],
         );
         let text = String::from_utf8(metadata).unwrap();

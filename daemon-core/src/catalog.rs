@@ -188,6 +188,15 @@ pub struct Correlation {
 /// the signed trio still lets the normal SignedNarHash path work. `Compression` is the
 /// AUTHORITATIVE raw-vs-compressed signal (TASK-25); the daemon must never re-derive it
 /// from the URL suffix (a spec-valid narinfo may be `URL: nar/x.nar` + `Compression: xz`).
+/// The unsigned `FileSize:` of a narinfo (the on-wire bytes of its NAR file): first
+/// occurrence, `None` when absent, unparseable or duplicated.
+pub fn file_size(body: &[u8]) -> Option<u64> {
+    let text = String::from_utf8_lossy(body);
+    let mut values = text.lines().filter_map(|l| l.strip_prefix("FileSize:"));
+    let first = values.next()?.trim().parse().ok()?;
+    values.next().is_none().then_some(first)
+}
+
 pub fn parse_correlation(body: &[u8]) -> Option<Correlation> {
     let text = String::from_utf8_lossy(body);
     // FIRST-occurrence, DUPLICATE-REJECTING for the SIGNED trio - the SAME canonical field
@@ -284,6 +293,17 @@ NarHash: sha256:1b2c3d\n\
 NarSize: 4096\n\
 References: \n\
 Sig: k:AAAA==\n";
+
+    #[test]
+    fn file_size_is_first_and_unambiguous() {
+        assert_eq!(
+            file_size(b"URL: nar/x.nar.xz\nFileSize: 42\nNarSize: 100\n"),
+            Some(42)
+        );
+        assert_eq!(file_size(b"FileSize: 1\nFileSize: 2\n"), None);
+        assert_eq!(file_size(b"FileSize: x\n"), None);
+        assert_eq!(file_size(b"NarSize: 100\n"), None);
+    }
 
     #[test]
     fn parses_the_three_correlation_fields_and_strips_nar_prefix() {

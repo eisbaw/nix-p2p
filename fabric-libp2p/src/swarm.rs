@@ -848,6 +848,11 @@ impl SwarmHandle {
             .collect()
     }
 
+    /// The smoothed LAN ping round trip to `peer`; `None` before the first answered ping.
+    pub fn lan_srtt(&self, peer: &PeerId) -> Option<Duration> {
+        self.liveness.srtt(peer)
+    }
+
     /// The per-peer LAN timeout from measured ping RTT, max(20 ms, 4 x smoothed RTT);
     /// `None` before the first answered ping.
     pub fn lan_rtt_timeout(&self, peer: &PeerId) -> Option<Duration> {
