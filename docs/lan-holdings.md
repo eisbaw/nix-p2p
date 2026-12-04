@@ -73,6 +73,11 @@ never stored twice.
   ping RTT)` (250 ms for an unmeasured peer, 0 with no candidate). The LAN request
   itself keeps running to its 20 s limit, so a 20-100 ms WireGuard peer or a busy
   one is never cut off or backed off by the RTT timeout; it races the upstream.
+* Which answer is used (TASK-341): a valid LAN answer commits the NAR to a LAN holder
+  (it is a raw narinfo), so it is kept only if some holder asked is predicted faster
+  than the upstream for that NAR (`peer_fabric::transfer_stats::peer_is_faster`, below),
+  or if it is not provably public. Otherwise the upstream is asked (if it was not yet)
+  and its 200 is used; an upstream miss still returns the LAN answer.
 * `PeerFabricRawServe::will_serve_raw_sized` decides from the pushed lists alone
   (`PeerFabric::listed_holders`; a peer that never pushed, e.g. a content-free
   router or an older node, counts as not holding): no kad query on the lan-share
@@ -81,6 +86,43 @@ never stored twice.
   every live LAN peer has pushed): a NAR nobody lists falls back at once instead
   of waiting out the discovery deadline. The NAR
   fetch itself still finds the holder's signed provider record through kad.
+
+## Peer or upstream per NAR (TASK-341)
+
+The peer serves the raw NAR, the upstream the compressed file (2.5-3.3x smaller on
+cache.nixos.org), so a peer on a slower link, or far away, can lose even when its link
+is faster per byte. The rule, in `peer_fabric::transfer_stats` (pure,
+`peer_is_faster`), applied to every listed holder in both decisions above:
+
+```
+peer:     latency_p + NarSize  / bandwidth_p
+upstream: latency_u + FileSize / bandwidth_u        peer only if strictly smaller
+```
+
+* `latency_p`: the peer's median TTFB over its last 64 transfers; before any transfer,
+  3 round trips (provider lookup, request, first verified chunk) x its smoothed LAN ping
+  RTT. `latency_u`: the upstream's median NAR TTFB, 50 ms before any.
+* Bandwidths: median body bytes/s per source (raw for the peer, compressed for the
+  upstream). While either side has none, latency alone decides: a 1 ms LAN peer is
+  tried (3 vs 50 ms) and so measured; a 20-100 ms WireGuard peer (60-300 ms) is not
+  used until measurements show it faster. A peer with neither an RTT nor a sample (a
+  non-LAN provider) is tried, as before.
+* `FileSize`: the upstream narinfo's, remembered per NarHash from every compressed
+  upstream narinfo the daemon served or prefetched (at most 65 536, then cleared);
+  otherwise NarSize x the running FileSize/NarSize ratio of those narinfos; NarSize
+  before any.
+
+Privacy: the head start is unchanged (the upstream is not asked before it expires or the
+LAN answers), and a LAN answer is given up for the upstream only when it carries a
+signature by an upstream key (`--libp2p-trusted-public-key`s, else cache.nixos.org's).
+The holder carries its own `nix path-info` signatures as extra `Sig:` lines in the LAN
+narinfo for that (same fingerprint; Nix accepts several). A custom build carries no
+upstream signature, so its hash still reaches the upstream only when the LAN does not
+answer within the head start, as before. A forged signature does not verify; a LAN host
+that relays a real one only makes the consumer ask the upstream for a public path.
+
+Cost: for a public path whose holders are all predicted slower, the narinfo takes the
+LAN answer's time plus an upstream fetch (one LAN round trip more than direct).
 
 ## Peer side
 
@@ -117,7 +159,9 @@ retry. The knob (`--lan-holdings-encoding exact|bloom`, NixOS
   ledger (it is not peer-induced).
 * Candidate selection still takes at most eight LAN peers per lookup before the
   holdings filter.
-* A LAN-signed (raw) narinfo commits the NAR to the peer. The transfer-stats
-  comparison is not compression-aware, so with a slow LAN (VM tournament: 13-22 MB/s
-  on the peer path vs 8.5 MB/s compressed upstream) or a high-RTT peer, putting
-  every held NAR on the peer can be slower than splitting with the upstream.
+* The peer-or-upstream rule compares one NAR in isolation: it does not model two links
+  used in parallel (a closure is fastest when both finish together), and per-transfer
+  bandwidth medians are measured under whatever concurrency ran. Measurements live in
+  memory only, so a restarted daemon decides from RTT alone until it has new samples.
+* A high-RTT peer with much more bandwidth than the upstream is never tried before it
+  was measured (latency decides while bandwidth is unknown).
