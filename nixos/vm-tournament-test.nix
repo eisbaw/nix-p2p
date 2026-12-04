@@ -115,6 +115,9 @@ let
     environment.systemPackages = [ pkgs.iproute2 ];
     # Test-only: the cold reset restarts the daemon more often than the default limit.
     systemd.services.nix-p2p-daemon.unitConfig.StartLimitIntervalSec = 0;
+    # Measurement-only: the module sets no RUST_LOG, and without it the daemon's tracing
+    # lines (serve completions, LAN publication, NARINFO-RACE) never reach the journal.
+    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info";
     services.nix-p2p = {
       enable = true;
       package = daemonLibp2p;
