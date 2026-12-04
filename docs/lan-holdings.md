@@ -22,6 +22,15 @@ whole mpv closure (182 paths) served 31-62 of them.
   "not held" answer or one failed peer fetch, which falls back to the upstream.
 * Down peers (ping liveness) and backed-off peers are never candidates; the
   raw-serve decision still requires `peer_beats_upstream` (transfer stats).
+* A listed holder must be alive when we bet on it. A frozen (SIGSTOPped, asleep)
+  peer keeps its TCP connection, and libp2p ping only reports a failure after its
+  stream negotiation timeout (~15 s in the VM tournament). So a peer whose last
+  ping answer is older than one ping interval (1 s) + its RTT timeout + 100 ms
+  slack is *overdue*: not a candidate for narinfo lookups, raw-serve or NAR
+  resolve until it answers again (`PeerLiveness::overdue`). A NAR resolve or
+  stream open that is already waiting on a holder gives up when every listed
+  holder becomes unusable (checked every 50 ms) instead of waiting out the 5 s
+  discovery deadline.
 * Out of scope: authenticated pool membership (any host on the confined LAN that
   speaks the protocol receives the list), hiding the holdings from pool members.
 
@@ -69,13 +78,17 @@ never stored twice.
 
 ## Peer side
 
-`LocalLanMetadata` keeps an index of the store directory (store hash -> name),
-listed at startup and again only when the directory's mtime changes (spaced to
-20x the last listing's duration), and a map of pre-signed narinfos for servable
-paths. Every path that appears while the daemon runs is signed, verified,
-registered and announced in the background (two at a time, per-path and
-per-NarHash locks instead of one global lock), so a holder serves it without a
-first slow lookup. A path present before startup is admitted on demand; persisted
+`LocalLanMetadata` keeps an index of the store directory (store hash -> name and
+inode), listed at startup and again only when the directory's mtime changes
+(spaced to 20x the last listing's duration), and a map of pre-signed narinfos for
+servable paths. Every path that appears while the daemon runs (a new name, or a
+known name with a new inode: deleted and substituted again, or an invalid leftover
+made valid) is signed, verified, registered and announced in the background once
+the store has been quiet for 2 s (so verification never competes with a running
+realise, and its dumps do not pin paths a GC is deleting), two at a time, with
+per-path and per-NarHash locks instead of one global lock. A path `nix path-info`
+does not report valid yet (it returns `null`) is retried up to 10 times. So a
+holder serves what it holds without a first slow lookup. A path present before startup is admitted on demand; persisted
 aliases are re-signed at startup and servable at once. A metadata request never
 scans the store: an index miss lists it again only if it changed.
 
