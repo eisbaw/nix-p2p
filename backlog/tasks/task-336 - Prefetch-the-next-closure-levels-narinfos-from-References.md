@@ -1,9 +1,10 @@
 ---
 id: TASK-336
 title: Prefetch the next closure level's narinfos from References
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-03T22:44:00Z'
+updated_date: '2026-12-04T01:52:00Z'
 labels:
   - performance
 dependencies:
@@ -22,3 +23,9 @@ Nix resolves a closure level by level, paying one round trip per level. The daem
 - [ ] #1 Closure realise through the daemon is faster than direct in the lan-overhead gate's absent-peer arm
 - [ ] #2 Prefetch is bounded (fan-out, depth, bytes) and never delays the request that triggered it
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Implemented in daemon-core/src/prefetch.rs (b4368d0, later fixes): references prefetched through the source chain, single-flight, skips local /nix/store paths, warms MemoRawServe. Control arm (no LAN) now equals direct (702 vs 717) instead of +27%; not yet clearly faster. lan-overhead 20261204T014733Z (testproxy RTT 50 ms, 20 MiB/s; closure 33 paths, j16; realise = median of 3): direct 717 ms; control 702; full peer 251 (2.9x faster); healthy peer 541 (25% faster); unreachable (SIGSTOP) 31991.
+<!-- SECTION:NOTES:END -->

@@ -4,6 +4,7 @@ title: 'Take kad off the lan-share narinfo path: will_serve_raw from a local LAN
 status: To Do
 assignee: []
 created_date: '2026-12-03T22:44:00Z'
+updated_date: '2026-12-04T01:52:00Z'
 labels:
   - performance
   - lan-share
@@ -24,3 +25,9 @@ will_serve_raw runs a kad find_providers walk before every narinfo response, inc
 - [ ] #2 Unreachable-peer arm: narinfo p50 within the gate margin of direct
 - [ ] #3 Healthy-peer arm still gets peer-served NARs
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Partial: MemoRawServe (30 s yes / 2 s no, single-flight) removes repeat kad lookups; a frozen LAN peer still costs the 5 s discovery deadline on the first lookup per NarHash. A 1 s LAN kad substream timeout was tried and reverted (2347701/753efa2): it cut busy healthy peers off (full-arm narinfo p50 2.5 s).
+<!-- SECTION:NOTES:END -->

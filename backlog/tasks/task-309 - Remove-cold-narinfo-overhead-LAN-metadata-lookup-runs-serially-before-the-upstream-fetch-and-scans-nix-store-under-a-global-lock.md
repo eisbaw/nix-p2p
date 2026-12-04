@@ -6,7 +6,7 @@ title: >-
 status: In Progress
 assignee: []
 created_date: 2026-10-07 05:17
-updated_date: '2026-12-03T22:35:00Z'
+updated_date: '2026-12-04T01:52:00Z'
 labels:
   - performance
   - lan
@@ -47,4 +47,6 @@ rdbench (scratch, not in repo): a tokio main that awaits `tokio::fs::read_dir("/
 
 <!-- SECTION:NOTES:BEGIN -->
 2026-12-03 podman lan-overhead (testproxy RTT 50 ms, c16/j16, peer SIGSTOPped = unreachable). Before (86686c4^): cold narinfo p50 25135 ms, closure realise 151112 ms vs control 1077 ms. After race + 30 s peer backoff + 500 ms LAN grace (b0acdf1): cold narinfo p50 5663 ms, realise 53693 ms vs control 904 ms; healthy peer unchanged (7/33 NARs from the peer, cold p50 102 ms). The remaining ~5 s per narinfo, also on disk-cache hits (warm p50 5002 ms), is will_serve_raw's kad find_providers waiting out the 5 s discovery deadline against the frozen peer. Not yet fixed: the store scan under the global lock (AC#3) and per-stage tracing (AC#1).
+
+2026-12-04: race became a 250 ms LAN head start (privacy: LAN-held hashes never reach upstream); peer answer cache, in-process NAR verify, lock only around admission+announce. Store scan still per uncached lookup. lan-overhead 20261204T014733Z (testproxy RTT 50 ms, 20 MiB/s; closure 33 paths, j16; realise = median of 3): direct 717 ms; control 702; full peer 251 (2.9x faster); healthy peer 541 (25% faster); unreachable (SIGSTOP) 31991.
 <!-- SECTION:NOTES:END -->
