@@ -152,6 +152,9 @@ HAMMER_THREADS = 12
 HAMMER_WARMUP_S = 8
 # Requests repeated warm per point for TASK-314.
 WARM_REPEATS = 4
+# Closure realisations per point and c, each on its own fresh closure and client store; the
+# report uses the median wall time (one run per arm swung 400-1100 ms on a loaded host).
+REALISE_REPEATS = 3
 
 REQUEST_TIMEOUT_S = 120
 REALISE_TIMEOUT_S = 900
@@ -469,6 +472,28 @@ def synthetic_store_names(count: int) -> list[str]:
 
 
 # ---- pure: statistics, markers, verdict -------------------------------------
+
+
+def merge_realise_runs(runs: list[dict]) -> dict:
+    """Combine repeated realisations: `wall_ms` is the median, `walls_ms` all of them; counts
+    are summed; `rc` is the first non-zero one (0 if all succeeded)."""
+    walls = sorted(r["wall_ms"] for r in runs)
+    markers: dict = {}
+    for r in runs:
+        for k, v in r["markers"].items():
+            markers[k] = markers.get(k, 0) + v
+    return {
+        "rc": next((r["rc"] for r in runs if r["rc"] != 0), 0),
+        "timed_out": any(r["timed_out"] for r in runs),
+        "wall_ms": walls[len(walls) // 2],
+        "walls_ms": [r["wall_ms"] for r in runs],
+        "closure_paths": sum(r["closure_paths"] for r in runs),
+        "peer_held_paths": sum(r["peer_held_paths"] for r in runs),
+        "upstream_nar_fetches": sum(r["upstream_nar_fetches"] for r in runs),
+        "peer_served_nars": sum(r["peer_served_nars"] for r in runs),
+        "nix_404": sum(r["nix_404"] for r in runs),
+        "markers": markers,
+    }
 
 
 def percentile(xs: list[int], num: int, den: int) -> int:
@@ -819,7 +844,8 @@ def human_summary(report: dict) -> list[str]:
             cells.append(f"warm p50={w['p50_ms']}")
         for c, r in p.get("realise", {}).items():
             cells.append(
-                f"realise {c} {r['wall_ms']}{' TIMEOUT' if r['timed_out'] else ''} "
+                f"realise {c} {r['wall_ms']}{r.get('walls_ms', '')}"
+                f"{' TIMEOUT' if r['timed_out'] else ''} "
                 f"(rc={r['rc']} 404={r['nix_404']} up={r['upstream_nar_fetches']}"
                 f"/{r['closure_paths']})"
             )
@@ -1074,7 +1100,7 @@ def requests_for(c: int) -> int:
 class PointPaths:
     tag: str
     narinfo: dict[int, list[SynthPath]]
-    closures: dict[int, list[list[SynthPath]]]
+    closures: dict[int, list[list[list[SynthPath]]]]  # c -> repeats -> levels
     canaries: list[SynthPath]
 
 
@@ -1085,7 +1111,10 @@ def plan_point(run_id: str, index: int, arm: str, grid: Grid) -> PointPaths:
         narinfo={
             c: leaf_paths(run_id, f"{tag}c{c}", requests_for(c)) for c in grid.narinfo_c
         },
-        closures={c: closure_plan(run_id, f"{tag}j{c}") for c in grid.realise_c},
+        closures={
+            c: [closure_plan(run_id, f"{tag}j{c}r{r}") for r in range(REALISE_REPEATS)]
+            for c in grid.realise_c
+        },
         canaries=[
             SynthPath(f"lo-{tag}-canary{i}", path_hash(run_id, f"{tag}-canary{i}"), ())
             for i in range(CANARIES_PER_POINT)
@@ -1103,8 +1132,9 @@ def build_caches(scratch: Path, run_id: str, plans: list[PointPaths], busy: bool
     for plan in plans:
         for leaves in plan.narinfo.values():
             upstream_paths += leaves
-        for levels in plan.closures.values():
-            upstream_paths += [p for level in levels for p in level]
+        for reps in plan.closures.values():
+            for levels in reps:
+                upstream_paths += [p for level in levels for p in level]
     probe = SynthPath(
         "lo-shaping-probe", path_hash(run_id, "probe"), (), PROBE_NAR_BYTES, "none"
     )
@@ -1168,7 +1198,8 @@ def measure_point(lab: Lab, grid: Grid, arm: str, extra: int, plan: PointPaths) 
             held = [
                 p.store_path
                 for c in grid.realise_c
-                for p in peer_held(plan.closures[c], arm)
+                for levels in plan.closures[c]
+                for p in peer_held(levels, arm)
             ]
             lab.import_paths("peer", "upstream", held)
             lab.import_paths("peer", "peer-only", [p.store_path for p in plan.canaries])
@@ -1229,43 +1260,50 @@ def measure_point(lab: Lab, grid: Grid, arm: str, extra: int, plan: PointPaths) 
             point["narinfo_warm"]["markers"], mark = markers_since(mark)
         point["realise"] = {}
         for c in grid.realise_c:
-            levels = plan.closures[c]
-            paths = [p for level in levels for p in level]
-            nar_urls = {
-                fx.field(
-                    fx.parse_narinfo(
-                        (
-                            lab.scratch / "upstream" / fx.narinfo_name(p.store_path)
-                        ).read_text()
-                    ),
-                    "URL",
+            runs = []
+            for rep, levels in enumerate(plan.closures[c]):
+                paths = [p for level in levels for p in level]
+                nar_urls = {
+                    fx.field(
+                        fx.parse_narinfo(
+                            (
+                                lab.scratch / "upstream" / fx.narinfo_name(p.store_path)
+                            ).read_text()
+                        ),
+                        "URL",
+                    )
+                    for p in paths
+                }
+                lab.proxy_reset()
+                spec = {
+                    "argv": realise_argv(levels[0][0].store_path,
+                                         f"/tmp/cs-{tag}-j{c}r{rep}", subs,
+                                         lab.trusted_keys, c),
+                    "cache": f"/tmp/xdg-{tag}-j{c}r{rep}",
+                    "timeout_s": REALISE_TIMEOUT_S,
+                }  # fmt: skip
+                out = lab.driver("consumer", "realise", json.dumps(spec))
+                (
+                    lab.artifacts / "logs" / f"{tag}-realise-j{c}r{rep}.nix.err"
+                ).write_text(out["stderr"])
+                markers, mark = markers_since(mark)
+                up = upstream_nar_fetches(lab.proxy_log(), nar_urls)
+                runs.append(
+                    {
+                        "rc": out["rc"],
+                        "timed_out": out["timed_out"],
+                        "wall_ms": out["wall_ms"],
+                        "closure_paths": len(paths),
+                        "peer_held_paths": len(peer_held(levels, arm)) if peer else 0,
+                        "upstream_nar_fetches": up,
+                        "peer_served_nars": max(len(paths) - up, 0)
+                        if out["rc"] == 0
+                        else 0,
+                        "nix_404": nix_404s(out["stderr"]),
+                        "markers": markers,
+                    }
                 )
-                for p in paths
-            }
-            lab.proxy_reset()
-            spec = {
-                "argv": realise_argv(levels[0][0].store_path, f"/tmp/cs-{tag}-j{c}",
-                                     subs, lab.trusted_keys, c),
-                "cache": f"/tmp/xdg-{tag}-j{c}",
-                "timeout_s": REALISE_TIMEOUT_S,
-            }  # fmt: skip
-            out = lab.driver("consumer", "realise", json.dumps(spec))
-            (lab.artifacts / "logs" / f"{tag}-realise-j{c}.nix.err").write_text(
-                out["stderr"]
-            )
-            markers, mark = markers_since(mark)
-            up = upstream_nar_fetches(lab.proxy_log(), nar_urls)
-            r = {
-                "rc": out["rc"],
-                "timed_out": out["timed_out"],
-                "wall_ms": out["wall_ms"],
-                "closure_paths": len(paths),
-                "peer_held_paths": len(peer_held(levels, arm)) if peer else 0,
-                "upstream_nar_fetches": up,
-                "peer_served_nars": max(len(paths) - up, 0) if out["rc"] == 0 else 0,
-                "nix_404": nix_404s(out["stderr"]),
-                "markers": markers,
-            }
+            r = merge_realise_runs(runs)
             point["realise"][f"j{c}"] = r
             print(f"  realise j{c}: { {k: v for k, v in r.items() if k != 'markers'} }",
                   flush=True)  # fmt: skip
