@@ -401,6 +401,13 @@
           minFetched = 15;
           lanRttMs = 100;
         };
+        # mpv, direct + full only, one run, plus the link probe (TASK-335 throughput question).
+        vm-tournament-probe = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          runs = 1;
+          arms = [ "direct" "full" ];
+          probeLinks = true;
+        };
         # The same three closures with the Bloom holdings encoding (exact is the default).
         vm-tournament-bloom = import ./nixos/vm-tournament-test.nix {
           inherit pkgs daemonLibp2p;

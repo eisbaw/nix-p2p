@@ -42,8 +42,13 @@
 # its paths the consumer must actually fetch for the result to mean anything.
 # `holdingsEncoding` (exact|bloom, null = daemon default) picks the TASK-335 LAN holdings
 # encoding on both nodes; null passes no flag, so an older daemon runs unchanged.
+#
+# `arms` restricts the arm list; `probeLinks` adds a link probe after the arms
+# (iperf3 LAN and upstream, 1 and 8 streams; the daemon's peer NAR path for the largest
+# NAR alone and the 8 largest in parallel), recorded under "link_probe".
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
-, closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null }:
+, closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null
+, arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false }:
 
 let
   lib = pkgs.lib;
@@ -124,7 +129,7 @@ let
     virtualisation.writableStore = true;
     virtualisation.writableStoreUseTmpfs = false;
     networking.firewall.enable = false;
-    environment.systemPackages = [ pkgs.iproute2 ];
+    environment.systemPackages = [ pkgs.iproute2 ] ++ lib.optional probeLinks pkgs.iperf3;
     # Test-only: the cold reset restarts the daemon more often than the default limit.
     systemd.services.nix-p2p-daemon.unitConfig.StartLimitIntervalSec = 0;
     # Measurement-only: the module sets no RUST_LOG, and without it the daemon's tracing
@@ -169,6 +174,8 @@ let
     lan_rtt_ms = lanRttMs;
     runs = runs;
     min_fetched = minFetched;
+    arms = arms;
+    probe_links = probeLinks;
     holdings_encoding = holdingsEncoding;
   };
 in
@@ -199,7 +206,7 @@ pkgs.testers.runNixOSTest {
       virtualisation.memorySize = 1024;
       virtualisation.cores = 2;
       networking.firewall.enable = false;
-      environment.systemPackages = [ pkgs.iproute2 ];
+      environment.systemPackages = [ pkgs.iproute2 ] ++ lib.optional probeLinks pkgs.iperf3;
       services.nginx = {
         enable = true;
         virtualHosts.cache = {
@@ -222,7 +229,8 @@ pkgs.testers.runNixOSTest {
     UPSTREAM = "${upstreamUrl}"
     CONSUMER_WAN = "${ipWan 1}"
     STATE = "/var/lib/private/nix-p2p"
-    ARMS = ("direct", "none", "half", "full", "frozen")
+    ARMS = tuple(P["arms"])
+    assert ARMS[0] == "direct", "vs-direct percentages need the direct arm first"
     # Journal substrings counted per run, to say where the time and the bytes went.
     MARKERS = {
         "consumer": {
@@ -523,6 +531,48 @@ pkgs.testers.runNixOSTest {
             }
             print(f"arm {arm}: {results[arm]}")
 
+    link_probe = None
+    if P["probe_links"]:
+        with subtest("link probe"):
+            peer_holds(order)
+
+            def iperf(server, server_ip, streams):
+                server.succeed("iperf3 -s -D -1 >/dev/null 2>&1; sleep 1")
+                out = json.loads(consumer.succeed(
+                    f"iperf3 -c {server_ip} -R -t 5 -P {streams} -J"
+                ))
+                return int(out["end"]["sum_received"]["bits_per_second"]) // 8
+
+            def peer_nar_ms(paths):
+                """ms to pull these NARs through the consumer daemon's peer path, in parallel."""
+                urls = []
+                for p in paths:
+                    text = consumer.succeed(f"curl -sf http://127.0.0.1:8082/{p[11:43]}.narinfo")
+                    url = [l for l in text.splitlines() if l.startswith("URL: ")][0][5:]
+                    assert "Compression: none" in text, f"{p}: not a raw (peer) narinfo"
+                    urls.append(url)
+                fetches = " & ".join(
+                    f"curl -sf -o /dev/null http://127.0.0.1:8082/{u}" for u in urls
+                )
+                return ms(consumer, f"{fetches} & wait")
+
+            largest = sorted(fetched, key=lambda p: -by_path[p]["nar_size"])[:8]
+            fresh_p2p_narinfo_cache()
+            assert wait_peer_reachable() is not None, "probe: peer not reachable"
+            one_ms = peer_nar_ms(largest[:1])
+            eight_ms = peer_nar_ms(largest[1:])
+            link_probe = {
+                "lan_iperf_1_stream_bytes_per_s": iperf(peer, "${ipLan 2}", 1),
+                "lan_iperf_8_streams_bytes_per_s": iperf(peer, "${ipLan 2}", 8),
+                "upstream_iperf_1_stream_bytes_per_s": iperf(upstream, "${ipWan 3}", 1),
+                "upstream_iperf_8_streams_bytes_per_s": iperf(upstream, "${ipWan 3}", 8),
+                "peer_nar_largest_bytes": by_path[largest[0]]["nar_size"],
+                "peer_nar_largest_ms": one_ms,
+                "peer_nar_next7_bytes": sum(by_path[p]["nar_size"] for p in largest[1:]),
+                "peer_nar_next7_parallel_ms": eight_ms,
+            }
+            print(f"link probe: {link_probe}")
+
     direct = results["direct"]
     for arm, r in results.items():
         r["cold_vs_direct_pct"] = r["cold_median_ms"] * 100 // direct["cold_median_ms"]
@@ -541,6 +591,7 @@ pkgs.testers.runNixOSTest {
             "half_file_bytes": half_file_bytes,
         },
         "shaping_check": shaping_check,
+        "link_probe": link_probe,
         "peer_settle_ms": settle_ms,
         "lan_ping_summary": lan_probe,
         "arms": results,
