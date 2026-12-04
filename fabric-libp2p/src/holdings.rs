@@ -140,29 +140,43 @@ impl HoldingsSet {
         }
     }
 
+    /// Bloom only; exact sets are built sorted and changed by [`Self::apply`].
     fn insert(&mut self, item: u64) {
-        match self {
-            Self::Exact(items) => {
-                if let Err(at) = items.binary_search(&item) {
-                    items.insert(at, item);
-                }
-            }
-            Self::Bloom { hashes, words } => {
-                let bits = words.len() as u64 * 64;
-                for bit in Self::bloom_positions(item, *hashes, bits) {
-                    words[(bit / 64) as usize] |= 1 << (bit % 64);
-                }
+        if let Self::Bloom { hashes, words } = self {
+            let bits = words.len() as u64 * 64;
+            for bit in Self::bloom_positions(item, *hashes, bits) {
+                words[(bit / 64) as usize] |= 1 << (bit % 64);
             }
         }
     }
 
-    /// Exact sets forget `item`; a Bloom filter cannot, so a removed item stays a false
-    /// positive until the sender's next full snapshot.
-    fn remove(&mut self, item: u64) {
-        if let Self::Exact(items) = self
-            && let Ok(at) = items.binary_search(&item)
-        {
-            items.remove(at);
+    /// Apply a delta. Exact sets merge in one pass (O(n + k log k)); a Bloom filter cannot
+    /// forget, so a removed item stays a false positive until the sender's next full set.
+    fn apply(&mut self, added: &[u64], removed: &[u64]) {
+        match self {
+            Self::Exact(items) => {
+                let removed: BTreeSet<u64> = removed.iter().copied().collect();
+                let mut added: Vec<u64> = added.to_vec();
+                added.sort_unstable();
+                added.dedup();
+                let mut merged = Vec::with_capacity(items.len() + added.len());
+                let mut new = added.into_iter().peekable();
+                for item in items.iter().copied() {
+                    while let Some(next) = new.next_if(|n| *n < item) {
+                        merged.push(next);
+                    }
+                    new.next_if_eq(&item);
+                    merged.push(item);
+                }
+                merged.extend(new);
+                merged.retain(|item| !removed.contains(item));
+                *items = merged;
+            }
+            Self::Bloom { .. } => {
+                for item in added {
+                    self.insert(*item);
+                }
+            }
         }
     }
 
@@ -420,18 +434,8 @@ impl PeerHoldings {
                 if state.generation != base || base == generation {
                     return state.generation;
                 }
-                for item in &delta.store_removed {
-                    state.store.remove(*item);
-                }
-                for item in &delta.nar_removed {
-                    state.nar.remove(*item);
-                }
-                for item in &delta.store_added {
-                    state.store.insert(*item);
-                }
-                for item in &delta.nar_added {
-                    state.nar.insert(*item);
-                }
+                state.store.apply(&delta.store_added, &delta.store_removed);
+                state.nar.apply(&delta.nar_added, &delta.nar_removed);
                 state.generation = generation;
                 generation
             }

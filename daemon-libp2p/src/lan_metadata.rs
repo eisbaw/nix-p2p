@@ -404,8 +404,11 @@ struct Signed {
 
 /// Bound on [`LocalLanMetadata`]'s answer map: the alias budget (<= 4096) plus static supply.
 const ANSWER_CACHE_MAX: usize = 8192;
-/// How often the store directory's mtime is checked for added or removed paths.
+/// How often the store directory's mtime is checked for added or removed paths. A rescan
+/// that took t waits at least 20 t before the next one (a 130k-entry store lists in about
+/// 200 ms, so a store that changes constantly during a build costs <= 5% of a core).
 const STORE_INDEX_POLL: Duration = Duration::from_secs(1);
+const STORE_RESCAN_SPACING: u32 = 20;
 /// Paths per `nix path-info` call when admitting new arrivals.
 const PATH_INFO_BATCH: usize = 64;
 
@@ -744,6 +747,7 @@ impl LocalLanMetadata {
                     .and_then(|m| m.modified())
                     .map_err(|error| tracing::warn!(%error, "store directory stat failed"))
                     .ok();
+                let mut pause = STORE_INDEX_POLL;
                 if mtime.is_some() && mtime != seen_mtime {
                     seen_mtime = mtime;
                     let started = std::time::Instant::now();
@@ -764,8 +768,9 @@ impl LocalLanMetadata {
                         }
                         Err(error) => tracing::warn!(%error, "LAN store index rescan failed"),
                     }
+                    pause = pause.max(started.elapsed() * STORE_RESCAN_SPACING);
                 }
-                tokio::time::sleep(STORE_INDEX_POLL).await;
+                tokio::time::sleep(pause).await;
             }
         }))
     }
