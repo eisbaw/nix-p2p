@@ -787,12 +787,20 @@ def verdict(points: list[dict], realise_c: str, small: int, large: int) -> dict:
 def gate_vs_direct(points: list[dict], realise_c: str) -> dict:
     """TASK-332: compare every valid non-direct point with direct. Pure, integers only.
 
-    A metric fails when it exceeds direct by more than max(GATE_SLACK_PCT %, GATE_SLACK_MS).
-    `faster` lists the metrics where the arm beat direct outright.
+    A metric fails when it exceeds direct by more than max(GATE_SLACK_PCT %, GATE_SLACK_MS,
+    noise), where noise is |control - direct| for that metric in the same run: control runs
+    none of the LAN code, so its deviation from direct is this host's run-to-run floor (it
+    also absorbs the daemon hop's own cost). `faster` lists the metrics where the arm beat
+    direct outright.
     """
     by = {point_key(p): p for p in points if not p.get("problems")}
     d = by.get("direct@0")
-    out: dict = {"direct_present": d is not None, "arms": {}, "failed": []}
+    out: dict = {
+        "direct_present": d is not None,
+        "arms": {},
+        "failed": [],
+        "noise_ms": {},
+    }
     if d is None:
         return out
     metrics = {
@@ -804,6 +812,10 @@ def gate_vs_direct(points: list[dict], realise_c: str) -> dict:
     metrics[f"realise_{realise_c}_ms"] = ("realise", realise_c, "wall_ms")
     if "realise_warm" in d:
         metrics[f"realise_warm_{realise_c}_ms"] = ("realise_warm", realise_c, "wall_ms")
+    for name, path in metrics.items():
+        base, ctl = _get(by, "direct@0", *path), _get(by, "control@0", *path)
+        if base is not None and ctl is not None:
+            out["noise_ms"][name] = abs(ctl - base)
     for key, p in by.items():
         if p["arm"] == "direct":
             continue
@@ -813,7 +825,8 @@ def gate_vs_direct(points: list[dict], realise_c: str) -> dict:
             if base is None or got is None:
                 continue
             row["values"][name] = [got, base]
-            if got - base > max(base * GATE_SLACK_PCT // 100, GATE_SLACK_MS):
+            noise = out["noise_ms"].get(name, 0)
+            if got - base > max(base * GATE_SLACK_PCT // 100, GATE_SLACK_MS, noise):
                 row["fail"].append(name)
             elif got < base:
                 row["faster"].append(name)
@@ -867,8 +880,14 @@ def human_summary(report: dict) -> list[str]:
     g = report.get("gate")
     if g and g["direct_present"]:
         lines.append(
-            f"vs direct (arm / direct, fail if > max({GATE_SLACK_PCT}%, {GATE_SLACK_MS} ms)):"
+            f"vs direct (arm / direct, fail if > max({GATE_SLACK_PCT}%, {GATE_SLACK_MS} ms, "
+            f"|control - direct|)):"
         )
+        if g.get("noise_ms"):
+            lines.append(
+                "  noise |control - direct| ms: "
+                + " | ".join(f"{n} {v}" for n, v in g["noise_ms"].items())
+            )
         for key, row in g["arms"].items():
             cells = [f"{n} {a}/{b}" for n, (a, b) in row["values"].items()]
             state = "FAIL " + ",".join(row["fail"]) if row["fail"] else "ok"
@@ -1774,6 +1793,17 @@ def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads best
                                            "realise_j16_ms"], "gate: slower fails", g)  # fmt: skip
     check("realise_j16_ms" in g["arms"]["absent@0"]["faster"], "gate: faster noted", g)
     check(g["failed"] == ["healthy@0"], "gate: failed list", g)
+    # The control arm's deviation from direct widens the slack (host noise floor) ...
+    g = gate_vs_direct(
+        [gp("direct", 100, 1000), gp("control", 125, 1000), gp("healthy", 120, 1060)],
+        "j16")  # fmt: skip
+    check(g["noise_ms"]["narinfo_c16_p50_ms"] == 25, "gate: noise from control", g)
+    check(g["arms"]["healthy@0"]["fail"] == ["realise_j16_ms"], "gate: noise slack", g)
+    # ... but not beyond it.
+    g = gate_vs_direct(
+        [gp("direct", 100, 1000), gp("control", 125, 1000), gp("healthy", 130, 1000)],
+        "j16")  # fmt: skip
+    check(g["failed"] == ["healthy@0"], "gate: beyond the noise fails", g)
     check(
         gate_vs_direct([gp("full", 1, 1)], "j16")["direct_present"] is False,
         "gate: no direct",
