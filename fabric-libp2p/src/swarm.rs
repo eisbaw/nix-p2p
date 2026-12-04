@@ -3973,19 +3973,11 @@ pub mod abort {
 /// `kad_protocol` is the caller-built `/nix-p2p/<scope>/kad/1.0.0` [`StreamProtocol`]. The store
 /// carries the EXPLICIT anti-amplification caps (TASK-154 AC#1, see [`content_store_config`]); the
 /// query timeout is the configurable per-query deadline (TASK-210).
-/// Per-request kad substream timeout on a LAN-confined node. Every peer is one LAN hop away,
-/// so a peer that has not answered in this long is frozen or asleep. Below the 5 s discovery
-/// deadline, so kad drops that peer from the query (`on_failure`) and completes on the others
-/// instead of the whole lookup waiting out the deadline (lan-overhead unreachable arm,
-/// 2026-12-04). Other profiles keep libp2p's 10 s default (WAN peers, TASK-210).
-pub const LAN_KAD_SUBSTREAM_TIMEOUT: Duration = Duration::from_secs(1);
-
 fn build_kad_behaviour(
     peer_id: PeerId,
     kad_protocol: StreamProtocol,
     kad_query_timeout: Duration,
     kad_server: bool,
-    lan_confinement: bool,
 ) -> kad::Behaviour<MemoryStore> {
     // EXPLICIT storage caps for a shipped home node (TASK-154 AC#1), never the library
     // defaults - a poisoning/amplification/sybil flood against the store costs only bounded
@@ -3996,9 +3988,6 @@ fn build_kad_behaviour(
     // sweep showed covers only up to ~250ms one-way and silently DeadlineExceeds GEO-satellite
     // (~600ms one-way) peers. See `DEFAULT_KAD_QUERY_TIMEOUT` for the default's justification.
     kad_config.set_query_timeout(kad_query_timeout);
-    if lan_confinement {
-        kad_config.set_substreams_timeout(LAN_KAD_SUBSTREAM_TIMEOUT);
-    }
     let mut kad = kad::Behaviour::with_config(peer_id, store, kad_config);
     // TASK-120 fix A: the kad MODE derives from the operator's participation profile.
     //   * SERVER: this node STORES records and ANSWERS queries for others - a PROVIDER
@@ -4160,13 +4149,8 @@ impl Node {
                     // and the configurable query timeout (TASK-210). The AC#3 SEMANTIC guard test
                     // asserts `.protocol_names()` on exactly this construction, so a swap to the
                     // default `kad::Behaviour::new` (the PUBLIC IPFS DHT preset) bites (TASK-154 F2).
-                    let kad = build_kad_behaviour(
-                        peer_id,
-                        kad_protocol,
-                        kad_query_timeout,
-                        kad_server,
-                        lan_confinement,
-                    );
+                    let kad =
+                        build_kad_behaviour(peer_id, kad_protocol, kad_query_timeout, kad_server);
                     // TASK-280 #4 (codex fix-review BLOCKER): the identify RECEIVE-gate below only
                     // suppresses the app's explicit `kad.add_address`, but libp2p-identify 0.47
                     // INTERNALLY caches every advertised listen address (default cache 100) and emits
@@ -4912,7 +4896,7 @@ mod tests {
         // actually advertises — not what the source says it advertises.
         let kad_protocol = StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/kad/1.0.0"))
             .expect("the scoped kad protocol name is valid");
-        let kad = build_kad_behaviour(peer, kad_protocol, DEFAULT_KAD_QUERY_TIMEOUT, true, false);
+        let kad = build_kad_behaviour(peer, kad_protocol, DEFAULT_KAD_QUERY_TIMEOUT, true);
         let names: Vec<String> = kad.protocol_names().iter().map(|p| p.to_string()).collect();
 
         // The library DEFAULT preset (`kad::Behaviour::new` / `kad::Config::default()`) — the
@@ -4978,7 +4962,7 @@ mod tests {
         let scope = "prod-path-scope";
         let kad_protocol = StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/kad/1.0.0"))
             .expect("the scoped kad protocol name is valid");
-        let kad = build_kad_behaviour(peer, kad_protocol, DEFAULT_KAD_QUERY_TIMEOUT, true, false);
+        let kad = build_kad_behaviour(peer, kad_protocol, DEFAULT_KAD_QUERY_TIMEOUT, true);
         assert_private_kad_isolation(kad.protocol_names(), scope, peer)
             .expect("the real private-scoped production kad must satisfy the startup invariant");
     }
