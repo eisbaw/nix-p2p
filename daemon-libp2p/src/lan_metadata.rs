@@ -391,7 +391,7 @@ pub struct LocalLanMetadata {
     /// Store hash -> file name of every entry in the store directory, maintained by
     /// [`LocalLanMetadata::start_store_index`] (rescanned only when the directory changes).
     /// `None` until the first scan finished.
-    store_names: Mutex<Option<HashMap<String, String>>>,
+    store_names: Mutex<Option<HashMap<String, StoreEntry>>>,
     store_scan: tokio::sync::Mutex<StoreScan>,
     /// New store paths found by a rescan, admitted by the index task's next poll.
     pending_admission: Mutex<Vec<String>>,
@@ -405,6 +405,14 @@ struct StoreScan {
     mtime: Option<SystemTime>,
     finished: Option<std::time::Instant>,
     took: Duration,
+}
+
+/// One store directory entry. The inode tells a replaced path (deleted and substituted
+/// again under the same name, or an invalid leftover made valid) from an unchanged one.
+#[derive(Clone, PartialEq, Eq)]
+struct StoreEntry {
+    name: String,
+    ino: u64,
 }
 
 /// A servable path's pre-signed narinfo and its holdings fingerprints.
@@ -631,19 +639,31 @@ impl LocalLanMetadata {
             .expect("store index poisoned")
             .as_ref()?
             .get(hash)
-            .cloned()
+            .map(|entry| entry.name.clone())
     }
 
     /// Record a path the daemon just fetched, ahead of the next store rescan.
     fn index_path(&self, name: &str) {
-        if let Some(hash) = indexable_name(name)
-            && let Some(names) = self
-                .store_names
-                .lock()
-                .expect("store index poisoned")
-                .as_mut()
+        let Some(hash) = indexable_name(name) else {
+            return;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(self.store_dir.join(name)) else {
+            return;
+        };
+        if let Some(names) = self
+            .store_names
+            .lock()
+            .expect("store index poisoned")
+            .as_mut()
         {
-            names.insert(hash.to_owned(), name.to_owned());
+            use std::os::unix::fs::MetadataExt;
+            names.insert(
+                hash.to_owned(),
+                StoreEntry {
+                    name: name.to_owned(),
+                    ino: meta.ino(),
+                },
+            );
         }
     }
 
@@ -878,8 +898,8 @@ impl LocalLanMetadata {
             .len()
     }
 
-    /// List the store directory; replace the index; drop answers for vanished paths.
-    /// Returns the names that are new since the previous scan.
+    /// List the store directory; replace the index; drop answers for vanished or replaced
+    /// paths. Returns the names that are new (or replaced) since the previous scan.
     async fn rescan_store(&self) -> Result<Vec<String>, String> {
         let mut entries = tokio::fs::read_dir(&self.store_dir)
             .await
@@ -893,16 +913,22 @@ impl LocalLanMetadata {
             if let Some(name) = entry.file_name().to_str()
                 && let Some(hash) = indexable_name(name)
             {
-                names.insert(hash.to_owned(), name.to_owned());
+                names.insert(
+                    hash.to_owned(),
+                    StoreEntry {
+                        name: name.to_owned(),
+                        ino: entry.ino(),
+                    },
+                );
             }
         }
-        let added: Vec<String> = {
+        let added: Vec<(String, String)> = {
             let mut index = self.store_names.lock().expect("store index poisoned");
             let added = match index.as_ref() {
                 Some(old) => names
                     .iter()
-                    .filter(|(hash, _)| !old.contains_key(*hash))
-                    .map(|(_, name)| name.clone())
+                    .filter(|(hash, entry)| old.get(*hash) != Some(*entry))
+                    .map(|(hash, entry)| (hash.clone(), entry.name.clone()))
                     .collect(),
                 None => Vec::new(),
             };
@@ -911,11 +937,12 @@ impl LocalLanMetadata {
         };
         let index = self.store_names.lock().expect("store index poisoned");
         let names = index.as_ref().expect("just set");
-        self.answers
-            .lock()
-            .expect("LAN answer cache poisoned")
-            .retain(|hash, _| names.contains_key(hash));
-        Ok(added)
+        let mut answers = self.answers.lock().expect("LAN answer cache poisoned");
+        answers.retain(|hash, _| names.contains_key(hash));
+        for (hash, _) in &added {
+            answers.remove(hash);
+        }
+        Ok(added.into_iter().map(|(_, name)| name).collect())
     }
 
     /// Pre-sign the persisted (already verified) aliases so they are servable at once.

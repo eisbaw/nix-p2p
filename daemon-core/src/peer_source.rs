@@ -85,6 +85,35 @@ pub struct PeerFabricNarSource {
 }
 
 impl PeerFabricNarSource {
+    /// Run `work` while at least one LAN holder of `nar_hash` is usable; `None` once every
+    /// known holder stopped answering (TASK-335). A frozen peer keeps its connection, so a
+    /// kad walk or a stream open to it would otherwise wait out its whole deadline; liveness
+    /// flags it within about one ping interval plus its RTT timeout. Without holdings
+    /// knowledge `work` simply runs to completion.
+    async fn while_a_holder_lives<T>(
+        &self,
+        nar_hash: &[u8; 32],
+        work: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        const RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+        let alive = || {
+            self.fabric
+                .known_holders(nar_hash)
+                .is_none_or(|holders| holders.iter().any(|h| self.fabric.peer_usable(h)))
+        };
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                done = &mut work => return Some(done),
+                () = tokio::time::sleep(RECHECK) => {
+                    if !alive() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
     /// A source discovering + fetching through `fabric`, under the given bounds. The
     /// composition root (TASK-120) owns the numbers; this only enforces them.
     pub fn new(
@@ -286,13 +315,21 @@ impl NarSource for PeerFabricNarSource {
         // Exact-key directory lookup, through the BOUND choke-point (TASK-100 AC#4): a
         // record whose own key is not the queried `content_key` is DROPPED, so a hostile
         // adapter cannot hand this direct caller holders of a key it did not name.
-        let mut records = match peer_fabric::find_providers_bound(
+        let lookup = peer_fabric::find_providers_bound(
             directory.as_ref(),
             &content_key,
             &self.discovery_budget,
-        )
-        .await
-        {
+        );
+        let Some(lookup) = self
+            .while_a_holder_lives(canonical.as_bytes(), lookup)
+            .await
+        else {
+            self.record(crate::operator::LookupOutcome::Unavailable, None);
+            return Err(SourceError::Unreachable(format!(
+                "every LAN holder of {content_key} stopped answering during discovery"
+            )));
+        };
+        let mut records = match lookup {
             Lookup::Found(records) => records,
             // A healthy authoritative absence: fast, clean miss -> upstream fallback (S2).
             Lookup::Miss => {
@@ -354,10 +391,18 @@ impl NarSource for PeerFabricNarSource {
                 };
                 let attempt = std::time::Instant::now();
                 let source = record.provider.to_hex();
-                match transfer
-                    .fetch_stream(content, offer, expected_size, &self.envelope)
+                let opened = self
+                    .while_a_holder_lives(
+                        canonical.as_bytes(),
+                        transfer.fetch_stream(content, offer, expected_size, &self.envelope),
+                    )
                     .await
-                {
+                    .unwrap_or_else(|| {
+                        Err(TransferError::Unavailable(
+                            "the LAN holder stopped answering while the stream opened".into(),
+                        ))
+                    });
+                match opened {
                     // The header phase passed inside the transfer (NotHeld/Declined/TooLarge/
                     // size-mismatch are Err below, BEFORE any body byte), so a genuine size-agreed
                     // NAR body follows and the 200 may be committed. Each leaf is gate-1 verified
