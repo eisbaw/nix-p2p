@@ -170,6 +170,11 @@ Standing test topologies (settled, round 4, owner):
   and does not exist for `public_share`, `consume_only` or the public DHT:
   there the no-enumeration rule holds unchanged. A listed path is only a
   hint; trust and integrity checks are untouched (docs/lan-holdings.md).
+  **Owner decision 2026-12-04 (TASK-341):** the list also marks each path
+  public (upstream-signed) or custom, and pool nodes measure each other's
+  bandwidth (1 MB probe per peer per minute). A public path goes to the
+  upstream only when every holder is measured slower for that NAR; a custom
+  path is never asked of the upstream first, so its hash stays in the pool.
 
 ## What good looks like
 
