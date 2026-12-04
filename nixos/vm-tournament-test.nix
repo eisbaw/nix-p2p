@@ -160,6 +160,8 @@ pkgs.testers.runNixOSTest {
     consumer = { ... }: {
       imports = [ (lanShareNode 1) ];
       # As deployed (the module's own wiring), minus the unreachable cache.nixos.org.
+      # Measurement-only: log which source won each narinfo race (NARINFO-RACE at info).
+      systemd.services.nix-p2p-daemon.environment.NIX_P2P_NARINFO_TIMING = "1";
       nix.settings.substituters = lib.mkForce [
         "http://127.0.0.1:8082?priority=10"
         "${upstreamUrl}?priority=50"
@@ -200,6 +202,22 @@ pkgs.testers.runNixOSTest {
     CONSUMER_WAN = "${ipWan 1}"
     STATE = "/var/lib/private/nix-p2p"
     ARMS = ("direct", "none", "half", "full", "frozen")
+    # Journal substrings counted per run, to say where the time and the bytes went.
+    MARKERS = {
+        "consumer": {
+            "narinfo_from_lan": "from_lan=true",
+            "narinfo_from_upstream": "from_lan=false",
+            "provider_discovered": "daemon: discovered",
+            "p2p_miss_fallback": "daemon: p2p miss (",
+            "nar_unreachable": "NAR fetch UNREACHABLE",
+            "substitution_aborted": "daemon: substitution-aborted",
+        },
+        "peer": {
+            "lan_metadata_published": "LAN custom metadata published",
+            "nar_served": "two-pass bounded Bao regeneration completed",
+            "declined_busy": "in-flight budget is full",
+        },
+    }
 
     start_all()
     upstream.wait_for_unit("nginx.service")
@@ -345,6 +363,16 @@ pkgs.testers.runNixOSTest {
             "nar": sum(" /nar/" in l for l in lines),
         }
 
+    def journal_cursor(m):
+        out = m.succeed("journalctl -u nix-p2p-daemon -n 0 --show-cursor --no-pager")
+        return out.strip().rsplit("-- cursor: ", 1)[1]
+
+    def journal_counts(m, cursor):
+        log = m.succeed(
+            f"journalctl -u nix-p2p-daemon -o cat --no-pager --after-cursor='{cursor}'"
+        )
+        return {k: log.count(v) for k, v in MARKERS[m.name].items()}
+
     def realise_once(arm):
         fresh_store()
         if arm != "direct":
@@ -353,6 +381,7 @@ pkgs.testers.runNixOSTest {
             peer.succeed("systemctl kill --signal=SIGSTOP nix-p2p-daemon.service")
         opt = f"--option substituters {UPSTREAM}" if arm == "direct" else ""
         log_start = access_log_lines()
+        cursors = {m: journal_cursor(m) for m in (consumer, peer)}
         try:
             took = ms(consumer,
                 f"NIX_REMOTE=daemon nix-store --realise {opt} {C['root']} >/dev/null 2>/tmp/realise.log "
@@ -361,7 +390,11 @@ pkgs.testers.runNixOSTest {
             if arm == "frozen":
                 peer.succeed("systemctl kill --signal=SIGCONT nix-p2p-daemon.service")
         assert_store(True)
-        return {"ms": took, "upstream_gets": upstream_gets_since(log_start)}
+        return {
+            "ms": took,
+            "upstream_gets": upstream_gets_since(log_start),
+            "journal": {m.name: journal_counts(m, c) for m, c in cursors.items()},
+        }
 
     def median(values):
         ordered = sorted(values)
@@ -421,17 +454,28 @@ pkgs.testers.runNixOSTest {
         f"{fetched_file_bytes // 2**20} MiB compressed); upstream RTT {P['upstream_rtt_ms']} ms, "
         f"{P['upstream_bandwidth_bytes_per_s'] // 1000} kB/s; LAN RTT {P['lan_rtt_ms']} ms; "
         f"median of {RUNS}",
-        f"{'arm':<8} {'cold ms':>9} {'warm ms':>9} {'cold vs direct':>15} {'warm vs direct':>15} {'upstream NARs cold/warm':>24}",
+        f"{'arm':<8} {'cold ms':>9} {'warm ms':>9} {'cold vs direct':>15} {'warm vs direct':>15} "
+        f"{'NARs upstream c/w':>18} {'NARs peer c/w':>14}",
     ]
+
+    def median_pair(r, pick):
+        return "/".join(str(median([pick(x) for x in r[k]])) for k in ("cold_runs", "warm_runs"))
+
     for arm, r in results.items():
-        nars = "/".join(str(median([x["upstream_gets"]["nar"] for x in r[k]])) for k in ("cold_runs", "warm_runs"))
+        up = median_pair(r, lambda x: x["upstream_gets"]["nar"])
+        lan = median_pair(r, lambda x: x["journal"]["peer"]["nar_served"])
         rows.append(
             f"{arm:<8} {r['cold_median_ms']:>9} {r['warm_median_ms']:>9} "
-            f"{str(r['cold_vs_direct_pct']) + '%':>15} {str(r['warm_vs_direct_pct']) + '%':>15} {nars:>24}"
+            f"{str(r['cold_vs_direct_pct']) + '%':>15} {str(r['warm_vs_direct_pct']) + '%':>15} "
+            f"{up:>18} {lan:>14}"
         )
     table = "\n".join(rows)
     print(table)
     out = pathlib.Path(os.environ["out"])
+    for m in (consumer, peer):
+        (out / f"{m.name}-nix-p2p.log").write_text(
+            m.succeed("journalctl -u nix-p2p-daemon -o short-monotonic --no-pager")
+        )
     (out / "results.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
     (out / "results.txt").write_text(table + "\n")
   '';
