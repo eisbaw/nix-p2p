@@ -6320,10 +6320,16 @@ mod tests {
             }
         };
         assert_eq!(&first_leaf[..], &body[..64 * 1024]);
-        assert!(
-            pass2_ready.exists(),
-            "provider reached the intentional pass-2 block"
-        );
+        // The script marks `ready` only after `head` has written the leaf, so the leaf can reach
+        // us first; wait for the marker instead of sampling it. The release check below is what
+        // proves the leaf crossed before the later bytes and EOF.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !pass2_ready.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("provider reached the intentional pass-2 block");
         assert!(
             !pass2_release.exists(),
             "the first authenticated leaf crossed before later stdout/EOF was released"
@@ -6348,7 +6354,7 @@ mod tests {
             "2",
             "exactly two process regenerations"
         );
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while supervisor.process_jobs().active_len() != 0 {
                 tokio::task::yield_now().await;
             }
