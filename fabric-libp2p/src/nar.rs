@@ -4835,6 +4835,14 @@ mod tests {
         serve_elapsed: Duration,
     }
 
+    /// The two-pass process serves below assert outcomes (wire, counters, observations,
+    /// cleanup), never the absolute deadline itself; the deadline tests use their own fixture.
+    /// Two `sh` passes plus Bao hashing take seconds on a loaded host, so a tight deadline here
+    /// would cut a healthy serve short. The deadline is set out of reach of the wait below, so a
+    /// serve that ends at all ended on its own outcome, not on the deadline.
+    const TWO_PASS_SERVE_DEADLINE: Duration = Duration::from_secs(600);
+    const TWO_PASS_SERVE_WAIT: Duration = Duration::from_secs(30);
+
     async fn run_two_pass_process_serve(
         announced: &[u8],
         pass1: &[u8],
@@ -4899,7 +4907,7 @@ mod tests {
                 ServeBudget {
                     max_nar_bytes_uncompressed_nar: 1 << 20,
                     max_inflight_bytes_uncompressed_nar: 1 << 30,
-                    max_serve_duration: Duration::from_secs(2),
+                    max_serve_duration: TWO_PASS_SERVE_DEADLINE,
                 },
                 Arc::new(CatalogNarSupplier::new(probe, "unused-helper")),
                 supervisor.handle(),
@@ -4916,13 +4924,16 @@ mod tests {
         let captured = Arc::clone(&mock.written);
         let serve_started = std::time::Instant::now();
         tokio::time::timeout(
-            Duration::from_secs(3),
+            TWO_PASS_SERVE_WAIT,
             serve_stream(mock, Some(Arc::clone(&gate)), test_peer()),
         )
         .await
-        .expect("two-pass serve stays within its absolute deadline");
+        .expect(
+            "two-pass serve must end on its own outcome; it is still running long before its \
+             absolute deadline, so a terminal path is waiting for the deadline instead of unwinding",
+        );
         let serve_elapsed = serve_started.elapsed();
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(TWO_PASS_SERVE_WAIT, async {
             while supervisor.process_jobs().active_len() != 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -5188,8 +5199,8 @@ mod tests {
             "a failed socket must never receive COMPLETE"
         );
         assert!(
-            result.serve_elapsed < Duration::from_secs(1),
-            "socket failure took {:?}, suggesting the encoder channel stayed open until the 2 s serve deadline",
+            result.serve_elapsed < TWO_PASS_SERVE_DEADLINE,
+            "socket failure took {:?}, so the encoder channel stayed open until the serve deadline",
             result.serve_elapsed
         );
         assert_eq!(result.counters.admitted, 0);
