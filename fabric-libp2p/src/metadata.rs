@@ -212,11 +212,14 @@ mod tests {
             let hash = "00000000000000000000000000000000";
             let handle = consumer.handle.clone();
             let fetch = tokio::spawn(async move { handle.fetch_lan_metadata(peer, hash).await });
-            tokio::time::sleep(LAN_SUSPECT_AFTER_UNMEASURED + Duration::from_millis(150)).await;
-            assert!(
-                consumer.handle.peer_unusable(&peer),
-                "unanswered past its timeout"
-            );
+            // The provider is alive and still answers pings, and a ping answer clears the
+            // mark (alive, merely slow), so look for the window instead of one instant.
+            let mut seen_suspect = false;
+            while !fetch.is_finished() {
+                seen_suspect |= consumer.handle.peer_unusable(&peer);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(seen_suspect, "unanswered past its timeout: suspect");
             assert_eq!(
                 fetch.await.unwrap(),
                 Some(hash.as_bytes().to_vec()),
