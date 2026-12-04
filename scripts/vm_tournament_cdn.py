@@ -9,6 +9,13 @@ from two committed files that this script writes:
            serves it. The test serves these narinfos and the real .nar.zst bodies
            (fixed-output fetches keyed by each narinfo's FileHash), so sizes,
            compression and cache.nixos.org-1 signatures are the real ones.
+           One exception: cache.nixos.org stores NARs by NarHash, and a NAR shared
+           with a later upload can be served recompressed, so its narinfo's
+           FileHash/FileSize no longer match the file (many texlive paths). Lock
+           downloads every NAR (`nix-prefetch-url`, which also warms the store for
+           the test's fetches) and rewrites those two unsigned fields to the file
+           actually served, listing the paths under `file_hash_patched`. The
+           signature covers neither field.
 
   measure  nixos/vm-tournament/cdn-link.json: what this host sees of cache.nixos.org.
            RTT = median time to first byte of NARINFO_SAMPLES narinfo GETs of locked
@@ -25,6 +32,7 @@ Run inside the dev shell with network: `just vm-tournament-lock` / `-measure`.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import http.client
 import json
@@ -109,6 +117,12 @@ def self_test() -> None:
     infos = {"a": "URL: nar/a\nFileSize: 100\n", "b": "URL: nar/b\nFileSize: 900\n"}
     assert pick_bandwidth_nar(infos, 800) == ("nar/b", 900)
     assert bandwidth_bytes_per_s(1000, 500_000_000) == 2000
+    info = (
+        "StorePath: /nix/store/abc-x\nFileHash: sha256:old\nFileSize: 1\nNarSize: 5\n"
+    )
+    patched = parse_narinfo(patch_file_fields(info, "new", 7))
+    assert patched["FileHash"] == "sha256:new" and patched["FileSize"] == "7"
+    assert patched["NarSize"] == "5"
     assert closure_json_for("mpv") == CLOSURE_JSON
     assert closure_json_for("graphviz").name == "closure-graphviz.json"
     print("vm_tournament_cdn self-test: ok")
@@ -128,6 +142,27 @@ def timed_get(
     body = resp.read()
     t2 = time.monotonic_ns()
     return resp.status, body, t1 - t0, t2 - t1
+
+
+def patch_file_fields(text: str, file_hash_nix32: str, file_size: int) -> str:
+    """Set FileHash/FileSize of a narinfo to the served file (both are unsigned)."""
+    out = []
+    for line in text.splitlines():
+        if line.startswith("FileHash: "):
+            line = f"FileHash: sha256:{file_hash_nix32}"
+        elif line.startswith("FileSize: "):
+            line = f"FileSize: {file_size}"
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def served_file(url: str) -> tuple[str, int]:
+    """(nix32 sha256, size) of the file cache.nixos.org serves at `url`."""
+    out = subprocess.run(
+        ["nix-prefetch-url", "--type", "sha256", "--print-path", f"https://{CDN_HOST}/{url}"],
+        check=True, capture_output=True, text=True,
+    ).stdout.split()  # fmt: skip
+    return out[0], Path(out[1]).stat().st_size
 
 
 def closure_paths(root: str) -> list[str]:
@@ -156,6 +191,19 @@ def cmd_lock(attr: str) -> None:
         if parse_narinfo(text)["StorePath"] != path:
             sys.exit(f"lock: narinfo for {path} names another StorePath")
         narinfos[path] = text
+    patched = []
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        served = pool.map(
+            lambda t: served_file(parse_narinfo(t)["URL"]), narinfos.values()
+        )
+        for (path, text), (file_hash, file_size) in zip(list(narinfos.items()), served):
+            fields = parse_narinfo(text)
+            if (
+                fields["FileHash"] != f"sha256:{file_hash}"
+                or int(fields["FileSize"]) != file_size
+            ):
+                narinfos[path] = patch_file_fields(text, file_hash, file_size)
+                patched.append(path)
     doc = {
         "attr": attr,
         "root": root,
@@ -164,13 +212,15 @@ def cmd_lock(attr: str) -> None:
             "%Y-%m-%dT%H:%M:%SZ"
         ),
         "narinfos": narinfos,
+        "file_hash_patched": sorted(patched),
     }
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out = closure_json_for(attr)
     out.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
     file_bytes = sum(int(parse_narinfo(t)["FileSize"]) for t in narinfos.values())
     print(
-        f"locked {root}: {len(paths)} paths, {file_bytes // 2**20} MiB compressed "
+        f"locked {root}: {len(paths)} paths, {file_bytes // 2**20} MiB compressed, "
+        f"{len(patched)} FileHash/FileSize patched "
         f"-> {out.relative_to(ROOT)}"
     )
 
