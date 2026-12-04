@@ -108,7 +108,9 @@ def self_test() -> None:
 # ---- IO ---------------------------------------------------------------------
 
 
-def timed_get(conn: http.client.HTTPSConnection, path: str) -> tuple[int, bytes, int, int]:
+def timed_get(
+    conn: http.client.HTTPSConnection, path: str
+) -> tuple[int, bytes, int, int]:
     """GET on a kept-alive connection -> (status, body, ttfb_ns, body_ns)."""
     t0 = time.monotonic_ns()
     conn.request("GET", path)
@@ -138,7 +140,9 @@ def cmd_lock(attr: str) -> None:
     for path in paths:
         status, body, _, _ = timed_get(conn, f"/{store_hash(path)}.narinfo")
         if status != 200:
-            sys.exit(f"lock: {path}: narinfo HTTP {status}; closure is not fully cached")
+            sys.exit(
+                f"lock: {path}: narinfo HTTP {status}; closure is not fully cached"
+            )
         text = body.decode("utf-8")
         if parse_narinfo(text)["StorePath"] != path:
             sys.exit(f"lock: narinfo for {path} names another StorePath")
@@ -147,14 +151,18 @@ def cmd_lock(attr: str) -> None:
         "attr": attr,
         "root": root,
         "source": f"https://{CDN_HOST}",
-        "locked_at_utc": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "locked_at_utc": datetime.datetime.now(datetime.UTC).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        ),
         "narinfos": narinfos,
     }
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     CLOSURE_JSON.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
     file_bytes = sum(int(parse_narinfo(t)["FileSize"]) for t in narinfos.values())
-    print(f"locked {root}: {len(paths)} paths, {file_bytes // 2**20} MiB compressed "
-          f"-> {CLOSURE_JSON.relative_to(ROOT)}")
+    print(
+        f"locked {root}: {len(paths)} paths, {file_bytes // 2**20} MiB compressed "
+        f"-> {CLOSURE_JSON.relative_to(ROOT)}"
+    )
 
 
 def cmd_measure() -> None:
@@ -173,9 +181,13 @@ def cmd_measure() -> None:
     nar_url, nar_file_size = pick_bandwidth_nar(narinfos, BANDWIDTH_NAR_TARGET_BYTES)
     status, body, nar_ttfb_ns, nar_body_ns = timed_get(conn, f"/{nar_url}")
     if status != 200 or len(body) != nar_file_size:
-        sys.exit(f"measure: {nar_url}: HTTP {status}, {len(body)} B (want {nar_file_size})")
+        sys.exit(
+            f"measure: {nar_url}: HTTP {status}, {len(body)} B (want {nar_file_size})"
+        )
     doc = {
-        "measured_at_utc": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "measured_at_utc": datetime.datetime.now(datetime.UTC).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        ),
         "host": socket.gethostname(),
         "cdn": f"https://{CDN_HOST}",
         "method": (
@@ -197,7 +209,9 @@ def cmd_measure() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    lock = sub.add_parser("lock", help="lock the closure's narinfos from cache.nixos.org")
+    lock = sub.add_parser(
+        "lock", help="lock the closure's narinfos from cache.nixos.org"
+    )
     lock.add_argument("--attr", default="mpv", help="nixpkgs attribute (default: mpv)")
     sub.add_parser("measure", help="measure RTT + bandwidth to cache.nixos.org")
     sub.add_parser("self-test", help="test the pure helpers")
