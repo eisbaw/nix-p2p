@@ -980,6 +980,8 @@ impl LocalLanMetadata {
     /// Admit newly appeared store paths in the background, two verifications at a time.
     async fn admit_new(self: &Arc<Self>, mut names: Vec<String>) {
         names.retain(|name| !name.ends_with(".drv"));
+        names.sort_unstable();
+        names.dedup();
         if names.is_empty() {
             return;
         }
