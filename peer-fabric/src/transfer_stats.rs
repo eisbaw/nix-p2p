@@ -11,26 +11,23 @@
 //!
 //! ## Peer or upstream, per NAR (TASK-341)
 //!
-//! [`peer_is_faster`] is the decision: the peer is used for a NAR only when
+//! A peer serves the raw NAR, the upstream the compressed file (2.5-3.3x smaller on
+//! cache.nixos.org). [`peer_known_slower`] is the rule: a peer is *known slower* for a NAR
+//! when both sides have a measured bandwidth and
 //!
 //! ```text
-//! peer latency + raw NarSize / peer bandwidth  <  upstream TTFB + FileSize / upstream bandwidth
+//! peer latency + NarSize / peer bandwidth  >=  upstream TTFB + FileSize / upstream bandwidth
 //! ```
 //!
-//! because a peer serves the raw NAR while the upstream serves the compressed file (2.5-3.3x
-//! smaller on cache.nixos.org). Inputs ([`LinkEstimate`]): peer latency is its median TTFB,
-//! or [`PEER_FETCH_ROUND_TRIPS`] x its measured RTT before any transfer from it; upstream
-//! latency is its median TTFB, or [`UNMEASURED_UPSTREAM_TTFB_MS`]; bandwidths are medians.
-//! FileSize comes from the upstream narinfo when one was seen for that NarHash, else the
-//! raw size scaled by the compression ratio of the upstream narinfos seen so far
-//! ([`TransferStats::upstream_wire_bytes`]).
-//!
-//! Defaults before measurements:
-//! * a bandwidth not measured on either side: compare latencies alone (no basis to weigh
-//!   bytes). So a LAN peer at 1 ms is tried (3 ms vs ~50 ms) and gets measured, and a
-//!   WireGuard peer at 20-100 ms (60-300 ms vs ~50 ms) is not used until it is shown faster;
-//! * a peer with neither an RTT nor a transfer sample (a non-LAN provider): tried, as before
-//!   this rule, so it gets measured.
+//! Owner rule: only a public path whose holders are all known slower is left to the
+//! upstream; without a bandwidth measurement a peer is not known slower (RTT alone is no
+//! measure of bandwidth). Inputs ([`LinkEstimate`]): peer latency is its median NAR TTFB,
+//! else [`PEER_FETCH_ROUND_TRIPS`] x its ping RTT (or x its calibration TTFB); peer
+//! bandwidth is its median NAR bandwidth, else its calibrated one (a 1 MB probe, see
+//! `fabric_libp2p::calibration`); the upstream's are the medians of real NAR fetches (the
+//! daemon may seed one remembered sample at startup). FileSize comes from the upstream
+//! narinfo when one was seen for that NarHash, else the raw size scaled by the compression
+//! ratio of the upstream narinfos seen so far ([`TransferStats::upstream_wire_bytes`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -44,9 +41,6 @@ pub const MAX_SOURCES: usize = 1024;
 /// Round trips before a peer NAR's first byte, for a peer with an RTT but no transfer
 /// sample yet: provider lookup, stream open and request, first verified chunk.
 pub const PEER_FETCH_ROUND_TRIPS: u64 = 3;
-/// Upstream time to first byte assumed before any upstream transfer was measured: a CDN
-/// round trip from a home network (the VM tournament shapes cache.nixos.org to 46 ms).
-pub const UNMEASURED_UPSTREAM_TTFB_MS: u64 = 50;
 /// Most NarHashes whose upstream FileSize is remembered; past this the map is cleared and
 /// the compression ratio estimate stands in (an estimate input, never a decision).
 pub const MAX_WIRE_SIZES: usize = 65_536;
@@ -61,28 +55,26 @@ pub struct LinkEstimate {
 }
 
 impl LinkEstimate {
-    /// A peer from its transfer samples and its measured round trip; `None` when it has
-    /// neither (nothing to predict from).
-    pub fn peer(summary: Option<&Summary>, rtt_ms: Option<u64>) -> Option<LinkEstimate> {
-        match (summary, rtt_ms) {
-            (Some(s), _) => Some(LinkEstimate::of(s)),
-            (None, Some(rtt)) => Some(LinkEstimate {
-                latency_ms: rtt.saturating_mul(PEER_FETCH_ROUND_TRIPS),
-                bytes_per_s: None,
-            }),
-            (None, None) => None,
+    /// A peer from its NAR transfer samples, its calibration samples and its ping RTT;
+    /// `None` when nothing is known about it.
+    pub fn peer(
+        transfers: Option<&Summary>,
+        calibration: Option<&Summary>,
+        rtt_ms: Option<u64>,
+    ) -> Option<LinkEstimate> {
+        if let Some(t) = transfers {
+            return Some(LinkEstimate::of(t));
         }
+        let rtt_ms = rtt_ms.or(calibration.map(|c| c.ttfb_ms.median))?;
+        Some(LinkEstimate {
+            latency_ms: rtt_ms.saturating_mul(PEER_FETCH_ROUND_TRIPS),
+            bytes_per_s: calibration.map(|c| c.bytes_per_s.median),
+        })
     }
 
-    /// The upstream from its transfer samples, or the unmeasured default.
-    pub fn upstream(summary: Option<&Summary>) -> LinkEstimate {
-        summary.map_or(
-            LinkEstimate {
-                latency_ms: UNMEASURED_UPSTREAM_TTFB_MS,
-                bytes_per_s: None,
-            },
-            LinkEstimate::of,
-        )
+    /// The upstream from its NAR transfer samples; `None` before any.
+    pub fn upstream(transfers: Option<&Summary>) -> Option<LinkEstimate> {
+        transfers.map(LinkEstimate::of)
     }
 
     fn of(s: &Summary) -> LinkEstimate {
@@ -102,22 +94,21 @@ impl LinkEstimate {
     }
 }
 
-/// Is a NAR of `raw_bytes` (its NarSize) expected to arrive sooner from the peer than its
-/// `wire_bytes` (the upstream FileSize) from the upstream? See the module docs. `peer`
-/// `None` (nothing known about it) tries the peer so it gets measured.
-pub fn peer_is_faster(
+/// Is the peer KNOWN to deliver a NAR of `raw_bytes` (its NarSize) no sooner than the
+/// upstream delivers its `wire_bytes` (FileSize)? Only from measured bandwidths on both
+/// sides; anything unmeasured is not known slower.
+pub fn peer_known_slower(
     peer: Option<LinkEstimate>,
     raw_bytes: u64,
-    upstream: LinkEstimate,
+    upstream: Option<LinkEstimate>,
     wire_bytes: u64,
 ) -> bool {
-    let Some(peer) = peer else {
-        return true;
-    };
-    match (peer.predict_ms(raw_bytes), upstream.predict_ms(wire_bytes)) {
-        (Some(p), Some(u)) => p < u,
-        // A bandwidth not measured yet gives no basis to weigh bytes: latency decides.
-        _ => peer.latency_ms < upstream.latency_ms,
+    match (
+        peer.and_then(|p| p.predict_ms(raw_bytes)),
+        upstream.and_then(|u| u.predict_ms(wire_bytes)),
+    ) {
+        (Some(p), Some(u)) => p >= u,
+        _ => false,
     }
 }
 
@@ -187,6 +178,8 @@ pub struct Summary {
 #[derive(Debug, Default)]
 pub struct TransferStats {
     sources: Mutex<HashMap<String, VecDeque<Sample>>>,
+    /// Calibration probes per peer, kept apart from real transfers (other latency shape).
+    calibrations: Mutex<HashMap<String, VecDeque<Sample>>>,
     wire: Mutex<WireSizes>,
 }
 
@@ -197,26 +190,30 @@ impl TransferStats {
 
     /// Record a completed transfer from `source`.
     pub fn record(&self, source: &str, sample: Sample) {
-        let mut sources = self.sources.lock().expect("transfer stats poisoned");
-        if sources.len() >= MAX_SOURCES && !sources.contains_key(source) {
-            sources.clear();
-        }
-        let window = sources.entry(source.to_string()).or_default();
-        if window.len() == SAMPLES_PER_SOURCE {
-            window.pop_front();
-        }
-        window.push_back(sample);
+        push(&self.sources, source, sample);
     }
 
-    /// Summary of `source`, or `None` if it has no samples.
+    /// Summary of `source`'s transfers, or `None` if it has no samples.
     pub fn summary(&self, source: &str) -> Option<Summary> {
-        let sources = self.sources.lock().expect("transfer stats poisoned");
-        let window = sources.get(source).filter(|w| !w.is_empty())?;
-        Some(Summary {
-            samples: window.len(),
-            ttfb_ms: Spread::of(window.iter().map(|s| s.ttfb_ms).collect()),
-            bytes_per_s: Spread::of(window.iter().map(Sample::bytes_per_s).collect()),
-        })
+        summarize(&self.sources, source)
+    }
+
+    /// Record a bandwidth calibration of LAN peer `source`.
+    pub fn record_calibration(&self, source: &str, sample: Sample) {
+        push(&self.calibrations, source, sample);
+    }
+
+    /// Summary of `source`'s calibrations, or `None` if it was never calibrated.
+    pub fn calibration(&self, source: &str) -> Option<Summary> {
+        summarize(&self.calibrations, source)
+    }
+
+    /// The peer's bandwidth estimate (transfers, else calibration), for the minimum
+    /// acceptable bandwidth of custom paths. `None`: not measured.
+    pub fn peer_bytes_per_s(&self, peer: &str) -> Option<u64> {
+        self.summary(peer)
+            .or_else(|| self.calibration(peer))
+            .map(|s| s.bytes_per_s.median)
     }
 
     /// Every source with its summary, sorted by key (for the periodic stats log).
@@ -266,19 +263,49 @@ impl TransferStats {
     /// declared, else `nar_size` scaled by the ratio seen so far, else `nar_size` (no
     /// compression assumed before any upstream narinfo).
     pub fn upstream_wire_bytes(&self, nar_hash_sha256: &[u8; 32], nar_size: u64) -> u64 {
+        let known = self
+            .wire
+            .lock()
+            .expect("transfer stats poisoned")
+            .by_nar
+            .get(nar_hash_sha256)
+            .copied();
+        known.unwrap_or_else(|| self.estimated_wire_bytes(nar_size))
+    }
+
+    /// `nar_size` scaled by the FileSize/NarSize ratio of the upstream narinfos seen;
+    /// `nar_size` before any.
+    pub fn estimated_wire_bytes(&self, nar_size: u64) -> u64 {
         let wire = self.wire.lock().expect("transfer stats poisoned");
-        if let Some(&file_size) = wire.by_nar.get(nar_hash_sha256) {
-            return file_size;
-        }
         if wire.nar_total == 0 {
             return nar_size;
         }
         (u128::from(nar_size) * wire.file_total / wire.nar_total) as u64
     }
 
-    /// [`peer_is_faster`] from this table: `peer`'s samples and `peer_rtt_ms` against the
-    /// upstream's, for the NAR with this NarHash and NarSize.
-    pub fn peer_beats_upstream(
+    /// Is `peer` known slower than the upstream for EVERY NAR size? Both costs are linear in
+    /// size, so it is known slower at 1 byte and at 1 GiB (upstream wire bytes from the
+    /// compression ratio). Lets a consumer skip the LAN head start before it knows the size.
+    pub fn peer_known_slower_any_size(&self, peer: &str, peer_rtt_ms: Option<u64>) -> bool {
+        const LARGE: u64 = 1 << 30;
+        let estimate = |raw: u64| {
+            peer_known_slower(
+                LinkEstimate::peer(
+                    self.summary(peer).as_ref(),
+                    self.calibration(peer).as_ref(),
+                    peer_rtt_ms,
+                ),
+                raw,
+                LinkEstimate::upstream(self.summary(UPSTREAM).as_ref()),
+                self.estimated_wire_bytes(raw),
+            )
+        };
+        estimate(1) && estimate(LARGE)
+    }
+
+    /// [`peer_known_slower`] from this table: `peer`'s samples, calibration and
+    /// `peer_rtt_ms` against the upstream's, for the NAR with this NarHash and NarSize.
+    pub fn peer_known_slower(
         &self,
         peer: &str,
         peer_rtt_ms: Option<u64>,
@@ -286,13 +313,39 @@ impl TransferStats {
         nar_size: u64,
     ) -> bool {
         let wire_bytes = self.upstream_wire_bytes(nar_hash_sha256, nar_size);
-        peer_is_faster(
-            LinkEstimate::peer(self.summary(peer).as_ref(), peer_rtt_ms),
+        peer_known_slower(
+            LinkEstimate::peer(
+                self.summary(peer).as_ref(),
+                self.calibration(peer).as_ref(),
+                peer_rtt_ms,
+            ),
             nar_size,
             LinkEstimate::upstream(self.summary(UPSTREAM).as_ref()),
             wire_bytes,
         )
     }
+}
+
+fn push(table: &Mutex<HashMap<String, VecDeque<Sample>>>, source: &str, sample: Sample) {
+    let mut sources = table.lock().expect("transfer stats poisoned");
+    if sources.len() >= MAX_SOURCES && !sources.contains_key(source) {
+        sources.clear();
+    }
+    let window = sources.entry(source.to_string()).or_default();
+    if window.len() == SAMPLES_PER_SOURCE {
+        window.pop_front();
+    }
+    window.push_back(sample);
+}
+
+fn summarize(table: &Mutex<HashMap<String, VecDeque<Sample>>>, source: &str) -> Option<Summary> {
+    let sources = table.lock().expect("transfer stats poisoned");
+    let window = sources.get(source).filter(|w| !w.is_empty())?;
+    Some(Summary {
+        samples: window.len(),
+        ttfb_ms: Spread::of(window.iter().map(|s| s.ttfb_ms).collect()),
+        bytes_per_s: Spread::of(window.iter().map(Sample::bytes_per_s).collect()),
+    })
 }
 
 /// The process-wide instance: the daemon's upstream path and its peer fetches record here and
@@ -301,6 +354,26 @@ impl TransferStats {
 pub fn global() -> &'static TransferStats {
     static STATS: std::sync::OnceLock<TransferStats> = std::sync::OnceLock::new();
     STATS.get_or_init(TransferStats::new)
+}
+
+/// The upstream link remembered across daemon restarts (TASK-341): `ttfb_ms bytes_per_s`
+/// of a summary's medians. A restarted daemon decides its first narinfos before any NAR
+/// arrives, so without this the upstream would be unmeasured after every restart.
+pub fn remembered_upstream_line(s: &Summary) -> String {
+    format!("{} {}\n", s.ttfb_ms.median, s.bytes_per_s.median)
+}
+
+/// The seed sample for a remembered upstream line: one transfer with those medians.
+/// `None` for anything malformed or a zero bandwidth.
+pub fn parse_remembered_upstream(line: &str) -> Option<Sample> {
+    let mut fields = line.split_whitespace();
+    let ttfb_ms: u64 = fields.next()?.parse().ok()?;
+    let bytes_per_s: u64 = fields.next()?.parse().ok()?;
+    (fields.next().is_none() && bytes_per_s > 0).then_some(Sample {
+        ttfb_ms,
+        bytes: bytes_per_s,
+        total_ms: ttfb_ms + 1000,
+    })
 }
 
 /// One `key=value` log line for a summary, for operators and measurement runs.
@@ -367,29 +440,32 @@ mod tests {
 
     const NAR: [u8; 32] = [7; 32];
 
-    fn link(latency_ms: u64, bytes_per_s: Option<u64>) -> LinkEstimate {
-        LinkEstimate {
+    fn link(latency_ms: u64, bytes_per_s: Option<u64>) -> Option<LinkEstimate> {
+        Some(LinkEstimate {
             latency_ms,
             bytes_per_s,
-        }
+        })
     }
 
-    /// A fast peer wins, a slow one loses, measured on both sides.
+    /// Measured on both sides: a slow peer is known slower, a fast one is not.
     #[test]
-    fn measured_fast_peer_wins_and_slow_peer_loses() {
+    fn slow_peer_known_slower_fast_peer_not() {
         let upstream = link(46, Some(8_500_000));
-        let fast = link(3, Some(30_000_000));
-        let slow = link(300, Some(2_000_000));
-        assert!(peer_is_faster(Some(fast), 10_000_000, upstream, 10_000_000));
-        assert!(!peer_is_faster(
-            Some(slow),
+        assert!(!peer_known_slower(
+            link(3, Some(30_000_000)),
             10_000_000,
             upstream,
             10_000_000
         ));
-        // A small NAR from a high-latency peer loses on latency alone.
-        assert!(!peer_is_faster(
-            Some(link(300, Some(100_000_000))),
+        assert!(peer_known_slower(
+            link(300, Some(2_000_000)),
+            10_000_000,
+            upstream,
+            10_000_000
+        ));
+        // A small NAR from a high-latency, high-bandwidth peer still loses on latency.
+        assert!(peer_known_slower(
+            link(300, Some(100_000_000)),
             1_000,
             upstream,
             1_000
@@ -397,54 +473,60 @@ mod tests {
     }
 
     /// The peer moves raw bytes, the upstream compressed ones: the VM tournament's largest
-    /// mpv NAR (143 MB raw at 13 MB/s from the peer vs 56.6 MB xz at 8.5 MB/s) goes
-    /// upstream, though the peer link is faster per byte.
+    /// mpv NAR (143 MB raw at 13 MB/s from the peer vs 56.6 MB xz at 8.5 MB/s) is known
+    /// slower from the peer, though the peer link is faster per byte.
     #[test]
     fn compressed_vs_raw_size_decides() {
         let peer = link(3, Some(13_100_000));
         let upstream = link(46, Some(8_500_000));
-        assert!(!peer_is_faster(
-            Some(peer),
-            143_000_000,
-            upstream,
-            56_600_000
-        ));
-        // Incompressible: the same NAR is the same size on both wires and the peer wins.
-        assert!(peer_is_faster(
-            Some(peer),
-            143_000_000,
-            upstream,
-            143_000_000
-        ));
+        assert!(peer_known_slower(peer, 143_000_000, upstream, 56_600_000));
+        assert!(!peer_known_slower(peer, 143_000_000, upstream, 143_000_000));
     }
 
-    /// Before measurements: latency alone decides, and an unknown peer is tried.
+    /// Without a bandwidth on either side nothing is known slower, whatever the RTT.
     #[test]
     fn no_measurements_yet() {
-        let upstream = LinkEstimate::upstream(None);
-        assert_eq!(upstream.latency_ms, UNMEASURED_UPSTREAM_TTFB_MS);
-        let lan = LinkEstimate::peer(None, Some(1));
-        let wg20 = LinkEstimate::peer(None, Some(20));
-        let wg100 = LinkEstimate::peer(None, Some(100));
-        assert!(peer_is_faster(lan, 100_000_000, upstream, 1_000));
-        assert!(!peer_is_faster(wg20, 1_000, upstream, 1_000));
-        assert!(!peer_is_faster(wg100, 1_000, upstream, 1_000));
-        assert!(
-            peer_is_faster(None, 1_000, upstream, 1_000),
-            "unknown peer: try it"
-        );
-        // Peer bandwidth known, upstream not: still latency alone.
-        let measured_peer = Some(link(3, Some(1_000)));
-        assert!(peer_is_faster(measured_peer, 100_000_000, upstream, 1_000));
+        let wg100 = LinkEstimate::peer(None, None, Some(100));
+        assert_eq!(wg100.unwrap().latency_ms, 300);
+        assert!(!peer_known_slower(
+            wg100,
+            1_000,
+            link(46, Some(8_500_000)),
+            1_000
+        ));
+        assert!(!peer_known_slower(
+            link(3, Some(1_000)),
+            1_000_000,
+            None,
+            1_000
+        ));
+        assert!(!peer_known_slower(None, 1_000, link(46, Some(1)), 1_000));
     }
 
-    /// A failing peer (zero-byte samples) loses once the upstream is measured.
+    /// A calibration gives the bandwidth before any NAR; real transfers take over.
     #[test]
-    fn a_failing_peer_loses() {
+    fn calibration_then_transfers() {
+        let stats = TransferStats::new();
+        stats.record(UPSTREAM, sample(46, 8_500_000, 1046));
+        assert!(!stats.peer_known_slower("p", Some(100), &NAR, 1_000_000));
+        // 1 MB in 1 s after a 100 ms first byte: 1 MB/s.
+        stats.record_calibration("p", sample(100, 1_000_000, 1100));
+        assert_eq!(stats.peer_bytes_per_s("p"), Some(1_000_000));
+        // 300 ms + 1 s vs 46 ms + ~118 ms.
+        assert!(stats.peer_known_slower("p", Some(100), &NAR, 1_000_000));
+        // Its real transfers are fast: 5 ms TTFB, 100 MB/s.
+        stats.record("p", sample(5, 1_000_000, 15));
+        assert!(!stats.peer_known_slower("p", Some(100), &NAR, 1_000_000));
+        assert_eq!(stats.peer_bytes_per_s("p"), Some(100_000_000));
+    }
+
+    /// A failing peer (zero-byte samples) is known slower once the upstream is measured.
+    #[test]
+    fn a_failing_peer_is_known_slower() {
         let stats = TransferStats::new();
         stats.record(UPSTREAM, sample(50, 1_000_000, 100));
         stats.record("p", sample(5, 0, 5));
-        assert!(!stats.peer_beats_upstream("p", Some(1), &NAR, 1_000_000));
+        assert!(stats.peer_known_slower("p", Some(1), &NAR, 1_000_000));
     }
 
     /// FileSize: exact for a NarHash whose upstream narinfo was seen, else the running
@@ -463,26 +545,38 @@ mod tests {
         assert_eq!(stats.upstream_wire_bytes(&[9; 32], 4_000), 2_000);
     }
 
-    /// End to end through the table, with the medians the module docs describe.
     #[test]
-    fn peer_beats_upstream_from_the_table() {
+    fn remembered_upstream_round_trips() {
         let stats = TransferStats::new();
-        assert!(
-            stats.peer_beats_upstream("p", None, &NAR, 1_000_000),
-            "no data: try it"
-        );
-        assert!(!stats.peer_beats_upstream("p", Some(20), &NAR, 1_000_000));
-        // Upstream: 50 ms TTFB, 20 MB/s. Peer: 5 ms, 100 MB/s -> peer wins.
+        stats.record(UPSTREAM, sample(46, 925_600, 146));
+        let line = remembered_upstream_line(&stats.summary(UPSTREAM).unwrap());
+        assert_eq!(line, "46 9256000\n");
+        let seeded = TransferStats::new();
+        seeded.record(UPSTREAM, parse_remembered_upstream(&line).unwrap());
+        assert_eq!(seeded.summary(UPSTREAM), stats.summary(UPSTREAM));
+        for bad in ["", "46", "46 0", "x 1", "1 2 3"] {
+            assert_eq!(parse_remembered_upstream(bad), None, "{bad:?}");
+        }
+    }
+
+    /// The remembered FileSize decides a NAR the peer would win raw-for-raw.
+    #[test]
+    fn remembered_file_size_decides() {
+        let stats = TransferStats::new();
+        // Upstream 50 ms + 20 MB/s; peer 5 ms + 10 MB/s.
         stats.record(UPSTREAM, sample(50, 1_000_000, 100));
-        stats.record("p", sample(5, 1_000_000, 15));
-        assert!(stats.peer_beats_upstream("p", Some(1), &NAR, 1_000_000));
-        // A busy peer: 400 ms TTFB -> upstream wins.
-        stats.record("busy", sample(400, 1_000_000, 410));
-        assert!(!stats.peer_beats_upstream("busy", Some(1), &NAR, 1_000_000));
-        // 50 ms TTFB + 1 MB at 20 MB/s (50 ms).
-        assert_eq!(stats.estimate_ms(UPSTREAM, 1_000_000), Some(100));
-        // Even with the upstream file 10x smaller (50 + 5 ms) the peer's 5 + 10 ms wins.
+        stats.record("p", sample(5, 1_000_000, 105));
+        // 10 MB raw: peer 1005 ms vs upstream 550 ms with no compression known: slower.
+        assert!(stats.peer_known_slower("p", Some(1), &NAR, 10_000_000));
+        // 1 MB the upstream serves as 100 kB: 105 ms vs 55 ms: slower.
         stats.observe_upstream_narinfo(NAR, 1_000_000, 100_000);
-        assert!(stats.peer_beats_upstream("p", Some(1), &NAR, 1_000_000));
+        assert!(stats.peer_known_slower("p", Some(1), &NAR, 1_000_000));
+        // A tiny NAR: 5 ms vs 50 ms: the peer wins, so it is not slower at every size.
+        assert!(!stats.peer_known_slower("p", Some(1), &[3; 32], 100));
+        assert!(!stats.peer_known_slower_any_size("p", Some(1)));
+        // A busy peer (400 ms TTFB, 10 MB/s) is slower at every size.
+        stats.record("busy", sample(400, 1_000_000, 500));
+        assert!(stats.peer_known_slower_any_size("busy", Some(1)));
+        assert_eq!(stats.estimate_ms(UPSTREAM, 1_000_000), Some(100));
     }
 }

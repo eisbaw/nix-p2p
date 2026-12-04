@@ -99,6 +99,7 @@
 //! kept beside the exact signed record.
 
 mod announcer;
+pub mod calibration;
 mod directory;
 mod fabric;
 mod floor_store;

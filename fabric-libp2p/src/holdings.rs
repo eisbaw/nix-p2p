@@ -16,14 +16,20 @@
 //!     [`BLOOM_HASHES`] probes per item, about 1% false positives; removals are not
 //!     applied (a stale bit is one more false positive) until the next full snapshot.
 //!
+//! A third set, `custom`, holds the store fingerprints of held paths that carry no
+//! upstream signature (local or LAN-only builds, TASK-341): a consumer may ask the upstream
+//! at once for a held path NOT in it, and never for one in it. A Bloom false positive
+//! there only treats a public path as custom (the safe side).
+//!
 //! Correctness never rests on the set: a positive only selects which peer to ask. The
 //! narinfo is still LAN-signature verified, the NAR still Bao-verified against the peer's
 //! signed provider record, and a "not held" answer or a failed fetch falls back upstream.
 //!
 //! Wire (big endian), one message per stream, answered by an 8-byte ack:
-//!   message := version:u8=1 kind:u8 generation:u64 body
-//!   kind 0 (full)  body := set(store) set(nar)
+//!   message := version:u8=2 kind:u8 generation:u64 body
+//!   kind 0 (full)  body := set(store) set(nar) set(custom)
 //!   kind 1 (delta) body := base:u64 list(store+) list(store-) list(nar+) list(nar-)
+//!                          list(custom+) list(custom-)
 //!   set  := 0:u8 list                      (exact)
 //!         | 1:u8 hashes:u8 words:u32 u64*  (bloom)
 //!   list := n:u32 u64*n
@@ -50,7 +56,7 @@ pub const BLOOM_HASHES: u8 = 7;
 /// Most LAN peers whose holdings are kept; a push from one more is not stored (ack 0).
 pub const MAX_HOLDINGS_PEERS: usize = 64;
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const KIND_FULL: u8 = 0;
 const KIND_DELTA: u8 = 1;
 const SET_EXACT: u8 = 0;
@@ -196,6 +202,8 @@ pub struct HoldingsDelta {
     pub store_removed: Vec<u64>,
     pub nar_added: Vec<u64>,
     pub nar_removed: Vec<u64>,
+    pub custom_added: Vec<u64>,
+    pub custom_removed: Vec<u64>,
 }
 
 impl HoldingsDelta {
@@ -204,6 +212,8 @@ impl HoldingsDelta {
             && self.store_removed.is_empty()
             && self.nar_added.is_empty()
             && self.nar_removed.is_empty()
+            && self.custom_added.is_empty()
+            && self.custom_removed.is_empty()
     }
 }
 
@@ -213,6 +223,7 @@ pub enum HoldingsMessage {
         generation: u64,
         store: HoldingsSet,
         nar: HoldingsSet,
+        custom: HoldingsSet,
     },
     Delta {
         base: u64,
@@ -256,11 +267,13 @@ impl HoldingsMessage {
                 generation,
                 store,
                 nar,
+                custom,
             } => {
                 out.push(KIND_FULL);
                 out.extend_from_slice(&generation.to_be_bytes());
                 put_set(&mut out, store);
                 put_set(&mut out, nar);
+                put_set(&mut out, custom);
             }
             Self::Delta {
                 base,
@@ -275,6 +288,8 @@ impl HoldingsMessage {
                     &delta.store_removed,
                     &delta.nar_added,
                     &delta.nar_removed,
+                    &delta.custom_added,
+                    &delta.custom_removed,
                 ] {
                     put_list(&mut out, list);
                 }
@@ -303,6 +318,7 @@ impl HoldingsMessage {
                 generation,
                 store: reader.set()?,
                 nar: reader.set()?,
+                custom: reader.set()?,
             },
             KIND_DELTA => {
                 let base = reader.u64()?;
@@ -311,6 +327,8 @@ impl HoldingsMessage {
                     store_removed: reader.list()?,
                     nar_added: reader.list()?,
                     nar_removed: reader.list()?,
+                    custom_added: reader.list()?,
+                    custom_removed: reader.list()?,
                 };
                 // base == generation is the empty "are we in sync?" probe.
                 if base > generation || (base == generation && !delta.is_empty()) {
@@ -391,6 +409,7 @@ struct PeerState {
     generation: u64,
     store: HoldingsSet,
     nar: HoldingsSet,
+    custom: HoldingsSet,
 }
 
 /// Consumer side: the latest holdings of every LAN peer that pushed one. Callers combine
@@ -412,6 +431,7 @@ impl PeerHoldings {
                 generation,
                 store,
                 nar,
+                custom,
             } => {
                 peers.insert(
                     peer,
@@ -419,6 +439,7 @@ impl PeerHoldings {
                         generation,
                         store,
                         nar,
+                        custom,
                     },
                 );
                 generation
@@ -436,6 +457,9 @@ impl PeerHoldings {
                 }
                 state.store.apply(&delta.store_added, &delta.store_removed);
                 state.nar.apply(&delta.nar_added, &delta.nar_removed);
+                state
+                    .custom
+                    .apply(&delta.custom_added, &delta.custom_removed);
                 state.generation = generation;
                 generation
             }
@@ -453,6 +477,14 @@ impl PeerHoldings {
         let item = store_fingerprint(store_hash);
         let peers = self.peers.lock().expect("peer holdings poisoned");
         peers.get(peer).map(|s| s.store.contains(item))
+    }
+
+    /// May `peer`'s copy of this path be a custom build (no upstream signature)? `None`:
+    /// `peer` never pushed holdings (treat as custom).
+    pub fn may_be_custom(&self, peer: &PeerId, store_hash: &str) -> Option<bool> {
+        let item = store_fingerprint(store_hash);
+        let peers = self.peers.lock().expect("peer holdings poisoned");
+        peers.get(peer).map(|s| s.custom.contains(item))
     }
 
     /// `None`: `peer` never pushed holdings.
@@ -475,7 +507,7 @@ impl PeerHoldings {
         let peers = self.peers.lock().expect("peer holdings poisoned");
         let bytes = peers
             .values()
-            .map(|s| s.store.memory_bytes() + s.nar.memory_bytes())
+            .map(|s| s.store.memory_bytes() + s.nar.memory_bytes() + s.custom.memory_bytes())
             .sum();
         (peers.len(), bytes)
     }
@@ -486,6 +518,8 @@ impl PeerHoldings {
 pub struct LocalHoldings {
     pub store: BTreeSet<u64>,
     pub nar: BTreeSet<u64>,
+    /// Store fingerprints of held paths without an upstream signature.
+    pub custom: BTreeSet<u64>,
 }
 
 impl LocalHoldings {
@@ -547,16 +581,20 @@ impl HoldingsPublisher {
     pub fn update(&mut self, next: LocalHoldings) -> bool {
         let (store_added, store_removed) = diff(&self.current.store, &next.store);
         let (nar_added, nar_removed) = diff(&self.current.nar, &next.nar);
+        let (custom_added, custom_removed) = diff(&self.current.custom, &next.custom);
         let delta = HoldingsDelta {
             store_added,
             store_removed,
             nar_added,
             nar_removed,
+            custom_added,
+            custom_removed,
         };
         if delta.is_empty() {
             return false;
         }
-        self.removed_since_full += delta.store_removed.len() + delta.nar_removed.len();
+        self.removed_since_full +=
+            delta.store_removed.len() + delta.nar_removed.len() + delta.custom_removed.len();
         self.generation += 1;
         self.history.push_back((self.generation, delta));
         while self.history.len() > HISTORY {
@@ -581,6 +619,7 @@ impl HoldingsPublisher {
             generation: self.generation,
             store: HoldingsSet::build(self.encoding, &self.current.store),
             nar: HoldingsSet::build(self.encoding, &self.current.nar),
+            custom: HoldingsSet::build(self.encoding, &self.current.custom),
         }
     }
 
@@ -601,10 +640,12 @@ impl HoldingsPublisher {
         // Net change since `acked`: replay the deltas after it.
         let mut store = (BTreeSet::new(), BTreeSet::new());
         let mut nar = (BTreeSet::new(), BTreeSet::new());
+        let mut custom = (BTreeSet::new(), BTreeSet::new());
         for (_, delta) in self.history.iter().filter(|(g, _)| *g > acked) {
             for (net, added, removed) in [
                 (&mut store, &delta.store_added, &delta.store_removed),
                 (&mut nar, &delta.nar_added, &delta.nar_removed),
+                (&mut custom, &delta.custom_added, &delta.custom_removed),
             ] {
                 for item in added {
                     net.1.remove(item);
@@ -624,6 +665,8 @@ impl HoldingsPublisher {
                 store_removed: store.1.into_iter().collect(),
                 nar_added: nar.0.into_iter().collect(),
                 nar_removed: nar.1.into_iter().collect(),
+                custom_added: custom.0.into_iter().collect(),
+                custom_removed: custom.1.into_iter().collect(),
             },
         })
     }
@@ -865,7 +908,11 @@ mod tests {
     fn holdings(range: std::ops::Range<u64>) -> LocalHoldings {
         LocalHoldings {
             store: items(range.clone()),
-            nar: range.map(|i| fingerprint(b'y', &i.to_be_bytes())).collect(),
+            nar: range
+                .clone()
+                .map(|i| fingerprint(b'y', &i.to_be_bytes()))
+                .collect(),
+            custom: items(range).into_iter().filter(|i| i % 3 == 0).collect(),
         }
     }
 
@@ -902,13 +949,14 @@ mod tests {
         trailing.push(0);
         assert!(HoldingsMessage::decode(&trailing).is_err());
         let mut version = bytes.clone();
-        version[0] = 2;
+        version[0] = 1;
         assert!(HoldingsMessage::decode(&version).is_err());
         // An exact set out of order is rejected (a receiver relies on binary search).
         let unsorted = HoldingsMessage::Full {
             generation: 3,
             store: HoldingsSet::Exact(vec![2, 1]),
             nar: HoldingsSet::Exact(vec![]),
+            custom: HoldingsSet::Exact(vec![]),
         };
         assert!(HoldingsMessage::decode(&unsorted.encode()).is_err());
     }
@@ -984,6 +1032,7 @@ mod tests {
                 publisher.update(LocalHoldings {
                     store: live.clone(),
                     nar: live.iter().map(|i| i + 1000).collect(),
+                    custom: live.iter().filter(|i| *i % 2 == 1).copied().collect(),
                 });
                 let Some(message) = publisher.message_for(acked) else {
                     continue;
@@ -1075,7 +1124,32 @@ mod tests {
                 .iter()
                 .map(|h| nar_fingerprint(blake3::hash(h.as_bytes()).as_bytes()))
                 .collect(),
+            custom: BTreeSet::new(),
         }
+    }
+
+    /// TASK-341: the custom bit follows full sets and deltas; a peer that never pushed
+    /// answers `None` (the caller treats it as custom).
+    #[test]
+    fn custom_bit_follows_full_and_delta() {
+        let peer = PeerId::random();
+        let receiver = PeerHoldings::default();
+        assert_eq!(receiver.may_be_custom(&peer, HELD), None);
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        let mut snapshot = local(&[HELD, LATER]);
+        snapshot.custom.insert(store_fingerprint(LATER));
+        publisher.update(snapshot.clone());
+        let ack = receiver.apply(peer, publisher.full());
+        assert_eq!(receiver.may_be_custom(&peer, HELD), Some(false));
+        assert_eq!(receiver.may_be_custom(&peer, LATER), Some(true));
+        snapshot.custom.clear();
+        snapshot.custom.insert(store_fingerprint(HELD));
+        publisher.update(snapshot);
+        let delta = publisher.message_for(ack).unwrap();
+        assert!(matches!(delta, HoldingsMessage::Delta { .. }));
+        receiver.apply(peer, HoldingsMessage::decode(&delta.encode()).unwrap());
+        assert_eq!(receiver.may_be_custom(&peer, HELD), Some(true));
+        assert_eq!(receiver.may_be_custom(&peer, LATER), Some(false));
     }
 
     /// Two LAN-confined lan-share nodes: the publisher's full set and then its delta reach

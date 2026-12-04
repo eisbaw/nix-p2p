@@ -506,9 +506,10 @@ impl RawServeDecision for PeerFabricRawServe {
         self.will_serve_raw_sized(nar_hash, 0).await
     }
 
-    /// Rewrite to raw only when a provider is alive and predicted FASTER than the upstream
-    /// for this NAR: its raw `nar_size` from the peer against the upstream's FileSize, from
-    /// measured RTT, TTFB and bandwidth (TASK-337, TASK-341; [`peer_fabric::transfer_stats`]).
+    /// Rewrite to raw only when a provider is alive and not KNOWN slower than the upstream
+    /// for this NAR (an upstream narinfo is public by definition): its raw `nar_size` from
+    /// the peer against the upstream's FileSize, from measured RTT, TTFB, calibration and
+    /// bandwidth (TASK-337, TASK-341; [`peer_fabric::transfer_stats`]).
     async fn will_serve_raw_sized(&self, nar_hash: &str, nar_size: u64) -> bool {
         // Not a canonical NarHash -> cannot be a p2p key -> never rewrite to raw.
         let Ok(canonical) = NarHashKey::from_str(nar_hash) else {
@@ -520,7 +521,7 @@ impl RawServeDecision for PeerFabricRawServe {
                 .peer_rtt(provider)
                 .map(|rtt| rtt.as_millis() as u64);
             self.fabric.peer_usable(provider)
-                && peer_fabric::transfer_stats::global().peer_beats_upstream(
+                && !peer_fabric::transfer_stats::global().peer_known_slower(
                     &provider.to_hex(),
                     rtt_ms,
                     canonical.as_bytes(),
