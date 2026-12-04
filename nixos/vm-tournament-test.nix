@@ -414,10 +414,12 @@ pkgs.testers.runNixOSTest {
     def daemon_usage(m):
         """(CPU ms, current bytes, peak bytes) of the nix-p2p daemon unit, from systemd."""
         out = m.succeed(
-            "systemctl show nix-p2p-daemon -p CPUUsageNSec -p MemoryCurrent -p MemoryPeak --value"
-        ).split()
-        vals = [int(v) if v.isdigit() else -1 for v in out]
-        return vals[0] // 1_000_000 if vals[0] >= 0 else -1, vals[1], vals[2] if len(vals) > 2 else -1
+            "systemctl show nix-p2p-daemon -p CPUUsageNSec -p MemoryCurrent -p MemoryPeak"
+        )
+        props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        num = lambda k: int(props[k]) if props.get(k, "").isdigit() else -1
+        cpu = num("CPUUsageNSec")
+        return (cpu // 1_000_000 if cpu >= 0 else -1), num("MemoryCurrent"), num("MemoryPeak")
 
     def realise_once(arm):
         fresh_store()
@@ -485,7 +487,9 @@ pkgs.testers.runNixOSTest {
         peer.succeed("nix-store --realise " + " ".join(paths) + " >/dev/null 2>&1")
         start = time.monotonic_ns()
         last, stable_since = published_count(), time.monotonic_ns()
-        while time.monotonic_ns() - stable_since < 3_000_000_000:
+        # The daemon waits for a quiet store (2 s) before admitting; 6 s without a new
+        # publication means it is done.
+        while time.monotonic_ns() - stable_since < 6_000_000_000:
             if time.monotonic_ns() - start > 180_000_000_000:
                 break
             peer.sleep(1)

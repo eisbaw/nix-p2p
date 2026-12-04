@@ -500,10 +500,11 @@ impl PeerFabric for Libp2pFabric {
         self.ledger.as_ref()
     }
 
-    /// A provider that stopped answering LAN pings is not usable (TASK-337).
+    /// A provider that stopped answering LAN pings (TASK-337), or is overdue on one
+    /// (TASK-335), is not usable.
     fn peer_usable(&self, provider: &NodeId) -> bool {
         crate::keys::peer_id_of_provider(provider)
-            .is_none_or(|peer| !self.handle().peer_down(&peer))
+            .is_none_or(|peer| !self.handle().peer_unusable(&peer))
     }
 
     /// From the LAN holdings exchange (TASK-335). Authoritative only when every LAN-connected
@@ -514,7 +515,7 @@ impl PeerFabric for Libp2pFabric {
         handle.lan_holdings_protocol().ok()?;
         let mut holders = Vec::new();
         for (peer, _) in handle.lan_connected_peers() {
-            if handle.peer_down(&peer) {
+            if handle.peer_unusable(&peer) {
                 continue;
             }
             if handle.lan_holdings().may_hold_nar(&peer, nar_hash_sha256)? {

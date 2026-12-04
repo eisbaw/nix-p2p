@@ -395,6 +395,8 @@ pub struct LocalLanMetadata {
     store_scan: tokio::sync::Mutex<StoreScan>,
     /// New store paths found by a rescan, admitted by the index task's next poll.
     pending_admission: Mutex<Vec<String>>,
+    /// How often each name was found not valid yet (bounded retries).
+    admission_attempts: Mutex<HashMap<String, u32>>,
 }
 
 /// When the store directory was last listed, and how long that took.
@@ -425,6 +427,8 @@ const STORE_INDEX_POLL: Duration = Duration::from_secs(1);
 const STORE_RESCAN_SPACING: u32 = 20;
 /// New store paths are admitted once no new path appeared for this long.
 const STORE_QUIET_BEFORE_ADMISSION: Duration = Duration::from_secs(2);
+/// Background admission attempts for a path that `nix path-info` does not report valid.
+const ADMISSION_ATTEMPTS: u32 = 10;
 /// Paths per `nix path-info` call when admitting new arrivals.
 const PATH_INFO_BATCH: usize = 64;
 
@@ -580,6 +584,7 @@ impl LocalLanMetadata {
             store_names: Mutex::new(None),
             store_scan: tokio::sync::Mutex::new(StoreScan::default()),
             pending_admission: Mutex::new(Vec::new()),
+            admission_attempts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -949,9 +954,19 @@ impl LocalLanMetadata {
                 .map(|name| self.store_dir.join(name).to_string_lossy().into_owned())
                 .collect();
             let texts: Vec<&str> = paths.iter().map(String::as_str).collect();
-            // A path still being written is not valid yet; Nix registers it after the
-            // directory appears. It is admitted on demand or on the next store change.
-            for (path, info) in path_info_many(&texts).await {
+            let infos = path_info_many(&texts).await;
+            // A path still being written is not valid yet (Nix registers it after its
+            // directory appears): queue it again for the next quiet window, a bounded
+            // number of times.
+            let valid: HashSet<&str> = infos.iter().map(|(path, _)| path.as_str()).collect();
+            let not_valid: Vec<String> = chunk
+                .iter()
+                .zip(&paths)
+                .filter(|(_, path)| !valid.contains(path.as_str()))
+                .map(|(name, _)| name.clone())
+                .collect();
+            self.requeue_not_valid(not_valid);
+            for (path, info) in infos {
                 let Some(hash) = std::path::Path::new(&path)
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -979,6 +994,34 @@ impl LocalLanMetadata {
             }
         }
         while tasks.join_next().await.is_some() {}
+    }
+
+    fn requeue_not_valid(&self, names: Vec<String>) {
+        if names.is_empty() {
+            return;
+        }
+        let mut attempts = self
+            .admission_attempts
+            .lock()
+            .expect("admission attempts poisoned");
+        if attempts.len() > ANSWER_CACHE_MAX {
+            attempts.clear();
+        }
+        let mut retry = Vec::new();
+        for name in names {
+            let tried = attempts.entry(name.clone()).or_insert(0);
+            *tried += 1;
+            if *tried <= ADMISSION_ATTEMPTS {
+                retry.push(name);
+            } else {
+                tracing::debug!(%name, "store path never became valid; not admitting it in the background");
+            }
+        }
+        tracing::debug!(count = retry.len(), "store paths not valid yet; retrying");
+        self.pending_admission
+            .lock()
+            .expect("pending admission poisoned")
+            .extend(retry);
     }
 
     async fn announce(&self, provisions: &[crate::StoreProvision]) -> Option<()> {

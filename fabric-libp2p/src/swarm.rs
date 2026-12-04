@@ -894,8 +894,14 @@ impl SwarmHandle {
         self.liveness.is_down(peer)
     }
 
+    /// Down, or overdue on its pings (see [`crate::liveness::PeerLiveness::overdue`]): not a
+    /// provider or LAN metadata candidate right now.
+    pub fn peer_unusable(&self, peer: &PeerId) -> bool {
+        self.liveness.is_down(peer) || self.liveness.overdue(peer)
+    }
+
     pub(crate) fn metadata_peer_backed_off(&self, peer: PeerId) -> bool {
-        if self.liveness.is_down(&peer) {
+        if self.peer_unusable(&peer) {
             return true;
         }
         let mut backoff = self
@@ -2823,8 +2829,14 @@ impl Worker {
             SwarmEvent::ConnectionClosed {
                 peer_id,
                 connection_id,
+                num_established,
                 ..
             } => {
+                // No connection, no pings: "overdue" means nothing for this peer until the
+                // next connection answers one (a retained LAN route stays a candidate).
+                if num_established == 0 {
+                    self.liveness.disconnected(peer_id);
+                }
                 if let Some(PendingExactDial::Active { reply, .. }) =
                     self.pending_exact_dials.remove(&connection_id)
                 {

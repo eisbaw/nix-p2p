@@ -35,7 +35,12 @@ struct State {
     rtt: Option<Duration>,
     /// Smoothed RTT, srtt = 7/8 srtt + 1/8 sample (RFC 6298).
     srtt: Option<Duration>,
+    /// When the last ping was answered.
+    last_ok: Option<std::time::Instant>,
 }
+
+/// Slack on top of [`PING_INTERVAL`] + RTT timeout for timer jitter on a loaded host.
+pub const PING_STALE_SLACK: Duration = Duration::from_millis(100);
 
 /// Floor of a RTT-derived LAN timeout: a 1 ms LAN must still tolerate a scheduling hiccup.
 pub const RTT_TIMEOUT_FLOOR: Duration = Duration::from_millis(20);
@@ -74,6 +79,7 @@ impl PeerLiveness {
             s.missed = 0;
             s.rtt = Some(rtt);
             s.srtt = Some(smooth(s.srtt, rtt));
+            s.last_ok = Some(std::time::Instant::now());
             s.down_since = None;
             std::mem::replace(&mut s.down, false)
         })
@@ -117,6 +123,30 @@ impl PeerLiveness {
                 && s.down_since
                     .is_some_and(|t| t.elapsed() < REDIAL_DOWN_PEER_AFTER)
         })
+    }
+
+    /// Is `peer` overdue? Its last answer is older than one [`PING_INTERVAL`] plus its RTT
+    /// timeout (max(20 ms, 4 x srtt)) plus [`PING_STALE_SLACK`]. A frozen peer keeps its TCP
+    /// connection and the ping only FAILS after libp2p's stream negotiation timeout (~15 s
+    /// measured in the VM tournament), so a missed answer is the first sign; this makes it
+    /// unusable for provider selection after ~1.1 s on a 1 ms LAN. Not DOWN (no kad change):
+    /// the next answer clears it. Unknown or never-answered peers are not overdue.
+    pub fn overdue(&self, peer: &PeerId) -> bool {
+        let peers = self.peers.lock().expect("peer liveness poisoned");
+        peers.get(peer).is_some_and(|s| match (s.last_ok, s.srtt) {
+            (Some(at), Some(srtt)) => {
+                at.elapsed() > PING_INTERVAL + rtt_timeout(srtt) + PING_STALE_SLACK
+            }
+            _ => false,
+        })
+    }
+
+    /// The last connection to `peer` closed: forget when it last answered a ping.
+    pub fn disconnected(&self, peer: PeerId) {
+        let mut peers = self.peers.lock().expect("peer liveness poisoned");
+        if let Some(s) = peers.get_mut(&peer) {
+            s.last_ok = None;
+        }
     }
 
     /// Smoothed ping round trip, if any ping was answered.
@@ -173,5 +203,27 @@ mod tests {
             rtt_timeout(Duration::from_millis(20)),
             Duration::from_millis(80)
         );
+    }
+
+    #[test]
+    fn a_peer_is_overdue_one_interval_plus_its_rtt_timeout_after_its_last_answer() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        assert!(!live.overdue(&p), "unknown peers are not overdue");
+        live.ping_ok(p, Duration::from_millis(1));
+        assert!(!live.overdue(&p));
+        let ago = |d| Some(std::time::Instant::now() - PING_INTERVAL - d);
+        live.with(p, |s| s.last_ok = ago(Duration::from_millis(200)));
+        assert!(live.overdue(&p), "1.2 s without an answer on a 1 ms LAN");
+        // A 100 ms WireGuard peer gets 400 ms more before it is overdue.
+        let wg = PeerId::random();
+        live.ping_ok(wg, Duration::from_millis(100));
+        live.with(wg, |s| s.last_ok = ago(Duration::from_millis(300)));
+        assert!(!live.overdue(&wg));
+        live.ping_ok(p, Duration::from_millis(1));
+        assert!(!live.overdue(&p), "an answer clears it");
+        live.with(p, |s| s.last_ok = ago(Duration::from_millis(200)));
+        live.disconnected(p);
+        assert!(!live.overdue(&p), "a disconnected peer is not overdue");
     }
 }
