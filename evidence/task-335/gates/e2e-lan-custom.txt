@@ -1,0 +1,8 @@
+=== e2e start 2026-12-04T15:02:27Z rev efcab5a62831ecd33404c87587cdf6f888bae475 load 8.12 14.04 15.95 11/1837 122178
+  => libp2p-lan-custom-private-bootstrap: PASS
+=== summary ===
+  PASS libp2p-lan-custom-build (37/37 checks, 206.9s)
+  PASS libp2p-lan-custom-private-bootstrap (38/38 checks, 165.6s)
+e2e: ALL SCENARIOS PASSED
+e2e rc=0
+=== end 2026-12-04T15:10:55Z load 7.53 11.77 14.54 8/1888 219163

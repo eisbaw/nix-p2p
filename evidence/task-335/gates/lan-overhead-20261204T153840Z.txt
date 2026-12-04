@@ -1,0 +1,24 @@
+lan-overhead 20261204T153840Z (quick grid) - upstream RTT 50 ms, cap 20 MiB/s, shaping ASSERTED
+narinfo: p50/p90/p99/max ms, >1s count; realise: wall ms (rc, nix 404s, upstream NARs/closure)
+  direct@0          c16 63/66/67/67 >1s=0 | realise j16 705[828, 705, 694] (rc=0 404=0 up=99/99) | warm j16 350[399, 350, 330] (up=99/99 reqs=99)
+  control@0         c16 64/68/69/69 >1s=0 | warm p50=0 | realise j16 692[692, 705, 686] (rc=0 404=0 up=99/99) | warm j16 328[350, 320, 328] (up=99/99 reqs=99)
+  full@0            c16 72/74/76/76 >1s=0 | warm p50=0 | realise j16 329[174, 329, 333] (rc=0 404=2 up=2/99) | warm j16 68[61, 68, 81] (up=0/99 reqs=0)
+                    markers {'p2p_miss_fallback': 2, 'provider_discovered': 198}
+  healthy@0         c16 73/74/75/75 >1s=0 | warm p50=0 | realise j16 511[511, 521, 509] (rc=0 404=0 up=51/99) | warm j16 257[257, 222, 262] (up=51/99 reqs=51)
+                    markers {'provider_discovered': 96}
+  unreachable@0     c16 5081/5084/5084/5084 >1s=16 | warm p50=0 | realise j16 5705[5705, 5715, 1811] (rc=0 404=0 up=99/99) | warm j16 367[367, 345, 376] (up=99/99 reqs=99)
+vs direct (arm / direct, fail if > max(5%, 10 ms)):
+  control@0         ok         narinfo_c16_p50_ms 64/63 | narinfo_c16_p99_ms 69/67 | realise_j16_ms 692/705 | realise_warm_j16_ms 328/350
+  full@0            ok         narinfo_c16_p50_ms 72/63 | narinfo_c16_p99_ms 76/67 | realise_j16_ms 329/705 | realise_warm_j16_ms 68/350
+  healthy@0         ok         narinfo_c16_p50_ms 73/63 | narinfo_c16_p99_ms 75/67 | realise_j16_ms 511/705 | realise_warm_j16_ms 257/350
+  unreachable@0     FAIL narinfo_c16_p50_ms,narinfo_c16_p99_ms,realise_j16_ms narinfo_c16_p50_ms 5081/63 | narinfo_c16_p99_ms 5084/67 | realise_j16_ms 5705/705 | realise_warm_j16_ms 367/350
+verdict: stall REPRODUCED; attribution: TASK-310
+  stall: unreachable@0 narinfo c16: 16/16 requests > 1000 ms (control: 0), max 5084 ms
+  stall: unreachable@0 realise j16: 5705 ms vs control 692 ms
+  TASK-310 [raw-rewrite-404]: full@0 realise j16: Nix hit 2 'does not exist' 404s; daemon logged 0 no-URL fallbacks
+
+lan-overhead: report /home/mpedersen/topics/nix-p2p-task-335/artifacts/lan-overhead/20261204T153840Z/report.json
+lan-overhead: GATE FAILED (slower than direct): ['unreachable@0']
+error: recipe `lan-overhead` failed on line 825 with exit code 1
+host load: === lan-overhead start 2026-12-04T15:38:39Z load 11.21 15.51 16.83 3/1693 548021
+lan-overhead rc=1 end 2026-12-04T15:42:02Z load 5.73 9.61 14.17 16/1810 578815
