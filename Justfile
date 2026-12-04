@@ -571,6 +571,26 @@ value-thesis-vm: _headroom _python
     cp "$out"/peer-*.json evidence/task-282/peer/
     echo "wrote $(ls evidence/task-282/peer/peer-*.json | wc -l) peer capture(s) to evidence/task-282/peer/"
 
+# Lock the tournament closure's narinfos from cache.nixos.org (needs network; default attr mpv).
+vm-tournament-lock *ARGS: _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/vm_tournament_cdn.py lock {{ ARGS }}
+
+# Measure this host's cache.nixos.org RTT + bandwidth into nixos/vm-tournament/cdn-link.json.
+vm-tournament-measure: _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/vm_tournament_cdn.py measure
+
+# Run the nix-p2p vs direct KVM tournament (`wg` = 20 ms LAN) and keep results in evidence/task-340.
+vm-tournament variant="": _headroom
+    #!/usr/bin/env bash
+    set -euo pipefail
+    attr=vm-tournament{{ if variant == "" { "" } else { "-" + variant } }}
+    out=$(nix build -L --no-link --print-out-paths ".#${attr}")
+    dest="evidence/task-340/$(date -u +%Y%m%dT%H%M%SZ)-${attr}"
+    mkdir -p "${dest}"
+    cp "${out}/results.json" "${out}/results.txt" "${dest}/"
+    cat "${dest}/results.txt"
+    echo "wrote ${dest}"
+
 # Re-derive the value-thesis verdict from the raw CDN+peer captures (fail-closed).
 value-thesis: _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/value_thesis.py finalize

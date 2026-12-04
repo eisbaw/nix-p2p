@@ -366,6 +366,18 @@
           inherit pkgs daemonLibp2p;
         };
 
+        # TASK-340: nix-p2p vs direct on the real mpv closure, cold and warm, through a
+        # real nix-daemon; upstream shaped to the host's measured cache.nixos.org link.
+        # PACKAGES, not checks (need /dev/kvm); `just vm-tournament [wg]` builds them.
+        vm-tournament = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+        };
+        # The same with a WireGuard-like 20 ms LAN round trip.
+        vm-tournament-wg = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          lanRttMs = 20;
+        };
+
         # TASK-258 SPIKE: the Mainline peer-address rendezvous KVM VM e2e — two NAT'd VMs that
         # cannot connect directly + a LOCAL Mainline DHT node on the public segment; node A
         # announces, node B boots ~10s later and discovers A via BEP5 despite the NAT. A
