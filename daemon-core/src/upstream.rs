@@ -57,9 +57,13 @@
 //!
 //! Wave-1 simplifications, sound for the transparent proxy and documented so
 //! they are not mistaken for bugs:
-//!   * one upstream connection per request (`Connection: close` semantics via a
-//!     fresh handshake). No pooling; Nix reconnects anyway. Pooling is a
-//!     measurable-first optimisation, not correctness.
+//!   * HTTP/1.1 keep-alive: a connection is reused once its previous response
+//!     body has been read (`idle`, at most [`MAX_IDLE_CONNECTIONS`]). A fresh
+//!     connection per request cost TCP + TLS setup (2-3 round trips to
+//!     cache.nixos.org) on every narinfo and NAR, which Nix's own pooled client
+//!     does not pay (lan-share overhead goal, 2026-12-03). A request that fails
+//!     on a reused connection before its headers arrive is retried once on a
+//!     fresh one (GET is idempotent).
 //!   * HTTP/1.1 only, over both plain and TLS. cache.nixos.org serves h1.1 on
 //!     the same origin, so the daemon reaches it; an h2-ONLY upstream still fails
 //!     closed (above). h2/ALPN negotiation remains a later concern.
@@ -454,7 +458,12 @@ pub struct UpstreamHttp {
     transport: Transport,
     /// The frozen `tls-upstream-v1` connect budget; used only on the TLS path.
     tls_budget: TlsBudget,
+    /// Keep-alive connections, shared by clones. See the module doc.
+    idle: Arc<std::sync::Mutex<Vec<http1::SendRequest<Empty<Bytes>>>>>,
 }
+
+/// Bound on pooled keep-alive upstream connections (Nix runs 16 jobs by default).
+pub const MAX_IDLE_CONNECTIONS: usize = 32;
 
 /// `host:port`, dropping the port when it is the scheme default (80 for http,
 /// 443 for https) so the `Host:` header matches what a browser sends to the CDN.
@@ -513,6 +522,7 @@ impl UpstreamHttp {
             body_idle_timeout: Duration::from_millis(BODY_IDLE_TIMEOUT_MS),
             transport: Transport::Plain,
             tls_budget: TlsBudget::tls_upstream_v1(),
+            idle: Default::default(),
         }
     }
 
@@ -536,6 +546,7 @@ impl UpstreamHttp {
                 server_name,
             },
             tls_budget: TlsBudget::tls_upstream_v1(),
+            idle: Default::default(),
         })
     }
 
@@ -620,6 +631,14 @@ impl UpstreamHttp {
         // the header wait we grant the upstream is decremented by our own connect
         // setup - a genuine shrinking shared deadline, not a fresh full timeout.
         let hop_start = Instant::now();
+        // A failure on a pooled connection (closed by the upstream meanwhile) falls
+        // through to one fresh connection below.
+        if let Some(mut sender) = self.take_idle()
+            && let Ok(response) = self.request_on(&mut sender, path, budget, hop_start).await
+        {
+            self.put_idle(sender);
+            return Ok(response);
+        }
         match &self.transport {
             Transport::Plain => {
                 let stream = timeout(
@@ -727,11 +746,44 @@ impl UpstreamHttp {
             .await
             .map_err(|e| SourceError::Upstream(format!("handshake: {e}")))?;
         // The connection driver must run concurrently with body streaming; it
-        // ends when the body is fully read or dropped.
+        // ends when the connection closes (every sender for it dropped, or the
+        // upstream hung up).
         tokio::spawn(async move {
             let _ = conn.await;
         });
+        let response = self
+            .request_on(&mut sender, path, budget, hop_start)
+            .await?;
+        self.put_idle(sender);
+        Ok(response)
+    }
 
+    /// Take a pooled connection that is ready for a new request (its previous
+    /// response body fully read), dropping closed ones.
+    fn take_idle(&self) -> Option<http1::SendRequest<Empty<Bytes>>> {
+        let mut idle = self.idle.lock().expect("upstream pool poisoned");
+        idle.retain(|s| !s.is_closed());
+        let ready = idle.iter().position(http1::SendRequest::is_ready)?;
+        Some(idle.swap_remove(ready))
+    }
+
+    /// Return a connection to the pool; it becomes reusable once the response
+    /// body sent on it has been read.
+    fn put_idle(&self, sender: http1::SendRequest<Empty<Bytes>>) {
+        let mut idle = self.idle.lock().expect("upstream pool poisoned");
+        if idle.len() < MAX_IDLE_CONNECTIONS && !sender.is_closed() {
+            idle.push(sender);
+        }
+    }
+
+    /// Send a GET for `path` on an established connection.
+    async fn request_on(
+        &self,
+        sender: &mut http1::SendRequest<Empty<Bytes>>,
+        path: &str,
+        budget: Option<Duration>,
+        hop_start: Instant,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, SourceError> {
         let uri: Uri = path
             .parse()
             .map_err(|e| SourceError::Upstream(format!("bad upstream path {path:?}: {e}")))?;
@@ -1880,6 +1932,7 @@ mod tls_tests {
                     .expect("valid server name"),
             },
             tls_budget: budget,
+            idle: Default::default(),
         }
     }
 
@@ -2520,7 +2573,56 @@ mod streaming_bounds_tests {
             body_idle_timeout: idle,
             transport: Transport::Plain,
             tls_budget: TlsBudget::tls_upstream_v1(),
+            idle: Default::default(),
         }
+    }
+
+    /// Keep-alive: sequential requests share ONE upstream connection once the previous
+    /// body has been read, and a connection the upstream closed is replaced transparently.
+    #[tokio::test]
+    async fn sequential_requests_reuse_one_keep_alive_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = accepts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let n = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::spawn(async move {
+                    // The first connection serves two requests then closes; later ones
+                    // serve until the client goes away.
+                    for served in 0.. {
+                        if n == 0 && served == 2 {
+                            return;
+                        }
+                        read_request(&mut sock).await;
+                        if sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let client = plain_client(addr, Duration::from_millis(1000));
+        for _ in 0..2 {
+            let r = client.get("/x").await.unwrap();
+            assert_eq!(r.body.collect().await.unwrap().to_bytes().as_ref(), b"ok");
+        }
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "reused"
+        );
+        // The upstream closed the first connection: the next request still succeeds.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let r = client.get("/x").await.unwrap();
+        assert_eq!(r.body.collect().await.unwrap().to_bytes().as_ref(), b"ok");
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     /// Read a request's headers off `sock` (up to the blank line) and discard them.
