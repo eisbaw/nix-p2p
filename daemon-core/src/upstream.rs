@@ -652,6 +652,7 @@ impl UpstreamHttp {
                 .map_err(|e| {
                     SourceError::Unreachable(format!("connect to {}: {e}", self.authority))
                 })?;
+                let _ = stream.set_nodelay(true);
                 self.send_over(TokioIo::new(stream), path, budget, hop_start)
                     .await
             }
@@ -691,6 +692,7 @@ impl UpstreamHttp {
                     SourceError::Unreachable(format!("tls connect to {}: {e}", self.authority))
                 })?;
 
+                let _ = stream.set_nodelay(true);
                 let handshake_cap = tls_stage_cap(
                     stage_budget(
                         self.tls_budget.total,

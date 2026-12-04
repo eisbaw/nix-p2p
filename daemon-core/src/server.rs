@@ -98,6 +98,9 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     loop {
         let (stream, _peer) = listener.accept().await?;
+        // Nagle + the client's delayed ACK stalled every streamed response (headers, then
+        // body) by ~40 ms, once per NAR and closure level (lan-overhead, 2026-12-04).
+        let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
         let app = Arc::clone(&app);
         let registration = supervisor.spawn("http-connection", async move {
