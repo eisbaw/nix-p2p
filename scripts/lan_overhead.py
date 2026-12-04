@@ -490,6 +490,7 @@ def merge_realise_runs(runs: list[dict]) -> dict:
         "closure_paths": sum(r["closure_paths"] for r in runs),
         "peer_held_paths": sum(r["peer_held_paths"] for r in runs),
         "upstream_nar_fetches": sum(r["upstream_nar_fetches"] for r in runs),
+        "upstream_requests": sum(r.get("upstream_requests", 0) for r in runs),
         "peer_served_nars": sum(r["peer_served_nars"] for r in runs),
         "nix_404": sum(r["nix_404"] for r in runs),
         "markers": markers,
@@ -801,6 +802,8 @@ def gate_vs_direct(points: list[dict], realise_c: str) -> dict:
         f"narinfo_{c}_p99_ms": ("narinfo", c, "p99_ms") for c in d.get("narinfo", {})
     }
     metrics[f"realise_{realise_c}_ms"] = ("realise", realise_c, "wall_ms")
+    if "realise_warm" in d:
+        metrics[f"realise_warm_{realise_c}_ms"] = ("realise_warm", realise_c, "wall_ms")
     for key, p in by.items():
         if p["arm"] == "direct":
             continue
@@ -848,6 +851,11 @@ def human_summary(report: dict) -> list[str]:
                 f"{' TIMEOUT' if r['timed_out'] else ''} "
                 f"(rc={r['rc']} 404={r['nix_404']} up={r['upstream_nar_fetches']}"
                 f"/{r['closure_paths']})"
+            )
+        for c, r in p.get("realise_warm", {}).items():
+            cells.append(
+                f"warm {c} {r['wall_ms']}{r.get('walls_ms', '')} (up={r['upstream_nar_fetches']}"
+                f"/{r['closure_paths']} reqs={r.get('upstream_requests', 0)})"
             )
         m = p.get("markers_total", {})
         interesting = {k: v for k, v in m.items() if v}
@@ -1261,6 +1269,7 @@ def measure_point(lab: Lab, grid: Grid, arm: str, extra: int, plan: PointPaths) 
         point["realise"] = {}
         for c in grid.realise_c:
             runs = []
+            warm_runs = []
             for rep, levels in enumerate(plan.closures[c]):
                 paths = [p for level in levels for p in level]
                 nar_urls = {
@@ -1274,42 +1283,55 @@ def measure_point(lab: Lab, grid: Grid, arm: str, extra: int, plan: PointPaths) 
                     )
                     for p in paths
                 }
-                lab.proxy_reset()
-                spec = {
-                    "argv": realise_argv(levels[0][0].store_path,
-                                         f"/tmp/cs-{tag}-j{c}r{rep}", subs,
-                                         lab.trusted_keys, c),
-                    "cache": f"/tmp/xdg-{tag}-j{c}r{rep}",
-                    "timeout_s": REALISE_TIMEOUT_S,
-                }  # fmt: skip
-                out = lab.driver("consumer", "realise", json.dumps(spec))
-                (
-                    lab.artifacts / "logs" / f"{tag}-realise-j{c}r{rep}.nix.err"
-                ).write_text(out["stderr"])
-                markers, mark = markers_since(mark)
-                proxy_records = lab.proxy_log()
-                (
-                    lab.artifacts / "logs" / f"{tag}-realise-j{c}r{rep}.proxy.json"
-                ).write_text(json.dumps(proxy_records))
-                up = upstream_nar_fetches(proxy_records, nar_urls)
-                runs.append(
-                    {
+
+                def one(phase: str) -> dict:
+                    # Cold: fresh client store AND fresh Nix narinfo cache. Warm: the same
+                    # closure again into another fresh store (NARs are fetched again), with
+                    # Nix's narinfo cache and every daemon cache left warm.
+                    lab.proxy_reset()
+                    spec = {
+                        "argv": realise_argv(levels[0][0].store_path,
+                                             f"/tmp/cs-{tag}-j{c}r{rep}-{phase}", subs,
+                                             lab.trusted_keys, c),
+                        "cache": f"/tmp/xdg-{tag}-j{c}r{rep}",
+                        "timeout_s": REALISE_TIMEOUT_S,
+                    }  # fmt: skip
+                    out = lab.driver("consumer", "realise", json.dumps(spec))
+                    name = f"{tag}-realise-j{c}r{rep}-{phase}"
+                    (lab.artifacts / "logs" / f"{name}.nix.err").write_text(
+                        out["stderr"]
+                    )
+                    nonlocal mark
+                    markers, mark = markers_since(mark)
+                    proxy_records = lab.proxy_log()
+                    (lab.artifacts / "logs" / f"{name}.proxy.json").write_text(
+                        json.dumps(proxy_records)
+                    )
+                    up = upstream_nar_fetches(proxy_records, nar_urls)
+                    return {
                         "rc": out["rc"],
                         "timed_out": out["timed_out"],
                         "wall_ms": out["wall_ms"],
                         "closure_paths": len(paths),
                         "peer_held_paths": len(peer_held(levels, arm)) if peer else 0,
                         "upstream_nar_fetches": up,
+                        "upstream_requests": len(proxy_records),
                         "peer_served_nars": max(len(paths) - up, 0)
                         if out["rc"] == 0
                         else 0,
                         "nix_404": nix_404s(out["stderr"]),
                         "markers": markers,
                     }
-                )
+
+                runs.append(one("cold"))
+                warm_runs.append(one("warm"))
             r = merge_realise_runs(runs)
             point["realise"][f"j{c}"] = r
             print(f"  realise j{c}: { {k: v for k, v in r.items() if k != 'markers'} }",
+                  flush=True)  # fmt: skip
+            w = merge_realise_runs(warm_runs)
+            point.setdefault("realise_warm", {})[f"j{c}"] = w
+            print(f"  realise warm j{c}: { {k: v for k, v in w.items() if k != 'markers'} }",
                   flush=True)  # fmt: skip
     finally:
         if hammer:
