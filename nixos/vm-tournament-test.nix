@@ -32,6 +32,10 @@
 #
 # The upstream shaping comes from nixos/vm-tournament/cdn-link.json, measured from the
 # build host (`just vm-tournament-measure`); it is recorded in the result.
+#
+# RUNTIME: about 20 min for the default (3 runs, 46 ms / 9.3 MB/s upstream, 14-core host
+# under load), dominated by 30 closure realisations of ~20-40 s each. Nix caches the
+# output, so a re-run needs a changed input or `nix store delete` of the last result.
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3 }:
 
 let
