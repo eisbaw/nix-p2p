@@ -1,0 +1,26 @@
+---
+id: TASK-339
+title: A raw-rewritten NAR URL is lost on daemon restart
+status: To Do
+assignee: []
+created_date: '2026-12-04T10:15:00Z'
+labels:
+  - reliability
+  - lan-share
+dependencies:
+  - TASK-310
+priority: medium
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Found in the TASK-338 review (review-gpt, review-opus; review-argon noted it). When the daemon rewrites a narinfo's transport lines to the raw NAR (rewrite::to_raw), the raw URL token (nar/<narhash>.nar) -> NarHash correlation is recorded only in the in-memory catalog (daemon-core/src/server.rs, respond_narinfo). The narinfo disk cache stores upstream's narinfo verbatim, so after a restart its correlation (narinfo_cache.rs meta_for_token) only knows upstream's compressed token. A warm Nix (narinfo cached for up to 30 days) that asks for the raw URL then gets an uncorrelated UpstreamPath key: the peer source refuses it, and the upstream has no file at that URL, so Nix sees a 404 and falls back to its next substituter. Related: TASK-310 (raw URL forwarded to upstream when a peer transfer fails).
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 After a daemon restart, a NAR request for a raw URL the daemon previously handed out is correlated to its NarHash (persisted, or derivable from the URL, which already is the NarHash)
+- [ ] #2 Such a request is served by a peer when one is usable, and otherwise not as a Nix-visible 404
+- [ ] #3 Test: restart between narinfo and NAR request keeps the raw URL serviceable
+<!-- AC:END -->
