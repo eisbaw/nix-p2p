@@ -1,0 +1,16 @@
+lan-overhead 20261204T230136Z (quick grid) - upstream RTT 50 ms, cap 20 MiB/s, shaping ASSERTED
+narinfo: p50/p90/p99/max ms, >1s count; realise: wall ms (rc, nix 404s, upstream NARs/closure)
+  direct@0          c16 73/82/83/83 >1s=0 | realise j16 1063[808, 1490, 1063] (rc=0 404=0 up=99/99) | warm j16 356[356, 351, 362] (up=99/99 reqs=99)
+  control@0         c16 69/71/74/74 >1s=0 | warm p50=0 | realise j16 732[732, 755, 729] (rc=0 404=0 up=99/99) | warm j16 364[357, 372, 364] (up=99/99 reqs=99)
+  full@0            c16 64/68/68/68 >1s=0 | warm p50=1 | realise j16 601[572, 646, 601] (rc=0 404=0 up=0/99) | warm j16 132[140, 129, 132] (up=0/99 reqs=0)
+                    markers {'provider_discovered': 198}
+  healthy@0         c16 64/66/68/68 >1s=0 | warm p50=0 | realise j16 705[705, 683, 1081] (rc=0 404=0 up=51/99) | warm j16 277[266, 280, 277] (up=51/99 reqs=51)
+                    markers {'provider_discovered': 96}
+  unreachable@0     c16 74/82/83/83 >1s=0 | warm p50=1 | realise j16 752[752, 737, 772] (rc=0 404=0 up=99/99) | warm j16 373[355, 373, 380] (up=99/99 reqs=99)
+vs direct (arm / direct, fail if > max(5%, 10 ms, |control - direct|)):
+  noise |control - direct| ms: narinfo_c16_p50_ms 4 | narinfo_c16_p99_ms 9 | realise_j16_ms 331 | realise_warm_j16_ms 8
+  control@0         ok         narinfo_c16_p50_ms 69/73 | narinfo_c16_p99_ms 74/83 | realise_j16_ms 732/1063 | realise_warm_j16_ms 364/356
+  full@0            ok         narinfo_c16_p50_ms 64/73 | narinfo_c16_p99_ms 68/83 | realise_j16_ms 601/1063 | realise_warm_j16_ms 132/356
+  healthy@0         ok         narinfo_c16_p50_ms 64/73 | narinfo_c16_p99_ms 68/83 | realise_j16_ms 705/1063 | realise_warm_j16_ms 277/356
+  unreachable@0     ok         narinfo_c16_p50_ms 74/73 | narinfo_c16_p99_ms 83/83 | realise_j16_ms 752/1063 | realise_warm_j16_ms 373/356
+verdict: stall not reproduced; attribution: not reproduced
