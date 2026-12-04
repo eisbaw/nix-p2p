@@ -5199,9 +5199,11 @@ mod tests {
             !result.wire.ends_with(nar_v4::COMPLETE_MARKER),
             "a failed socket must never receive COMPLETE"
         );
+        // Generous for a loaded host (about 1.5 s observed at load 30+), yet far below the
+        // serve deadline: a socket failure must unwind on its own, not wait for anything.
         assert!(
-            result.serve_elapsed < TWO_PASS_SERVE_DEADLINE,
-            "socket failure took {:?}, so the encoder channel stayed open until the serve deadline",
+            result.serve_elapsed < Duration::from_secs(10),
+            "socket failure took {:?}, so the serve waited on something instead of unwinding",
             result.serve_elapsed
         );
         assert_eq!(result.counters.admitted, 0);
