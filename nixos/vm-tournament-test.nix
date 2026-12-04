@@ -70,7 +70,9 @@ let
   }) lock.narinfos;
 
   # The upstream's document root: narinfos as served by cache.nixos.org, NAR bodies
-  # as fixed-output fetches of the exact URL the narinfo names.
+  # as fixed-output fetches of the exact URL the narinfo names. builtins.fetchurl, not
+  # pkgs.fetchurl: a compressed NAR still contains store path literals, which a
+  # fixed-output derivation is not allowed to reference.
   upstreamCache = pkgs.linkFarm "vm-tournament-upstream-cache" (
     [{
       name = "nix-cache-info";
@@ -79,7 +81,7 @@ let
     ++ map (e: { name = "${storeHashOf e.path}.narinfo"; path = pkgs.writeText "narinfo" e.text; }) entries
     ++ map (e: {
       name = e.url;
-      path = pkgs.fetchurl {
+      path = builtins.fetchurl {
         url = "https://cache.nixos.org/${e.url}";
         sha256 = lib.removePrefix "sha256:" e.fileHash;
         name = baseNameOf e.url;
