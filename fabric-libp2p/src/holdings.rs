@@ -989,6 +989,118 @@ mod tests {
         ));
     }
 
+    struct FixedSource(Mutex<LocalHoldings>);
+    impl HoldingsSource for FixedSource {
+        fn holdings(&self) -> LocalHoldings {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    fn node(seed: u8, confined: bool) -> crate::swarm::Node {
+        crate::swarm::Node::start(
+            crate::swarm::NodeConfig::new([seed; 32])
+                .with_network_scope("lan-holdings-test")
+                .with_lan_confinement(confined)
+                .with_relay_server(false),
+        )
+        .expect("test node")
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("condition within 10 s");
+    }
+
+    const HELD: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+    const LATER: &str = "zyxwvsrqpnmlkjihgfdcba9876543210";
+
+    fn local(store_hashes: &[&str]) -> LocalHoldings {
+        LocalHoldings {
+            store: store_hashes.iter().map(|h| store_fingerprint(h)).collect(),
+            nar: store_hashes
+                .iter()
+                .map(|h| nar_fingerprint(blake3::hash(h.as_bytes()).as_bytes()))
+                .collect(),
+        }
+    }
+
+    /// Two LAN-confined lan-share nodes: the publisher's full set and then its delta reach
+    /// the consumer, which answers membership locally.
+    #[tokio::test]
+    async fn lan_confined_nodes_exchange_full_holdings_then_deltas() {
+        for encoding in [HoldingsEncoding::Exact, HoldingsEncoding::Bloom] {
+            let publisher = node(141, true);
+            let consumer = node(142, true);
+            publisher
+                .handle
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = publisher.handle.listen_addrs().await.remove(0);
+            let source = Arc::new(FixedSource(Mutex::new(local(&[HELD]))));
+            let _push = publisher
+                .handle
+                .run_lan_holdings(Some((encoding, source.clone() as Arc<dyn HoldingsSource>)))
+                .unwrap();
+            let _accept = consumer.handle.run_lan_holdings(None).unwrap();
+            consumer.handle.dial(address).await.unwrap();
+            let peer = publisher.peer_id;
+            let holdings = consumer.handle.lan_holdings().clone();
+            wait_until(|| holdings.may_hold_store(&peer, HELD) == Some(true)).await;
+            assert_eq!(holdings.may_hold_store(&peer, LATER), Some(false));
+            *source.0.lock().unwrap() = local(&[HELD, LATER]);
+            wait_until(|| holdings.may_hold_store(&peer, LATER) == Some(true)).await;
+            let nar = blake3::hash(LATER.as_bytes());
+            assert_eq!(holdings.may_hold_nar(&peer, nar.as_bytes()), Some(true));
+        }
+    }
+
+    /// Public-share keeps the no-enumeration rule: a node without LAN confinement can neither
+    /// run the exchange nor accept a list, and a lan-share node's push to it is refused.
+    #[tokio::test]
+    async fn public_share_never_sends_or_accepts_a_holdings_list() {
+        let public = node(143, false);
+        let refused = public.handle.run_lan_holdings(Some((
+            HoldingsEncoding::Exact,
+            Arc::new(FixedSource(Mutex::new(local(&[HELD])))) as Arc<dyn HoldingsSource>,
+        )));
+        assert!(matches!(refused, Err(why) if why.contains("LAN confinement")));
+        assert!(public.handle.run_lan_holdings(None).is_err());
+        assert!(public.handle.lan_connected_peers().is_empty());
+
+        // A lan-share node connected to the public node: its push cannot land.
+        let lan = node(144, true);
+        lan.handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = lan.handle.listen_addrs().await.remove(0);
+        let _push = lan
+            .handle
+            .run_lan_holdings(Some((
+                HoldingsEncoding::Exact,
+                Arc::new(FixedSource(Mutex::new(local(&[HELD])))) as Arc<dyn HoldingsSource>,
+            )))
+            .unwrap();
+        let _ = public.handle.dial(address).await;
+        let public_peer = public.peer_id;
+        wait_until(|| {
+            lan.handle
+                .lan_connected_peers()
+                .iter()
+                .any(|(p, _)| *p == public_peer)
+        })
+        .await;
+        tokio::time::sleep(PUSH_TICK * 5).await;
+        assert_eq!(public.handle.lan_holdings().footprint(), (0, 0));
+        assert_eq!(public.handle.lan_holdings().generation(&lan.peer_id), None);
+    }
+
     #[test]
     fn peer_cap_refuses_one_more_peer() {
         let receiver = PeerHoldings::default();
