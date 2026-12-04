@@ -4,7 +4,7 @@ title: fabric-libp2p NAR timing tests fail under host load
 status: Done
 assignee: []
 created_date: '2026-12-04T18:12:00Z'
-updated_date: '2026-12-04T20:52:00Z'
+updated_date: '2026-12-04T21:07:00Z'
 labels:
   - tests
   - flaky
@@ -37,4 +37,11 @@ PRODUCT BUG (proc-supervisor, fixed in 4e5f06b at the supervisor's request; merg
 Evidence: 10 consecutive runs of fabric-libp2p --lib, daemon-libp2p --test multi_relay_hints and proc-supervisor --lib under stress-ng --cpu 56 --fork 8 --hdd 2 (load 31-74), all green. Plus 60/60 proc-supervisor --lib runs (4 in parallel, stress-ng with cpu/fork/hdd/vm, load ~56), where the old code failed 5/60. fmt and clippy -D warnings pass. cargo test --locked --workspace --no-fail-fast: run 1 had 7 failures in untouched libp2p integration tests (nar_transport, nat_traversal, node_locator_discovery: EADDRINUSE on port-reuse dials, kad quorum/routing misses), which pass alone 3/3; run 2 passed in full (1163 passed, 0 failed). just lint: everything passes except check-source-guard, which already fails on master (NIX_P2P_ in daemon-libp2p/src/lan_metadata.rs, a file this task does not touch).
 
 Infra note: this worktree and TASK-341 share CARGO_TARGET_DIR, and cargo's metadata hash for path packages ignores the worktree path, so concurrent builds mix sources (clippy failed against TASK-341's peer-fabric). `cargo clean -p` on the 5 packages removed 104 GiB of shared cache; the final gates used a private ~/.cache/nix-p2p-target-task344.
+
+Review round (gpt: request changes; argon, opus: merge), fixed in follow-up commits:
+- MAJOR (gpt): 4e5f06b sent the overrun SIGKILL only at the shared kill check after the stderr drain_pipe, which loops while stderr keeps yielding; the old control.cancel() killed synchronously. eefbb4f calls kill_group at the overrun site (no cancelled flag, so the allowed prefix is still delivered); the later check keeps `|| stdout_exceeded_limit` only as a retry when that kill failed.
+- MAJOR coverage (gpt, opus): new a_stdout_overrun_kills_a_live_group_with_busy_stderr_and_keeps_the_prefix (60 s producer, sleep-60 descendant, cat /dev/zero >&2, draining receiver, no cancel; finishes within 3 s, descendant gone, not success, exactly 100 bytes delivered). On 4e5f06b without `|| stdout_exceeded_limit` it times out at 3 s. It passes on 4e5f06b as-is (the busy writer did not keep drain_pipe looping on this host), so it pins "an overrun kills promptly" rather than the kill/stderr ordering; removing just one of the two kill sites is covered by the other.
+- Minor (all): the mid-body test's serve_elapsed < 600 s check could not fail; 6c136f0 makes it a fixed 10 s bound.
+- Minor (opus): the comment now says the not-a-cancel rule is for streaming mode (retain mode has no pending chunk and still cancels), and that the prefix is delivered like a chunk before EOF.
+Gates after the fixes: fmt and clippy -D warnings pass (private CARGO_TARGET_DIR); fabric-libp2p --lib and proc-supervisor --lib passed 10 of 10 runs under stress-ng --cpu 56 --fork 8 --hdd 2 (load 56-96).
 <!-- SECTION:NOTES:END -->
