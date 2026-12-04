@@ -39,6 +39,10 @@
 //!
 //! ## Miss / fallback discipline (S2)
 //!
+//! A key whose narinfo transport is not the raw NAR (passed through as-is, e.g. `xz`) is
+//! refused before any lookup (figures/warm-frozen-peer-nar-path.svg): Nix asked for
+//! upstream's compressed file, which no peer holds.
+//!
 //! A discovery [`Lookup::Miss`]/[`Lookup::Unavailable`], and an exhausted offer set, all
 //! fold to a fast [`SourceError::Unreachable`] - the clean signal a
 //! [`crate::discovery::FallbackNarSource`] turns into an upstream fetch. A deliberate size
@@ -62,7 +66,7 @@ use peer_fabric::{
 
 use crate::claim::NarHashKey;
 use crate::rewrite::RawServeDecision;
-use crate::source::{NarKey, NarSource, SourceError, UpstreamResponse};
+use crate::source::{NarCompression, NarKey, NarSource, SourceError, UpstreamResponse};
 
 /// A [`NarSource`] backed by any [`PeerFabric`]: discover via the directory, fetch over the
 /// fabric's NAR transfer. Holds the fabric as `Arc<dyn PeerFabric>` (the seam, not a
@@ -222,8 +226,23 @@ impl NarSource for PeerFabricNarSource {
         // The p2p path resolves ONLY the signed-NarHash key. An UpstreamPath is the
         // wave-1 cold-start fallback (a raw URL) a URL-less p2p source cannot serve -
         // reject it so the serving layer falls back to HTTP.
+        //
+        // A peer holds only the RAW NAR, so it may serve only a key whose narinfo says
+        // `Compression: none` (the to_raw rewrite, or an upstream raw narinfo). A narinfo
+        // passed through as-is points Nix at upstream's compressed file: raw bytes under it
+        // fail Nix's FileHash/Compression check, so refuse before any lookup and let the
+        // caller go straight upstream. Checked here, at the only producer of peer bytes, so
+        // the invariant holds whatever composes this source.
         let hash = match key {
-            NarKey::SignedNarHash { hash, .. } => hash,
+            NarKey::SignedNarHash {
+                hash, transport, ..
+            } if transport.compression == NarCompression::Raw => hash,
+            NarKey::SignedNarHash { transport, .. } => {
+                return Err(SourceError::Unreachable(format!(
+                    "narinfo transport is {:?}, not the raw NAR: no p2p lookup",
+                    transport.compression
+                )));
+            }
             NarKey::UpstreamPath(_) => {
                 return Err(SourceError::Unreachable(
                     "a p2p source cannot resolve an UpstreamPath (no URL)".to_string(),
@@ -487,13 +506,28 @@ mod shipped_path_tests {
 
     use super::PeerFabricNarSource;
     use crate::claim::NarHashKey;
-    use crate::source::{NarHash, NarKey, NarPathToken, NarSource, NarinfoTransport, SourceError};
+    use crate::source::{
+        NarCompression, NarHash, NarKey, NarPathToken, NarSource, NarinfoTransport, SourceError,
+    };
 
     fn signed_key() -> NarKey {
         NarKey::SignedNarHash {
             hash: NarHash::new(NarHashKey::from_sha256_bytes([0x11; 32]).to_string()),
+            upstream_hint: NarPathToken::new("nar/deadbeef.nar"),
+            transport: NarinfoTransport {
+                compression: NarCompression::Raw,
+            },
+        }
+    }
+
+    /// A key whose narinfo was passed through as-is (compressed transport).
+    fn compressed_key() -> NarKey {
+        NarKey::SignedNarHash {
+            hash: NarHash::new(NarHashKey::from_sha256_bytes([0x11; 32]).to_string()),
             upstream_hint: NarPathToken::new("nar/deadbeef.nar.xz"),
-            transport: NarinfoTransport::default(),
+            transport: NarinfoTransport {
+                compression: NarCompression::Compressed,
+            },
         }
     }
 
@@ -599,6 +633,72 @@ mod shipped_path_tests {
         assert_eq!(
             m2.last_lookup(),
             Some(crate::operator::LookupOutcome::Unavailable)
+        );
+    }
+
+    /// A NAR whose narinfo was passed through as-is (compressed or unstated
+    /// transport) makes NO p2p lookup and is served by the upstream; a raw-transport key still
+    /// consults the peer directory first. The directory lookup count is read off the metrics
+    /// boundary. MUTATION: dropping the transport guard in `resolve` records a lookup for the
+    /// compressed key and reddens the `(0, 0, 0)` assertions.
+    #[tokio::test]
+    async fn only_a_raw_transport_key_reaches_the_peer_directory() {
+        use crate::discovery::FallbackNarSource;
+        use crate::observ::RuntimeMetrics;
+        use crate::source::UpstreamResponse;
+        use http_body_util::BodyExt;
+
+        struct StubUpstream;
+        #[async_trait::async_trait]
+        impl NarSource for StubUpstream {
+            async fn resolve(
+                &self,
+                _key: &NarKey,
+                _expected_size: Option<u64>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: http_body_util::Full::new(bytes::Bytes::from_static(b"upstream"))
+                        .map_err(|never| match never {})
+                        .boxed(),
+                })
+            }
+        }
+
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let peer = source_over(fake_directory(Lookup::Miss)).with_metrics(metrics.clone());
+        let fallback = FallbackNarSource::new(Arc::new(peer), Arc::new(StubUpstream));
+
+        let unstated = NarKey::SignedNarHash {
+            hash: NarHash::new(NarHashKey::from_sha256_bytes([0x11; 32]).to_string()),
+            upstream_hint: NarPathToken::new("nar/deadbeef.nar.xz"),
+            transport: NarinfoTransport::default(),
+        };
+        for key in [compressed_key(), unstated] {
+            let resp = fallback.resolve(&key, None).await.expect("upstream serves");
+            let body = resp.body.collect().await.expect("body").to_bytes();
+            assert_eq!(
+                &body[..],
+                b"upstream",
+                "a non-raw key is served by upstream"
+            );
+            assert_eq!(
+                metrics.lookup_totals(),
+                (0, 0, 0),
+                "a non-raw-transport key must make no p2p lookup"
+            );
+        }
+
+        let resp = fallback
+            .resolve(&signed_key(), None)
+            .await
+            .expect("upstream serves");
+        drop(resp);
+        assert_eq!(
+            metrics.lookup_totals(),
+            (0, 1, 0),
+            "a raw-transport key still consults the peer directory first"
         );
     }
 
