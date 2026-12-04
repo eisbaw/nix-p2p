@@ -1287,7 +1287,11 @@ def measure_point(lab: Lab, grid: Grid, arm: str, extra: int, plan: PointPaths) 
                     lab.artifacts / "logs" / f"{tag}-realise-j{c}r{rep}.nix.err"
                 ).write_text(out["stderr"])
                 markers, mark = markers_since(mark)
-                up = upstream_nar_fetches(lab.proxy_log(), nar_urls)
+                proxy_records = lab.proxy_log()
+                (
+                    lab.artifacts / "logs" / f"{tag}-realise-j{c}r{rep}.proxy.json"
+                ).write_text(json.dumps(proxy_records))
+                up = upstream_nar_fetches(proxy_records, nar_urls)
                 runs.append(
                     {
                         "rc": out["rc"],
