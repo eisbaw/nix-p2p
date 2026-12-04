@@ -40,8 +40,10 @@
 # `closureFile` picks the closure (closure.json = mpv; closure-<attr>.json from
 # `just vm-tournament-lock --attr <attr>`); `minFetched` is the floor on how many of
 # its paths the consumer must actually fetch for the result to mean anything.
+# `holdingsEncoding` (exact|bloom, null = daemon default) picks the TASK-335 LAN holdings
+# encoding on both nodes; a daemon without the holdings exchange ignores it.
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
-, closureFile ? ./vm-tournament/closure.json, minFetched ? 100 }:
+, closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null }:
 
 let
   lib = pkgs.lib;
@@ -127,7 +129,11 @@ let
     systemd.services.nix-p2p-daemon.unitConfig.StartLimitIntervalSec = 0;
     # Measurement-only: the module sets no RUST_LOG, and without it the daemon's tracing
     # lines (serve completions, LAN publication, NARINFO-RACE) never reach the journal.
-    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info";
+    systemd.services.nix-p2p-daemon.environment = {
+      RUST_LOG = "info";
+    } // lib.optionalAttrs (holdingsEncoding != null) {
+      NIX_P2P_LAN_HOLDINGS_ENCODING = holdingsEncoding;
+    };
     services.nix-p2p = {
       enable = true;
       package = daemonLibp2p;
@@ -166,6 +172,7 @@ let
     lan_rtt_ms = lanRttMs;
     runs = runs;
     min_fetched = minFetched;
+    holdings_encoding = holdingsEncoding;
   };
 in
 assert runs >= 1 && minFetched >= 1 && rttMs >= 0 && bandwidthBytesPerS > 0 && lanRttMs >= 0;
@@ -222,6 +229,7 @@ pkgs.testers.runNixOSTest {
     # Journal substrings counted per run, to say where the time and the bytes went.
     MARKERS = {
         "consumer": {
+            "narinfo_lan_holder_known": "holders=1",
             "narinfo_from_lan": "from_lan=true",
             "narinfo_from_upstream": "from_lan=false",
             "provider_discovered": "daemon: discovered",
@@ -235,6 +243,7 @@ pkgs.testers.runNixOSTest {
             "nar_served_process": "two-pass bounded Bao regeneration completed",
             "nar_served_memory": "in-memory NAR served",
             "declined_busy": "in-flight budget is full",
+            "holdings_full_pushed": "LAN holdings full set pushed",
         },
     }
 
@@ -397,6 +406,14 @@ pkgs.testers.runNixOSTest {
         )
         return {k: log.count(v) for k, v in MARKERS[m.name].items()}
 
+    def daemon_usage(m):
+        """(CPU ms, current bytes, peak bytes) of the nix-p2p daemon unit, from systemd."""
+        out = m.succeed(
+            "systemctl show nix-p2p-daemon -p CPUUsageNSec -p MemoryCurrent -p MemoryPeak --value"
+        ).split()
+        vals = [int(v) if v.isdigit() else -1 for v in out]
+        return vals[0] // 1_000_000 if vals[0] >= 0 else -1, vals[1], vals[2] if len(vals) > 2 else -1
+
     def realise_once(arm):
         fresh_store()
         reachable_ms = None
@@ -416,6 +433,7 @@ pkgs.testers.runNixOSTest {
         opt = f"--option substituters {UPSTREAM}" if arm == "direct" else ""
         log_start = access_log_lines()
         cursors = {m: journal_cursor(m) for m in (consumer, peer)}
+        usage_before = {m: daemon_usage(m) for m in (consumer, peer)}
         try:
             took = ms(consumer,
                 f"NIX_REMOTE=daemon nix-store --realise {opt} {C['root']} >/dev/null 2>/tmp/realise.log "
@@ -424,8 +442,17 @@ pkgs.testers.runNixOSTest {
             if arm == "frozen":
                 peer.succeed("systemctl kill --signal=SIGCONT nix-p2p-daemon.service")
         assert_store(True)
+        usage = {}
+        for m in (consumer, peer):
+            cpu, mem, peak = daemon_usage(m)
+            usage[m.name] = {
+                "daemon_cpu_ms": cpu - usage_before[m][0] if cpu >= 0 else None,
+                "daemon_memory_bytes": mem,
+                "daemon_memory_peak_bytes": peak,
+            }
         return {
             "ms": took,
+            "daemon_usage": usage,
             "peer_reachable_wait_ms": reachable_ms,
             "upstream_gets": upstream_gets_since(log_start),
             "journal": {m.name: journal_counts(m, c) for m, c in cursors.items()},
@@ -435,16 +462,40 @@ pkgs.testers.runNixOSTest {
         ordered = sorted(values)
         return ordered[(len(ordered) - 1) // 2]
 
+    def published_count():
+        return int(peer.succeed(
+            "journalctl -u nix-p2p-daemon -o cat --no-pager | grep -c 'LAN custom metadata published' || true"
+        ).strip() or 0)
+
     def peer_holds(paths):
-        if paths:
-            peer.succeed("nix-store --realise " + " ".join(paths) + " >/dev/null 2>&1")
+        """Give the peer `paths`; return ms until its daemon stops publishing (settled).
+
+        A real holder has had its paths for a while; this lets the peer's daemon finish
+        whatever it does on new store paths (TASK-335: index, verify, announce) before the
+        arm is measured, and records how long that took. A daemon that does nothing on its
+        own settles at once.
+        """
+        if not paths:
+            return 0
+        peer.succeed("nix-store --realise " + " ".join(paths) + " >/dev/null 2>&1")
+        start = time.monotonic_ns()
+        last, stable_since = published_count(), time.monotonic_ns()
+        while time.monotonic_ns() - stable_since < 3_000_000_000:
+            if time.monotonic_ns() - start > 180_000_000_000:
+                break
+            peer.sleep(1)
+            now = published_count()
+            if now != last:
+                last, stable_since = now, time.monotonic_ns()
+        return (stable_since - start) // 1_000_000
 
     results = {}
+    settle_ms = {}
     for arm in ARMS:
         if arm == "half":
-            peer_holds(half)
+            settle_ms[arm] = peer_holds(half)
         elif arm == "full":
-            peer_holds(order)
+            settle_ms[arm] = peer_holds([p for p in order if p not in set(half)])
         with subtest(f"arm {arm}"):
             cold, warm = [], []
             for _ in range(RUNS):
@@ -481,6 +532,7 @@ pkgs.testers.runNixOSTest {
             "half_file_bytes": half_file_bytes,
         },
         "shaping_check": shaping_check,
+        "peer_settle_ms": settle_ms,
         "lan_ping_summary": lan_probe,
         "arms": results,
     }

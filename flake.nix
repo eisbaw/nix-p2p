@@ -388,6 +388,23 @@
           closureFile = ./nixos/vm-tournament/closure-texliveSmall.json;
           minFetched = 300;
         };
+        # The same three closures with the Bloom holdings encoding (exact is the default).
+        vm-tournament-bloom = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          holdingsEncoding = "bloom";
+        };
+        vm-tournament-small-bloom = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          holdingsEncoding = "bloom";
+        };
+        vm-tournament-large-bloom = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-texliveSmall.json;
+          minFetched = 300;
+          holdingsEncoding = "bloom";
+        };
 
         # TASK-258 SPIKE: the Mainline peer-address rendezvous KVM VM e2e — two NAT'd VMs that
         # cannot connect directly + a LOCAL Mainline DHT node on the public segment; node A
