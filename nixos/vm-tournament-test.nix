@@ -197,6 +197,7 @@ pkgs.testers.runNixOSTest {
     import json
     import os
     import pathlib
+    import time
 
     P = json.loads(r"""${paramsPy}""")
     C = json.loads(r"""${closurePy}""")
@@ -340,11 +341,16 @@ pkgs.testers.runNixOSTest {
         consumer.wait_until_succeeds("curl -sf http://127.0.0.1:8082/nix-cache-info", timeout=60)
 
     canary = [0]
+    REACHABLE_TIMEOUT_NS = 60 * 1_000_000_000
 
     def wait_peer_reachable():
-        # A store path only the peer holds: the consumer's daemon can resolve its narinfo
-        # only via the peer's LAN metadata. A fresh path per poll (404s are cached).
-        for _ in range(90):
+        """ms until the consumer resolves a peer-only canary via the peer; None on timeout.
+
+        The canary is a store path only the peer holds, so its narinfo can only come from
+        the peer's LAN metadata. A fresh path per poll, because 404s are cached.
+        """
+        start = time.monotonic_ns()
+        while time.monotonic_ns() - start < REACHABLE_TIMEOUT_NS:
             canary[0] += 1
             path = peer.succeed(
                 f"echo canary-{canary[0]} > /tmp/canary && nix-store --add /tmp/canary"
@@ -353,9 +359,9 @@ pkgs.testers.runNixOSTest {
                 f"curl -sf -o /dev/null --max-time 30 http://127.0.0.1:8082/{path[11:43]}.narinfo"
             )
             if rc == 0:
-                return
+                return (time.monotonic_ns() - start) // 1_000_000
             consumer.sleep(1)
-        raise Exception("consumer never resolved a peer-only canary through the peer")
+        return None
 
     def access_log_lines():
         return int(upstream.succeed("wc -l < /var/log/nginx/access.log").strip())
@@ -380,8 +386,18 @@ pkgs.testers.runNixOSTest {
 
     def realise_once(arm):
         fresh_store()
+        reachable_ms = None
         if arm != "direct":
-            wait_peer_reachable()
+            reachable_ms = wait_peer_reachable()
+            # Only a peer that was frozen before may stay unreachable; that is a result.
+            if reachable_ms is None and arm != "frozen":
+                raise Exception(f"arm {arm}: consumer cannot reach the peer")
+            # The LAN shaping only holds if libp2p talks over vlan 1 (mDNS also
+            # advertises the peer's vlan-2 address).
+            links = consumer.succeed(
+                "ss -Htn state established '( sport = :4001 or dport = :4001 )' | awk '{print $4}'"
+            ).split()
+            assert all(a.startswith("192.168.1.") for a in links), f"libp2p off the LAN: {links}"
         if arm == "frozen":
             peer.succeed("systemctl kill --signal=SIGSTOP nix-p2p-daemon.service")
         opt = f"--option substituters {UPSTREAM}" if arm == "direct" else ""
@@ -397,6 +413,7 @@ pkgs.testers.runNixOSTest {
         assert_store(True)
         return {
             "ms": took,
+            "peer_reachable_wait_ms": reachable_ms,
             "upstream_gets": upstream_gets_since(log_start),
             "journal": {m.name: journal_counts(m, c) for m, c in cursors.items()},
         }
@@ -460,7 +477,7 @@ pkgs.testers.runNixOSTest {
         f"{P['upstream_bandwidth_bytes_per_s'] // 1000} kB/s; LAN RTT {P['lan_rtt_ms']} ms; "
         f"median of {RUNS}",
         f"{'arm':<8} {'cold ms':>9} {'warm ms':>9} {'cold vs direct':>15} {'warm vs direct':>15} "
-        f"{'NARs upstream c/w':>18} {'NARs peer c/w':>14}",
+        f"{'NARs upstream c/w':>18} {'NARs peer c/w':>14} {'peer reachable c/w':>19}",
     ]
 
     def median_pair(r, pick):
@@ -470,10 +487,14 @@ pkgs.testers.runNixOSTest {
         up = median_pair(r, lambda x: x["upstream_gets"]["nar"])
         lan = median_pair(r, lambda x: x["journal"]["peer"]["nar_served_process"]
                           + x["journal"]["peer"]["nar_served_memory"])
+        reach = "/".join(
+            str(sum(x["peer_reachable_wait_ms"] is not None for x in r[k])) + f" of {RUNS}"
+            for k in ("cold_runs", "warm_runs")
+        ) if arm != "direct" else "-"
         rows.append(
             f"{arm:<8} {r['cold_median_ms']:>9} {r['warm_median_ms']:>9} "
             f"{str(r['cold_vs_direct_pct']) + '%':>15} {str(r['warm_vs_direct_pct']) + '%':>15} "
-            f"{up:>18} {lan:>14}"
+            f"{up:>18} {lan:>14} {reach:>19}"
         )
     table = "\n".join(rows)
     print(table)
