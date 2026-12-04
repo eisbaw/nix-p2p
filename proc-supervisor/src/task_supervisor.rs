@@ -850,6 +850,22 @@ mod streaming_process_tests {
         assert!(completion.stdout_exceeded_limit);
     }
 
+    /// The read that crosses the limit also carries allowed bytes: `head -c 537` is one write
+    /// below PIPE_BUF, so it is atomic and any read holding the crossing byte holds the 536
+    /// allowed bytes before it, whatever the scheduling. Those must still be delivered.
+    #[tokio::test]
+    async fn streaming_process_delivers_the_allowed_part_of_the_crossing_read() {
+        let (over, completion) =
+            run_stream("head -c 65000 /dev/zero; head -c 537 /dev/zero", 65536).await;
+        assert_eq!(
+            over.len(),
+            65536,
+            "exactly the limit is exposed when the crossing read also carries allowed bytes"
+        );
+        assert_eq!(completion.stdout_bytes_read, 65537);
+        assert!(completion.stdout_exceeded_limit);
+    }
+
     #[tokio::test]
     async fn streaming_process_reports_nonzero_after_exact_stdout() {
         let (stdout, completion) = run_stream("printf abc; exit 7", 3).await;

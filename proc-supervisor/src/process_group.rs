@@ -840,6 +840,8 @@ fn supervise_owned_process_group(
         // Discard the one bounded pending chunk and close our stdout pipe before
         // trying the channel again; otherwise a cleanup-ticket/supervisor cancel
         // can leave the worker retrying `Full` forever after the child is dead.
+        // A stdout limit overrun is NOT a cancel: it kills the group (below) but
+        // keeps the allowed prefix of the crossing read pending, exactly like EOF.
         if control.is_cancelled() {
             pending_stdout = None;
             stdout = None;
@@ -891,7 +893,6 @@ fn supervise_owned_process_group(
                         if allowed != read {
                             stdout_exceeded_limit = true;
                             stdout = None;
-                            control.cancel();
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -932,7 +933,7 @@ fn supervise_owned_process_group(
             }
         }
 
-        if control.is_cancelled() && !kill_sent {
+        if (control.is_cancelled() || stdout_exceeded_limit) && !kill_sent {
             if let Err(error) = kill_group(pgid) {
                 failures.record(error.to_string());
             } else {
@@ -1298,6 +1299,71 @@ mod tests {
             0,
             "child-free job unregisters exactly once"
         );
+    }
+
+    /// A limit overrun keeps the allowed prefix pending for the consumer, but an external cancel
+    /// still drops it: a consumer that never drains cannot hold the job open after cancel.
+    #[test]
+    fn cancellation_drops_a_pending_overrun_prefix_for_a_non_draining_receiver() {
+        let release = unique_marker("overrun-pending-release");
+        let _ = std::fs::remove_file(&release);
+        let registry = ProcessJobRegistry::default();
+        let (stdout_tx, held_full_receiver) = mpsc::channel(1);
+        let job = registry
+            .start_streaming(
+                "overrun-pending-cancel-regression",
+                ProcessJobSpec {
+                    program: PathBuf::from("sh"),
+                    // Two atomic writes: the first fills the one-slot channel, the second
+                    // crosses the 100-byte limit carrying 50 allowed bytes.
+                    args: vec![
+                        OsString::from("-c"),
+                        OsString::from(
+                            "head -c 50 /dev/zero; while [ ! -e \"$1\" ]; do sleep 0.01; done; \
+                             head -c 537 /dev/zero",
+                        ),
+                        OsString::from("overrun-pending-cancel"),
+                        release.as_os_str().to_owned(),
+                    ],
+                    environment: Vec::new(),
+                    stdout_limit: Some(100),
+                    stderr_limit: 1024,
+                },
+                stdout_tx,
+                None,
+            )
+            .expect("start streaming process");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while held_full_receiver.len() != held_full_receiver.max_capacity() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first chunk did not fill the channel"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::write(&release, b"").expect("release the crossing write");
+        while !job.control.stream_backpressured.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the overrun prefix never became a pending chunk behind the full channel"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        job.cancel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(job.wait());
+        });
+        let output = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cancel must finish the job despite the pending overrun prefix")
+            .expect("SIGKILL cleanup itself remains operational");
+        assert!(output.stdout_exceeded_limit);
+        assert_eq!(output.stdout_bytes_read, 101);
+        assert_eq!(registry.active_len(), 0, "child-free job unregisters");
+        drop(held_full_receiver);
+        let _ = std::fs::remove_file(release);
     }
 
     #[test]
