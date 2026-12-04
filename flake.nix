@@ -388,6 +388,19 @@
           closureFile = ./nixos/vm-tournament/closure-texliveSmall.json;
           minFetched = 300;
         };
+        # The small closure over WireGuard-like LAN round trips (TASK-335 AC#4).
+        vm-tournament-small-wg = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          lanRttMs = 20;
+        };
+        vm-tournament-small-wg100 = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          lanRttMs = 100;
+        };
         # The same three closures with the Bloom holdings encoding (exact is the default).
         vm-tournament-bloom = import ./nixos/vm-tournament-test.nix {
           inherit pkgs daemonLibp2p;
