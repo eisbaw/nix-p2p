@@ -287,20 +287,25 @@ async fn assert_not_opened(
     }
 }
 
+/// A pure dial-out consumer. It must not listen: with a loopback listener, P (circuit-only, but
+/// free to dial out) reaches C directly once a relayed C<->P connection exists (DCUtR dials the
+/// relayed peer's listen addresses), and the product rightly prefers that direct connection for
+/// any offer. Whether it formed before a negative fetch was a scheduling race, so the empty and
+/// wrong-relay arms could succeed over Direct instead of exercising relay authority.
 async fn start_consumer(
     seed: u8,
     scope: &str,
     r1_peer: PeerId,
     r1_address: Multiaddr,
 ) -> Arc<Libp2pFabric> {
-    let (consumer, _source, _raw) = build_libp2p_nar_source(source_config(
-        seed,
-        scope,
-        Some("/ip4/127.0.0.1/tcp/0".parse().unwrap()),
-        (r1_peer, r1_address),
-    ))
-    .await
-    .expect("production consumer builder joins through R1 only");
+    let (consumer, _source, _raw) =
+        build_libp2p_nar_source(source_config(seed, scope, None, (r1_peer, r1_address)))
+            .await
+            .expect("production consumer builder joins through R1 only");
+    assert!(
+        consumer.handle().listen_addrs().await.is_empty(),
+        "C must expose no listener; otherwise P can open a direct route that bypasses relay authority"
+    );
     consumer
 }
 
