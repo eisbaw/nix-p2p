@@ -4,7 +4,7 @@ title: LAN holdings exchange, RTT-based timeouts and a precomputed peer side
 status: In Progress
 assignee: []
 created_date: '2026-12-03T22:44:00Z'
-updated_date: '2026-12-04T17:26:00Z'
+updated_date: '2026-12-04T18:12:00Z'
 labels:
   - performance
   - lan-share
@@ -114,4 +114,6 @@ lan-overhead: the unreachable stall (narinfo p50 5081 ms) was not a regression: 
 
 ### Open
 Compression-aware scheduling between peer and upstream (mpv warm, WG peers); servable set bounded by the announce budget with no eviction; paths present before daemon start are admitted on demand only; background verification CPU on consumers; lan-overhead gate margin vs host noise; mpv Bloom run not done.
+
+2026-12-04 orchestrator: merged into master (b51c9a4). lan-overhead gate now uses max(5%, 10 ms, |control - direct|) (4108e02); on master at load 24 it still fails on narinfo p50 for full/healthy/unreachable by +17-28 ms (control within 1-3 ms of direct), consistent with the 20 ms minimum LAN head start. Carried into TASK-341 (peer vs upstream per NAR, incl. when the head start is worth it). Left In Progress until that gate passes.
 <!-- SECTION:NOTES:END -->

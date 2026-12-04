@@ -1,9 +1,10 @@
 ---
 id: TASK-341
 title: Choose peer or upstream per NAR from measured cost
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-04T18:11:00Z'
+updated_date: '2026-12-04T18:12:00Z'
 labels:
   - performance
   - lan-share

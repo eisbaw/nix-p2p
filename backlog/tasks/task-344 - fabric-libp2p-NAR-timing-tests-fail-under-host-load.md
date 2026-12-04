@@ -1,9 +1,10 @@
 ---
 id: TASK-344
 title: fabric-libp2p NAR timing tests fail under host load
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-04T18:12:00Z'
+updated_date: '2026-12-04T18:12:00Z'
 labels:
   - tests
   - flaky
