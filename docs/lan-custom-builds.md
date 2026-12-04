@@ -126,21 +126,30 @@ behavior and trust are unchanged when this feature is disabled.
 
 LAN confinement is a network boundary, not authenticated pool membership.
 Any reachable LAN peer that knows a store hash can ask whether the producer
-holds it. There is no network inventory/listing endpoint. mDNS announces node
-presence, and custom provider records stay in the existing LAN-only scope.
-Private authenticated pools remain a separate feature.
+holds it. Since TASK-335 a lan-share node also pushes its LAN-connected peers
+the fingerprints of the paths it can serve (docs/lan-holdings.md): any peer on
+the LAN-confined pool learns that list, so the pool is trusted with the
+inventory of servable paths. Nothing is listed outside LAN confinement. mDNS
+announces node presence, and custom provider records stay in the existing
+LAN-only scope. Private authenticated pools remain a separate feature.
 
 ## Data flow and bounds
 
-1. The consumer asks a bounded selection of known LAN peers for exactly one
-   store hash using `/nix-p2p/lan-share.v1/narinfo/1`. Each request uses an exact
-   LAN-authorized connection. Candidate selection rotates between requests.
-2. The producer resolves that hash locally, requires valid Nix store metadata,
-   and signs the standard Nix fingerprint, including References. A build that
+1. The consumer asks the known LAN peers whose pushed holdings contain the
+   store hash (a peer that never pushed holdings is asked as before) for exactly
+   one store hash using `/nix-p2p/lan-share.v1/narinfo/1`. Each request uses an
+   exact LAN-authorized connection. Candidate selection rotates between requests.
+   When the upstream has no answer either, the peers the holdings ruled out are
+   asked once (holdings lag a store change by one rescan and one push).
+2. The producer answers from its store index: every path that appears in the
+   store while the daemon runs is signed (standard Nix fingerprint, including
+   References), verified and published in the background, so a held path is
+   answered from the pre-signed map without a first slow lookup. A path present
+   before startup is resolved from the index and admitted on demand. A build that
    completed after daemon startup is eligible without a fetch or restart.
-3. The producer registers and verifies the NAR using the existing availability
-   index, publishes its existing LAN provider record, and returns metadata only
-   after successful publication.
+3. Admission registers and verifies the NAR using the existing availability
+   index and publishes its existing LAN provider record; metadata is returned
+   only after successful publication.
 4. The consumer verifies the configured LAN signature and requested store hash,
    normalizes unsigned transport fields, and uses the existing provider
    discovery and `/nar/4` payload path. Nix independently verifies the signature,
@@ -149,8 +158,11 @@ Private authenticated pools remain a separate feature.
 Metadata responses are capped at 64 KiB; queries have a 20-second deadline,
 eight-peer fanout, and four concurrent accepted streams. Local verification
 has two work slots and propagates its deadline to supervised dump processes.
-The existing derive ledger charges metadata work and dump bytes. Local name
-resolution scans at most 200,000 directory entries and never exports them.
+The existing derive ledger charges peer-requested metadata work and dump bytes;
+background admission of new store paths is this node's own work and is bounded
+by the two work slots and the path budget. The store index lists the store
+directory only when its mtime changes, at most once per 20x the last listing's
+duration (a 130k-entry store lists in ~200 ms).
 
 Custom supply persists registrations and verified digests, not NAR bodies.
 Its path budget is `--libp2p-announce-budget`, capped at 4,096 registrations;

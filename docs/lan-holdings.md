@@ -1,0 +1,97 @@
+# LAN holdings exchange (lan-share only)
+
+TASK-335. Owner decision 2026-12-03: inside the trusted, LAN-confined `lan_share`
+pool a node may tell its peers what it holds. `public_share`, `consume_only` and
+the public DHT keep the no-enumeration rule (PRD "Privacy invariant").
+
+## Why
+
+A peer used to become findable for a path only after a consumer's first LAN
+metadata lookup made it scan `/nix/store`, run `nix path-info`, sign, verify the
+NAR and announce it. That took longer than the 46 ms upstream narinfo, so most
+narinfos were decided "no peer": in the TASK-340 VM tournament a peer holding the
+whole mpv closure (182 paths) served 31-62 of them.
+
+## Contract
+
+* "Which live LAN peer holds X?" is a local memory probe: no network round trip
+  per narinfo or per raw-serve decision.
+* A positive is a hint, never trust. The narinfo is still LAN-signature verified,
+  the NAR still Bao-verified against the holder's signed provider record and then
+  checked by Nix. A false positive (Bloom) or a garbage-collected path costs one
+  "not held" answer or one failed peer fetch, which falls back to the upstream.
+* Down peers (ping liveness) and backed-off peers are never candidates; the
+  raw-serve decision still requires `peer_beats_upstream` (transfer stats).
+* Out of scope: authenticated pool membership (any host on the confined LAN that
+  speaks the protocol receives the list), hiding the holdings from pool members.
+
+## Protocol
+
+`/nix-p2p/<scope>/lan-holdings/1`, installed only on a LAN-confined node and
+accepted only on a LAN-provenance connection (the same gate as the LAN metadata
+protocol). The publisher pushes one message per stream; the receiver answers with
+the generation it now holds:
+
+```
+message := version:u8=1 kind:u8 generation:u64 body
+  full  := set(store hashes) set(NarHashes)
+  delta := base:u64 list(store+) list(store-) list(nar+) list(nar-)
+set     := exact (sorted u64 fingerprints) | bloom (hashes:u8, u64 words)
+ack     := generation:u64   (0: nothing held, send a full set)
+```
+
+Items are 64-bit fingerprints, `blake3(domain || item)[..8]` with domain `s` for
+the 32-character store hash and `n` for the 32 raw NarHash bytes. The publisher
+diffs its servable set every 200 ms, sends a delta to a peer whose ack is within
+the last 64 generations and a full set otherwise (new connection, restarted
+receiver, Bloom filter stale after churn), and probes in-sync peers every 10 s
+with an empty delta. A receiver drops a peer's holdings when it is no longer
+LAN-connected. Code: `fabric-libp2p/src/holdings.rs` (pure encodings, publisher
+and receiver state, then the stream IO).
+
+What a node advertises is exactly its pre-signed, servable map in
+`LocalLanMetadata` (admitted aliases plus static supply), derived on each tick,
+never stored twice.
+
+## Where the probe is used
+
+* `LanNarinfoSource`: only peers whose holdings contain the store hash are asked
+  (peers that never pushed are asked as before). The LAN head start before the
+  upstream is also asked is the slowest candidate's `max(20 ms, 4 x smoothed
+  ping RTT)` (250 ms for an unmeasured peer, 0 with no candidate). The LAN request
+  itself keeps running to its 20 s limit, so a 20-100 ms WireGuard peer or a busy
+  one is never cut off or backed off by the RTT timeout; it races the upstream.
+* `PeerFabricRawServe::will_serve_raw_sized` and `PeerFabricNarSource::resolve`,
+  through `PeerFabric::known_holders`: when every live LAN peer has pushed
+  holdings, the raw-serve decision is a probe (no kad query), and a NAR nobody
+  lists falls back at once instead of waiting out the discovery deadline. The NAR
+  fetch itself still finds the holder's signed provider record through kad.
+
+## Peer side
+
+`LocalLanMetadata` keeps an index of the store directory (store hash -> name),
+listed at startup and again only when the directory's mtime changes (spaced to
+20x the last listing's duration), and a map of pre-signed narinfos for servable
+paths. Every path that appears while the daemon runs is signed, verified,
+registered and announced in the background (two at a time, per-path and
+per-NarHash locks instead of one global lock), so a holder serves it without a
+first slow lookup. A path present before startup is admitted on demand; persisted
+aliases are re-signed at startup and servable at once. A metadata request never
+scans the store: an index miss lists it again only if it changed.
+
+## Encodings: exact vs Bloom
+
+`cargo run --release -p fabric-libp2p --example holdings_bench`; results and the
+VM tournament comparison are in `evidence/task-335/` and the TASK-335 notes. The
+default is chosen there (`--lan-holdings-encoding exact|bloom`, NixOS
+`services.nix-p2p.libp2p.lanHoldingsEncoding`).
+
+## Known gaps
+
+* The servable set is bounded by `--libp2p-announce-budget` (default 256, at most
+  4096) with no eviction: past the budget new paths are not admitted.
+* Background admission verifies every new store path (one NAR dump each); on a
+  desktop that builds a lot this is real IO. It is not charged to the peer derive
+  ledger (it is not peer-induced).
+* Candidate selection still takes at most eight LAN peers per lookup before the
+  holdings filter.

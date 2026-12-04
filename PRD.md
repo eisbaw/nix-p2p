@@ -161,6 +161,15 @@ Standing test topologies (settled, round 4, owner):
   prevent targeted membership probing of guessable public paths
   (anyone can compute the store path of any nixpkgs derivation);
   that residual leak stays documented under the public-swarm risk.
+  **Owner decision 2026-12-03 (TASK-335): one scoped exception.** Inside
+  the trusted, LAN-confined `lan_share` pool (explicit LAN signing keys,
+  LAN-only connections) each node pushes its peers the set of paths it can
+  serve (fingerprints of store hashes and NarHashes; exact or Bloom), so
+  "which LAN peer holds X?" is a local probe. The exchange is never
+  installed without LAN confinement, is refused on any non-LAN connection,
+  and does not exist for `public_share`, `consume_only` or the public DHT:
+  there the no-enumeration rule holds unchanged. A listed path is only a
+  hint; trust and integrity checks are untouched (docs/lan-holdings.md).
 
 ## What good looks like
 
@@ -759,8 +768,9 @@ consume-only configuration can suppress publication and serving yet still leak
 lookups if the operator explicitly enables a public lookup mechanism; preflight
 must say so. TASK-120 owns the single typed configuration, budgets, preflight
 and status proof. TASK-102 remains the publication gate: a public record may
-name only content established as signed-public upstream. No mode permits
-inventory enumeration.
+name only content established as signed-public upstream. No public mode permits
+inventory enumeration; the only holdings list is the LAN-confined `lan_share`
+pool's (TASK-335, see the privacy invariant above and docs/lan-holdings.md).
 
 ### Pluggable P2P substrate — the PeerFabric seam (2026-08-11)
 
