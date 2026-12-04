@@ -338,8 +338,16 @@ pkgs.testers.runNixOSTest {
 
     def fresh_store():
         # Exit status is not the oracle (deleting already-invalid paths may fail);
-        # the validity check right after is.
-        consumer.execute("NIX_REMOTE=daemon nix-store --delete $(cat /tmp/fetched) >/dev/null")
+        # the validity check right after is. Nix keeps a path that a running process has
+        # open (a daemon verifying what was just fetched), so retry for a while.
+        for _ in range(60):
+            consumer.execute("NIX_REMOTE=daemon nix-store --delete $(cat /tmp/fetched) >/dev/null 2>&1")
+            invalid = consumer.succeed(
+                "nix-store --check-validity --print-invalid $(cat /tmp/fetched)"
+            ).split()
+            if len(invalid) == len(fetched):
+                break
+            consumer.sleep(2)
         assert_store(False)
 
     trash = [0]

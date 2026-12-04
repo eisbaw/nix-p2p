@@ -808,7 +808,7 @@ impl SwarmHandle {
                         };
                         let snapshot = source.holdings();
                         if publisher.update(snapshot) {
-                            tracing::info!(
+                            tracing::debug!(
                                 generation = publisher.generation(),
                                 encoding = ?publisher.encoding(),
                                 "LAN holdings changed"

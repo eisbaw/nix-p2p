@@ -423,6 +423,8 @@ const ANSWER_CACHE_MAX: usize = 8192;
 /// 200 ms, so a store that changes constantly during a build costs <= 5% of a core).
 const STORE_INDEX_POLL: Duration = Duration::from_secs(1);
 const STORE_RESCAN_SPACING: u32 = 20;
+/// New store paths are admitted once no new path appeared for this long.
+const STORE_QUIET_BEFORE_ADMISSION: Duration = Duration::from_secs(2);
 /// Paths per `nix path-info` call when admitting new arrivals.
 const PATH_INFO_BATCH: usize = 64;
 
@@ -778,17 +780,31 @@ impl LocalLanMetadata {
                 }
                 Err(error) => tracing::warn!(%error, "LAN store index build failed"),
             }
+            let mut queued = 0;
+            let mut last_change = std::time::Instant::now();
             loop {
                 tokio::time::sleep(STORE_INDEX_POLL).await;
                 if let Err(error) = source.rescan_if_changed().await {
                     tracing::warn!(%error, "LAN store index rescan failed");
                 }
-                let added = std::mem::take(
-                    &mut *source
+                // Admit only once the store is quiet, so verification never competes with a
+                // running realise or build (and its dumps do not pin paths a GC is deleting).
+                let added = {
+                    let mut pending = source
                         .pending_admission
                         .lock()
-                        .expect("pending admission poisoned"),
-                );
+                        .expect("pending admission poisoned");
+                    if pending.len() != queued {
+                        queued = pending.len();
+                        last_change = std::time::Instant::now();
+                        Vec::new()
+                    } else if last_change.elapsed() >= STORE_QUIET_BEFORE_ADMISSION {
+                        queued = 0;
+                        std::mem::take(&mut *pending)
+                    } else {
+                        Vec::new()
+                    }
+                };
                 source.spawn_admit_new(added);
             }
         }))
