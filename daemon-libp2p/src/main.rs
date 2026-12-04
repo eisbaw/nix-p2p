@@ -61,6 +61,8 @@ struct Config {
     /// Explicit opt-out of the (default-on, TASK-29) narinfo disk cache.
     no_narinfo_cache: bool,
     lan_share_custom_builds: bool,
+    /// The LAN holdings encoding (`--lan-holdings-encoding exact|bloom`, TASK-335).
+    lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding,
     lan_signing_key_file: Option<String>,
     lan_trusted_public_keys: Vec<String>,
     store_dir: String,
@@ -420,6 +422,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         narinfo_cache_dir: None,
         no_narinfo_cache: false,
         lan_share_custom_builds: false,
+        lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
         lan_signing_key_file: None,
         lan_trusted_public_keys: Vec::new(),
         store_dir: "/nix/store".to_string(),
@@ -480,6 +483,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
             "--narinfo-cache-dir" => cfg.narinfo_cache_dir = Some(value()?),
             "--no-narinfo-cache" => cfg.no_narinfo_cache = true,
             "--lan-share-custom-builds" => cfg.lan_share_custom_builds = true,
+            "--lan-holdings-encoding" => cfg.lan_holdings_encoding = value()?.parse()?,
             "--lan-signing-key-file" => cfg.lan_signing_key_file = Some(value()?),
             "--lan-trusted-public-key" => cfg.lan_trusted_public_keys.push(value()?),
             "--store-dir" => cfg.store_dir = value()?,
@@ -1095,16 +1099,6 @@ fn provider_source_config(
 /// admission; the optional [`AvailabilityIndex`] is present in the STORE-supply mode (TASK-191)
 /// because the [`CatalogNarSupplier`] serves through the index's supply catalog and the index's
 /// `Drop` retires every registration - so the served reverse-map must outlive the process.
-/// The LAN holdings encoding, `NIX_P2P_LAN_HOLDINGS_ENCODING=exact|bloom` (default exact;
-/// the knob exists to compare the two, see docs/lan-holdings.md).
-fn lan_holdings_encoding() -> Result<fabric_libp2p::holdings::HoldingsEncoding, String> {
-    match std::env::var("NIX_P2P_LAN_HOLDINGS_ENCODING") {
-        Ok(value) => value.parse(),
-        Err(std::env::VarError::NotPresent) => Ok(fabric_libp2p::holdings::HoldingsEncoding::Exact),
-        Err(error) => Err(format!("NIX_P2P_LAN_HOLDINGS_ENCODING: {error}")),
-    }
-}
-
 struct ProviderGuard {
     lan_metadata: Option<Arc<daemon_libp2p::lan_metadata::LocalLanMetadata>>,
     _metadata_serve: Option<fabric_libp2p::metadata::LanMetadataServer>,
@@ -1663,7 +1657,7 @@ async fn install_provider(
     // TASK-335: the holdings list exists ONLY inside the LAN-confined lan-share pool; a
     // public (allowlist) plan never runs it, and the swarm refuses it without confinement.
     let holdings = if matches!(plan, PublicationPlan::Lan(_)) {
-        let encoding = lan_holdings_encoding()?;
+        let encoding = cfg.lan_holdings_encoding;
         let source = lan_metadata.as_ref().map(|source| {
             (
                 encoding,
@@ -2779,6 +2773,7 @@ mod bootstrap_guard_tests {
             narinfo_cache_dir: None,
             no_narinfo_cache: false,
             lan_share_custom_builds: false,
+            lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
             lan_signing_key_file: None,
             lan_trusted_public_keys: Vec::new(),
             store_dir: "/nix/store".to_string(),
@@ -4215,6 +4210,7 @@ mod additive_supply_tests {
             narinfo_cache_dir: None,
             no_narinfo_cache: false,
             lan_share_custom_builds: false,
+            lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
             lan_signing_key_file: None,
             lan_trusted_public_keys: Vec::new(),
             store_dir: "/nix/store".to_string(),
@@ -4371,6 +4367,18 @@ mod lan_custom_config_tests {
     fn config(flags: &[&str]) -> Result<Config, String> {
         parse_config(flags.iter().map(|flag| (*flag).to_owned()))
     }
+    #[test]
+    fn lan_holdings_encoding_defaults_to_exact_and_rejects_unknown_values() {
+        use fabric_libp2p::holdings::HoldingsEncoding;
+        assert_eq!(
+            config(&[]).unwrap().lan_holdings_encoding,
+            HoldingsEncoding::Exact
+        );
+        let bloom = config(&["--lan-holdings-encoding", "bloom"]).unwrap();
+        assert_eq!(bloom.lan_holdings_encoding, HoldingsEncoding::Bloom);
+        assert!(config(&["--lan-holdings-encoding", "cuckoo"]).is_err());
+    }
+
     #[test]
     fn custom_sharing_defaults_off_and_requires_explicit_enable_and_key() {
         let cfg = config(&[]).unwrap();

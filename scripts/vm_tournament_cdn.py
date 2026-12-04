@@ -43,6 +43,8 @@ CLOSURE_JSON = OUT_DIR / "closure.json"
 def closure_json_for(attr: str) -> Path:
     """mpv (the default tournament closure) keeps closure.json; others closure-<attr>.json."""
     return CLOSURE_JSON if attr == "mpv" else OUT_DIR / f"closure-{attr}.json"
+
+
 CDN_LINK_JSON = OUT_DIR / "cdn-link.json"
 CDN_HOST = "cache.nixos.org"
 NARINFO_SAMPLES = 20

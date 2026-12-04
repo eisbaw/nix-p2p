@@ -41,7 +41,7 @@
 # `just vm-tournament-lock --attr <attr>`); `minFetched` is the floor on how many of
 # its paths the consumer must actually fetch for the result to mean anything.
 # `holdingsEncoding` (exact|bloom, null = daemon default) picks the TASK-335 LAN holdings
-# encoding on both nodes; a daemon without the holdings exchange ignores it.
+# encoding on both nodes; null passes no flag, so an older daemon runs unchanged.
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
 , closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null }:
 
@@ -129,11 +129,7 @@ let
     systemd.services.nix-p2p-daemon.unitConfig.StartLimitIntervalSec = 0;
     # Measurement-only: the module sets no RUST_LOG, and without it the daemon's tracing
     # lines (serve completions, LAN publication, NARINFO-RACE) never reach the journal.
-    systemd.services.nix-p2p-daemon.environment = {
-      RUST_LOG = "info";
-    } // lib.optionalAttrs (holdingsEncoding != null) {
-      NIX_P2P_LAN_HOLDINGS_ENCODING = holdingsEncoding;
-    };
+    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info";
     services.nix-p2p = {
       enable = true;
       package = daemonLibp2p;
@@ -143,6 +139,7 @@ let
         profile = "lan-share";
         # Above the default 256 paths, so the large closure (texliveSmall) fits.
         announceBudget = 4096;
+        lanHoldingsEncoding = holdingsEncoding;
         stateDir = "/var/lib/nix-p2p/state";
         listen = [ "/ip4/${ipLan n}/tcp/4001" ];
         customBuilds = {
