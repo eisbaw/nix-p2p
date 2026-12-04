@@ -937,19 +937,8 @@ mod tests {
                 assert!(publisher.message_for(acked).is_none(), "in sync");
             }
             let held = holdings(10..151);
-            for item in &held.store {
-                assert_eq!(
-                    receiver
-                        .peers
-                        .lock()
-                        .unwrap()
-                        .get(&peer)
-                        .unwrap()
-                        .store
-                        .contains(*item),
-                    true
-                );
-            }
+            let state = receiver.peers.lock().unwrap().get(&peer).unwrap().clone();
+            assert!(held.store.iter().all(|item| state.store.contains(*item)));
             if encoding == HoldingsEncoding::Exact {
                 let removed = items(0..10);
                 let state = receiver.peers.lock().unwrap().get(&peer).unwrap().clone();

@@ -400,6 +400,9 @@ struct Signed {
     path: PathBuf,
     nar_hash: NarHashKey,
     bytes: Arc<[u8]>,
+    /// Holdings fingerprints of the store hash and the NarHash, computed once.
+    store_fingerprint: u64,
+    nar_fingerprint: u64,
 }
 
 /// Bound on [`LocalLanMetadata`]'s answer map: the alias budget (<= 4096) plus static supply.
@@ -727,6 +730,8 @@ impl LocalLanMetadata {
                 path: path.to_path_buf(),
                 nar_hash,
                 bytes: bytes.into(),
+                store_fingerprint: fabric_libp2p::holdings::store_fingerprint(hash),
+                nar_fingerprint: fabric_libp2p::holdings::nar_fingerprint(nar_hash.as_bytes()),
             },
         );
     }
@@ -1011,15 +1016,9 @@ impl fabric_libp2p::holdings::HoldingsSource for LocalLanMetadata {
     fn holdings(&self) -> fabric_libp2p::holdings::LocalHoldings {
         let answers = self.answers.lock().expect("LAN answer cache poisoned");
         let mut holdings = fabric_libp2p::holdings::LocalHoldings::default();
-        for (hash, signed) in answers.iter() {
-            holdings
-                .store
-                .insert(fabric_libp2p::holdings::store_fingerprint(hash));
-            holdings
-                .nar
-                .insert(fabric_libp2p::holdings::nar_fingerprint(
-                    signed.nar_hash.as_bytes(),
-                ));
+        for signed in answers.values() {
+            holdings.store.insert(signed.store_fingerprint);
+            holdings.nar.insert(signed.nar_fingerprint);
         }
         holdings
     }
