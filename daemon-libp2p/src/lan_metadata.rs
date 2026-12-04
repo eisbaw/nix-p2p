@@ -617,7 +617,10 @@ impl LocalLanMetadata {
         }
         let path = self.store_dir.join(&name);
         let info = path_info(path.to_str()?).await?;
-        self.admit(hash, path, &info, Some(ledger_key)).await
+        self.admit(hash, path, &info, Some(ledger_key))
+            .await
+            .map_err(|why| tracing::debug!(hash, why, "LAN metadata request not admitted"))
+            .ok()
     }
 
     /// The store index's file name for `hash`; a path added since the last rescan is
@@ -653,31 +656,30 @@ impl LocalLanMetadata {
         path: PathBuf,
         info: &serde_json::Value,
         ledger_key: Option<NodeId>,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Vec<u8>, &'static str> {
         let deadline = std::time::Instant::now() + LAN_METADATA_TIMEOUT;
-        let path_text = path.to_str()?.to_owned();
+        let path_text = path.to_str().ok_or("non-UTF-8 store path")?.to_owned();
         let PathMeta {
             nar_hash,
             size,
             refs,
-        } = parse_path_info(info)?;
+        } = parse_path_info(info).ok_or("unusable nix path-info metadata")?;
         if size == 0 || size > self.serve_budget.max_nar_bytes_uncompressed_nar {
-            return None;
+            return Err("NAR size outside the serve budget");
         }
         let bytes = self.signer.sign(&path_text, nar_hash, size, &refs);
         if bytes.len() > MAX_LAN_NARINFO {
-            return None;
+            return Err("signed narinfo too large");
         }
         // Existing static supply has its own publication owner. Never refresh
         // or withdraw its claim from the local-output manager.
         if self.excluded.contains(&nar_hash) {
             self.remember_answer(hash, &path, nar_hash, &bytes);
-            return Some(bytes);
+            return Ok(bytes);
         }
         let _publication = self.key_locks.lock(&nar_hash).await;
         if !self.aliases.can_admit(hash) {
-            tracing::debug!(hash, "LAN alias path budget exhausted; not admitting");
-            return None;
+            return Err("LAN alias path budget exhausted");
         }
         if let Some(ledger_key) = ledger_key
             && !self
@@ -685,9 +687,14 @@ impl LocalLanMetadata {
                 .try_admit_work(&ledger_key, size, 1)
                 .is_admitted()
         {
-            return None;
+            return Err("peer derive budget exhausted");
         }
-        let permit = self.work.clone().acquire_owned().await.ok()?;
+        let permit = self
+            .work
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "work slots closed")?;
         let index = self.index.clone();
         let aliases = self.aliases.clone();
         let store_path = StorePath::new(path.clone());
@@ -708,9 +715,12 @@ impl LocalLanMetadata {
                 .ok()
         })
         .await
-        .ok()??;
+        .map_err(|_| "admission worker panicked")?
+        .ok_or("store admission failed")?;
         let verified_ms = started.elapsed().as_millis() as u64;
-        self.announce(&provisions).await?;
+        self.announce(&provisions)
+            .await
+            .ok_or("LAN publication failed")?;
         tracing::info!(
             size,
             verified_ms,
@@ -718,7 +728,7 @@ impl LocalLanMetadata {
             "LAN custom metadata published with verified store supply"
         );
         self.remember_answer(hash, &path, nar_hash, &bytes);
-        Some(bytes)
+        Ok(bytes)
     }
 
     async fn cached_answer(&self, hash: &str) -> Option<Vec<u8>> {
@@ -946,7 +956,10 @@ impl LocalLanMetadata {
         if names.is_empty() {
             return;
         }
-        tracing::debug!(count = names.len(), "LAN store index: new paths to admit");
+        let started = std::time::Instant::now();
+        let total = names.len();
+        let mut not_valid_count = 0;
+        let mut outcomes: BTreeMap<&'static str, usize> = BTreeMap::new();
         let mut tasks = tokio::task::JoinSet::new();
         for chunk in names.chunks(PATH_INFO_BATCH) {
             let paths: Vec<String> = chunk
@@ -965,6 +978,7 @@ impl LocalLanMetadata {
                 .filter(|(_, path)| !valid.contains(path.as_str()))
                 .map(|(name, _)| name.clone())
                 .collect();
+            not_valid_count += not_valid.len();
             self.requeue_not_valid(not_valid);
             for (path, info) in infos {
                 let Some(hash) = std::path::Path::new(&path)
@@ -976,7 +990,9 @@ impl LocalLanMetadata {
                     continue;
                 };
                 while tasks.len() >= 2 {
-                    tasks.join_next().await;
+                    if let Some(Ok(outcome)) = tasks.join_next().await {
+                        *outcomes.entry(outcome).or_insert(0usize) += 1;
+                    }
                 }
                 let source = self.clone();
                 tasks.spawn(async move {
@@ -987,13 +1003,30 @@ impl LocalLanMetadata {
                         .expect("LAN answer cache poisoned")
                         .contains_key(&hash)
                     {
-                        return;
+                        return "already servable";
                     }
-                    let _ = source.admit(&hash, PathBuf::from(path), &info, None).await;
+                    match source.admit(&hash, PathBuf::from(&path), &info, None).await {
+                        Ok(_) => "admitted",
+                        Err(why) => {
+                            tracing::debug!(%path, why, "store path not admitted");
+                            why
+                        }
+                    }
                 });
             }
         }
-        while tasks.join_next().await.is_some() {}
+        while let Some(done) = tasks.join_next().await {
+            if let Ok(outcome) = done {
+                *outcomes.entry(outcome).or_insert(0usize) += 1;
+            }
+        }
+        tracing::info!(
+            total,
+            not_valid_yet = not_valid_count,
+            ?outcomes,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "LAN background admission of new store paths"
+        );
     }
 
     fn requeue_not_valid(&self, names: Vec<String>) {

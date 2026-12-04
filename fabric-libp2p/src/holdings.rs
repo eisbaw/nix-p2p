@@ -955,6 +955,62 @@ mod tests {
         }
     }
 
+    /// Random snapshot evolution, random ack loss: an exact receiver always converges to
+    /// the publisher's set, a Bloom one never misses a held item.
+    #[test]
+    fn receiver_converges_under_random_churn_and_lost_acks() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for encoding in [HoldingsEncoding::Exact, HoldingsEncoding::Bloom] {
+            let peer = PeerId::random();
+            let receiver = PeerHoldings::default();
+            let mut publisher = HoldingsPublisher::new(encoding);
+            let mut live: BTreeSet<u64> = BTreeSet::new();
+            let mut acked = 0;
+            for _ in 0..500 {
+                for _ in 0..(next() % 5) {
+                    let item = next() % 300;
+                    if next() % 3 == 0 {
+                        live.remove(&item);
+                    } else {
+                        live.insert(item);
+                    }
+                }
+                publisher.update(LocalHoldings {
+                    store: live.clone(),
+                    nar: live.iter().map(|i| i + 1000).collect(),
+                });
+                let Some(message) = publisher.message_for(acked) else {
+                    continue;
+                };
+                let message = HoldingsMessage::decode(&message.encode()).unwrap();
+                let ack = receiver.apply(peer, message);
+                if next() % 4 != 0 {
+                    acked = ack; // otherwise the ack is lost; the sender keeps the old one
+                }
+                if ack == publisher.generation() {
+                    let state = receiver.peers.lock().unwrap().get(&peer).unwrap().clone();
+                    assert!(
+                        live.iter().all(|i| state.store.contains(*i)),
+                        "{encoding:?}"
+                    );
+                    assert!(live.iter().all(|i| state.nar.contains(i + 1000)));
+                    if encoding == HoldingsEncoding::Exact {
+                        assert_eq!(
+                            state.store,
+                            HoldingsSet::Exact(live.iter().copied().collect())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_receiver_far_behind_gets_a_full_set() {
         let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
