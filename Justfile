@@ -579,9 +579,9 @@ vm-tournament-lock *ARGS: _python
 vm-tournament-measure: _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/vm_tournament_cdn.py measure
 
-# Run the nix-p2p vs direct KVM tournament (`wg` = 20 ms LAN, `small`/`large` = other
-# closures) and keep results in `evidence`. `flake` pins the code, e.g.
-# "git+file://$PWD?rev=<sha>" to measure an older commit while the tree moves on.
+# `variant`: `wg` = 20 ms LAN, `small`/`large` = other closures, `bloom` suffixes = Bloom
+# holdings. `flake` pins the code, e.g. "git+file://$PWD?rev=<sha>" for an older commit.
+# Run the nix-p2p vs direct KVM tournament and keep results in `evidence`.
 vm-tournament variant="" flake="." evidence="evidence/task-340": _headroom
     #!/usr/bin/env bash
     set -euo pipefail
