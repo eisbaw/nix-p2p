@@ -1,0 +1,7 @@
+lan-overhead 20261204T160458Z (quick grid) - upstream RTT 50 ms, cap 20 MiB/s, shaping ASSERTED
+narinfo: p50/p90/p99/max ms, >1s count; realise: wall ms (rc, nix 404s, upstream NARs/closure)
+  unreachable@0     c16 5311/5314/5315/5315 >1s=16 | warm p50=0 | realise j16 5644[6899, 5644, 1219] (rc=0 404=0 up=99/99) | warm j16 306[298, 306, 328] (up=99/99 reqs=99)
+verdict: stall REPRODUCED; attribution: not attributable yet
+  stall: unreachable@0 narinfo c16: 16/16 requests > 1000 ms (control: 0), max 5315 ms
+
+lan-overhead: report /home/mpedersen/topics/nix-p2p-task-335/artifacts/lan-overhead/20261204T160458Z/report.json

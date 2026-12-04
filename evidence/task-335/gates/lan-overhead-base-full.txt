@@ -1,0 +1,7 @@
+lan-overhead 20261204T161734Z (quick grid) - upstream RTT 50 ms, cap 20 MiB/s, shaping ASSERTED
+narinfo: p50/p90/p99/max ms, >1s count; realise: wall ms (rc, nix 404s, upstream NARs/closure)
+  full@0            c16 100/106/106/106 >1s=0 | warm p50=0 | realise j16 236[265, 232, 236] (rc=0 404=0 up=0/99) | warm j16 136[136, 115, 273] (up=1/99 reqs=3)
+                    markers {'p2p_miss_fallback': 1, 'provider_discovered': 198}
+verdict: stall not reproduced; attribution: not reproduced
+
+lan-overhead: report /home/mpedersen/topics/nix-p2p-task-335/artifacts/lan-overhead/20261204T161734Z/report.json

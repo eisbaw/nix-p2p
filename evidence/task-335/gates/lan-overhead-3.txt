@@ -1,0 +1,18 @@
+lan-overhead 20261204T161946Z (quick grid) - upstream RTT 50 ms, cap 20 MiB/s, shaping ASSERTED
+narinfo: p50/p90/p99/max ms, >1s count; realise: wall ms (rc, nix 404s, upstream NARs/closure)
+  direct@0          c16 57/59/59/59 >1s=0 | realise j16 663[634, 663, 703] (rc=0 404=0 up=99/99) | warm j16 336[336, 338, 323] (up=99/99 reqs=99)
+  control@0         c16 58/62/66/66 >1s=0 | warm p50=0 | realise j16 716[664, 717, 716] (rc=0 404=0 up=99/99) | warm j16 334[334, 332, 343] (up=99/99 reqs=99)
+  full@0            c16 77/90/91/91 >1s=0 | warm p50=0 | realise j16 299[302, 299, 221] (rc=0 404=0 up=0/99) | warm j16 184[184, 140, 262] (up=1/99 reqs=3)
+                    markers {'p2p_miss_fallback': 1, 'provider_discovered': 198}
+  healthy@0         c16 101/122/124/124 >1s=0 | warm p50=0 | realise j16 568[725, 489, 568] (rc=0 404=0 up=51/99) | warm j16 278[278, 455, 263] (up=52/99 reqs=54)
+                    markers {'p2p_miss_fallback': 1, 'provider_discovered': 96}
+  unreachable@0     c16 90/93/94/94 >1s=0 | warm p50=0 | realise j16 721[721, 743, 673] (rc=0 404=0 up=99/99) | warm j16 390[435, 390, 349] (up=99/99 reqs=99)
+vs direct (arm / direct, fail if > max(5%, 10 ms)):
+  control@0         FAIL realise_j16_ms narinfo_c16_p50_ms 58/57 | narinfo_c16_p99_ms 66/59 | realise_j16_ms 716/663 | realise_warm_j16_ms 334/336
+  full@0            FAIL narinfo_c16_p50_ms,narinfo_c16_p99_ms narinfo_c16_p50_ms 77/57 | narinfo_c16_p99_ms 91/59 | realise_j16_ms 299/663 | realise_warm_j16_ms 184/336
+  healthy@0         FAIL narinfo_c16_p50_ms,narinfo_c16_p99_ms narinfo_c16_p50_ms 101/57 | narinfo_c16_p99_ms 124/59 | realise_j16_ms 568/663 | realise_warm_j16_ms 278/336
+  unreachable@0     FAIL narinfo_c16_p50_ms,narinfo_c16_p99_ms,realise_j16_ms,realise_warm_j16_ms narinfo_c16_p50_ms 90/57 | narinfo_c16_p99_ms 94/59 | realise_j16_ms 721/663 | realise_warm_j16_ms 390/336
+verdict: stall not reproduced; attribution: not reproduced
+
+lan-overhead: report /home/mpedersen/topics/nix-p2p-task-335/artifacts/lan-overhead/20261204T161946Z/report.json
+lan-overhead: GATE FAILED (slower than direct): ['control@0', 'full@0', 'healthy@0', 'unreachable@0']
