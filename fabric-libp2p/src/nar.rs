@@ -6054,6 +6054,30 @@ mod tests {
     /// BITE: an unbounded / O(NarSize) handoff (an unbounded channel, or forwarding without
     /// the depth-bounded `send` backpressure) drives `hwm` past the bound and makes
     /// `hwm(large) >> hwm(small)` - this asserts the opposite, by integer cross-multiplication.
+    /// Wait until the stream's producer can make no more progress without the reader: the
+    /// bounded handoff is full and the meter holds a charged leaf beyond the queued ones (the
+    /// producer is parked in `send`), or the producer task has finished.
+    async fn wait_for_parked_producer(stream: &MeteredNarStream) {
+        let leaf = peer_fabric::STREAM_CHUNK_BYTES as u64;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let queued = stream.out.len() as u64;
+                let parked = stream.out.len() == stream.out.max_capacity()
+                    && stream.meter.current() > queued * leaf;
+                let finished = stream
+                    .driver
+                    .as_ref()
+                    .is_none_or(|driver| driver.is_finished());
+                if parked || finished {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the producer fills the bounded handoff or finishes");
+    }
+
     #[tokio::test]
     async fn inflight_hwm_is_bounded_and_size_independent_under_a_slow_reader() {
         async fn drain_slowly(bytes: usize) -> u64 {
@@ -6072,13 +6096,17 @@ mod tests {
             .await
             .expect("stream opens");
             let mut total: u64 = 0;
-            while let Some(chunk) = stream.next_chunk().await {
+            loop {
+                // The slowest possible reader: take a leaf only once the producer is parked on
+                // the full handoff holding one more charged leaf, or has nothing left to send.
+                // A fast reader never fills the channel, so the hwm would be meaningless, and a
+                // timed sleep let a CPU-starved Bao verifier thread fall behind the reader.
+                wait_for_parked_producer(&stream).await;
+                let Some(chunk) = stream.next_chunk().await else {
+                    break;
+                };
                 let chunk = chunk.expect("clean transfer");
                 total += chunk.len() as u64;
-                // Yield + brief sleep so the producer races ahead and FILLS the bounded
-                // channel - a fast reader never fills it, so the hwm would be meaningless.
-                tokio::task::yield_now().await;
-                tokio::time::sleep(Duration::from_micros(50)).await;
             }
             assert_eq!(total, raw.len() as u64, "delivered the whole NAR");
             assert_eq!(
