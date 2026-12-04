@@ -392,6 +392,17 @@ pub struct LocalLanMetadata {
     /// [`LocalLanMetadata::start_store_index`] (rescanned only when the directory changes).
     /// `None` until the first scan finished.
     store_names: Mutex<Option<HashMap<String, String>>>,
+    store_scan: tokio::sync::Mutex<StoreScan>,
+    /// New store paths found by a rescan, admitted by the index task's next poll.
+    pending_admission: Mutex<Vec<String>>,
+}
+
+/// When the store directory was last listed, and how long that took.
+#[derive(Default)]
+struct StoreScan {
+    mtime: Option<SystemTime>,
+    finished: Option<std::time::Instant>,
+    took: Duration,
 }
 
 /// A servable path's pre-signed narinfo and its holdings fingerprints.
@@ -565,6 +576,8 @@ impl LocalLanMetadata {
             fetched_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             answers: Mutex::new(HashMap::new()),
             store_names: Mutex::new(None),
+            store_scan: tokio::sync::Mutex::new(StoreScan::default()),
+            pending_admission: Mutex::new(Vec::new()),
         })
     }
 
@@ -577,7 +590,15 @@ impl LocalLanMetadata {
         if let Some(bytes) = self.cached_answer(hash).await {
             return Some(bytes);
         }
-        let name = self.store_name(hash)?;
+        let name = match self.store_name(hash) {
+            Some(name) => name,
+            // A path built or fetched since the last rescan (a custom build asked for
+            // right after it finished): list the store again only if it changed.
+            None => {
+                let _ = self.rescan_if_changed().await;
+                self.store_name(hash)?
+            }
+        };
         let ledger_key =
             NodeId::from_bytes(*Blake3Digest::from_raw_nar(&peer.to_bytes()).as_bytes());
         if !self.ledger.try_admit_work(&ledger_key, 0, 1).is_admitted() {
@@ -744,40 +765,71 @@ impl LocalLanMetadata {
     pub fn start_store_index(self: &Arc<Self>) -> fabric_libp2p::metadata::LanMetadataServer {
         let source = self.clone();
         fabric_libp2p::metadata::LanMetadataServer::new(tokio::spawn(async move {
-            let mut seen_mtime = None;
-            let mut first = true;
-            loop {
-                let mtime = tokio::fs::metadata(&source.store_dir)
-                    .await
-                    .and_then(|m| m.modified())
-                    .map_err(|error| tracing::warn!(%error, "store directory stat failed"))
-                    .ok();
-                let mut pause = STORE_INDEX_POLL;
-                if mtime.is_some() && mtime != seen_mtime {
-                    seen_mtime = mtime;
-                    let started = std::time::Instant::now();
-                    match source.rescan_store().await {
-                        Ok(added) => {
-                            if first {
-                                source.sign_persisted_aliases().await;
-                                tracing::info!(
-                                    paths = source.store_len(),
-                                    servable = source.servable_len(),
-                                    elapsed_ms = started.elapsed().as_millis() as u64,
-                                    "LAN store index built"
-                                );
-                            } else {
-                                source.admit_new(added).await;
-                            }
-                            first = false;
-                        }
-                        Err(error) => tracing::warn!(%error, "LAN store index rescan failed"),
-                    }
-                    pause = pause.max(started.elapsed() * STORE_RESCAN_SPACING);
+            let started = std::time::Instant::now();
+            match source.rescan_if_changed().await {
+                Ok(_) => {
+                    source.sign_persisted_aliases().await;
+                    tracing::info!(
+                        paths = source.store_len(),
+                        servable = source.servable_len(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "LAN store index built"
+                    );
                 }
-                tokio::time::sleep(pause).await;
+                Err(error) => tracing::warn!(%error, "LAN store index build failed"),
+            }
+            loop {
+                tokio::time::sleep(STORE_INDEX_POLL).await;
+                if let Err(error) = source.rescan_if_changed().await {
+                    tracing::warn!(%error, "LAN store index rescan failed");
+                }
+                let added = std::mem::take(
+                    &mut *source
+                        .pending_admission
+                        .lock()
+                        .expect("pending admission poisoned"),
+                );
+                source.spawn_admit_new(added);
             }
         }))
+    }
+
+    /// Rescan the store directory if its mtime moved since the last scan and the last scan
+    /// is at least [`STORE_RESCAN_SPACING`] of its own duration ago. Single-flight.
+    /// Names that appeared are queued for background admission (the first scan queues none).
+    async fn rescan_if_changed(&self) -> Result<(), String> {
+        let mut scan = self.store_scan.lock().await;
+        let mtime = tokio::fs::metadata(&self.store_dir)
+            .await
+            .and_then(|m| m.modified())
+            .map_err(|e| format!("stat {}: {e}", self.store_dir.display()))?;
+        if scan.mtime == Some(mtime)
+            || scan
+                .finished
+                .is_some_and(|at| at.elapsed() < scan.took * STORE_RESCAN_SPACING)
+        {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let added = self.rescan_store().await?;
+        self.pending_admission
+            .lock()
+            .expect("pending admission poisoned")
+            .extend(added);
+        *scan = StoreScan {
+            mtime: Some(mtime),
+            finished: Some(std::time::Instant::now()),
+            took: started.elapsed(),
+        };
+        Ok(())
+    }
+
+    fn spawn_admit_new(self: &Arc<Self>, added: Vec<String>) {
+        if added.is_empty() {
+            return;
+        }
+        let source = self.clone();
+        tokio::spawn(async move { source.admit_new(added).await });
     }
 
     fn store_len(&self) -> usize {
@@ -1127,14 +1179,17 @@ impl LanNarinfoSource {
         validate_lan_metadata(bytes, hash, &self.keys)
     }
 
-    /// LAN peers worth asking for `hash`: a peer that pushed holdings is asked only if its
-    /// set contains the path (a local probe, TASK-335); one that never pushed (an older
-    /// node) is asked as before. Down and backed-off peers are already excluded.
-    async fn candidates(&self, hash: &StoreHash) -> Vec<PeerId> {
+    /// LAN peers worth asking for `hash`, and the ones skipped: a peer that pushed
+    /// holdings is asked only if its set contains the path (a local probe, TASK-335); one
+    /// that never pushed (an older node) is asked as before. Down and backed-off peers are
+    /// already excluded.
+    async fn candidates(&self, hash: &StoreHash) -> (Vec<PeerId>, Vec<PeerId>) {
         let holdings = self.handle.lan_holdings();
-        let mut peers = self.handle.lan_metadata_candidates().await;
-        peers.retain(|peer| holdings.may_hold_store(peer, hash.as_str()).unwrap_or(true));
-        peers
+        self.handle
+            .lan_metadata_candidates()
+            .await
+            .into_iter()
+            .partition(|peer| holdings.may_hold_store(peer, hash.as_str()).unwrap_or(true))
     }
 
     async fn lookup(&self, hash: &StoreHash, candidates: Vec<PeerId>) -> Option<Vec<u8>> {
@@ -1144,8 +1199,13 @@ impl LanNarinfoSource {
         {
             return Some(bytes);
         }
+        self.ask_peers(hash, candidates).await
+    }
+
+    /// Ask `peers` concurrently; the first valid LAN-signed answer wins.
+    async fn ask_peers(&self, hash: &StoreHash, peers: Vec<PeerId>) -> Option<Vec<u8>> {
         let mut requests = tokio::task::JoinSet::new();
-        for peer in candidates {
+        for peer in peers {
             let handle = self.handle.clone();
             let hash = hash.as_str().to_owned();
             requests.spawn(async move { handle.fetch_lan_metadata(peer, &hash).await });
@@ -1191,7 +1251,7 @@ impl NarinfoSource for LanNarinfoSource {
             .unwrap_or(LAN_METADATA_TIMEOUT)
             .min(LAN_METADATA_TIMEOUT);
         let started = std::time::Instant::now();
-        let candidates = self.candidates(hash).await;
+        let (candidates, skipped) = self.candidates(hash).await;
         let holders = candidates.len();
         let head_start = head_start(
             candidates
@@ -1208,8 +1268,21 @@ impl NarinfoSource for LanNarinfoSource {
         });
         // Dropping this future drops the JoinHandle, which detaches (does not abort) the task.
         let lan = async move { task.await.ok().flatten() };
-        let answer =
+        let mut answer =
             race_lan_upstream(lan, self.upstream.fetch_within(hash, budget), head_start).await;
+        // Holdings lag a store change by up to one rescan plus one push. When the upstream
+        // has no answer either (a LAN-only custom build asked for right after it finished),
+        // ask the peers the holdings ruled out once, before reporting the miss.
+        if !skipped.is_empty() && !matches!(&answer, Ok(r) if r.status == 200) {
+            let second = tokio::time::timeout(limit, self.ask_peers(hash, skipped)).await;
+            if let Ok(Some(bytes)) = second {
+                tracing::info!(
+                    hash = hash.as_str(),
+                    "LAN answer from a peer whose holdings lagged"
+                );
+                answer = Ok(lan_response(bytes));
+            }
+        }
         // NIX_P2P_NARINFO_TIMING=1 logs every race outcome at info (measurement runs).
         if std::env::var_os("NIX_P2P_NARINFO_TIMING").is_some() {
             tracing::info!(
@@ -1255,6 +1328,17 @@ fn head_start(timeouts: impl Iterator<Item = Option<Duration>>) -> Duration {
         .unwrap_or(Duration::ZERO)
 }
 
+/// A LAN answer as a response: no headers (that is how the race log tells it from upstream).
+fn lan_response(bytes: Vec<u8>) -> UpstreamResponse {
+    UpstreamResponse {
+        status: 200,
+        headers: http::HeaderMap::new(),
+        body: Full::new(bytes::Bytes::from(bytes))
+            .map_err(|never| match never {})
+            .boxed(),
+    }
+}
+
 /// The TASK-309 race policy described in [`LanNarinfoSource::fetch_within`], over plain futures
 /// so it is testable without a swarm.
 async fn race_lan_upstream(
@@ -1272,13 +1356,7 @@ async fn race_lan_upstream(
         tokio::select! {
             answer = &mut lan, if !lan_done => {
                 if let Some(bytes) = answer {
-                    return Ok(UpstreamResponse {
-                        status: 200,
-                        headers: http::HeaderMap::new(),
-                        body: Full::new(bytes::Bytes::from(bytes))
-                            .map_err(|never| match never {})
-                            .boxed(),
-                    });
+                    return Ok(lan_response(bytes));
                 }
                 if let Some(response) = upstream_miss.take() {
                     return response;
