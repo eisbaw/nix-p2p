@@ -217,7 +217,9 @@ pkgs.testers.runNixOSTest {
         },
         "peer": {
             "lan_metadata_published": "LAN custom metadata published",
-            "nar_served": "two-pass bounded Bao regeneration completed",
+            # The two serve paths log different completion lines.
+            "nar_served_process": "two-pass bounded Bao regeneration completed",
+            "nar_served_memory": "in-memory NAR served",
             "declined_busy": "in-flight budget is full",
         },
     }
@@ -466,7 +468,8 @@ pkgs.testers.runNixOSTest {
 
     for arm, r in results.items():
         up = median_pair(r, lambda x: x["upstream_gets"]["nar"])
-        lan = median_pair(r, lambda x: x["journal"]["peer"]["nar_served"])
+        lan = median_pair(r, lambda x: x["journal"]["peer"]["nar_served_process"]
+                          + x["journal"]["peer"]["nar_served_memory"])
         rows.append(
             f"{arm:<8} {r['cold_median_ms']:>9} {r['warm_median_ms']:>9} "
             f"{str(r['cold_vs_direct_pct']) + '%':>15} {str(r['warm_vs_direct_pct']) + '%':>15} "

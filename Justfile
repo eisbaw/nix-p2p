@@ -584,10 +584,12 @@ vm-tournament variant="": _headroom
     #!/usr/bin/env bash
     set -euo pipefail
     attr=vm-tournament{{ if variant == "" { "" } else { "-" + variant } }}
+    load_before=$(cat /proc/loadavg)
     out=$(nix build -L --no-link --print-out-paths ".#${attr}")
     dest="evidence/task-340/$(date -u +%Y%m%dT%H%M%SZ)-${attr}"
     mkdir -p "${dest}"
     cp "${out}/results.json" "${out}/results.txt" "${dest}/"
+    printf 'before %s\nafter %s\n' "${load_before}" "$(cat /proc/loadavg)" > "${dest}/host-loadavg.txt"
     cat "${dest}/results.txt"
     echo "wrote ${dest}"
 
