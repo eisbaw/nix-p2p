@@ -38,6 +38,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DIR = ROOT / "nixos" / "vm-tournament"
 CLOSURE_JSON = OUT_DIR / "closure.json"
+
+
+def closure_json_for(attr: str) -> Path:
+    """mpv (the default tournament closure) keeps closure.json; others closure-<attr>.json."""
+    return CLOSURE_JSON if attr == "mpv" else OUT_DIR / f"closure-{attr}.json"
 CDN_LINK_JSON = OUT_DIR / "cdn-link.json"
 CDN_HOST = "cache.nixos.org"
 NARINFO_SAMPLES = 20
@@ -102,6 +107,8 @@ def self_test() -> None:
     infos = {"a": "URL: nar/a\nFileSize: 100\n", "b": "URL: nar/b\nFileSize: 900\n"}
     assert pick_bandwidth_nar(infos, 800) == ("nar/b", 900)
     assert bandwidth_bytes_per_s(1000, 500_000_000) == 2000
+    assert closure_json_for("mpv") == CLOSURE_JSON
+    assert closure_json_for("graphviz").name == "closure-graphviz.json"
     print("vm_tournament_cdn self-test: ok")
 
 
@@ -157,11 +164,12 @@ def cmd_lock(attr: str) -> None:
         "narinfos": narinfos,
     }
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    CLOSURE_JSON.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+    out = closure_json_for(attr)
+    out.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
     file_bytes = sum(int(parse_narinfo(t)["FileSize"]) for t in narinfos.values())
     print(
         f"locked {root}: {len(paths)} paths, {file_bytes // 2**20} MiB compressed "
-        f"-> {CLOSURE_JSON.relative_to(ROOT)}"
+        f"-> {out.relative_to(ROOT)}"
     )
 
 

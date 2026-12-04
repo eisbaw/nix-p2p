@@ -377,6 +377,17 @@
           inherit pkgs daemonLibp2p;
           lanRttMs = 20;
         };
+        # TASK-335 closure-size axis: small (graphviz) and large (texliveSmall, 496 paths).
+        vm-tournament-small = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+        };
+        vm-tournament-large = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-texliveSmall.json;
+          minFetched = 300;
+        };
 
         # TASK-258 SPIKE: the Mainline peer-address rendezvous KVM VM e2e — two NAT'd VMs that
         # cannot connect directly + a LOCAL Mainline DHT node on the public segment; node A

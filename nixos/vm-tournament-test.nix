@@ -36,13 +36,18 @@
 # RUNTIME: about 20 min for the default (3 runs, 46 ms / 9.3 MB/s upstream, 14-core host
 # under load), dominated by 30 closure realisations of ~20-40 s each. Nix caches the
 # output, so a re-run needs a changed input or `nix store delete` of the last result.
-{ pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3 }:
+#
+# `closureFile` picks the closure (closure.json = mpv; closure-<attr>.json from
+# `just vm-tournament-lock --attr <attr>`); `minFetched` is the floor on how many of
+# its paths the consumer must actually fetch for the result to mean anything.
+{ pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
+, closureFile ? ./vm-tournament/closure.json, minFetched ? 100 }:
 
 let
   lib = pkgs.lib;
   module = ./nix-p2p.nix;
 
-  lock = lib.importJSON ./vm-tournament/closure.json;
+  lock = lib.importJSON closureFile;
   cdn = lib.importJSON ./vm-tournament/cdn-link.json;
   rttMs = cdn.rtt_ms;
   bandwidthBytesPerS = cdn.bandwidth_bytes_per_s;
@@ -51,7 +56,7 @@ let
   lockedRoot =
     let current = builtins.unsafeDiscardStringContext pkgs.${lock.attr}.outPath; in
     if lock.root == current then lock.root
-    else throw "vm-tournament: closure.json locks ${lock.root}, but nixpkgs#${lock.attr} is now ${current}; run `just vm-tournament-lock`";
+    else throw "vm-tournament: closure.json locks ${lock.root}, but nixpkgs#${lock.attr} is now ${current}; run `just vm-tournament-lock --attr ${lock.attr}`";
 
   # `default` = null: the field is required. cache.nixos.org omits an empty References.
   narinfoFieldOr = default: key: text:
@@ -112,7 +117,8 @@ let
     virtualisation.vlans = [ 1 2 ];
     virtualisation.memorySize = 2048;
     virtualisation.cores = 4;
-    virtualisation.diskSize = 4096;
+    # Room for the system closure plus the largest locked closure (texliveSmall: 594 MiB NAR).
+    virtualisation.diskSize = 6144;
     virtualisation.writableStore = true;
     virtualisation.writableStoreUseTmpfs = false;
     networking.firewall.enable = false;
@@ -157,11 +163,12 @@ let
     upstream_bandwidth_bytes_per_s = bandwidthBytesPerS;
     lan_rtt_ms = lanRttMs;
     runs = runs;
+    min_fetched = minFetched;
   };
 in
-assert runs >= 1 && rttMs >= 0 && bandwidthBytesPerS > 0 && lanRttMs >= 0;
+assert runs >= 1 && minFetched >= 1 && rttMs >= 0 && bandwidthBytesPerS > 0 && lanRttMs >= 0;
 pkgs.testers.runNixOSTest {
-  name = "nix-p2p-vm-tournament-lan${toString lanRttMs}ms";
+  name = "nix-p2p-vm-tournament-${lock.attr}-lan${toString lanRttMs}ms";
 
   nodes = {
     consumer = { ... }: {
@@ -288,7 +295,7 @@ pkgs.testers.runNixOSTest {
         fetched = set(consumer.succeed(
             "nix-store --check-validity --print-invalid $(cat /tmp/closure)"
         ).split())
-        assert len(fetched) >= 100, f"only {len(fetched)} closure paths to fetch"
+        assert len(fetched) >= P["min_fetched"], f"only {len(fetched)} closure paths to fetch"
         consumer.succeed("cat > /tmp/fetched <<'EOF'\n" + "\n".join(sorted(fetched)) + "\nEOF")
         peer_missing = set(peer.succeed(
             "nix-store --check-validity --print-invalid $(cat /tmp/closure)"

@@ -579,17 +579,20 @@ vm-tournament-lock *ARGS: _python
 vm-tournament-measure: _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/vm_tournament_cdn.py measure
 
-# Run the nix-p2p vs direct KVM tournament (`wg` = 20 ms LAN) and keep results in evidence/task-340.
-vm-tournament variant="": _headroom
+# Run the nix-p2p vs direct KVM tournament (`wg` = 20 ms LAN, `small`/`large` = other
+# closures) and keep results in `evidence`. `flake` pins the code, e.g.
+# "git+file://$PWD?rev=<sha>" to measure an older commit while the tree moves on.
+vm-tournament variant="" flake="." evidence="evidence/task-340": _headroom
     #!/usr/bin/env bash
     set -euo pipefail
     attr=vm-tournament{{ if variant == "" { "" } else { "-" + variant } }}
     load_before=$(cat /proc/loadavg)
-    out=$(nix build -L --no-link --print-out-paths ".#${attr}")
-    dest="evidence/task-340/$(date -u +%Y%m%dT%H%M%SZ)-${attr}"
+    out=$(nix build -L --no-link --print-out-paths "{{ flake }}#${attr}")
+    dest="{{ evidence }}/$(date -u +%Y%m%dT%H%M%SZ)-${attr}"
     mkdir -p "${dest}"
     cp "${out}/results.json" "${out}/results.txt" "${dest}/"
     printf 'before %s\nafter %s\n' "${load_before}" "$(cat /proc/loadavg)" > "${dest}/host-loadavg.txt"
+    printf '%s\n' "${out}" > "${dest}/out-path.txt"
     cat "${dest}/results.txt"
     echo "wrote ${dest}"
 
