@@ -171,7 +171,10 @@ pub fn multiaddr_lan_provenance(addr: &Multiaddr) -> bool {
 /// `pub` (not `pub(crate)`) only to satisfy the `#[derive(NetworkBehaviour)]` field-visibility rule
 /// on the crate-internal (never re-exported) [`crate::swarm::Behaviour`]; the `lan` module is
 /// private, so this type does not enter the crate's public API.
-pub struct LanDialGuard;
+pub struct LanDialGuard {
+    /// TASK-337: dials to a peer that stopped answering pings are refused for a while.
+    pub(crate) liveness: std::sync::Arc<crate::liveness::PeerLiveness>,
+}
 
 impl NetworkBehaviour for LanDialGuard {
     type ConnectionHandler = dummy::ConnectionHandler;
@@ -192,10 +195,19 @@ impl NetworkBehaviour for LanDialGuard {
     fn handle_pending_outbound_connection(
         &mut self,
         _connection_id: ConnectionId,
-        _maybe_peer: Option<PeerId>,
+        maybe_peer: Option<PeerId>,
         addresses: &[Multiaddr],
         _effective_role: Endpoint,
     ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
+        // A peer that stopped answering pings: fail the dial at once, so a kad query that
+        // learned of it from another peer moves on instead of waiting on it (TASK-337).
+        if let Some(peer) = maybe_peer
+            && self.liveness.refuse_dial(&peer)
+        {
+            return Err(ConnectionDenied::new(format!(
+                "LAN peer {peer} is not answering pings; not dialling it for now"
+            )));
+        }
         // Pre-transport veto for dials that ALREADY carry explicit candidate addresses (a direct
         // `dial(addr)`): if every candidate is non-LAN, deny before any SYN. A by-`PeerId` kad dial
         // arrives here with an EMPTY slice (see the type doc) — allow it through so it reaches the
@@ -365,7 +377,9 @@ mod tests {
         // The REAL chokepoint (covers kad's autonomous by-PeerId dials): the per-address established
         // hook. MUTATION: invert the `multiaddr_lan_provenance` branch in
         // `handle_established_outbound_connection` and both assertions flip.
-        let mut guard = LanDialGuard;
+        let mut guard = LanDialGuard {
+            liveness: Default::default(),
+        };
         let cid = ConnectionId::new_unchecked(1);
         let peer = PeerId::random();
         // LAN address: admitted (Ok handler).
@@ -407,7 +421,9 @@ mod tests {
         // passes an EMPTY slice through (a by-PeerId kad dial supplies addresses elsewhere; the
         // per-address hook vetoes those). MUTATION: drop the `!addresses.is_empty()` guard clause or
         // the `any(..)` check and the respective assertion flips.
-        let mut guard = LanDialGuard;
+        let mut guard = LanDialGuard {
+            liveness: Default::default(),
+        };
         let cid = ConnectionId::new_unchecked(2);
         // All-non-LAN explicit candidates -> denied.
         assert!(
@@ -608,7 +624,9 @@ mod tests {
         // pair) MUST be DENIED here, because the veto keys on the full-grammar `multiaddr_lan_provenance`,
         // not a first-hop scan. MUTATION: revert `multiaddr_lan_provenance` to the old first-hop scan
         // -> this compound address is admitted at the hook -> reddens.
-        let mut guard = LanDialGuard;
+        let mut guard = LanDialGuard {
+            liveness: Default::default(),
+        };
         let cid = ConnectionId::new_unchecked(3);
         let peer = PeerId::random();
         let id = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN";

@@ -19,6 +19,10 @@ pub const PING_INTERVAL: Duration = Duration::from_millis(1000);
 pub const PING_TIMEOUT: Duration = Duration::from_millis(500);
 /// Missed pings in a row before a peer is considered down (one miss can be a load spike).
 pub const DOWN_AFTER_MISSED_PINGS: u32 = 2;
+/// How long dials to a DOWN peer are refused. A frozen peer's kernel still accepts TCP, so a
+/// kad query told about it by another peer would otherwise dial it and wait; refusing makes
+/// that dial fail at once. After this window one dial is let through to re-probe.
+pub const REDIAL_DOWN_PEER_AFTER: Duration = Duration::from_secs(30);
 /// Most peers tracked; past this the table is cleared.
 const MAX_PEERS: usize = 4096;
 
@@ -26,6 +30,7 @@ const MAX_PEERS: usize = 4096;
 struct State {
     missed: u32,
     down: bool,
+    down_since: Option<std::time::Instant>,
     addr: Option<Multiaddr>,
     rtt: Option<Duration>,
 }
@@ -51,6 +56,7 @@ impl PeerLiveness {
         self.with(peer, |s| {
             s.missed = 0;
             s.rtt = Some(rtt);
+            s.down_since = None;
             std::mem::replace(&mut s.down, false)
         })
     }
@@ -61,6 +67,9 @@ impl PeerLiveness {
             s.missed = s.missed.saturating_add(1);
             let now_down = s.missed >= DOWN_AFTER_MISSED_PINGS;
             let went_down = now_down && !s.down;
+            if went_down {
+                s.down_since = Some(std::time::Instant::now());
+            }
             s.down = now_down;
             went_down
         })
@@ -80,6 +89,16 @@ impl PeerLiveness {
     pub fn is_down(&self, peer: &PeerId) -> bool {
         let peers = self.peers.lock().expect("peer liveness poisoned");
         peers.get(peer).is_some_and(|s| s.down)
+    }
+
+    /// Should a dial to `peer` be refused? While it is DOWN, for [`REDIAL_DOWN_PEER_AFTER`].
+    pub fn refuse_dial(&self, peer: &PeerId) -> bool {
+        let peers = self.peers.lock().expect("peer liveness poisoned");
+        peers.get(peer).is_some_and(|s| {
+            s.down
+                && s.down_since
+                    .is_some_and(|t| t.elapsed() < REDIAL_DOWN_PEER_AFTER)
+        })
     }
 
     /// Last answered ping round trip, if any.
@@ -103,8 +122,10 @@ mod tests {
         assert!(live.ping_failed(p), "second miss: down");
         assert!(live.is_down(&p));
         assert!(!live.ping_failed(p), "already down: no new transition");
+        assert!(live.refuse_dial(&p), "a down peer is not dialled");
         assert!(live.ping_ok(p, Duration::from_millis(1)), "answer: back up");
         assert!(!live.is_down(&p));
+        assert!(!live.refuse_dial(&p));
         assert!(!live.ping_ok(p, Duration::from_millis(1)));
     }
 }

@@ -2991,6 +2991,8 @@ impl Worker {
                             }
                         }
                     }
+                    // A peer that does not run ping (a router, another profile) is not down.
+                    Err(ping::Failure::Unsupported) => {}
                     Err(error) => {
                         if self.liveness.ping_failed(peer) {
                             tracing::info!(
@@ -2998,6 +3000,9 @@ impl Worker {
                                 "fabric-libp2p: LAN peer stopped answering pings; skipping it until it does"
                             );
                             self.swarm.behaviour_mut().kad.remove_peer(&peer);
+                            // Its kernel still holds the connection open; drop it so queries
+                            // must dial, which the LAN dial guard refuses while it is down.
+                            let _ = self.swarm.disconnect_peer_id(peer);
                         }
                     }
                 }
@@ -4149,6 +4154,8 @@ impl Node {
         // it can decide whether to install the `LanDialGuard` outbound-dial veto, and so the worker
         // + accept loop can be wired with the LAN-provenance serve view.
         let lan_confinement = config.lan_confinement;
+        let liveness = Arc::new(crate::liveness::PeerLiveness::default());
+        let guard_liveness = liveness.clone();
 
         let kad_protocol = StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/kad/1.0.0"))
             .map_err(|e| NodeError::Build(format!("invalid kad protocol name: {e:?}")))?;
@@ -4257,8 +4264,11 @@ impl Node {
                     // no-allowlist `lan-share` path. Off = `Toggle::from(None)`: the guard is absent
                     // and dialing is unrestricted. On, the derived `NetworkBehaviour` runs its
                     // per-address veto on every behaviour-initiated dial (see [`LanDialGuard`]).
-                    let lan_dial_guard: Toggle<LanDialGuard> =
-                        lan_confinement.then_some(LanDialGuard).into();
+                    let lan_dial_guard: Toggle<LanDialGuard> = lan_confinement
+                        .then(|| LanDialGuard {
+                            liveness: guard_liveness.clone(),
+                        })
+                        .into();
                     Ok(Behaviour {
                         kad,
                         identify,
@@ -4321,7 +4331,6 @@ impl Node {
         // backpressure.
         let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
         let (exact_dial_cancel_tx, exact_dial_cancel_rx) = mpsc::unbounded_channel();
-        let liveness = Arc::new(crate::liveness::PeerLiveness::default());
         let worker = Worker {
             swarm,
             commands: rx,
