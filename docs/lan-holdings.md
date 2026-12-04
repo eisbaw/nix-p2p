@@ -30,7 +30,10 @@ whole mpv closure (182 paths) served 31-62 of them.
   resolve until it answers again (`PeerLiveness::overdue`). A NAR resolve or
   stream open that is already waiting on a holder gives up when every listed
   holder becomes unusable (checked every 50 ms) instead of waiting out the 5 s
-  discovery deadline.
+  discovery deadline. A LAN metadata request still unanswered after the peer's
+  RTT timeout marks it *suspect* (unusable) while the request keeps running; any
+  answer (metadata or ping) clears it. That catches a peer frozen milliseconds
+  ago, before ping liveness can.
 * Out of scope: authenticated pool membership (any host on the confined LAN that
   speaks the protocol receives the list), hiding the holdings from pool members.
 
@@ -70,10 +73,13 @@ never stored twice.
   ping RTT)` (250 ms for an unmeasured peer, 0 with no candidate). The LAN request
   itself keeps running to its 20 s limit, so a 20-100 ms WireGuard peer or a busy
   one is never cut off or backed off by the RTT timeout; it races the upstream.
-* `PeerFabricRawServe::will_serve_raw_sized` and `PeerFabricNarSource::resolve`,
-  through `PeerFabric::known_holders`: when every live LAN peer has pushed
-  holdings, the raw-serve decision is a probe (no kad query), and a NAR nobody
-  lists falls back at once instead of waiting out the discovery deadline. The NAR
+* `PeerFabricRawServe::will_serve_raw_sized` decides from the pushed lists alone
+  (`PeerFabric::listed_holders`; a peer that never pushed, e.g. a content-free
+  router or an older node, counts as not holding): no kad query on the lan-share
+  narinfo path. A "no" is always safe (the verbatim narinfo and the upstream NAR).
+* `PeerFabricNarSource::resolve`, through `PeerFabric::known_holders` (only when
+  every live LAN peer has pushed): a NAR nobody lists falls back at once instead
+  of waiting out the discovery deadline. The NAR
   fetch itself still finds the holder's signed provider record through kad.
 
 ## Peer side
@@ -96,7 +102,10 @@ scans the store: an index miss lists it again only if it changed.
 
 `cargo run --release -p fabric-libp2p --example holdings_bench`; results and the
 VM tournament comparison are in `evidence/task-335/` and the TASK-335 notes. The
-default is chosen there (`--lan-holdings-encoding exact|bloom`, NixOS
+default is **exact**: the servable set is bounded by the announce budget (at most
+4096 paths, a 64 KiB full set once per connection), probes cost the same, and a
+Bloom false positive on the raw-serve path costs a failed peer fetch plus a Nix
+retry. The knob (`--lan-holdings-encoding exact|bloom`, NixOS
 `services.nix-p2p.libp2p.lanHoldingsEncoding`).
 
 ## Known gaps
@@ -108,3 +117,7 @@ default is chosen there (`--lan-holdings-encoding exact|bloom`, NixOS
   ledger (it is not peer-induced).
 * Candidate selection still takes at most eight LAN peers per lookup before the
   holdings filter.
+* A LAN-signed (raw) narinfo commits the NAR to the peer. The transfer-stats
+  comparison is not compression-aware, so with a slow LAN (VM tournament: 13-22 MB/s
+  on the peer path vs 8.5 MB/s compressed upstream) or a high-RTT peer, putting
+  every held NAR on the peer can be slower than splitting with the upstream.
