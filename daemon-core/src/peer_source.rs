@@ -520,7 +520,7 @@ impl RawServeDecision for PeerFabricRawServe {
         };
         // lan-share holdings exchange (TASK-335): a local memory probe, no kad query. A
         // stale or false-positive holder only costs the NAR fetch's clean fallback.
-        if let Some(holders) = self.fabric.known_holders(canonical.as_bytes()) {
+        if let Some(holders) = self.fabric.listed_holders(canonical.as_bytes()) {
             return holders.iter().any(worth_asking);
         }
         let content_key = ContentKey::derive_from_signed_nar_hash(canonical.as_bytes());
@@ -705,6 +705,8 @@ mod shipped_path_tests {
     struct HoldingsFabric {
         inner: FakeFabric,
         holders: Option<Vec<NodeId>>,
+        /// `listed_holders` when it differs (a LAN peer that never pushed holdings).
+        listed: Option<Vec<NodeId>>,
     }
 
     impl peer_fabric::PeerFabric for HoldingsFabric {
@@ -741,6 +743,9 @@ mod shipped_path_tests {
         fn known_holders(&self, _: &[u8; 32]) -> Option<Vec<NodeId>> {
             self.holders.clone()
         }
+        fn listed_holders(&self, nar: &[u8; 32]) -> Option<Vec<NodeId>> {
+            self.listed.clone().or_else(|| self.known_holders(nar))
+        }
     }
 
     /// TASK-335 AC#2: with holdings known, the raw-serve decision and a "nobody holds it"
@@ -762,6 +767,7 @@ mod shipped_path_tests {
                         ledger.clone(),
                     ))),
                 holders,
+                listed: None,
             })
         };
         let nar_hash = NarHashKey::from_sha256_bytes([0x11; 32]).to_string();
@@ -788,7 +794,17 @@ mod shipped_path_tests {
             ledger.is_empty(),
             "the directory was consulted despite known holdings"
         );
-        // Unknown holdings (an older peer): the directory is asked as before.
+        // A LAN peer that never pushed holdings (the content-free bootstrap router of the
+        // lan-overhead lab) makes the strict view unknown; the raw-serve decision still must
+        // not walk kad: that walk waited 5 s on a just-frozen peer (lan-overhead unreachable).
+        let router_connected = Arc::new(HoldingsFabric {
+            listed: Some(Vec::new()),
+            ..Arc::into_inner(fabric(None)).unwrap()
+        });
+        let probe = super::PeerFabricRawServe::new(router_connected, DiscoveryBudget::default());
+        assert!(!probe.will_serve_raw(&nar_hash).await);
+        assert!(ledger.is_empty(), "the raw-serve decision consulted kad");
+        // No holdings exchange at all (public-share): the directory is asked as before.
         let unknown = super::PeerFabricRawServe::new(fabric(None), DiscoveryBudget::default());
         let _ = unknown.will_serve_raw(&nar_hash).await;
         assert_eq!(ledger.len(), 1);

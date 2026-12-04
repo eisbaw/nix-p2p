@@ -897,7 +897,11 @@ impl SwarmHandle {
     /// Down, or overdue on its pings (see [`crate::liveness::PeerLiveness::overdue`]): not a
     /// provider or LAN metadata candidate right now.
     pub fn peer_unusable(&self, peer: &PeerId) -> bool {
-        self.liveness.is_down(peer) || self.liveness.overdue(peer)
+        self.liveness.is_down(peer) || self.liveness.overdue(peer) || self.liveness.is_suspect(peer)
+    }
+
+    pub(crate) fn liveness(&self) -> &crate::liveness::PeerLiveness {
+        &self.liveness
     }
 
     pub(crate) fn metadata_peer_backed_off(&self, peer: PeerId) -> bool {

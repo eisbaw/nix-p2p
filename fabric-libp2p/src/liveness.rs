@@ -37,6 +37,9 @@ struct State {
     srtt: Option<Duration>,
     /// When the last ping was answered.
     last_ok: Option<std::time::Instant>,
+    /// A LAN metadata request to it went unanswered past its RTT timeout; cleared by the
+    /// next answer of any kind (metadata or ping).
+    suspect: bool,
 }
 
 /// Slack on top of [`PING_INTERVAL`] + RTT timeout for timer jitter on a loaded host.
@@ -80,6 +83,7 @@ impl PeerLiveness {
             s.rtt = Some(rtt);
             s.srtt = Some(smooth(s.srtt, rtt));
             s.last_ok = Some(std::time::Instant::now());
+            s.suspect = false;
             s.down_since = None;
             std::mem::replace(&mut s.down, false)
         })
@@ -139,6 +143,26 @@ impl PeerLiveness {
             }
             _ => false,
         })
+    }
+
+    /// A request to `peer` went unanswered past its RTT timeout (see
+    /// [`SwarmHandle::fetch_lan_metadata`](crate::SwarmHandle::fetch_lan_metadata)): a peer
+    /// frozen a moment ago is caught by the request itself, before ping liveness can be.
+    pub fn mark_suspect(&self, peer: PeerId) {
+        self.with(peer, |s| s.suspect = true);
+    }
+
+    /// `peer` answered a request: no longer suspect.
+    pub fn answered(&self, peer: PeerId) {
+        let mut peers = self.peers.lock().expect("peer liveness poisoned");
+        if let Some(s) = peers.get_mut(&peer) {
+            s.suspect = false;
+        }
+    }
+
+    pub fn is_suspect(&self, peer: &PeerId) -> bool {
+        let peers = self.peers.lock().expect("peer liveness poisoned");
+        peers.get(peer).is_some_and(|s| s.suspect)
     }
 
     /// The last connection to `peer` closed: forget when it last answered a ping.
@@ -225,5 +249,18 @@ mod tests {
         live.with(p, |s| s.last_ok = ago(Duration::from_millis(200)));
         live.disconnected(p);
         assert!(!live.overdue(&p), "a disconnected peer is not overdue");
+    }
+
+    #[test]
+    fn a_suspect_peer_is_cleared_by_any_answer() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        live.mark_suspect(p);
+        assert!(live.is_suspect(&p));
+        live.answered(p);
+        assert!(!live.is_suspect(&p), "a metadata answer clears it");
+        live.mark_suspect(p);
+        live.ping_ok(p, Duration::from_millis(1));
+        assert!(!live.is_suspect(&p), "a ping answer clears it");
     }
 }

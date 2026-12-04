@@ -168,6 +168,15 @@ pub trait PeerFabric: Send + Sync {
     fn known_holders(&self, _nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>> {
         None
     }
+
+    /// Like [`known_holders`](Self::known_holders), but a peer that never pushed holdings
+    /// counts as not holding (a content-free router, an older node). Used where "no" is
+    /// always safe: the narinfo raw-serve decision, which then never consults the directory
+    /// (a "no" serves the verbatim narinfo and its NAR from the upstream). `None`: no
+    /// holdings exchange at all.
+    fn listed_holders(&self, nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>> {
+        self.known_holders(nar_hash_sha256)
+    }
 }
 
 #[cfg(test)]

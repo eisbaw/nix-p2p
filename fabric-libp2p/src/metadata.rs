@@ -21,6 +21,8 @@ pub const LAN_METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 /// peer keeps its connection open, so without this every cold narinfo would wait out the
 /// full timeout again (TASK-309). A peer that answers, even "not held", is never backed off.
 pub const LAN_METADATA_BACKOFF: Duration = Duration::from_secs(30);
+/// When a peer with no RTT measurement yet becomes suspect on an unanswered request.
+pub const LAN_SUSPECT_AFTER_UNMEASURED: Duration = Duration::from_millis(250);
 
 /// Implemented by the composition root, which owns local Nix metadata and trust.
 #[async_trait]
@@ -132,9 +134,27 @@ impl SwarmHandle {
             }
             Ok(Some(bytes))
         };
+        // TASK-335: past the peer's RTT timeout an unanswered request marks it suspect (not
+        // a candidate, not worth a raw rewrite) while the request keeps running; any answer
+        // clears it. A peer frozen a moment ago is caught here, long before ping liveness.
+        let rtt_timeout = self
+            .lan_rtt_timeout(&peer)
+            .unwrap_or(LAN_SUSPECT_AFTER_UNMEASURED);
+        let exchange = async {
+            tokio::pin!(exchange);
+            tokio::select! {
+                done = &mut exchange => done,
+                () = tokio::time::sleep(rtt_timeout) => {
+                    tracing::debug!(%peer, ?rtt_timeout, "LAN metadata peer slower than its RTT timeout; suspect");
+                    self.liveness().mark_suspect(peer);
+                    exchange.await
+                }
+            }
+        };
         match tokio::time::timeout(LAN_METADATA_TIMEOUT, exchange).await {
             Ok(Ok(answer)) => {
                 self.clear_metadata_backoff(peer);
+                self.liveness().answered(peer);
                 answer
             }
             Ok(Err(())) | Err(_) => {
@@ -157,6 +177,58 @@ mod tests {
         async fn lookup(&self, _: PeerId, hash: &str) -> Option<Vec<u8>> {
             Some(format!("metadata-for-{hash}").into_bytes())
         }
+    }
+
+    struct SlowMetadata(Duration);
+    #[async_trait]
+    impl LanMetadataSource for SlowMetadata {
+        async fn lookup(&self, _: PeerId, hash: &str) -> Option<Vec<u8>> {
+            tokio::time::sleep(self.0).await;
+            Some(hash.as_bytes().to_vec())
+        }
+    }
+
+    /// TASK-335: a peer that does not answer within its RTT timeout (here unmeasured, so
+    /// LAN_SUSPECT_AFTER_UNMEASURED) is unusable while the request keeps running; its late
+    /// answer still arrives and clears it. A frozen peer is caught like this before ping
+    /// liveness can notice it; a slow one is not cut off.
+    #[tokio::test]
+    async fn an_unanswered_request_makes_the_peer_suspect_until_it_answers() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let consumer = confined_node(133);
+            let provider = confined_node(134);
+            provider
+                .handle
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = provider.handle.listen_addrs().await.remove(0);
+            let peer = provider.peer_id;
+            let _server = provider
+                .handle
+                .serve_lan_metadata(Arc::new(SlowMetadata(Duration::from_millis(600))))
+                .unwrap();
+            consumer.handle.add_address(peer, address).await;
+            let hash = "00000000000000000000000000000000";
+            let handle = consumer.handle.clone();
+            let fetch = tokio::spawn(async move { handle.fetch_lan_metadata(peer, hash).await });
+            tokio::time::sleep(LAN_SUSPECT_AFTER_UNMEASURED + Duration::from_millis(150)).await;
+            assert!(
+                consumer.handle.peer_unusable(&peer),
+                "unanswered past its timeout"
+            );
+            assert_eq!(
+                fetch.await.unwrap(),
+                Some(hash.as_bytes().to_vec()),
+                "not cut off"
+            );
+            assert!(
+                !consumer.handle.peer_unusable(&peer),
+                "its answer clears it"
+            );
+        })
+        .await
+        .expect("bounded");
     }
 
     fn confined_node(seed: u8) -> Node {
