@@ -3,3 +3,5 @@
 === lan-overhead 1 start 2026-12-04T23:01:31Z rev bbcb696 load 10.09 17.06 17.16 4/1734 1491449
 === lan-overhead 1 rc=0 load 10.07 13.09 15.46 10/1767 1537173
 === lan-overhead 2 start 2026-12-04T23:07:19Z rev bbcb696 load 10.07 13.09 15.46 9/1767 1537182
+=== lan-overhead 2 rc=1 load 12.61 14.37 15.51 8/1766 1596333
+exit=0
