@@ -840,8 +840,10 @@ fn supervise_owned_process_group(
         // Discard the one bounded pending chunk and close our stdout pipe before
         // trying the channel again; otherwise a cleanup-ticket/supervisor cancel
         // can leave the worker retrying `Full` forever after the child is dead.
-        // A stdout limit overrun is NOT a cancel: it kills the group (below) but
-        // keeps the allowed prefix of the crossing read pending, exactly like EOF.
+        // A streaming stdout overrun is NOT a cancel: it kills the group where it
+        // is detected but keeps the allowed prefix of the crossing read pending,
+        // delivered like any chunk before EOF. Retain mode has no pending chunk
+        // and still cancels on overrun.
         if control.is_cancelled() {
             pending_stdout = None;
             stdout = None;
@@ -893,6 +895,13 @@ fn supervise_owned_process_group(
                         if allowed != read {
                             stdout_exceeded_limit = true;
                             stdout = None;
+                            // Kill now, before the stderr drain below can keep this
+                            // iteration busy; not via `control.cancel()`, which would
+                            // drop the allowed prefix pending above.
+                            match kill_group(pgid) {
+                                Ok(()) => kill_sent = true,
+                                Err(error) => failures.record(error.to_string()),
+                            }
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -933,6 +942,7 @@ fn supervise_owned_process_group(
             }
         }
 
+        // Also retries an overrun kill that failed where it was detected.
         if (control.is_cancelled() || stdout_exceeded_limit) && !kill_sent {
             if let Err(error) = kill_group(pgid) {
                 failures.record(error.to_string());
@@ -1299,6 +1309,72 @@ mod tests {
             0,
             "child-free job unregisters exactly once"
         );
+    }
+
+    /// A stdout overrun alone must kill the whole group promptly, without an external cancel:
+    /// the producer and its descendant would otherwise run for 60 s, and a stderr writer that
+    /// never pauses must not delay the kill. The allowed prefix still reaches the consumer.
+    #[test]
+    fn a_stdout_overrun_kills_a_live_group_with_busy_stderr_and_keeps_the_prefix() {
+        let pid_file = unique_marker("overrun-kill-descendant-pid");
+        let _ = std::fs::remove_file(&pid_file);
+        let registry = ProcessJobRegistry::default();
+        let (stdout_tx, mut stdout_rx) = mpsc::channel(1);
+        let job = registry
+            .start_streaming(
+                "overrun-kill-regression",
+                ProcessJobSpec {
+                    program: PathBuf::from("sh"),
+                    args: vec![
+                        OsString::from("-c"),
+                        OsString::from(
+                            "sleep 60 & printf %s $! > \"$1\"; cat /dev/zero >&2 & \
+                             head -c 101 /dev/zero; sleep 60",
+                        ),
+                        OsString::from("overrun-kill"),
+                        pid_file.as_os_str().to_owned(),
+                    ],
+                    environment: Vec::new(),
+                    stdout_limit: Some(100),
+                    stderr_limit: 1024,
+                },
+                stdout_tx,
+                None,
+            )
+            .expect("start streaming process");
+        let drain = std::thread::spawn(move || {
+            let mut collected = Vec::new();
+            while let Some(chunk) = stdout_rx.blocking_recv() {
+                collected.extend_from_slice(&chunk);
+            }
+            collected
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(job.wait());
+        });
+        let output = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the overrun itself must kill the group; nothing else ends it for 60 s")
+            .expect("SIGKILL cleanup itself remains operational");
+        assert!(output.stdout_exceeded_limit);
+        assert_eq!(output.stdout_bytes_read, 101);
+        assert!(
+            !output.status.success(),
+            "the killed producer must not report success"
+        );
+        assert_eq!(
+            drain.join().expect("drain thread").len(),
+            100,
+            "exactly the limit reaches the consumer"
+        );
+        let descendant = std::fs::read_to_string(&pid_file).expect("descendant pid published");
+        assert!(
+            !PathBuf::from(format!("/proc/{}", descendant.trim())).exists(),
+            "descendant {descendant} survived the overrun kill"
+        );
+        assert_eq!(registry.active_len(), 0, "child-free job unregisters");
+        let _ = std::fs::remove_file(pid_file);
     }
 
     /// A limit overrun keeps the allowed prefix pending for the consumer, but an external cancel
