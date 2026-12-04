@@ -438,6 +438,16 @@ impl NarDumper for CommandNarDumper {
                 path
             )));
         }
+        // A small path is serialised in process (byte-identical, see `nar_dump`): spawning
+        // `nix-store --dump` costs more than a WAN round trip and ran per LAN admission.
+        // Only for the stock `nix-store`; an explicit program (tests, a pinned nix) keeps
+        // the process path.
+        if self.program.as_os_str() == "nix-store"
+            && let Ok(raw) =
+                crate::nar_dump::dump(path.as_path(), crate::nar_dump::IN_PROCESS_MAX_BYTES)
+        {
+            return Ok(raw);
+        }
         let job = ProcessJob::standalone(
             format!("{} --dump {}", self.program.display(), path),
             ProcessJobSpec {

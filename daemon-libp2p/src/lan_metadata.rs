@@ -472,8 +472,6 @@ impl LocalLanMetadata {
             return Some(bytes);
         }
         let deadline = std::time::Instant::now() + LAN_METADATA_TIMEOUT;
-        let _publication = self.publication.lock().await;
-        let permit = self.work.clone().try_acquire_owned().ok()?;
         let ledger_key =
             NodeId::from_bytes(*Blake3Digest::from_raw_nar(&peer.to_bytes()).as_bytes());
         if !self.ledger.try_admit_work(&ledger_key, 0, 1).is_admitted() {
@@ -542,6 +540,14 @@ impl LocalLanMetadata {
             self.remember_answer(hash, &path, &bytes);
             return Some(bytes);
         }
+        // The read-only part above (scan, path-info, sign) runs concurrently; only the
+        // publication lifecycle (admission + announce) is serialised. Another lookup may have
+        // published this path while we waited for the lock.
+        let _publication = self.publication.lock().await;
+        if let Some(bytes) = self.cached_answer(hash).await {
+            return Some(bytes);
+        }
+        let permit = self.work.clone().try_acquire_owned().ok()?;
         if !self.aliases.can_admit(hash) {
             return None;
         }
