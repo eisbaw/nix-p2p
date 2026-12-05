@@ -1552,29 +1552,20 @@ impl NarinfoSource for LanNarinfoSource {
                 answer = Ok(lan_response(bytes));
             }
         }
-        // NIX_P2P_NARINFO_TIMING=1 logs every race outcome at info (measurement runs).
-        if std::env::var_os("NIX_P2P_NARINFO_TIMING").is_some() {
-            tracing::info!(
-                hash = hash.as_str(),
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                status = answer.as_ref().map(|r| r.status).unwrap_or(0),
-                from_lan = answer
-                    .as_ref()
-                    .is_ok_and(|r| r.headers.is_empty() && r.status == 200),
-                holders,
-                head_start_ms = head_start.as_millis() as u64,
-                overruled,
-                candidates_ms,
-                "NARINFO-RACE"
-            );
-        }
+        // Every race outcome, under its own target so measurement runs can enable just
+        // this line: RUST_LOG=info,narinfo_race=debug.
         tracing::debug!(
+            target: "narinfo_race",
             hash = hash.as_str(),
             elapsed_ms = started.elapsed().as_millis() as u64,
             status = answer.as_ref().map(|r| r.status).unwrap_or(0),
             from_lan = answer
                 .as_ref()
                 .is_ok_and(|r| r.headers.is_empty() && r.status == 200),
+            holders,
+            head_start_ms = head_start.as_millis() as u64,
+            overruled,
+            candidates_ms,
             "NARINFO-RACE"
         );
         answer

@@ -962,7 +962,7 @@ class Lab:
         """Start `argv` in the background in `role`; pid in /tmp/<proc>.pid, log in
         /tmp/<proc>.log (truncated)."""
         self.exec(role, "bash", "-c",
-                  f"RUST_LOG=info NIX_P2P_NARINFO_TIMING=1 {shlex.join(argv)} >/tmp/{proc}.log 2>&1 & "
+                  f"RUST_LOG=info,narinfo_race=debug {shlex.join(argv)} >/tmp/{proc}.log 2>&1 & "
                   f"echo $! >/tmp/{proc}.pid")  # fmt: skip
 
     def signal(self, role: str, proc: str, sig: str) -> None:

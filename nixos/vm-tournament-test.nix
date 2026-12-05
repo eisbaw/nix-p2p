@@ -134,7 +134,8 @@ let
     systemd.services.nix-p2p-daemon.unitConfig.StartLimitIntervalSec = 0;
     # Measurement-only: the module sets no RUST_LOG, and without it the daemon's tracing
     # lines (serve completions, LAN publication, NARINFO-RACE) never reach the journal.
-    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info";
+    # narinfo_race=debug: which source won each narinfo race (NARINFO-RACE).
+    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info,narinfo_race=debug";
     services.nix-p2p = {
       enable = true;
       package = daemonLibp2p;
@@ -187,8 +188,6 @@ pkgs.testers.runNixOSTest {
     consumer = { ... }: {
       imports = [ (lanShareNode 1) ];
       # As deployed (the module's own wiring), minus the unreachable cache.nixos.org.
-      # Measurement-only: log which source won each narinfo race (NARINFO-RACE at info).
-      systemd.services.nix-p2p-daemon.environment.NIX_P2P_NARINFO_TIMING = "1";
       nix.settings.substituters = lib.mkForce [
         "http://127.0.0.1:8082?priority=10"
         "${upstreamUrl}?priority=50"
