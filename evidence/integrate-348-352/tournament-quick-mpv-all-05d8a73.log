@@ -1,0 +1,44 @@
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+these 20 derivations will be built:
+  /nix/store/6ggfi53rd81mbdawbk96sx8396gzjwvg-daemon-libp2p-0.0.1.drv
+  /nix/store/xi8ripz429ayn8bvr6gasmkpkfp62gf6-unit-nix-p2p-daemon.service.drv
+  /nix/store/mcqr2gman128fziibj5a5kaxkrih1r81-system-units.drv
+  /nix/store/7g5n4006jii435n2dismvgrsvxkg6037-etc.drv
+  /nix/store/8dyshgx6wdw26wsrqw5gada3ikp627kg-activate.drv
+  /nix/store/p1hdr0dxfhji9jawp96yg8z6dm0jwymy-nixos-system-consumer-test.drv
+  /nix/store/6x4av9jxnc4kr8ksz5vrqjnxsjgnap3b-closure-info.drv
+  /nix/store/q3qh8n37sfki8npadgi0kdc0slchz03c-run-nixos-vm.drv
+  /nix/store/10501cvw3wzwxb896yxshxk40cbfhp9v-nixos-vm.drv
+  /nix/store/g1j8n0681hp9i313m7bs3yyl76gqxmfi-unit-nix-p2p-daemon.service.drv
+  /nix/store/s2f5jf68fvf398xfsg1msq2s7nzs1164-system-units.drv
+  /nix/store/47h5ybd9zhyyxrr4vkkxvyrsfhz3g2wj-etc.drv
+  /nix/store/jlwgzvvxlgpbqj3c24s1l1g298saxaaw-activate.drv
+  /nix/store/vz8g3qq2cawjafcyxflfv1pwrf1ci5py-nixos-system-peer-test.drv
+  /nix/store/zzvdzhndqbwcar8iad1g7fn4gp405apf-closure-info.drv
+  /nix/store/zf9krlwl3bxc7f3zvzcp2xc772n1sbp0-run-nixos-vm.drv
+  /nix/store/w8p60m1d20afwkjqgja6lkgb5y04r43i-nixos-vm.drv
+  /nix/store/02j3zd8542kmsmcy4dwyqhrsc5sa2vv4-driverConfiguration.json.drv
+  /nix/store/8afj3kmr54fyf760glp5f4gqrj5rfqzv-nixos-test-driver-nix-p2p-vm-tournament-mpv-lan1ms.drv
+  /nix/store/99f785pxc8c9fjzpjf9z50vr3gklsdj2-vm-test-run-nix-p2p-vm-tournament-mpv-lan1ms.drv
+building '/nix/store/6ggfi53rd81mbdawbk96sx8396gzjwvg-daemon-libp2p-0.0.1.drv'...
+daemon-libp2p> Running phase: unpackPhase
+daemon-libp2p> unpacking source archive /nix/store/xh12h0jx7qgzr6jfb3bp9h40wnrmpaip-source
+daemon-libp2p> source root is source
+daemon-libp2p> Running phase: patchPhase
+daemon-libp2p> Executing configureCargoCommonVars
+daemon-libp2p> decompressing cargo artifacts from /nix/store/azidnigmg33v6isjam87gb8d88iga6lb-daemon-libp2p-deps-0.0.1/target.tar.zst to target
+daemon-libp2p> Running phase: updateAutotoolsGnuConfigScriptsPhase
+daemon-libp2p> Running phase: configurePhase
+daemon-libp2p> will append /build/source/.cargo-home/config.toml with contents of /nix/store/0ahn3s4y8jsjffz0kmhhssqcig6fmclg-vendor-cargo-deps/config.toml
+daemon-libp2p> default configurePhase, nothing to do
+daemon-libp2p> Running phase: buildPhase
+daemon-libp2p> +++ command cargo --version
+daemon-libp2p> cargo 1.97.1 (c980f4866 2026-06-30)
+daemon-libp2p> +++ command cargo build --release --message-format json-render-diagnostics --locked --package daemon-libp2p
+daemon-libp2p>    Compiling proc-supervisor v0.0.1 (/build/source/proc-supervisor)
+daemon-libp2p>    Compiling peer-fabric v0.0.1 (/build/source/peer-fabric)
+daemon-libp2p>    Compiling libp2p-stream v0.4.0-alpha (/build/source/vendor/libp2p-stream)
+daemon-libp2p>    Compiling mainline-rendezvous v0.0.1 (/build/source/mainline-rendezvous)
+daemon-libp2p>    Compiling daemon-core v0.0.1 (/build/source/daemon-core)
+daemon-libp2p>    Compiling fabric-libp2p v0.0.1 (/build/source/fabric-libp2p)
+daemon-libp2p>    Compiling daemon-libp2p v0.0.1 (/build/source/daemon-libp2p)
