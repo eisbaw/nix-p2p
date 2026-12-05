@@ -761,7 +761,9 @@ impl UpstreamHttp {
                 .map_err(|e| {
                     SourceError::Upstream(format!("tls handshake to {}: {e}", self.authority))
                 })?;
-                trace.tls = trace.connect.map(|c| connect_start.elapsed().saturating_sub(c));
+                trace.tls = trace
+                    .connect
+                    .map(|c| connect_start.elapsed().saturating_sub(c));
                 self.send_over(TokioIo::new(tls), path, budget, hop_start)
                     .await
             }
