@@ -40,7 +40,7 @@ mpv full warm upstream NARs (quick run journal): 14 'libp2p NAR substream was No
 | 3 | 94cf621 | 11.5/5.9 | 65/66/66 vs 65 | pass |
 Run 2's slow narinfos had holders=0 head_start_ms=0 (the upstream fetch itself took 100-155 ms in the consumer daemon), so not the LAN head start or this rule; master's excess was the same shape (holders=0 head_start=0 on all 16 narinfo-phase requests).
 
-### Gates (94cf621, private CARGO_TARGET_DIR)
+### Gates (94cf621; cargo gates rerun on 0c3264a = 2de136d code: 1184 passed 0 failed, clippy/fmt/no-floats ok)
 fmt ok; clippy -D warnings ok; cargo test --workspace 1183 passed 0 failed (an earlier run had a load-flaky proc-supervisor streaming test, untouched crate, passes alone 3/3); check-no-floats ok; e2e libp2p-lan-custom-private-bootstrap 38/38; libp2p-lan-custom-build 28/30 at load 7->20 ('sharing-disabled consumer' NAR 404 right after a daemon restart), rerun alone at load 11 passed. e2e not rerun on 2de136d.
 
 ### Open

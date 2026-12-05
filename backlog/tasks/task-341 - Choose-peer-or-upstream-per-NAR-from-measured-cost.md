@@ -4,7 +4,7 @@ title: Choose peer or upstream per NAR from measured cost
 status: In Progress
 assignee: []
 created_date: '2026-12-04T18:11:00Z'
-updated_date: '2026-12-05T00:25:00Z'
+updated_date: '2026-12-05T00:30:00Z'
 labels:
   - performance
   - lan-share
@@ -91,4 +91,6 @@ fmt ok; clippy -D warnings ok; cargo test --workspace 1183 passed 0 failed (an e
 * AC#3: mpv warm 80-87%: peer serve declines / NotOpened under 16 parallel jobs; needs load split across links and the serve gate looked at.
 * Nix store outputs of earlier runs were garbage-collected by someone; journals kept only from 0c3264a on (runner gzips them).
 * master 1 ms 'before' is the cached output of a high-load run (same derivation); not re-runnable without deleting the output.
+
+Cargo gates rerun on 0c3264a (code of 2de136d): fmt ok, clippy -D warnings ok, cargo test --workspace 1184 passed 0 failed, check-no-floats ok. e2e lan-custom not rerun on 2de136d.
 <!-- SECTION:NOTES:END -->
