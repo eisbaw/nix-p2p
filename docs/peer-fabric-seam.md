@@ -90,7 +90,7 @@ let a dual-stack fabric mix a libp2p directory with an iroh transfer.
 `#[async_trait]` already boxes every call, so "static is faster" is moot anyway.
 
 ```rust
-pub struct Libp2pFabric {                   // a plain struct, not a generic umbrella (abridged)
+pub struct Fabric {  // illustrative shape, a plain struct; the real one: fabric-libp2p/src/fabric.rs
     directory:  Option<Arc<dyn ProviderDirectory>>,
     announcer:  Option<Arc<dyn AvailabilityAnnouncer>>,
     locator:    Option<Arc<dyn NodeLocator>>,
