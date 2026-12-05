@@ -4,7 +4,7 @@ title: Peer serve capacity under Nix's parallel downloads
 status: In Progress
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
-updated_date: '2026-12-05T08:26:00Z'
+updated_date: '2026-12-05T09:30:00Z'
 labels:
   - performance
   - lan-share
@@ -48,4 +48,16 @@ Also seen (not this task): consumer daemon CPU 6.0/5.4 s per realise even in the
 | direct | 31566 | 24072 | 100/100 | 182/182 | 6044/5375 | 1243/1396 |
 | full | 40386 | 16089 | 127/66 | 80/70 | 17600/6707 | 22557/8569 |
 cold full: 271 of 288 narinfos from upstream (LAN answer lost the 30-58 ms head start: peer CPU-bound) -> 80 NARs upstream.
+
+## Iterations (quick-mpv: direct+full, 1 run, 1 ms LAN; cold/warm % of direct within the run)
+| run | rev | change | full c/w % | NARs upstream c/w | peer declines (bound) | fallbacks (cause) | consumer/peer daemon CPU ms c/w | load before/after |
+|---|---|---|---|---|---|---|---|---|
+| TASK-341 quick | 0c3264a | - | 42/87 | 3/55 | 13 (amplification, then unlogged) | 27 (13 declined, 14 self NotOpened) | - | 10.4/6.7 |
+| iter1 | 76756c4 | no self records; decline logging | 127/66 | 80/70 | 7 amplification (warm) | 13+8 | 17600/6707, 22557/8569 | 10.4/18.2 |
+| iter2 | a72b53b | +zstd by calibration, amp. 8/16 GiB | 124/108 | 97/85 | 0 | 84 (60 'LAN holder stopped answering') | 12689/11881, 18217/19333 | 36.9/27.8 |
+| iter3 | b4c8022 | +data=liveness, zstd by srtt | INVALID: peer not yet holding (admission 94 s at load 27-41) | 179/179 | 0 | - | - | 27.2/40.9 |
+| iter4 | 2d74517 | +harness waits for publications | 160/135 | 41/33 | 0 | 4 | 16831/16399, 27374/27482 | 17.5/28.7 |
+| iter5 | 58b29ef | +raw by MIN ping RTT | **71/61** | 13/13 | 0 | 0 | 16533/11873, 17952/17177 | 12.2/9.8 |
+iter2: calibration read 9-34 MB/s at 1 ms under load (and 6-20 MB/s at 20 ms in TASK-341), so it could not pick the codec; zstd stayed on. iter4: smoothed ping RTT under load is inflated by pings queueing behind the bulk NAR data, so zstd stayed on again (wire 21-44%). iter5: min ping RTT -> raw (wire 100%), per-stream 3-20 MB/s (median 4), 169/182 NARs from the peer, 0 NotOpened / declined. Liveness fix (iter3+) took 'stopped answering' fallbacks from 60 to 0-1.
+Remaining 13 upstream NARs c/w in iter5: holders unknown for them (not a decline, not a fallback).
 <!-- SECTION:NOTES:END -->

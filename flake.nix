@@ -435,6 +435,11 @@
           inherit pkgs daemonLibp2p;
           arms = [ "direct" "none" ];
         };
+        # mpv peer-serve capacity (TASK-348): medians of 3, direct + half + full.
+        vm-tournament-mpv-serve = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          arms = [ "direct" "half" "full" ];
+        };
         vm-tournament-quick-mpv = import ./nixos/vm-tournament-test.nix {
           inherit pkgs daemonLibp2p;
           runs = 1;
