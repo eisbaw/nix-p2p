@@ -489,15 +489,20 @@ impl ProviderRelayReadiness {
 ///
 /// SINGLE SOURCE OF TRUTH for the binary's tracing wiring (TASK-272). The `try_init` is idempotent: a second call is a no-op, never a panic.
 pub fn init_tracing() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
     if let Ok(v) = std::env::var("RUST_LOG") {
-        let level = if v.eq_ignore_ascii_case("debug") || v.eq_ignore_ascii_case("trace") {
-            tracing::Level::DEBUG
-        } else {
-            tracing::Level::INFO
-        };
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(level)
-            .with_writer(std::io::stderr)
+        // Per-target directives, e.g. `info,narinfo_race=debug` (no regex matching). A
+        // value that does not parse falls back to info, as before.
+        let targets = v
+            .parse::<tracing_subscriber::filter::Targets>()
+            .unwrap_or_else(|_| {
+                tracing_subscriber::filter::Targets::new()
+                    .with_default(tracing_subscriber::filter::LevelFilter::INFO)
+            });
+        let _ = tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(targets)
             .try_init();
     }
 }

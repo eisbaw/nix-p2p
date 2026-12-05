@@ -22,6 +22,10 @@ use std::process::Command;
 /// parent greps for exactly this so an unrelated log line cannot spoof a pass.
 const MARKER: &str = "fabric-libp2p: BITE autonat reachability changed";
 
+/// Emitted at DEBUG under the `narinfo_race` target, as NARINFO-RACE is: it must appear with a
+/// per-target directive (`info,narinfo_race=debug`) and not at plain `info`.
+const TARGET_MARKER: &str = "BITE NARINFO-RACE per-target debug";
+
 /// Env var that flips this test binary into its CHILD role. Present -> the child emits one
 /// diagnostic through `init_tracing` and exits; absent -> the parent that forks the two children.
 const CHILD_FLAG: &str = "INIT_TRACING_BITE_CHILD";
@@ -60,6 +64,7 @@ fn init_tracing_surfaces_only_with_rust_log() {
     if std::env::var_os(CHILD_FLAG).is_some() {
         daemon_libp2p::init_tracing();
         tracing::info!("{MARKER}");
+        tracing::debug!(target: "narinfo_race", "{TARGET_MARKER}");
         // Bypass any residual buffering and terminate promptly in the child role.
         use std::io::Write;
         let _ = std::io::stderr().flush();
@@ -71,6 +76,17 @@ fn init_tracing_surfaces_only_with_rust_log() {
     assert!(
         with_log.contains(MARKER),
         "RUST_LOG=info: expected fabric-libp2p diagnostic on stderr, got:\n{with_log}"
+    );
+
+    assert!(
+        !with_log.contains(TARGET_MARKER),
+        "RUST_LOG=info: a narinfo_race debug line leaked:\n{with_log}"
+    );
+
+    let per_target = run_child(Some("info,narinfo_race=debug"));
+    assert!(
+        per_target.contains(MARKER) && per_target.contains(TARGET_MARKER),
+        "RUST_LOG=info,narinfo_race=debug: expected both lines, got:\n{per_target}"
     );
 
     let no_log = run_child(None);
