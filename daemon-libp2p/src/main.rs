@@ -2491,9 +2491,26 @@ async fn main() -> ExitCode {
             }
         };
 
+    // TASK-352: under lan-share, a NAR the daemon sends upstream without asking a peer is
+    // answered with a 302 to the upstream file, so Nix fetches it itself and the daemon does
+    // no TLS or copy work for it. Only lan-share: there Nix demonstrably reaches the
+    // upstream (the module lists it as Nix's direct fallback), while other profiles may sit
+    // in a chain or relay whose upstream only the daemon can reach.
+    let nar_upstream: Arc<dyn NarSource> = if cfg.profile == SharingProfile::LanShare {
+        println!(
+            "daemon-libp2p: NARs sent upstream are redirected to {}",
+            upstream.base_url()
+        );
+        Arc::new(daemon_core::nar_redirect::UpstreamNarRedirect::new(
+            upstream.base_url(),
+            upstream.clone() as Arc<dyn NarSource>,
+        ))
+    } else {
+        upstream.clone() as Arc<dyn NarSource>
+    };
     let run_cfg = RunConfig {
         listener,
-        upstream: upstream.clone() as Arc<dyn NarSource>,
+        upstream: nar_upstream,
         narinfo,
         passthrough: upstream.clone() as Arc<dyn RawUpstream>,
         correlation,

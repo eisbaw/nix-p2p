@@ -521,6 +521,16 @@ impl UpstreamHttp {
         }
     }
 
+    /// The resolved upstream base as a URL, `scheme://authority` (no trailing slash): what a
+    /// client that can reach the upstream itself needs to fetch the same file directly.
+    pub fn base_url(&self) -> String {
+        let scheme = match self.transport {
+            Transport::Plain => "http",
+            Transport::Tls { .. } => "https",
+        };
+        format!("{scheme}://{}", self.authority)
+    }
+
     fn plain(host: String, port: u16) -> Self {
         UpstreamHttp {
             authority: authority_for(&host, port, 80),
@@ -1380,6 +1390,16 @@ mod tests {
     /// so a public upstream is TLS by default. MUTATION: default a bare authority
     /// back to `Scheme::Http` in `parse_authority` and this reddens (the bare
     /// public host would then connect plaintext).
+    #[test]
+    fn base_url_is_the_resolved_scheme_and_authority() {
+        let url = |base: &str| UpstreamHttp::new(base).expect("valid base").base_url();
+        assert_eq!(url("cache.nixos.org"), "https://cache.nixos.org");
+        assert_eq!(url("https://cache.nixos.org/"), "https://cache.nixos.org");
+        assert_eq!(url("http://192.168.2.3"), "http://192.168.2.3");
+        assert_eq!(url("http://127.0.0.1:8080"), "http://127.0.0.1:8080");
+        assert_eq!(url("cache.nixos.org:8443"), "https://cache.nixos.org:8443");
+    }
+
     #[test]
     fn bare_public_authority_defaults_to_https_not_plaintext() {
         assert_eq!(

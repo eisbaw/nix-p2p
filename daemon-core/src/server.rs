@@ -261,6 +261,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>) -> Response<NarBody> {
             tracing::debug!(
                 target: "request_timing",
                 path = nar_token.as_str(),
+                status = result.as_ref().map_or(0, |r| r.status),
                 correlated = announce_target.is_some(),
                 headers_ms = started.elapsed().as_millis() as u64,
                 "NAR-HEADERS"
@@ -273,9 +274,10 @@ async fn handle(req: Request<Incoming>, app: Arc<App>) -> Response<NarBody> {
             // materialisation + `sha256(--dump)==NarHash`: a truncated/aborted body the client never
             // imports leaves the path unmaterialised, so nothing is ever announced (fail-safe). A
             // consume-only (leech) node has `post_fetch_announce == None` and never reaches here.
+            // A 302 to the upstream file (TASK-352) is the same fetch, carried by Nix itself.
             if let (Some(hook), Some((nar_hash, store_path)), Ok(resp)) =
                 (&app.post_fetch_announce, &announce_target, &result)
-                && resp.status == 200
+                && (resp.status == 200 || resp.status == 302)
             {
                 hook.on_fetched(nar_hash, store_path);
             }
@@ -1097,6 +1099,43 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
             }
         }
         Ok(total)
+    }
+
+    #[tokio::test]
+    async fn a_nar_redirect_reaches_nix_with_its_location_and_is_not_a_substitution() {
+        struct Unreachable;
+        #[async_trait::async_trait]
+        impl NarSource for Unreachable {
+            async fn resolve(
+                &self,
+                _: &NarKey,
+                _: Option<u64>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                Err(SourceError::Unreachable("must not be asked".to_string()))
+            }
+        }
+        let proxy = Arc::new(Unreachable);
+        let redirect = crate::nar_redirect::UpstreamNarRedirect::new("http://up.example", proxy);
+        let key = NarKey::UpstreamPath(NarPathToken::new("1abc.nar.xz"));
+        let (sink, records) = capturing_sink();
+        let response = forward_nar(
+            redirect.resolve(&key, None).await,
+            false,
+            "http://up.example",
+            "1abc.nar.xz",
+            Instant::now(),
+            sink,
+        );
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers().get(http::header::LOCATION).unwrap(),
+            "http://up.example/nar/1abc.nar.xz"
+        );
+        assert_eq!(drain(response.into_body()).await.unwrap(), 0);
+        assert!(
+            records.lock().unwrap().is_empty(),
+            "a redirect is not a substitution"
+        );
     }
 
     #[tokio::test]
