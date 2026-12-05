@@ -32,6 +32,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The key the upstream binary cache is recorded under.
 pub const UPSTREAM: &str = "upstream";
@@ -198,6 +199,9 @@ pub struct TransferStats {
     /// Calibration probes per peer, kept apart from real transfers (other latency shape).
     calibrations: Mutex<HashMap<String, VecDeque<Sample>>>,
     wire: Mutex<WireSizes>,
+    /// When the last upstream bulk transfer was measured here (a restored estimate is not a
+    /// measurement), for how fresh the upstream bandwidth is.
+    upstream_bulk_at: Mutex<Option<Instant>>,
 }
 
 impl TransferStats {
@@ -207,7 +211,22 @@ impl TransferStats {
 
     /// Record a completed transfer from `source`.
     pub fn record(&self, source: &str, sample: Sample) {
+        if source == UPSTREAM && sample.bytes >= BULK_SAMPLE_BYTES {
+            *self
+                .upstream_bulk_at
+                .lock()
+                .expect("transfer stats poisoned") = Some(Instant::now());
+        }
         push(&self.sources, source, sample);
+    }
+
+    /// Time since the upstream's bandwidth was last measured by a bulk transfer in this
+    /// process; `None` if never (a restored link memory does not count).
+    pub fn upstream_bulk_sample_age(&self) -> Option<Duration> {
+        self.upstream_bulk_at
+            .lock()
+            .expect("transfer stats poisoned")
+            .map(|at| at.elapsed())
     }
 
     /// Summary of `source`'s transfers, or `None` if it has no samples.
@@ -371,7 +390,8 @@ impl TransferStats {
             }
         }
         if let Some(sample) = upstream {
-            self.record(UPSTREAM, sample);
+            // Not `record`: an estimate from an earlier run is no fresh measurement.
+            push(&self.sources, UPSTREAM, sample);
         }
         if let Some((file_total, nar_total)) = ratio {
             let mut wire = self.wire.lock().expect("transfer stats poisoned");
@@ -468,6 +488,31 @@ mod tests {
             bytes,
             total_ms,
         }
+    }
+
+    #[test]
+    fn only_a_measured_upstream_bulk_transfer_is_a_fresh_sample() {
+        let stats = TransferStats::new();
+        assert_eq!(stats.upstream_bulk_sample_age(), None);
+        stats.restore("upstream 50 9000000\nratio 0 0\n").unwrap();
+        assert!(
+            stats.summary(UPSTREAM).is_some(),
+            "the estimate is restored"
+        );
+        assert_eq!(
+            stats.upstream_bulk_sample_age(),
+            None,
+            "but it is no measurement"
+        );
+        stats.record(UPSTREAM, sample(50, BULK_SAMPLE_BYTES - 1, 60));
+        stats.record("peer", sample(5, 4 * BULK_SAMPLE_BYTES, 60));
+        assert_eq!(
+            stats.upstream_bulk_sample_age(),
+            None,
+            "small or not upstream"
+        );
+        stats.record(UPSTREAM, sample(50, BULK_SAMPLE_BYTES, 150));
+        assert!(stats.upstream_bulk_sample_age().unwrap() < Duration::from_secs(5));
     }
 
     #[test]

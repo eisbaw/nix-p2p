@@ -15,15 +15,87 @@
 //! Nix (2.34, `nixos/nar-redirect-vm-test.nix`) follows the redirect; a 404 at the target
 //! falls back to the next substituter at once, an unreachable target after its download
 //! retries, as for any substituter error.
+//!
+//! ## Upstream bandwidth sampling
+//!
+//! The peer-or-upstream rule ([`peer_fabric::transfer_stats::peer_known_slower`]) needs the
+//! upstream's bandwidth, which the daemon only learns from bodies it carries. So when the
+//! upstream sample is missing or older than [`UPSTREAM_SAMPLE_STALE_AFTER`], ONE NAR that no
+//! usable LAN peer holds and that is big enough to measure ([`BULK_SAMPLE_BYTES`] on the
+//! wire) is proxied instead of redirected (owner 2026-12-05: no probe, no extra upstream
+//! bytes: that NAR comes from the upstream either way). The caller's
+//! [`crate::discovery::FallbackNarSource`] records the transfer; link memory persists it.
+//! A NAR a peer may hold is never proxied to measure.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use http::HeaderMap;
+use peer_fabric::transfer_stats::{BULK_SAMPLE_BYTES, TransferStats};
 
 use crate::body::empty;
+use crate::claim::NarHashKey;
 use crate::source::{NarCompression, NarKey, NarSource, SourceError, UpstreamResponse};
+
+/// An upstream bandwidth sample older than this is stale and may be renewed. Long against a
+/// closure (minutes), short against how fast a home or office uplink changes character.
+pub const UPSTREAM_SAMPLE_STALE_AFTER: Duration = Duration::from_secs(10 * 60);
+/// A sampling proxy that yields no sample by then (failed, aborted, slow) lets another NAR
+/// try; until then other NARs are redirected, so a burst proxies one, not all.
+pub const SAMPLE_CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Proxy this NAR to measure the upstream? `usable_holders` is the number of usable LAN
+/// peers listing it, `None` when that is unknown (a peer may hold it); `wire_bytes` is its
+/// upstream FileSize.
+pub fn sample_this_nar(
+    sample_age: Option<Duration>,
+    claim_age: Option<Duration>,
+    usable_holders: Option<usize>,
+    wire_bytes: u64,
+) -> bool {
+    let stale = sample_age.is_none_or(|age| age >= UPSTREAM_SAMPLE_STALE_AFTER);
+    let unclaimed = claim_age.is_none_or(|age| age >= SAMPLE_CLAIM_TIMEOUT);
+    stale && unclaimed && usable_holders == Some(0) && wire_bytes >= BULK_SAMPLE_BYTES
+}
+
+/// Usable LAN holders of a NAR (raw sha256 NarHash), `None` when unknown.
+pub type UsableHolders = Arc<dyn Fn(&[u8; 32]) -> Option<usize> + Send + Sync>;
+
+struct Sampling {
+    stats: &'static TransferStats,
+    holders: UsableHolders,
+    /// When a NAR was last proxied to sample; the only state the sampling keeps.
+    claimed_at: Mutex<Option<Instant>>,
+}
+
+impl Sampling {
+    /// Claim this NAR for a sample if [`sample_this_nar`] says so. Decided and claimed under
+    /// one lock, so concurrent requests cannot both claim.
+    fn claim(&self, key: &NarKey, expected_size: Option<u64>) -> bool {
+        let (NarKey::SignedNarHash { hash, .. }, Some(nar_size)) = (key, expected_size) else {
+            return false;
+        };
+        let Ok(nar_hash) = NarHashKey::try_from(hash) else {
+            return false;
+        };
+        let wire_bytes = self
+            .stats
+            .upstream_wire_bytes(nar_hash.as_bytes(), nar_size);
+        let holders = (self.holders)(nar_hash.as_bytes());
+        let mut claimed_at = self.claimed_at.lock().expect("sampling claim poisoned");
+        let take = sample_this_nar(
+            self.stats.upstream_bulk_sample_age(),
+            claimed_at.map(|at| at.elapsed()),
+            holders,
+            wire_bytes,
+        );
+        if take {
+            *claimed_at = Some(Instant::now());
+        }
+        take
+    }
+}
 
 /// The upstream URL a NAR request for `key` would be proxied from without asking a peer,
 /// or `None` when the request must keep the proxy path. `base` has no trailing slash.
@@ -43,13 +115,33 @@ pub fn redirect_location(base: &str, key: &NarKey) -> Option<String> {
 pub struct UpstreamNarRedirect {
     base: String,
     proxy: Arc<dyn NarSource>,
+    sampling: Option<Sampling>,
 }
 
 impl UpstreamNarRedirect {
     /// `base` is the upstream as Nix can reach it, e.g. `https://cache.nixos.org`.
     pub fn new(base: impl Into<String>, proxy: Arc<dyn NarSource>) -> Self {
         let base = base.into().trim_end_matches('/').to_string();
-        Self { base, proxy }
+        Self {
+            base,
+            proxy,
+            sampling: None,
+        }
+    }
+
+    /// Proxy one NAR no peer holds when the upstream sample in `stats` is stale (module
+    /// docs). `holders` answers how many usable LAN peers list a NarHash.
+    pub fn with_upstream_sampling(
+        mut self,
+        stats: &'static TransferStats,
+        holders: UsableHolders,
+    ) -> Self {
+        self.sampling = Some(Sampling {
+            stats,
+            holders,
+            claimed_at: Mutex::new(None),
+        });
+        self
     }
 }
 
@@ -81,6 +173,14 @@ impl NarSource for UpstreamNarRedirect {
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
         if let Some(location) = redirect_location(&self.base, key) {
+            if self
+                .sampling
+                .as_ref()
+                .is_some_and(|s| s.claim(key, expected_size))
+            {
+                println!("daemon: proxying NAR to sample the upstream bandwidth url={location}");
+                return self.proxy.resolve_within(key, expected_size, budget).await;
+            }
             match found(&location) {
                 Some(response) => {
                     println!("daemon: redirected NAR to upstream location={location}");
@@ -185,6 +285,147 @@ mod tests {
             .map(|v| v.to_str().unwrap().to_string());
         let body = response.body.collect().await.unwrap().to_bytes().to_vec();
         (response.status, location, body)
+    }
+
+    // ---- upstream bandwidth sampling ----
+
+    const BIG: u64 = 4 * BULK_SAMPLE_BYTES;
+    const MIN: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn sample_rule() {
+        let take = |age, claim, holders, bytes| sample_this_nar(age, claim, holders, bytes);
+        assert!(take(None, None, Some(0), BIG), "no sample, no holder, big");
+        assert!(take(Some(11 * MIN), None, Some(0), BIG), "stale sample");
+        assert!(!take(Some(MIN), None, Some(0), BIG), "fresh sample");
+        assert!(!take(None, None, Some(1), BIG), "a usable holder");
+        assert!(
+            !take(None, None, None, BIG),
+            "holders unknown: a peer may hold it"
+        );
+        assert!(
+            !take(None, None, Some(0), BULK_SAMPLE_BYTES - 1),
+            "too small to measure"
+        );
+        assert!(
+            !take(None, Some(Duration::from_secs(5)), Some(0), BIG),
+            "already claimed"
+        );
+        assert!(take(None, Some(2 * MIN), Some(0), BIG), "claim timed out");
+    }
+
+    /// A canonical NarHash (all-zero digest), so the sampler can key on it.
+    fn canonical(compression: NarCompression) -> NarKey {
+        NarKey::SignedNarHash {
+            hash: NarHash::new(format!("sha256:{}", "0".repeat(52))),
+            upstream_hint: NarPathToken::new(TOKEN),
+            transport: NarinfoTransport { compression },
+        }
+    }
+
+    fn sampling(
+        proxy: Arc<Serves>,
+        stats: &'static TransferStats,
+        holders: Option<usize>,
+    ) -> UpstreamNarRedirect {
+        UpstreamNarRedirect::new(BASE, proxy)
+            .with_upstream_sampling(stats, Arc::new(move |_| holders))
+    }
+
+    fn empty_stats() -> &'static TransferStats {
+        Box::leak(Box::new(TransferStats::new()))
+    }
+
+    fn big_body() -> &'static [u8] {
+        Box::leak(vec![0u8; BIG as usize].into_boxed_slice())
+    }
+
+    #[tokio::test]
+    async fn no_sample_no_holder_big_nar_is_proxied_once_and_recorded() {
+        let proxy = Serves::new(big_body());
+        let chain = FallbackNarSource::new(
+            Arc::new(RawOnlyPeer(None)),
+            Arc::new(sampling(proxy.clone(), empty_stats(), Some(0))),
+        );
+        let key = canonical(NarCompression::Compressed);
+        let response = chain.resolve(&key, Some(BIG)).await.unwrap();
+        let (status, location, body) = status_location_body(response).await;
+        assert_eq!((status, location, body.len() as u64), (200, None, BIG));
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
+        // FallbackNarSource recorded the proxied body as an upstream bulk transfer.
+        let age = peer_fabric::transfer_stats::global().upstream_bulk_sample_age();
+        assert!(
+            age.is_some_and(|a| a < Duration::from_secs(60)),
+            "not recorded: {age:?}"
+        );
+        // The claim holds: the next NAR is redirected while the sample is pending.
+        let next = chain.resolve(&key, Some(BIG)).await.unwrap();
+        assert_eq!(next.status, 302);
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_sample_means_redirect() {
+        let stats = empty_stats();
+        stats.record(
+            peer_fabric::transfer_stats::UPSTREAM,
+            peer_fabric::transfer_stats::Sample {
+                ttfb_ms: 50,
+                bytes: BIG,
+                total_ms: 300,
+            },
+        );
+        let proxy = Serves::new(big_body());
+        let redirect = sampling(proxy.clone(), stats, Some(0));
+        let response = redirect
+            .resolve(&canonical(NarCompression::Compressed), Some(BIG))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 302);
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_small_nar_is_redirected() {
+        let proxy = Serves::new(b"small");
+        let redirect = sampling(proxy.clone(), empty_stats(), Some(0));
+        let response = redirect
+            .resolve(
+                &canonical(NarCompression::Compressed),
+                Some(BULK_SAMPLE_BYTES - 1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, 302);
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn with_a_holder_the_nar_is_never_proxied_to_measure() {
+        // Upstream-bound (passthrough) NAR whose path a peer lists: redirect, no proxy.
+        let proxy = Serves::new(big_body());
+        let redirect = sampling(proxy.clone(), empty_stats(), Some(1));
+        let response = redirect
+            .resolve(&canonical(NarCompression::Compressed), Some(BIG))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 302);
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 0);
+        // A raw NAR the peer serves is untouched by the sampler.
+        let chain = FallbackNarSource::new(
+            Arc::new(RawOnlyPeer(Some(b"raw nar from the peer"))),
+            Arc::new(sampling(proxy.clone(), empty_stats(), Some(1))),
+        );
+        let response = chain
+            .resolve(&canonical(NarCompression::Raw), Some(21))
+            .await
+            .unwrap();
+        let (status, _, body) = status_location_body(response).await;
+        assert_eq!(
+            (status, body.as_slice()),
+            (200, &b"raw nar from the peer"[..])
+        );
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

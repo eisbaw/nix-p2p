@@ -2501,10 +2501,21 @@ async fn main() -> ExitCode {
             "daemon-libp2p: NARs sent upstream are redirected to {}",
             upstream.base_url()
         );
-        Arc::new(daemon_core::nar_redirect::UpstreamNarRedirect::new(
-            upstream.base_url(),
-            upstream.clone() as Arc<dyn NarSource>,
-        ))
+        // A NAR no usable LAN peer is known to hold may be proxied once to sample the
+        // upstream's bandwidth; unknown holdings count as "a peer may hold it".
+        let fabric = fabric_dyn.clone();
+        let usable_holders: daemon_core::nar_redirect::UsableHolders =
+            Arc::new(move |nar_hash: &[u8; 32]| {
+                let holders = fabric.known_holders(nar_hash)?;
+                Some(holders.iter().filter(|h| fabric.peer_usable(h)).count())
+            });
+        Arc::new(
+            daemon_core::nar_redirect::UpstreamNarRedirect::new(
+                upstream.base_url(),
+                upstream.clone() as Arc<dyn NarSource>,
+            )
+            .with_upstream_sampling(peer_fabric::transfer_stats::global(), usable_holders),
+        )
     } else {
         upstream.clone() as Arc<dyn NarSource>
     };
