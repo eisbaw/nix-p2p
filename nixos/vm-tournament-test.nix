@@ -497,13 +497,20 @@ pkgs.testers.runNixOSTest {
         """
         if not paths:
             return 0
+        before = published_count()
         peer.succeed("nix-store --realise " + " ".join(paths) + " >/dev/null 2>&1")
         start = time.monotonic_ns()
-        last, stable_since = published_count(), time.monotonic_ns()
-        # The daemon waits for a quiet store (2 s) before admitting; 6 s without a new
-        # publication means it is done.
-        while time.monotonic_ns() - stable_since < 6_000_000_000:
-            if time.monotonic_ns() - start > 180_000_000_000:
+        last, stable_since = before, time.monotonic_ns()
+        # The daemon waits for a quiet store (2 s) before admitting, then publishes one line
+        # per admitted path. Done when every path was published and 6 s passed without a new
+        # one; under host load admission is slow (94 s for 118 paths at load 30-40), so a
+        # quiet gap alone ends too early. 30 s without one ends it regardless (a path that
+        # failed to publish).
+        def settled():
+            quiet = time.monotonic_ns() - stable_since
+            return quiet >= 30_000_000_000 or (last - before >= len(paths) and quiet >= 6_000_000_000)
+        while not settled():
+            if time.monotonic_ns() - start > 600_000_000_000:
                 break
             peer.sleep(1)
             now = published_count()
