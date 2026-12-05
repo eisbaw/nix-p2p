@@ -135,8 +135,9 @@ let
     # Measurement-only: the module sets no RUST_LOG, and without it the daemon's tracing
     # lines (serve completions, LAN publication, NARINFO-RACE) never reach the journal.
     # narinfo_race=debug: which source won each narinfo race (NARINFO-RACE);
-    # request_timing=debug: per-phase timings of every request (upstream connect/reuse).
-    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info,narinfo_race=debug,request_timing=debug";
+    # request_timing=debug: per-phase timings of every request (upstream connect/reuse);
+    # serve_decline=debug: which serve bound declined a peer's NAR request.
+    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info,narinfo_race=debug,request_timing=debug,serve_decline=debug";
     services.nix-p2p = {
       enable = true;
       package = daemonLibp2p;
@@ -247,7 +248,11 @@ pkgs.testers.runNixOSTest {
             # The two serve paths log different completion lines.
             "nar_served_process": "two-pass bounded Bao regeneration completed",
             "nar_served_memory": "in-memory NAR served",
-            "declined_busy": "in-flight budget is full",
+            # Which serve bound declined (serve_decline=debug names it).
+            "declined_upload_rate": 'bound="upload_rate"',
+            "declined_inflight_bytes": 'bound="inflight_bytes"',
+            "declined_amplification": 'bound="amplification"',
+            "declined_serve_count": "concurrent-serve ceiling full",
             "holdings_full_pushed": "LAN holdings full set pushed",
         },
     }

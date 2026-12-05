@@ -360,6 +360,17 @@ impl NarSource for PeerFabricNarSource {
 
         // TASK-337: skip providers the fabric knows are down, and try the one expected to be
         // fastest first (a provider without samples counts as 0 ms, so it gets measured).
+        // Never this node itself: its own provider record outlives a path deleted from
+        // the local store (Nix would not ask for a path it holds), and dialing ourselves is
+        // a kad peer-routing miss that costs a failed attempt per NAR.
+        let local = self.fabric.node_id();
+        records.retain(|r| r.provider != local);
+        if records.is_empty() {
+            self.record(crate::operator::LookupOutcome::Miss, None);
+            return Err(SourceError::Unreachable(format!(
+                "no provider other than this node holds {content_key}"
+            )));
+        }
         let stats = peer_fabric::transfer_stats::global();
         records.retain(|r| self.fabric.peer_usable(&r.provider));
         records.sort_by_key(|r| {
@@ -515,7 +526,11 @@ impl RawServeDecision for PeerFabricRawServe {
         let Ok(canonical) = NarHashKey::from_str(nar_hash) else {
             return false;
         };
+        let local = self.fabric.node_id();
         let worth_asking = |provider: &peer_fabric::NodeId| {
+            if *provider == local {
+                return false;
+            }
             let rtt_ms = self
                 .fabric
                 .peer_rtt(provider)
@@ -709,6 +724,64 @@ mod shipped_path_tests {
             m2.last_lookup(),
             Some(crate::operator::LookupOutcome::Unavailable)
         );
+    }
+
+    /// A provider record for the test key, from `provider`.
+    fn record_from(provider: NodeId) -> peer_fabric::ProviderRecord {
+        let key = peer_fabric::ContentKey::derive_from_signed_nar_hash(&[0x11; 32]);
+        peer_fabric::ProviderRecord {
+            key,
+            content: peer_fabric::Blake3Digest::from_bytes([0x42; 32]),
+            provider,
+            offers: vec![peer_fabric::TransportOffer::Iroh { node: provider }],
+            sequence: 1,
+            issued_at: 100,
+            expiry: u64::MAX,
+            signature: [0u8; peer_fabric::PROVIDER_SIGNATURE_LEN],
+        }
+    }
+
+    /// This node's own provider record (left over after its store lost the path) is never a
+    /// source: neither for the narinfo raw rewrite nor for the NAR fetch. Another node's
+    /// record still is (control).
+    #[tokio::test]
+    async fn own_provider_record_is_never_a_source() {
+        use crate::rewrite::RawServeDecision;
+        let local = NodeId::from_bytes([0x01; 32]);
+        let other = NodeId::from_bytes([0x02; 32]);
+        let fabric_with = |provider| {
+            Arc::new(
+                FakeFabric::upstream_only(local).with_provider_directory(Arc::new(fake_directory(
+                    Lookup::Found(vec![record_from(provider)]),
+                ))),
+            )
+        };
+        let nar_hash = NarHashKey::from_sha256_bytes([0x11; 32]).to_string();
+
+        let own = super::PeerFabricRawServe::new(fabric_with(local), DiscoveryBudget::default());
+        assert!(
+            !own.will_serve_raw(&nar_hash).await,
+            "own record must not rewrite to raw"
+        );
+        let peer = super::PeerFabricRawServe::new(fabric_with(other), DiscoveryBudget::default());
+        assert!(
+            peer.will_serve_raw(&nar_hash).await,
+            "another node's record still counts"
+        );
+
+        let source = super::PeerFabricNarSource::new(
+            fabric_with(local),
+            DiscoveryBudget::default(),
+            SafetyEnvelope::default(),
+        );
+        match source.resolve(&signed_key(), None).await {
+            Err(SourceError::Unreachable(why)) => assert!(
+                why.contains("other than this node"),
+                "own record must be a clean miss, got: {why}"
+            ),
+            Ok(_) => panic!("own record must never serve"),
+            Err(other) => panic!("own record must fold to Unreachable, got {other}"),
+        }
     }
 
     /// A fabric whose lan-share holdings answer `holders` (TASK-335).
