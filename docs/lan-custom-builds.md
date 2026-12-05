@@ -126,8 +126,9 @@ behavior and trust are unchanged when this feature is disabled.
 
 LAN confinement is a network boundary, not authenticated pool membership.
 Any reachable LAN peer that knows a store hash can ask whether the producer
-holds it. Since TASK-335 a lan-share node also pushes its LAN-connected peers
-the fingerprints of the paths it can serve (docs/lan-holdings.md): any peer on
+holds it. A lan-share node also pushes its LAN-connected peers
+the fingerprints of the paths it can serve ([lan-holdings.md](lan-holdings.md)), with a
+bit that marks each as custom or public: any peer on
 the LAN-confined pool learns that list, so the pool is trusted with the
 inventory of servable paths. Nothing is listed outside LAN confinement. mDNS
 announces node presence, and custom provider records stay in the existing
@@ -140,7 +141,11 @@ LAN-only scope. Private authenticated pools remain a separate feature.
    one store hash using `/nix-p2p/lan-share.v1/narinfo/1`. Each request uses an
    exact LAN-authorized connection. Candidate selection rotates between requests.
    When the upstream has no answer either, the peers the holdings ruled out are
-   asked once (holdings lag a store change by one rescan and one push).
+   asked once (holdings lag a store change by one rescan and one push). A custom
+   path is never asked of the upstream first. With `--lan-min-peer-bandwidth <B/s>`
+   (NixOS `libp2p.lanMinPeerBandwidth`, default off) a custom path whose holders are
+   all measured below that bandwidth is answered 404, so Nix builds it locally
+   ([lan-holdings.md](lan-holdings.md#peer-or-upstream-per-nar-task-341)).
 2. The producer answers from its store index: every path that appears in the
    store while the daemon runs is signed (standard Nix fingerprint, including
    References), verified and published in the background, so a held path is
