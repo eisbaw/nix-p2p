@@ -68,3 +68,22 @@ the raw URL, TASK-310/353), by arm:
 time; there was no DOWN transition in the full arm, so it was overdue or suspect. With data no
 longer clearing suspect, a busy holder whose metadata answer overran the 20 ms RTT timeout
 stays unusable until its next answer or ping. A/B on the pre-fix merge 05d8a73 in ab-05d8a73/.
+
+## A/B: the same quick mpv tournament on the pre-fix merge 05d8a73 (ab-05d8a73/), load 27.9 -> 33.2
+
+| arm | 05d8a73 cold/warm % | b0c94cd cold/warm % | 05d8a73 NARs peer c/w | b0c94cd NARs peer c/w | p2p misses 05d8a73 / b0c94cd |
+|---|---|---|---|---|---|
+| direct | 100/100 (23658/22843 ms) | 100/100 (32304/23798 ms) | 0/0 | 0/0 | - |
+| none | 109/100 | 120/101 | 0/0 | 0/0 | 0 / 0 |
+| half | 229/184 | 195/204 | 41/80 | 62/59 | 61 (34 "no live LAN peer holds") / 37 |
+| full | 193/105 | 199/142 | 19/19 | 44/146 | 0 / 170 (114 "no live LAN peer holds") |
+| frozen | 152/110 | 83/97 | 0/0 | 0/0 | 0 / 0 |
+
+One repeat each, sequential (not interleaved), host load 28-46 from other sessions: the
+wall-time differences are inside the noise of these runs. The half and full penalty
+(~2x direct cold) exists without the fixes too. The full-arm miss count did rise (0 to 170,
+mostly "no live LAN peer holds": holder unusable at NAR time). In the 05d8a73 run the full
+arm took only 19 NARs from the peer: it lost the narinfo race and never asked, so it had
+nothing to miss. Whether data no longer clearing suspect makes a busy holder unusable more
+often needs paired medians (TASK-352 AC#1 harness). If it does, the fix direction is a
+metadata RTT timeout that tolerates load, not clearing suspect from data again.
