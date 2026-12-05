@@ -35,11 +35,30 @@ struct State {
     rtt: Option<Duration>,
     /// Smoothed RTT, srtt = 7/8 srtt + 1/8 sample (RFC 6298).
     srtt: Option<Duration>,
+    /// Smallest RTT answered since the peer became known: the path's propagation delay,
+    /// unlike srtt not inflated by pings queueing behind bulk data on the connection.
+    min_rtt: Option<Duration>,
     /// When the last ping was answered.
     last_ok: Option<std::time::Instant>,
     /// A LAN metadata request to it went unanswered past its RTT timeout; cleared by the
     /// next answer of any kind (metadata or ping).
     suspect: bool,
+}
+
+impl State {
+    /// RTTs describe one network path; a new path must be measured afresh (raw NARs are
+    /// chosen by `min_rtt`, timeouts by `srtt`).
+    fn forget_path(&mut self) {
+        self.rtt = None;
+        self.srtt = None;
+        self.min_rtt = None;
+    }
+}
+
+/// The host part of a connection address (its first component, e.g. `/ip4/10.0.0.2`); the
+/// port of an inbound connection is ephemeral and does not name a path.
+fn remote_host(addr: &Multiaddr) -> Option<libp2p::multiaddr::Protocol<'_>> {
+    addr.iter().next()
 }
 
 /// Slack on top of [`PING_INTERVAL`] + RTT timeout for timer jitter on a loaded host.
@@ -82,6 +101,7 @@ impl PeerLiveness {
             s.missed = 0;
             s.rtt = Some(rtt);
             s.srtt = Some(smooth(s.srtt, rtt));
+            s.min_rtt = Some(s.min_rtt.map_or(rtt, |m| m.min(rtt)));
             s.last_ok = Some(std::time::Instant::now());
             s.suspect = false;
             s.down_since = None;
@@ -104,8 +124,14 @@ impl PeerLiveness {
     }
 
     /// Remember the address a connection to `peer` used, to re-add it to kad on recovery.
+    /// A different remote host is a different path: its RTTs start over.
     pub fn remember_addr(&self, peer: PeerId, addr: Multiaddr) {
-        self.with(peer, |s| s.addr = Some(addr));
+        self.with(peer, |s| {
+            if s.addr.as_ref().map(remote_host) != Some(remote_host(&addr)) {
+                s.forget_path();
+            }
+            s.addr = Some(addr);
+        });
     }
 
     pub fn addr(&self, peer: &PeerId) -> Option<Multiaddr> {
@@ -165,11 +191,34 @@ impl PeerLiveness {
         peers.get(peer).is_some_and(|s| s.suspect)
     }
 
-    /// The last connection to `peer` closed: forget when it last answered a ping.
+    /// NAR bytes arrived from `peer`: its connection is alive. A holder busy sending us NARs
+    /// answers pings late (they queue behind its data on the same connection and its CPU),
+    /// and must not look overdue or on its way DOWN while its data flows. A frozen peer
+    /// sends nothing, so it is still caught.
+    ///
+    /// Bytes on one stream say nothing about its other services: `suspect` (an unanswered
+    /// metadata request) is cleared only by an answer or a ping. A DOWN peer is left
+    /// untouched (miss count included), so only an answered ping brings it back, and that
+    /// transition re-adds its address to kad.
+    pub fn data_received(&self, peer: PeerId) {
+        self.with(peer, |s| {
+            if s.down {
+                return;
+            }
+            s.missed = 0;
+            if s.last_ok.is_some() {
+                s.last_ok = Some(std::time::Instant::now());
+            }
+        });
+    }
+
+    /// The last connection to `peer` closed: forget when it last answered a ping, and its
+    /// RTTs (the next connection may take a slower path, e.g. Wi-Fi or a VPN).
     pub fn disconnected(&self, peer: PeerId) {
         let mut peers = self.peers.lock().expect("peer liveness poisoned");
         if let Some(s) = peers.get_mut(&peer) {
             s.last_ok = None;
+            s.forget_path();
         }
     }
 
@@ -177,6 +226,12 @@ impl PeerLiveness {
     pub fn srtt(&self, peer: &PeerId) -> Option<Duration> {
         let peers = self.peers.lock().expect("peer liveness poisoned");
         peers.get(peer).and_then(|s| s.srtt)
+    }
+
+    /// Smallest answered ping round trip, if any.
+    pub fn min_rtt(&self, peer: &PeerId) -> Option<Duration> {
+        let peers = self.peers.lock().expect("peer liveness poisoned");
+        peers.get(peer).and_then(|s| s.min_rtt)
     }
 
     /// Last answered ping round trip, if any.
@@ -249,6 +304,121 @@ mod tests {
         live.with(p, |s| s.last_ok = ago(Duration::from_millis(200)));
         live.disconnected(p);
         assert!(!live.overdue(&p), "a disconnected peer is not overdue");
+    }
+
+    #[test]
+    fn min_rtt_ignores_queueing_spikes() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        assert_eq!(live.min_rtt(&p), None);
+        for ms in [3, 1, 40, 25] {
+            live.ping_ok(p, Duration::from_millis(ms));
+        }
+        assert_eq!(live.min_rtt(&p), Some(Duration::from_millis(1)));
+        assert!(
+            live.srtt(&p).unwrap() > Duration::from_millis(5),
+            "srtt is inflated"
+        );
+    }
+
+    #[test]
+    fn a_new_path_forgets_the_old_rtts() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        let lan: Multiaddr = "/ip4/10.0.0.2/tcp/4001".parse().unwrap();
+        let lan_other_port: Multiaddr = "/ip4/10.0.0.2/tcp/53122".parse().unwrap();
+        let vpn: Multiaddr = "/ip4/100.64.0.2/tcp/4001".parse().unwrap();
+        live.remember_addr(p, lan.clone());
+        live.ping_ok(p, Duration::from_millis(1));
+        live.remember_addr(p, lan_other_port);
+        assert_eq!(
+            live.min_rtt(&p),
+            Some(Duration::from_millis(1)),
+            "same host, another (ephemeral) port: same path"
+        );
+        live.remember_addr(p, vpn);
+        assert_eq!(live.min_rtt(&p), None, "another host: measure again");
+        assert_eq!(live.srtt(&p), None);
+        live.ping_ok(p, Duration::from_millis(20));
+        assert_eq!(live.min_rtt(&p), Some(Duration::from_millis(20)));
+        live.disconnected(p);
+        assert_eq!(live.min_rtt(&p), None, "a reconnect may take another path");
+        assert_eq!(live.srtt(&p), None);
+        assert_eq!(live.rtt(&p), None);
+        assert_eq!(
+            live.addr(&p),
+            Some("/ip4/100.64.0.2/tcp/4001".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn received_nar_data_keeps_a_busy_peer_from_going_overdue_or_down() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        live.ping_ok(p, Duration::from_millis(1));
+        let ago = |d| Some(std::time::Instant::now() - PING_INTERVAL - d);
+        live.with(p, |s| s.last_ok = ago(Duration::from_millis(200)));
+        assert!(!live.ping_failed(p), "one late ping");
+        assert!(live.overdue(&p));
+        live.data_received(p);
+        assert!(!live.overdue(&p), "its data proves the connection alive");
+        assert!(
+            !live.ping_failed(p),
+            "the miss count restarted: still not down"
+        );
+        assert!(!live.is_down(&p));
+        // Unknown peers do not become known-answered by data alone.
+        let q = PeerId::random();
+        live.data_received(q);
+        assert!(!live.overdue(&q));
+    }
+
+    #[test]
+    fn a_frozen_peer_without_data_still_goes_overdue_and_down() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        live.ping_ok(p, Duration::from_millis(1));
+        live.data_received(p);
+        let ago = |d| Some(std::time::Instant::now() - PING_INTERVAL - d);
+        live.with(p, |s| s.last_ok = ago(Duration::from_millis(200)));
+        assert!(live.overdue(&p), "no bytes, no answer: overdue");
+        assert!(!live.ping_failed(p));
+        assert!(live.ping_failed(p), "two misses: down");
+        assert!(live.is_down(&p));
+    }
+
+    #[test]
+    fn data_never_brings_a_down_peer_back() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        live.ping_ok(p, Duration::from_millis(1));
+        assert!(!live.ping_failed(p));
+        assert!(live.ping_failed(p), "down");
+        // Bytes still in flight after it went down must not reset its miss count: a later
+        // failed ping would otherwise flip it UP without the kad re-add a ping_ok does.
+        live.data_received(p);
+        assert!(live.is_down(&p));
+        assert!(!live.ping_failed(p), "still down, no new transition");
+        assert!(live.is_down(&p), "a failed ping after data keeps it down");
+        assert!(
+            live.ping_ok(p, Duration::from_millis(1)),
+            "only a ping: back up"
+        );
+    }
+
+    #[test]
+    fn data_does_not_clear_suspect() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        live.ping_ok(p, Duration::from_millis(1));
+        live.mark_suspect(p);
+        live.data_received(p);
+        assert!(
+            live.is_suspect(&p),
+            "NAR bytes do not show its metadata service answers"
+        );
+        live.answered(p);
+        assert!(!live.is_suspect(&p));
     }
 
     #[test]

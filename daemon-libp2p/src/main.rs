@@ -60,6 +60,8 @@ struct Config {
     narinfo_cache_dir: Option<String>,
     /// Explicit opt-out of the (default-on, TASK-29) narinfo disk cache.
     no_narinfo_cache: bool,
+    /// Proxy NARs sent upstream instead of redirecting Nix to them (`--no-nar-redirect`).
+    no_nar_redirect: bool,
     lan_share_custom_builds: bool,
     /// The LAN holdings encoding (`--lan-holdings-encoding exact|bloom`, TASK-335).
     lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding,
@@ -417,6 +419,29 @@ fn parse_prove_public_narinfo(raw: &str) -> Result<(String, String), String> {
     Ok((store_hash.to_string(), path.to_string()))
 }
 
+/// Whether a NAR the daemon sends upstream without asking a peer may be answered with a 302
+/// to the upstream file (TASK-352), so Nix fetches it itself and the daemon does no TLS or
+/// copy work for it; `Err` names why it is proxied instead. Only under lan-share, where Nix
+/// demonstrably reaches the upstream (the module lists it as Nix's direct fallback), while
+/// other profiles may sit in a chain or relay whose upstream only the daemon can reach. Only
+/// on a loopback listener: then the HTTP client is on this host and reaches what the daemon
+/// reaches; a remote client may not.
+fn nar_redirect_allowed(
+    profile: SharingProfile,
+    listen: SocketAddr,
+    no_nar_redirect: bool,
+) -> Result<(), &'static str> {
+    if no_nar_redirect {
+        Err("--no-nar-redirect")
+    } else if profile != SharingProfile::LanShare {
+        Err("only lan-share redirects")
+    } else if !listen.ip().is_loopback() {
+        Err("--listen is not loopback: a remote client may not reach the upstream")
+    } else {
+        Ok(())
+    }
+}
+
 fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, String> {
     let mut cfg = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
@@ -424,6 +449,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         header_timeout_ms: 30_000,
         narinfo_cache_dir: None,
         no_narinfo_cache: false,
+        no_nar_redirect: false,
         lan_share_custom_builds: false,
         lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
         lan_min_peer_bandwidth: 0,
@@ -486,6 +512,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
             }
             "--narinfo-cache-dir" => cfg.narinfo_cache_dir = Some(value()?),
             "--no-narinfo-cache" => cfg.no_narinfo_cache = true,
+            "--no-nar-redirect" => cfg.no_nar_redirect = true,
             "--lan-share-custom-builds" => cfg.lan_share_custom_builds = true,
             "--lan-holdings-encoding" => cfg.lan_holdings_encoding = value()?.parse()?,
             "--lan-min-peer-bandwidth" => {
@@ -2491,9 +2518,34 @@ async fn main() -> ExitCode {
             }
         };
 
+    let nar_upstream: Arc<dyn NarSource> =
+        if let Err(why) = nar_redirect_allowed(cfg.profile, cfg.listen, cfg.no_nar_redirect) {
+            println!("daemon-libp2p: NARs sent upstream are proxied ({why})");
+            upstream.clone() as Arc<dyn NarSource>
+        } else {
+            println!(
+                "daemon-libp2p: NARs sent upstream are redirected to {}",
+                upstream.base_url()
+            );
+            // A NAR no usable LAN peer is known to hold may be proxied once to sample the
+            // upstream's bandwidth; unknown holdings count as "a peer may hold it".
+            let fabric = fabric_dyn.clone();
+            let usable_holders: daemon_core::nar_redirect::UsableHolders =
+                Arc::new(move |nar_hash: &[u8; 32]| {
+                    let holders = fabric.known_holders(nar_hash)?;
+                    Some(holders.iter().filter(|h| fabric.peer_usable(h)).count())
+                });
+            Arc::new(
+                daemon_core::nar_redirect::UpstreamNarRedirect::new(
+                    upstream.base_url(),
+                    upstream.clone() as Arc<dyn NarSource>,
+                )
+                .with_upstream_sampling(peer_fabric::transfer_stats::global(), usable_holders),
+            )
+        };
     let run_cfg = RunConfig {
         listener,
-        upstream: upstream.clone() as Arc<dyn NarSource>,
+        upstream: nar_upstream,
         narinfo,
         passthrough: upstream.clone() as Arc<dyn RawUpstream>,
         correlation,
@@ -2845,6 +2897,7 @@ mod bootstrap_guard_tests {
             header_timeout_ms: 30_000,
             narinfo_cache_dir: None,
             no_narinfo_cache: false,
+            no_nar_redirect: false,
             lan_share_custom_builds: false,
             lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
             lan_min_peer_bandwidth: 0,
@@ -4283,6 +4336,7 @@ mod additive_supply_tests {
             header_timeout_ms: 30_000,
             narinfo_cache_dir: None,
             no_narinfo_cache: false,
+            no_nar_redirect: false,
             lan_share_custom_builds: false,
             lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
             lan_min_peer_bandwidth: 0,
@@ -4452,6 +4506,26 @@ mod lan_custom_config_tests {
         let bloom = config(&["--lan-holdings-encoding", "bloom"]).unwrap();
         assert_eq!(bloom.lan_holdings_encoding, HoldingsEncoding::Bloom);
         assert!(config(&["--lan-holdings-encoding", "cuckoo"]).is_err());
+    }
+
+    #[test]
+    fn nar_redirect_only_under_lan_share_on_a_loopback_listener_unless_disabled() {
+        let lo: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let lo6: SocketAddr = "[::1]:8080".parse().unwrap();
+        let any: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.5:8080".parse().unwrap();
+        let share = SharingProfile::LanShare;
+        assert!(nar_redirect_allowed(share, lo, false).is_ok());
+        assert!(nar_redirect_allowed(share, lo6, false).is_ok());
+        assert!(
+            nar_redirect_allowed(share, any, false).is_err(),
+            "0.0.0.0 is not loopback"
+        );
+        assert!(nar_redirect_allowed(share, lan, false).is_err());
+        assert!(nar_redirect_allowed(share, lo, true).is_err());
+        assert!(nar_redirect_allowed(SharingProfile::UpstreamOnly, lo, false).is_err());
+        assert!(!config(&[]).unwrap().no_nar_redirect);
+        assert!(config(&["--no-nar-redirect"]).unwrap().no_nar_redirect);
     }
 
     #[test]

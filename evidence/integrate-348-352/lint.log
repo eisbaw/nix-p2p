@@ -1,0 +1,75 @@
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+crate independence: self-test green (10 bypasses caught, 2 legitimate cases passed); no daemon-libp2p<->testproxy edge and no shared crate outside the allowlist (0 entries), across declared normal/dev/build dependencies of every feature and target, following path deps out of the workspace. HTTP-stack denylist green (6 convergences caught in self-test, 22 crates denied): no HTTP-logic crate reachable by both components in the resolved Cargo.lock graph
+check-shaping-out-of-daemon: OK (88 shipped src files clean of 7 shaping tokens)
+no-floats: self-test green (6 bite cases caught); real scan clean across 20 measurement/evidence/gate scripts (8 sanctioned statistical/physical-measurement floats allowlisted with reasons). No float in a gate/decision comparison or a serialized-integrity (_ns/_num/_denom) field
+    Checking daemon-core v0.0.1 (/home/mpedersen/topics/nix-p2p-integrate/daemon-core)
+    Checking fabric-libp2p v0.0.1 (/home/mpedersen/topics/nix-p2p-integrate/fabric-libp2p)
+    Checking daemon-libp2p v0.0.1 (/home/mpedersen/topics/nix-p2p-integrate/daemon-libp2p)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 31.65s
+All checks passed!
+49 files already formatted
+check-source-guard: ok - 201 .rs file(s) scanned, none depend on the fixture tree or the dev shell
+check-lock-sources: ok - governed ['check-content-key-derivation.py', 'check-discovery-no-shortcut.py', 'check-fixtures.py', 'check-golden-vectors.py', 'check-independence.py', 'check-mainline-client-only.py', 'check-nixos-os-limits.py', 'check-no-floats.py', 'check-provider-record-libp2p-tag2.py', 'check-public-dht-isolation.py', 'check-rebuild.py', 'check-rewrite-realnix.py', 'check-source-guard.py', 'check-streaming-manifest.py', 'check_shaping_out_of_daemon.py', 'decentralized_discovery_evidence.py', 'discoveryaxis.py', 'e2e_harness.py', 'e2e_lan_custom.py', 'e2e_substituter_errors.py', 'flake_rate.py', 'journey.py', 'lan_overhead.py', 'live_overhead.py', 'mainline_spike_measure.py', 'measure.py', 'measure_real_gap.py', 'peer_wire_baseline.py', 'profile_p2p.py', 'prop_tests.py', 'scale_sweep.py', 'scalefit.py', 'shaped_compress.py', 'shaped_kad.py', 'shaped_libp2p.py', 'shaped_link.py', 'shaped_link_xfer.py', 'sizeaxis.py', 'task203_pipelined_measure.py', 'task256_closure_overlap.py', 'task269_compression_sweep.py', 'task269_crossover.py', 'task99_link_compression_measure.py', 'value_thesis.py', 'vm_tournament_cdn.py', 'vm_tournament_summary.py'] resolve the lock through current -> gen-<sha>/lock.json (no baseline call, no baseline literal); both git baselines are touched only by ['assert_matches_baseline', 'lock_dict_from_manifest', 'prepare_baseline', 'write_baseline'] in gen-fixtures.py
+check-discovery-no-shortcut: self-test OK - clean composition passes, the permitted NAT-traversal trio (autonat/dcutr/relay) is ALLOWED, mDNS AND the Mainline rendezvous in the ADDRESS/bootstrap role (add_address/dial) PASS while either wired into content discovery (find_providers/get_providers) BITES, gossipsub/floodsub AND the libp2p rendezvous PROTOCOL behaviour still BITE (but the `mainline_rendezvous` flag naming does not), and an auxiliary provider-keyed relay cache BITES
+check-discovery-no-shortcut: OK - 24 shipped discovery source file(s) scanned; CONTENT discovery is kad-EXCLUSIVE (no gossipsub/floodsub, no libp2p rendezvous PROTOCOL behaviour, and no mDNS/mainline-rendezvous region feeds find_providers/get_providers); mDNS and the Mainline rendezvous are permitted in the peer-ADDRESS bootstrap role; signed RelayHints and the NAT-traversal trio are permitted dial-assistance; auxiliary provider-keyed relay maps/caches remain forbidden
+check-public-dht-isolation: self-test OK - a private-DHT composition passes; adding '/ipfs/kad/1.0.0' BITES; baking in 'bootstrap.libp2p.io' BITES; dropping the private /nix-p2p kad marker BITES; a marker left only in a COMMENT BITES (comment-strip proven); an in-code marker not wired through with_config BITES (executable-wiring proven); a private marker and an UNRELATED kad::Behaviour::with_config split across DIFFERENT files (kad ctor swapped to Behaviour::new) BITES (co-location proven) - AC#3 + TASK-154 B4 + F2 mutations caught
+check-public-dht-isolation: OK - 24 shipped kad-path source file(s) scanned; the private /nix-p2p/<scope>/kad protocol is present and no public IPFS-DHT protocol / hardcoded well-known bootstrap is baked in
+check-mainline-client-only: OK (1 file(s): shipped bootstrap is client-only and the wrapper wires .no_adaptive())
+  self-test [PASS] clean client-only wiring: got exit 0, want 0
+check-mainline-client-only: FAIL
+  - /tmp/nix-shell.8UtV6t/tmpmtr2xvwp/case_1.rs: contains 'server_mode' in code — the shipped Mainline rendezvous node must never request server mode — a serving node answers (and adaptively serves) the PUBLIC BitTorrent DHT (AC#5 / TASK-258)
+  self-test [PASS] mutation: builder.server_mode() added in code: got exit 1, want 1
+check-mainline-client-only: FAIL
+  - /tmp/nix-shell.8UtV6t/tmpmtr2xvwp/case_2.rs: contains 'DhtRole::Server' in code — the shipped path must build a client, never DhtRole::Server (that role exists only for the hermetic e2e bootstrap node, never a real nix-p2p node)
+  - positive invariant missing: no governed file builds a 'DhtRole::Client' in code — the shipped client-only wiring is gone (a guard that scans nothing proves nothing)
+  self-test [PASS] mutation: DhtRole::Server selected in code: got exit 1, want 1
+check-mainline-client-only: FAIL
+  - positive invariant missing: no governed file builds a 'DhtRole::Client' in code — the shipped client-only wiring is gone (a guard that scans nothing proves nothing)
+  self-test [PASS] mutation: client wiring removed (positive invariant): got exit 1, want 1
+check-mainline-client-only: OK (1 file(s): shipped bootstrap is client-only and the wrapper wires .no_adaptive())
+  self-test [PASS] server_mode/DhtRole::Server only in comments (must NOT trip): got exit 0, want 0
+check-mainline-client-only: OK (1 file(s): shipped bootstrap is client-only and the wrapper wires .no_adaptive())
+  self-test [PASS] wiring: build_node Client arm calls .no_adaptive(): got exit 0, want 0
+check-mainline-client-only: FAIL
+  - /tmp/nix-shell.8UtV6t/tmpmtr2xvwp/case_6.rs: missing 'no_adaptive(' in code — build_node's DhtRole::Client arm must call `.no_adaptive()` (the vendored client-only patch's activation on the shipped path); deleting it silently restores the security HIGH
+  self-test [PASS] wiring mutation: .no_adaptive() call deleted (MED-6): got exit 1, want 1
+check-mainline-client-only --self-test: OK (guard bites on every mutation)
+check-mainline-client-only: OK (2 file(s): shipped bootstrap is client-only and the wrapper wires .no_adaptive())
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.87s
+     Running unittests src/lib.rs (/home/mpedersen/.cache/nix-p2p-target-integrate/debug/deps/mainline-4e0b5d86d5adf9ab)
+
+running 2 tests
+test rpc::tests::no_adaptive_client_never_promotes_when_not_firewalled ... ok
+test rpc::tests::stock_adaptive_promotes_when_not_firewalled ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 84 filtered out; finished in 0.04s
+
+streaming-manifest guard: self-test green (9 bite cases + clean controls)
+streaming-manifest: self-test green (guard bites); frozen manifest verifies -- schema complete, no float in any decision field, BLAKE3(JCS)=b98c41d7b91c6d130e0230df669c8a4753d25251c7696acbd24dbab7fa7af17b matches the freeze (TASK-62 AC#8 pre-registration intact)
+  self-test [PASS] libp2p-disabled unit omits LimitNOFILE + MemoryMax (absence detected)
+  self-test [PASS] libp2p-disabled unit omits LimitNOFILE + MemoryMax (absence detected)
+  [PASS] serving unit: LimitNOFILE=4096 (=open_fds_count), MemoryMax=2147483648 (=2x inflight envelope)
+check-nixos-os-limits: OK
+
+== just lint stage summary ==
+PASS  independence (source-policy guards)
+PASS  clippy: workspace all-targets -D warnings
+PASS  rustfmt: workspace --check
+PASS  ruff check: scripts
+PASS  ruff format --check: scripts
+PASS  check-source-guard.py
+PASS  check-lock-sources.py
+PASS  check-discovery-no-shortcut.py --self-test
+PASS  check-discovery-no-shortcut.py (real scan)
+PASS  check-public-dht-isolation.py --self-test
+PASS  check-public-dht-isolation.py (real scan)
+PASS  check-mainline-client-only.py --self-test
+PASS  check-mainline-client-only.py (real scan)
+PASS  vendored mainline client-only oracle (neg + positive control)
+PASS  check-streaming-manifest.py --self-test
+PASS  check-streaming-manifest.py (freeze + schema + no-float)
+PASS  check-nixos-os-limits.py --self-test
+PASS  check-nixos-os-limits.py (nix-eval unit values)
+just lint: all 18 stages passed

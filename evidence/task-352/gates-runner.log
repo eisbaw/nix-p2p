@@ -1,0 +1,9 @@
+== e2e start 2026-12-05T09:27:00Z  10:27:00  up 1 day 16:58,  2 users,  load average: 12,16, 18,66, 18,95
+== e2e rc=0 2026-12-05T09:42:19Z  10:42:20  up 1 day 17:13,  2 users,  load average: 3,42, 7,48, 12,34
+== lan-overhead start 2026-12-05T09:42:20Z  10:42:20  up 1 day 17:13,  2 users,  load average: 3,42, 7,48, 12,34
+== lan-overhead rc=1 2026-12-05T09:47:03Z  10:47:03  up 1 day 17:18,  2 users,  load average: 6,17, 6,59, 10,69
+== stress start 2026-12-05T09:47:03Z  10:47:03  up 1 day 17:18,  2 users,  load average: 6,17, 6,59, 10,69
+stress running:  10:55:11  up 1 day 17:26,  2 users,  load average: 14,93, 16,51, 14,42
+wrote evidence/task-352/after-stress-ng-cpu28/20261205T100710Z-vm-tournament-quick-small-all-cpu28
+stress stopped rc=0:  11:07:10  up 1 day 17:38,  2 users,  load average: 8,78, 16,14, 16,22
+== stress rc=0 2026-12-05T10:07:10Z  11:07:10  up 1 day 17:38,  2 users,  load average: 8,78, 16,14, 16,22

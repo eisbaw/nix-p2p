@@ -765,6 +765,40 @@ pub(crate) enum NarStreamOutcome {
     OpenedThenFailed(TransferError),
 }
 
+/// Reports data read from a provider's NAR stream to
+/// [`PeerLiveness::data_received`](crate::liveness::PeerLiveness::data_received), so a holder
+/// busy serving us stays usable. At most once per [`LIVENESS_REPORT_EVERY`] per stream: the
+/// overdue bound is ~1.1 s, and the shared liveness lock need not be taken on every read of
+/// 16 parallel streams.
+struct LivenessReader<R> {
+    inner: R,
+    peer: PeerId,
+    liveness: Arc<crate::liveness::PeerLiveness>,
+    last_report: Option<Instant>,
+}
+
+const LIVENESS_REPORT_EVERY: Duration = Duration::from_millis(100);
+
+impl<R: AsyncRead + Unpin> AsyncRead for LivenessReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(n)) = read
+            && n != 0
+            && self
+                .last_report
+                .is_none_or(|at| at.elapsed() >= LIVENESS_REPORT_EVERY)
+        {
+            self.last_report = Some(Instant::now());
+            self.liveness.data_received(self.peer);
+        }
+        read
+    }
+}
+
 /// A pass-through [`AsyncRead`] that counts exact `/nar/4` response protocol bytes and records
 /// first response byte against the request-write origin. Measurement-only; not a network-layer
 /// byte counter (Noise/yamux/TCP overhead and retransmissions are outside this unit).
@@ -856,6 +890,12 @@ impl SwarmHandle {
             .iter()
             .filter_map(|(peer, ids)| ids.iter().copied().min().map(|id| (*peer, id)))
             .collect()
+    }
+
+    /// The smallest LAN ping round trip to `peer` (its path delay); `None` before the first
+    /// answered ping.
+    pub fn lan_min_rtt(&self, peer: &PeerId) -> Option<Duration> {
+        self.liveness.min_rtt(peer)
     }
 
     /// The smoothed LAN ping round trip to `peer`; `None` before the first answered ping.
@@ -1809,6 +1849,12 @@ impl SwarmHandle {
         // byte, hence before a 200 could be committed), then spawns a producer that pumps the
         // wire, verifies each leaf against `content`, and forwards it into a depth-bounded,
         // metered handoff.
+        let stream = LivenessReader {
+            inner: stream,
+            peer,
+            liveness: Arc::clone(&self.liveness),
+            last_report: None,
+        };
         match nar::open_nar_response_stream(
             stream,
             expected_size,
