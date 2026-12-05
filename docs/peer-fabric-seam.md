@@ -8,24 +8,23 @@ from commit 6868d31. iroh text below is design history. The realised decisions: 
 dispatch (trait objects)** and **per-backend binaries**; this supersedes the
 hand-rolled-Kademlia framing of TASK-126.
 
-> **Direction: libp2p-PRIMARY, iroh OPTIONAL.** iroh is a connectivity substrate
-> with **no content-provider routing** ("who has hash X?" — it answers only
-> "where is this node?"), so **`libp2p-kad` is the mandatory discovery layer** and
-> **iroh is an optional `NarTransfer`** measured against libp2p's transport in the
-> tournament. `ProviderDirectory` is always libp2p-kad. `PRD.md` ("Pluggable P2P
-> substrate" + the P2P-substrate decision row) is the durable authority; this note
-> records how the seam realises it.
+> **Direction: libp2p only.** iroh is a connectivity substrate with **no
+> content-provider routing** ("who has hash X?" — it answers only "where is this
+> node?"), so **`libp2p-kad` is the mandatory discovery layer**. iroh was planned as
+> an optional `NarTransfer` and was removed unmeasured; libp2p now carries discovery
+> and transfer. `PRD.md` ("Pluggable P2P substrate" + the P2P-substrate decision row)
+> is the durable authority; this note records how the seam realises it.
 
 ## Why this exists
 
-The daemon is iroh-native below the `NarSource`/`Transport` seam: the serving
-core (`server`/`source`/`upstream`/`catalog`/`rewrite`/`narinfo_cache`) holds
+(History: the state before the seam.) The daemon was iroh-native below the `NarSource`/`Transport` seam: the serving
+core (`server`/`source`/`upstream`/`catalog`/`rewrite`/`narinfo_cache`) held
 **zero** iroh types, but the node runtime, node/content discovery and
 publication (`iroh_runtime`, `iroh_node_*`, `iroh_publication*`, `pinned_http`,
-~195 refs) are welded to iroh with no stack-neutral interface. We are **not
-married to iroh**. The live decision — adopt a proven prior DHT
-(`iroh-dht-experiment` vs `libp2p-kad`) instead of hand-rolling one — is
-entangled with the networking stack precisely because that layer has no seam.
+~195 refs) were welded to iroh with no stack-neutral interface. The decision then
+— adopt a proven prior DHT (`iroh-dht-experiment` vs `libp2p-kad`) instead of
+hand-rolling one — was entangled with the networking stack precisely because that
+layer had no seam.
 
 This proposes the missing seam **at the intentional level**: it names *what the
 daemon wants from any peer substrate*, not how a stack does it. Defined first, so
@@ -91,11 +90,11 @@ let a dual-stack fabric mix a libp2p directory with an iroh transfer.
 `#[async_trait]` already boxes every call, so "static is faster" is moot anyway.
 
 ```rust
-pub struct IrohFabric {                     // a plain struct, not a generic umbrella
+pub struct Libp2pFabric {                   // a plain struct, not a generic umbrella (abridged)
     directory:  Option<Arc<dyn ProviderDirectory>>,
     announcer:  Option<Arc<dyn AvailabilityAnnouncer>>,
     locator:    Option<Arc<dyn NodeLocator>>,
-    transfers:  TransportRegistry,          // the existing runtime, tag-keyed registry
+    transfers:  TransferRegistry,           // the runtime, tag-keyed registry
     server:     Option<Arc<dyn NarServer>>,
     hold_query: Option<Arc<dyn PeerHoldQuery>>,
     local:      Option<Arc<dyn LocalPeerDiscovery>>,
@@ -263,8 +262,18 @@ pub trait PeerFabric: Send + Sync {
     fn local_peers(&self)        -> Option<&Arc<dyn LocalPeerDiscovery>>;
 
     fn exposure_ledger(&self) -> &ExposureLedger;
+
+    // Defaulted hints a backend may answer from local state (the libp2p backend does
+    // on a lan-share node: ping liveness and the holdings exchange, docs/lan-holdings.md).
+    fn peer_usable(&self, provider: &NodeId) -> bool { true }       // false: known down
+    fn peer_rtt(&self, provider: &NodeId) -> Option<Duration> { None }
+    fn known_holders(&self, nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>> { None }
+    fn listed_holders(&self, nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>>; // default: known_holders
 }
 ```
+
+The defaulted methods are hints, never authority: a listed holder may still fail to
+serve, and the caller falls back. `None` means "no such knowledge, ask the directory".
 
 Downstream code takes `&dyn PeerFabric` (or the concrete `Fabric`); `App` is a
 plain type, no `where F: PeerFabric + …` spread. A `FakeFabric` (per-axis fakes)
@@ -334,24 +343,29 @@ cosmetic:
 
 ## How both stacks map onto it
 
-| Intention | Trait | iroh backend | libp2p backend |
+The iroh column is the design as planned; that backend is removed.
+
+| Intention | Trait | iroh backend (removed) | libp2p backend |
 |---|---|---|---|
-| find providers | `ProviderDirectory` | iroh-dht-experiment value store | `libp2p-kad` `put_record`/`get_record` |
-| announce | `AvailabilityAnnouncer` | value `Set` over the DHT | `libp2p-kad` `put_record` |
+| find providers | `ProviderDirectory` | iroh-dht-experiment value store | `libp2p-kad` `get_providers` index, then `get_record` per provider |
+| announce | `AvailabilityAnnouncer` | value `Set` over the DHT | `libp2p-kad` `start_providing` + `put_record` |
 | dial a NodeId | `NodeLocator` | pkarr / Mainline (TASK-138) | Identify + Kademlia |
 | fetch NAR | `NarTransfer` | `iroh-blobs get_blob` | libp2p request-response / stream |
 | serve NAR | `NarServer` | `iroh-blobs` provider | libp2p stream handler |
 | ask a peer | `PeerHoldQuery` | BatchHoldQuery ALPN | libp2p request-response |
 | nearby peers | `LocalPeerDiscovery` | iroh mDNS | `libp2p-mdns` |
 
-**Directory uses the DHT value store, not the provider API** — libp2p-kad's
-`get_providers` returns PeerIds only (no offers/expiry/signature), so we key
-`ContentKey → signed ProviderRecord` via `put_record`/`get_record` on *both*
-backends and keep `find_providers → Vec<ProviderRecord>` honest.
+**Directory: provider index plus value store (hybrid)** — libp2p-kad's
+`get_providers` returns PeerIds only (no offers/expiry/signature), so it serves as
+the multi-provider index, and each provider's signed `ProviderRecord` lives in the
+value store under a per-provider composite key (`put_record`/`get_record`), which keeps
+`find_providers → Vec<ProviderRecord>` honest. The ADR is at the top of
+`fabric-libp2p/src/lib.rs`.
 
-A **dual-stack** arrangement (iroh-blobs transfer + libp2p-kad directory) is one
-`Fabric` returning impls from two libraries — the core never knows. This is **the
-default** (Mark-emulator decision 2026-08-12, TASK-147), forced by the TASK-126
+(History.) A **dual-stack** arrangement (iroh-blobs transfer + libp2p-kad directory) is one
+`Fabric` returning impls from two libraries — the core never knows. It was once **the
+default** (Mark-emulator decision 2026-08-12, TASK-147); the iroh half was later removed
+and the shipped daemon is single-stack libp2p. The reasoning, forced by the TASK-126
 spike: `libp2p-kad` is the only substrate that stores our opaque `ContentKey →
 signed ProviderRecord`, while iroh-blobs is the proven, green NAR transfer — so
 the shipping fabric mixes them. The honest cost: there is **no `NodeRuntime`
@@ -361,11 +375,9 @@ NodeId` derivation unifies *identity, not connectivity* (a peer is dialable once
 per stack). This is acceptable because the directory is **untrusted,
 availability-only hint infrastructure** — a bad or missing record costs an
 upstream fallback, never a bad store path (Nix re-verifies) — so we buy the
-second stack for the *one* primitive iroh lacks, not for trust. The pure
-single-stack `daemon-libp2p` (directory *and* transfer on libp2p) remains the
-coherence fallback. Collapsing back to one stack is a future option, gated on
-either iroh growing a content-keyed opaque value store **or** libp2p transfer
-proving equal to iroh-blobs — tracked as a follow-up, not a blocker.
+second stack for the *one* primitive iroh lacks, not for trust. The collapse to one
+stack happened without the planned iroh-vs-libp2p transfer measurement: the iroh
+backend was unused, and the single-stack `daemon-libp2p` is the only binary.
 
 ## The freeze surface (RESOLVED by TASK-126's spike + freeze)
 
