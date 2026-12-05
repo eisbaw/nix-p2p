@@ -444,6 +444,24 @@
           runs = 1;
           arms = [ "direct" "full" ];
         };
+        # Every arm, one repeat (TASK-352 iterations).
+        vm-tournament-quick-small-all = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          runs = 1;
+        };
+        vm-tournament-quick-small-wg-all = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          lanRttMs = 20;
+          runs = 1;
+        };
+        vm-tournament-quick-mpv-all = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          runs = 1;
+        };
         # The same three closures with the Bloom holdings encoding (exact is the default).
         vm-tournament-bloom = import ./nixos/vm-tournament-test.nix {
           inherit pkgs daemonLibp2p;
