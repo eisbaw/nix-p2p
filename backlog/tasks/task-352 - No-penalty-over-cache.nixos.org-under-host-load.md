@@ -1,10 +1,10 @@
 ---
 id: TASK-352
 title: No penalty over cache.nixos.org under host load
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-05T08:04:00Z'
+updated_date: '2026-12-05T08:05:00Z'
 labels:
   - performance
 dependencies: []
