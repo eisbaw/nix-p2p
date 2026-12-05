@@ -21,7 +21,14 @@ whole mpv closure (182 paths) served 31-62 of them.
   checked by Nix. A false positive (Bloom) or a garbage-collected path costs one
   "not held" answer or one failed peer fetch, which falls back to the upstream.
 * Down peers (ping liveness) and backed-off peers are never candidates; the
-  raw-serve decision still requires `peer_beats_upstream` (transfer stats).
+  raw-serve decision also leaves a path to the upstream when every listed holder
+  is known slower (see "Peer or upstream per NAR").
+* Ping liveness (`fabric-libp2p/src/liveness.rs`): every LAN-connected peer is
+  pinged every 1 s with a 500 ms timeout. Two misses in a row make it *down*: it is
+  removed from the kad routing table, is not a provider candidate, and dials to it
+  are refused for 30 s (a frozen peer's kernel still accepts TCP, so a dial would
+  otherwise hang), after which one dial may re-probe it. One answered ping makes it
+  up again.
 * A listed holder must be alive when we bet on it. A frozen (SIGSTOPped, asleep)
   peer keeps its TCP connection, and libp2p ping only reports a failure after its
   stream negotiation timeout (~15 s in the VM tournament). So a peer whose last
@@ -108,17 +115,21 @@ have a measured bandwidth and
 latency_p + NarSize / bandwidth_p  >=  latency_u + FileSize / bandwidth_u
 ```
 
-* Peer: median NAR TTFB and bandwidth over its last 64 transfers; before any, its
-  calibration bandwidth and 3 x its ping RTT (provider lookup, request, first chunk).
-  RTT alone never makes a peer known slower (it is no measure of bandwidth).
+* Peer: median NAR TTFB and the best rate among its bulk transfers (at least
+  512 KiB; smaller bodies arrive from socket buffers in one burst) in its last 64
+  transfers; before any, its calibration bandwidth and 3 x its ping RTT (provider
+  lookup, request, first chunk). RTT alone never makes a peer known slower (it is
+  no measure of bandwidth).
 * Calibration (`/nix-p2p/<scope>/lan-bandwidth/1`, `fabric-libp2p/src/calibration.rs`):
   each lan-share node pulls 1 MB of pseudo-random bytes from every LAN peer within
   250 ms of connecting and then every 60 s, so the bandwidth is known before the first
   narinfo. Cost: 1 MB per peer per minute and direction (~17 KB/s), logged as
   `LAN-CALIBRATION`. LAN-confined and LAN-provenance only, like this exchange.
-* Upstream: medians of real NAR fetches. They are written to `<state>/upstream-link`
-  (when changed, every 2 s) and seed the stats at startup, because a restarted daemon
-  decides a closure's narinfos before its first NAR arrives.
+* Upstream: median TTFB and best bulk rate of real NAR fetches. With
+  `--libp2p-state-dir`, that estimate and the FileSize/NarSize ratio are written to
+  `<state>/link-memory` (checked every 2 s, written when changed) and restored at
+  startup, because a restarted daemon decides a closure's narinfos before its first
+  NAR arrives.
 * FileSize: the upstream narinfo's, remembered per NarHash from every compressed
   upstream narinfo served or prefetched (at most 65 536, then cleared); otherwise NarSize
   x the running FileSize/NarSize ratio of those narinfos; NarSize before any.
@@ -138,6 +149,17 @@ Where it applies:
   lines (same fingerprint; Nix accepts several) and derives the custom bit from them.
   A forged signature does not verify; a LAN host relaying a real one only makes a
   consumer ask the upstream for a public path.
+
+## Logs
+
+Each narinfo race ends in one `NARINFO-RACE` event (hash, elapsed, status, whether
+the LAN answered, holders, head start, whether the rule overruled a LAN answer,
+time to find candidates). It is a `debug` event under the tracing target
+`narinfo_race`, and calibrations log `LAN-CALIBRATION` at info. Today
+`daemon_libp2p::init_tracing` takes `RUST_LOG` only as a global level: `debug` or
+`trace` enables debug events, any other value means info. So `RUST_LOG=debug` shows
+`NARINFO-RACE`, while a per-target value such as `info,narinfo_race=debug` (what the
+VM tournament and `just lan-overhead` set) runs at info and drops it.
 
 ## Peer side
 
