@@ -1,0 +1,514 @@
+{
+ "cold_discipline": "fresh daemon state dir (narinfo disk cache + libp2p state) per point on every node AND store paths unique to each point and phase; narinfo_warm is the only deliberate repeat",
+ "gate": {
+  "arms": {
+   "control@0": {
+    "fail": [],
+    "faster": [
+     "narinfo_c16_p50_ms",
+     "realise_j16_ms",
+     "realise_warm_j16_ms"
+    ],
+    "values": {
+     "narinfo_c16_p50_ms": [
+      84,
+      85
+     ],
+     "narinfo_c16_p99_ms": [
+      113,
+      102
+     ],
+     "realise_j16_ms": [
+      829,
+      846
+     ],
+     "realise_warm_j16_ms": [
+      374,
+      422
+     ]
+    }
+   },
+   "unreachable@0": {
+    "fail": [],
+    "faster": [
+     "narinfo_c16_p50_ms",
+     "narinfo_c16_p99_ms",
+     "realise_j16_ms",
+     "realise_warm_j16_ms"
+    ],
+    "values": {
+     "narinfo_c16_p50_ms": [
+      62,
+      85
+     ],
+     "narinfo_c16_p99_ms": [
+      66,
+      102
+     ],
+     "realise_j16_ms": [
+      724,
+      846
+     ],
+     "realise_warm_j16_ms": [
+      340,
+      422
+     ]
+    }
+   }
+  },
+  "direct_present": true,
+  "failed": [],
+  "noise_ms": {
+   "narinfo_c16_p50_ms": 1,
+   "narinfo_c16_p99_ms": 11,
+   "realise_j16_ms": 17,
+   "realise_warm_j16_ms": 48
+  }
+ },
+ "git_rev": "9187f07",
+ "grid": {
+  "closure_levels": 5,
+  "closure_paths": 33,
+  "large_store_extra_entries": 50000,
+  "narinfo_concurrency": [
+   16
+  ],
+  "narinfo_requests_per_c": {
+   "c16": 16
+  },
+  "peer_held_paths": 16,
+  "points": [
+   "direct@0",
+   "control@0",
+   "unreachable@0"
+  ],
+  "realise_max_substitution_jobs": [
+   16
+  ],
+  "synth_nar_bytes_uncompressed_nar": 32768
+ },
+ "grid_name": "quick",
+ "image": "localhost/nix-p2p-e2e:4ybwi3hfm0ka5sql46wqcwnkm49fpyza",
+ "lan_timeout_hits_note": "inferred: requests >= LAN_METADATA_TIMEOUT (20000 ms); the daemon logs no marker",
+ "markers": {
+  "declined_busy": "a provider declined the serve as Busy (TASK-311)",
+  "directory_miss": "kad found no provider",
+  "http_connection_declined": "daemon refused an HTTP connection (task supervisor full)",
+  "lan_admission_failed": "NAR verify failed",
+  "lan_metadata_rejected": "peer narinfo failed trust",
+  "lan_published": "this node admitted+announced a local path for a LAN metadata lookup",
+  "nar_unreachable": "provider could not be dialled",
+  "narinfo_not_cacheable": "upstream narinfo refused by the disk cache (TASK-314)",
+  "p2p_miss_fallback": "peer NAR fetch failed; daemon fell back to upstream",
+  "p2p_miss_no_url": "fallback had no upstream URL for a raw-rewritten NAR: Nix sees 404 (TASK-310)",
+  "peer_serve_completed": "this node finished serving a NAR to a peer",
+  "provider_discovered": "kad found a provider record"
+ },
+ "points": [
+  {
+   "arm": "direct",
+   "narinfo": {
+    "c16": {
+     "lan_timeout_hits_inferred": 0,
+     "markers": {},
+     "max_ms": 102,
+     "n": 16,
+     "non_200": 0,
+     "ok_200": 16,
+     "over_1000ms": 0,
+     "p50_ms": 85,
+     "p90_ms": 95,
+     "p99_ms": 102,
+     "wall_ms": 148
+    }
+   },
+   "point_wall_ms": 19872,
+   "problems": [],
+   "realise": {
+    "j16": {
+     "closure_paths": 99,
+     "markers": {},
+     "nix_404": 0,
+     "peer_held_paths": 0,
+     "peer_served_nars": 0,
+     "rc": 0,
+     "timed_out": false,
+     "upstream_nar_fetches": 99,
+     "upstream_requests": 201,
+     "wall_ms": 846,
+     "walls_ms": [
+      920,
+      846,
+      817
+     ]
+    }
+   },
+   "realise_warm": {
+    "j16": {
+     "closure_paths": 99,
+     "markers": {},
+     "nix_404": 0,
+     "peer_held_paths": 0,
+     "peer_served_nars": 0,
+     "rc": 0,
+     "timed_out": false,
+     "upstream_nar_fetches": 99,
+     "upstream_requests": 99,
+     "wall_ms": 422,
+     "walls_ms": [
+      435,
+      404,
+      422
+     ]
+    }
+   },
+   "store_entries": {},
+   "store_extra": 0,
+   "tag": "p00dir"
+  },
+  {
+   "arm": "control",
+   "markers_total": {
+    "declined_busy": 0,
+    "directory_miss": 0,
+    "http_connection_declined": 0,
+    "lan_admission_failed": 0,
+    "lan_metadata_rejected": 0,
+    "lan_published": 0,
+    "nar_unreachable": 0,
+    "narinfo_not_cacheable": 0,
+    "p2p_miss_fallback": 0,
+    "p2p_miss_no_url": 0,
+    "peer_serve_completed": 0,
+    "provider_discovered": 0
+   },
+   "narinfo": {
+    "c16": {
+     "lan_timeout_hits_inferred": 0,
+     "markers": {
+      "declined_busy": 0,
+      "directory_miss": 0,
+      "http_connection_declined": 0,
+      "lan_admission_failed": 0,
+      "lan_metadata_rejected": 0,
+      "lan_published": 0,
+      "nar_unreachable": 0,
+      "narinfo_not_cacheable": 0,
+      "p2p_miss_fallback": 0,
+      "p2p_miss_no_url": 0,
+      "peer_serve_completed": 0,
+      "provider_discovered": 0
+     },
+     "max_ms": 113,
+     "n": 16,
+     "non_200": 0,
+     "ok_200": 16,
+     "over_1000ms": 0,
+     "p50_ms": 84,
+     "p90_ms": 109,
+     "p99_ms": 113,
+     "wall_ms": 149
+    }
+   },
+   "narinfo_warm": {
+    "lan_timeout_hits_inferred": 0,
+    "markers": {
+     "declined_busy": 0,
+     "directory_miss": 0,
+     "http_connection_declined": 0,
+     "lan_admission_failed": 0,
+     "lan_metadata_rejected": 0,
+     "lan_published": 0,
+     "nar_unreachable": 0,
+     "narinfo_not_cacheable": 0,
+     "p2p_miss_fallback": 0,
+     "p2p_miss_no_url": 0,
+     "peer_serve_completed": 0,
+     "provider_discovered": 0
+    },
+    "max_ms": 7,
+    "n": 4,
+    "non_200": 0,
+    "ok_200": 4,
+    "over_1000ms": 0,
+    "p50_ms": 1,
+    "p90_ms": 7,
+    "p99_ms": 7
+   },
+   "point_wall_ms": 17359,
+   "problems": [],
+   "realise": {
+    "j16": {
+     "closure_paths": 99,
+     "markers": {
+      "declined_busy": 0,
+      "directory_miss": 0,
+      "http_connection_declined": 0,
+      "lan_admission_failed": 0,
+      "lan_metadata_rejected": 0,
+      "lan_published": 0,
+      "nar_unreachable": 0,
+      "narinfo_not_cacheable": 0,
+      "p2p_miss_fallback": 0,
+      "p2p_miss_no_url": 0,
+      "peer_serve_completed": 0,
+      "provider_discovered": 0
+     },
+     "nix_404": 0,
+     "peer_held_paths": 0,
+     "peer_served_nars": 0,
+     "rc": 0,
+     "timed_out": false,
+     "upstream_nar_fetches": 99,
+     "upstream_requests": 201,
+     "wall_ms": 829,
+     "walls_ms": [
+      829,
+      776,
+      857
+     ]
+    }
+   },
+   "realise_warm": {
+    "j16": {
+     "closure_paths": 99,
+     "markers": {
+      "declined_busy": 0,
+      "directory_miss": 0,
+      "http_connection_declined": 0,
+      "lan_admission_failed": 0,
+      "lan_metadata_rejected": 0,
+      "lan_published": 0,
+      "nar_unreachable": 0,
+      "narinfo_not_cacheable": 0,
+      "p2p_miss_fallback": 0,
+      "p2p_miss_no_url": 0,
+      "peer_serve_completed": 0,
+      "provider_discovered": 0
+     },
+     "nix_404": 0,
+     "peer_held_paths": 0,
+     "peer_served_nars": 0,
+     "rc": 0,
+     "timed_out": false,
+     "upstream_nar_fetches": 99,
+     "upstream_requests": 99,
+     "wall_ms": 374,
+     "walls_ms": [
+      374,
+      398,
+      351
+     ]
+    }
+   },
+   "store_entries": {},
+   "store_extra": 0,
+   "tag": "p01con"
+  },
+  {
+   "arm": "unreachable",
+   "lan_ready": true,
+   "markers_total": {
+    "declined_busy": 0,
+    "directory_miss": 0,
+    "http_connection_declined": 0,
+    "lan_admission_failed": 0,
+    "lan_metadata_rejected": 0,
+    "lan_published": 0,
+    "nar_unreachable": 0,
+    "narinfo_not_cacheable": 0,
+    "p2p_miss_fallback": 0,
+    "p2p_miss_no_url": 0,
+    "peer_serve_completed": 0,
+    "provider_discovered": 0
+   },
+   "narinfo": {
+    "c16": {
+     "lan_timeout_hits_inferred": 0,
+     "markers": {
+      "declined_busy": 0,
+      "directory_miss": 0,
+      "http_connection_declined": 0,
+      "lan_admission_failed": 0,
+      "lan_metadata_rejected": 0,
+      "lan_published": 0,
+      "nar_unreachable": 0,
+      "narinfo_not_cacheable": 0,
+      "p2p_miss_fallback": 0,
+      "p2p_miss_no_url": 0,
+      "peer_serve_completed": 0,
+      "provider_discovered": 0
+     },
+     "max_ms": 66,
+     "n": 16,
+     "non_200": 0,
+     "ok_200": 16,
+     "over_1000ms": 0,
+     "p50_ms": 62,
+     "p90_ms": 65,
+     "p99_ms": 66,
+     "wall_ms": 72
+    }
+   },
+   "narinfo_warm": {
+    "lan_timeout_hits_inferred": 0,
+    "markers": {
+     "declined_busy": 0,
+     "directory_miss": 0,
+     "http_connection_declined": 0,
+     "lan_admission_failed": 0,
+     "lan_metadata_rejected": 0,
+     "lan_published": 0,
+     "nar_unreachable": 0,
+     "narinfo_not_cacheable": 0,
+     "p2p_miss_fallback": 0,
+     "p2p_miss_no_url": 0,
+     "peer_serve_completed": 0,
+     "provider_discovered": 0
+    },
+    "max_ms": 3,
+    "n": 4,
+    "non_200": 0,
+    "ok_200": 4,
+    "over_1000ms": 0,
+    "p50_ms": 0,
+    "p90_ms": 3,
+    "p99_ms": 3
+   },
+   "peer_markers": {
+    "declined_busy": 0,
+    "directory_miss": 0,
+    "http_connection_declined": 0,
+    "lan_admission_failed": 0,
+    "lan_metadata_rejected": 0,
+    "lan_published": 49,
+    "nar_unreachable": 0,
+    "narinfo_not_cacheable": 0,
+    "p2p_miss_fallback": 0,
+    "p2p_miss_no_url": 0,
+    "peer_serve_completed": 0,
+    "provider_discovered": 0
+   },
+   "peer_preannounce": {
+    "lan_timeout_hits_inferred": 0,
+    "max_ms": 123,
+    "n": 48,
+    "non_200": 0,
+    "ok_200": 48,
+    "over_1000ms": 0,
+    "p50_ms": 72,
+    "p90_ms": 85,
+    "p99_ms": 123
+   },
+   "point_wall_ms": 28762,
+   "problems": [],
+   "realise": {
+    "j16": {
+     "closure_paths": 99,
+     "markers": {
+      "declined_busy": 0,
+      "directory_miss": 0,
+      "http_connection_declined": 0,
+      "lan_admission_failed": 0,
+      "lan_metadata_rejected": 0,
+      "lan_published": 0,
+      "nar_unreachable": 0,
+      "narinfo_not_cacheable": 0,
+      "p2p_miss_fallback": 0,
+      "p2p_miss_no_url": 0,
+      "peer_serve_completed": 0,
+      "provider_discovered": 0
+     },
+     "nix_404": 0,
+     "peer_held_paths": 48,
+     "peer_served_nars": 0,
+     "rc": 0,
+     "timed_out": false,
+     "upstream_nar_fetches": 99,
+     "upstream_requests": 201,
+     "wall_ms": 724,
+     "walls_ms": [
+      714,
+      750,
+      724
+     ]
+    }
+   },
+   "realise_warm": {
+    "j16": {
+     "closure_paths": 99,
+     "markers": {
+      "declined_busy": 0,
+      "directory_miss": 0,
+      "http_connection_declined": 0,
+      "lan_admission_failed": 0,
+      "lan_metadata_rejected": 0,
+      "lan_published": 0,
+      "nar_unreachable": 0,
+      "narinfo_not_cacheable": 0,
+      "p2p_miss_fallback": 0,
+      "p2p_miss_no_url": 0,
+      "peer_serve_completed": 0,
+      "provider_discovered": 0
+     },
+     "nix_404": 0,
+     "peer_held_paths": 48,
+     "peer_served_nars": 0,
+     "rc": 0,
+     "timed_out": false,
+     "upstream_nar_fetches": 99,
+     "upstream_requests": 99,
+     "wall_ms": 340,
+     "walls_ms": [
+      348,
+      332,
+      340
+     ]
+    }
+   },
+   "store_entries": {
+    "consumer": 162,
+    "peer": 162
+   },
+   "store_extra": 0,
+   "tag": "p02unr"
+  }
+ ],
+ "run_id": "20261205T032616Z",
+ "schema": "lan-overhead-v1",
+ "shaping": {
+  "end": {
+   "latency_samples_per_state": 7,
+   "measured_from": "the consumer container, over the bridge, outside the shaper",
+   "probe_payload_bytes_compressed_wire": 16777216,
+   "shaped_nar_bytes_compressed_wire_per_s": 18484066,
+   "shaped_nar_first_byte_ms": 55,
+   "shaped_request_latency_median_ms": 51,
+   "unshaped_nar_bytes_compressed_wire_per_s": 1865690060,
+   "unshaped_nar_first_byte_ms": 3,
+   "unshaped_request_latency_median_ms": 0
+  },
+  "injected_bandwidth_bytes_compressed_wire_per_s": 20971520,
+  "injected_rtt_ms": 50,
+  "start": {
+   "latency_samples_per_state": 7,
+   "measured_from": "the consumer container, over the bridge, outside the shaper",
+   "probe_payload_bytes_compressed_wire": 16777216,
+   "shaped_nar_bytes_compressed_wire_per_s": 18116370,
+   "shaped_nar_first_byte_ms": 54,
+   "shaped_request_latency_median_ms": 51,
+   "unshaped_nar_bytes_compressed_wire_per_s": 1245806937,
+   "unshaped_nar_first_byte_ms": 5,
+   "unshaped_request_latency_median_ms": 0
+  },
+  "violations": []
+ },
+ "verdict": {
+  "attributed_to": [],
+  "attribution": "not reproduced",
+  "findings": [],
+  "invalid_points": [],
+  "stall_reproduced": false,
+  "stalls": []
+ }
+}

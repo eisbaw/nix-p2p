@@ -134,8 +134,9 @@ let
     systemd.services.nix-p2p-daemon.unitConfig.StartLimitIntervalSec = 0;
     # Measurement-only: the module sets no RUST_LOG, and without it the daemon's tracing
     # lines (serve completions, LAN publication, NARINFO-RACE) never reach the journal.
-    # narinfo_race=debug: which source won each narinfo race (NARINFO-RACE).
-    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info,narinfo_race=debug";
+    # narinfo_race=debug: which source won each narinfo race (NARINFO-RACE);
+    # request_timing=debug: per-phase timings of every request (upstream connect/reuse).
+    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info,narinfo_race=debug,request_timing=debug";
     services.nix-p2p = {
       enable = true;
       package = daemonLibp2p;

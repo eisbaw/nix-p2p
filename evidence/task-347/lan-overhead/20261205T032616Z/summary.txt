@@ -1,0 +1,35 @@
+ 04:26:08  up 1 day 10:57,  2 users,  load average: 11,24, 19,17, 18,97
+"${NIX_P2P_PYTHON}/bin/python3" scripts/lan_overhead.py --arm direct --arm control --arm unreachable
+lan-overhead: run 20261205T032616Z, quick grid, 3 points, artifacts /home/mpedersen/topics/nix-p2p-task-347/artifacts/lan-overhead/20261205T032616Z
+shaping (start): {'evidence': {'measured_from': 'the consumer container, over the bridge, outside the shaper', 'latency_samples_per_state': 7, 'unshaped_request_latency_median_ms': 0, 'shaped_request_latency_median_ms': 51, 'unshaped_nar_first_byte_ms': 5, 'shaped_nar_first_byte_ms': 54, 'unshaped_nar_bytes_compressed_wire_per_s': 1245806937, 'shaped_nar_bytes_compressed_wire_per_s': 18116370, 'probe_payload_bytes_compressed_wire': 16777216}, 'violations': []}
+
+== direct store+0 (p00dir)
+  narinfo c16: {'n': 16, 'ok_200': 16, 'non_200': 0, 'p50_ms': 85, 'p90_ms': 95, 'p99_ms': 102, 'max_ms': 102, 'over_1000ms': 0, 'lan_timeout_hits_inferred': 0, 'wall_ms': 148, 'markers': {}}
+  realise j16: {'rc': 0, 'timed_out': False, 'wall_ms': 846, 'walls_ms': [920, 846, 817], 'closure_paths': 99, 'peer_held_paths': 0, 'upstream_nar_fetches': 99, 'upstream_requests': 201, 'peer_served_nars': 0, 'nix_404': 0}
+  realise warm j16: {'rc': 0, 'timed_out': False, 'wall_ms': 422, 'walls_ms': [435, 404, 422], 'closure_paths': 99, 'peer_held_paths': 0, 'upstream_nar_fetches': 99, 'upstream_requests': 99, 'peer_served_nars': 0, 'nix_404': 0}
+
+== control store+0 (p01con)
+  narinfo c16: {'n': 16, 'ok_200': 16, 'non_200': 0, 'p50_ms': 84, 'p90_ms': 109, 'p99_ms': 113, 'max_ms': 113, 'over_1000ms': 0, 'lan_timeout_hits_inferred': 0, 'wall_ms': 149, 'markers': {'p2p_miss_fallback': 0, 'p2p_miss_no_url': 0, 'declined_busy': 0, 'nar_unreachable': 0, 'provider_discovered': 0, 'directory_miss': 0, 'lan_metadata_rejected': 0, 'lan_published': 0, 'lan_admission_failed': 0, 'narinfo_not_cacheable': 0, 'http_connection_declined': 0, 'peer_serve_completed': 0}}
+  realise j16: {'rc': 0, 'timed_out': False, 'wall_ms': 829, 'walls_ms': [829, 776, 857], 'closure_paths': 99, 'peer_held_paths': 0, 'upstream_nar_fetches': 99, 'upstream_requests': 201, 'peer_served_nars': 0, 'nix_404': 0}
+  realise warm j16: {'rc': 0, 'timed_out': False, 'wall_ms': 374, 'walls_ms': [374, 398, 351], 'closure_paths': 99, 'peer_held_paths': 0, 'upstream_nar_fetches': 99, 'upstream_requests': 99, 'peer_served_nars': 0, 'nix_404': 0}
+
+== unreachable store+0 (p02unr)
+  narinfo c16: {'n': 16, 'ok_200': 16, 'non_200': 0, 'p50_ms': 62, 'p90_ms': 65, 'p99_ms': 66, 'max_ms': 66, 'over_1000ms': 0, 'lan_timeout_hits_inferred': 0, 'wall_ms': 72, 'markers': {'p2p_miss_fallback': 0, 'p2p_miss_no_url': 0, 'declined_busy': 0, 'nar_unreachable': 0, 'provider_discovered': 0, 'directory_miss': 0, 'lan_metadata_rejected': 0, 'lan_published': 0, 'lan_admission_failed': 0, 'narinfo_not_cacheable': 0, 'http_connection_declined': 0, 'peer_serve_completed': 0}}
+  realise j16: {'rc': 0, 'timed_out': False, 'wall_ms': 724, 'walls_ms': [714, 750, 724], 'closure_paths': 99, 'peer_held_paths': 48, 'upstream_nar_fetches': 99, 'upstream_requests': 201, 'peer_served_nars': 0, 'nix_404': 0}
+  realise warm j16: {'rc': 0, 'timed_out': False, 'wall_ms': 340, 'walls_ms': [348, 332, 340], 'closure_paths': 99, 'peer_held_paths': 48, 'upstream_nar_fetches': 99, 'upstream_requests': 99, 'peer_served_nars': 0, 'nix_404': 0}
+shaping (end): {'evidence': {'measured_from': 'the consumer container, over the bridge, outside the shaper', 'latency_samples_per_state': 7, 'unshaped_request_latency_median_ms': 0, 'shaped_request_latency_median_ms': 51, 'unshaped_nar_first_byte_ms': 3, 'shaped_nar_first_byte_ms': 55, 'unshaped_nar_bytes_compressed_wire_per_s': 1865690060, 'shaped_nar_bytes_compressed_wire_per_s': 18484066, 'probe_payload_bytes_compressed_wire': 16777216}, 'violations': []}
+
+lan-overhead 20261205T032616Z (quick grid) - upstream RTT 50 ms, cap 20 MiB/s, shaping ASSERTED
+narinfo: p50/p90/p99/max ms, >1s count; realise: wall ms (rc, nix 404s, upstream NARs/closure)
+  direct@0          c16 85/95/102/102 >1s=0 | realise j16 846[920, 846, 817] (rc=0 404=0 up=99/99) | warm j16 422[435, 404, 422] (up=99/99 reqs=99)
+  control@0         c16 84/109/113/113 >1s=0 | warm p50=1 | realise j16 829[829, 776, 857] (rc=0 404=0 up=99/99) | warm j16 374[374, 398, 351] (up=99/99 reqs=99)
+  unreachable@0     c16 62/65/66/66 >1s=0 | warm p50=0 | realise j16 724[714, 750, 724] (rc=0 404=0 up=99/99) | warm j16 340[348, 332, 340] (up=99/99 reqs=99)
+vs direct (arm / direct, fail if > max(5%, 10 ms, |control - direct|)):
+  noise |control - direct| ms: narinfo_c16_p50_ms 1 | narinfo_c16_p99_ms 11 | realise_j16_ms 17 | realise_warm_j16_ms 48
+  control@0         ok         narinfo_c16_p50_ms 84/85 | narinfo_c16_p99_ms 113/102 | realise_j16_ms 829/846 | realise_warm_j16_ms 374/422
+  unreachable@0     ok         narinfo_c16_p50_ms 62/85 | narinfo_c16_p99_ms 66/102 | realise_j16_ms 724/846 | realise_warm_j16_ms 340/422
+verdict: stall not reproduced; attribution: not reproduced
+
+lan-overhead: report /home/mpedersen/topics/nix-p2p-task-347/artifacts/lan-overhead/20261205T032616Z/report.json
+exit=0
+ 04:30:46  up 1 day 11:02,  2 users,  load average: 8,04, 14,74, 17,33

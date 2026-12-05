@@ -407,7 +407,6 @@ pub struct LocalLanMetadata {
     /// Keys whose signature makes a held path public in the holdings (TASK-341).
     upstream_keys: TrustedNarKeys,
     work: Arc<tokio::sync::Semaphore>,
-    fetched_slots: Arc<tokio::sync::Semaphore>,
     /// Pre-signed metadata of every servable path (admitted, or static supply), by store
     /// hash. A store path is immutable, so a lookup is answered from here while the path
     /// exists: no store scan, no `nix path-info`, no lock. This map is also what the LAN
@@ -636,7 +635,6 @@ impl LocalLanMetadata {
             excluded,
             upstream_keys,
             work: Arc::new(tokio::sync::Semaphore::new(2)),
-            fetched_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             answers: Mutex::new(HashMap::new()),
             store_names: Mutex::new(None),
             store_scan: tokio::sync::Mutex::new(StoreScan::default()),
@@ -1759,35 +1757,18 @@ impl daemon_core::IndexStore for BoundedLanStore {
 /// fetched and locally built paths cannot race separate announcement owners.
 pub struct LanAfterFetch(pub Arc<LocalLanMetadata>);
 impl daemon_core::PostFetchAnnounce for LanAfterFetch {
+    /// Index only. Admission (`nix path-info`, dump, sign) is left to the store index's
+    /// background admission, which waits for a quiet store: admitting here would poll
+    /// `nix path-info` while Nix is still substituting the closure and compete with it for
+    /// CPU and the Nix daemon. A LAN peer asking meanwhile is answered on demand by
+    /// `produce`.
     fn on_fetched(&self, _: &daemon_core::source::NarHash, path: &str) {
-        let Some(name) = std::path::Path::new(path)
+        if let Some(name) = std::path::Path::new(path)
             .file_name()
             .and_then(|v| v.to_str())
-        else {
-            return;
-        };
-        let Some(hash) = indexable_name(name).map(str::to_owned) else {
-            return;
-        };
-        self.0.index_path(name);
-        let Ok(permit) = self.0.fetched_slots.clone().try_acquire_owned() else {
-            return;
-        };
-        let source = self.0.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            // Nix imports after HTTP completion; allow that commit to become visible.
-            for _ in 0..20 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if source
-                    .lookup(source.fabric.peer_id(), &hash)
-                    .await
-                    .is_some()
-                {
-                    break;
-                }
-            }
-        });
+        {
+            self.0.index_path(name);
+        }
     }
     fn budget_used(&self) -> Option<u64> {
         Some(self.0.aliases.len() as u64)

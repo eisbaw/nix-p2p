@@ -944,6 +944,7 @@ impl NarinfoSource for NarinfoDiskCache {
         // The read + frame-decode + TTL check is blocking `std::fs`, so it runs
         // OFF the Tokio worker on a `spawn_blocking` thread (TASK-28) - the worker
         // stays free to poll other connections while a slow disk answers.
+        let started = std::time::Instant::now();
         let hit = {
             let shared = std::sync::Arc::clone(&self.shared);
             let key = store_hash.as_str().to_string();
@@ -961,8 +962,10 @@ impl NarinfoSource for NarinfoDiskCache {
         // 2. Miss: go to the inner source, FORWARDING the composing chain budget
         // (TASK-33) so the wrapped upstream shares the end-to-end deadline rather
         // than starting a fresh per-hop timeout behind the cache.
+        let read_ms = started.elapsed().as_millis() as u64;
         let resp = self.inner.fetch_within(store_hash, budget).await?;
         let status = resp.status;
+        let inner_ms = started.elapsed().as_millis() as u64 - read_ms;
 
         if status == 404 {
             // Negative cache the absence off-worker (the install touches disk), then
@@ -1030,9 +1033,18 @@ impl NarinfoSource for NarinfoDiskCache {
             };
             let shared = std::sync::Arc::clone(&self.shared);
             let key = store_hash.as_str().to_string();
+            let install_start = std::time::Instant::now();
             tokio::task::spawn_blocking(move || shared.install(&key, &entry))
                 .await
                 .expect("narinfo cache install task panicked");
+            tracing::debug!(
+                target: "request_timing",
+                hash = store_hash.as_str(),
+                read_ms,
+                inner_ms,
+                install_ms = install_start.elapsed().as_millis() as u64,
+                "NARINFO-CACHE-MISS"
+            );
         } else {
             eprintln!(
                 "narinfo-cache: upstream narinfo for {} not cacheable ({} bytes); not caching",

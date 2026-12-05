@@ -76,6 +76,9 @@ base64 = "0.22"
 # enable `dhat-heap`); it enters only the `claim_wire_load` example built with the feature.
 # Not a p2p stack nor an HTTP-logic crate, so the independence denylist is unaffected.
 dhat = { version = "0.3", optional = true }
+# Per-phase request timing under the `request_timing` target (debug), off unless RUST_LOG
+# names it; the daemon-libp2p binary installs the subscriber.
+tracing = "0.1"
 
 [features]
 # Opt-in heap profiling for the `claim_wire_load` example (TASK-253 `just profile-ram`).
