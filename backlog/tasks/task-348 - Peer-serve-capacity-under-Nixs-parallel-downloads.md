@@ -4,7 +4,7 @@ title: Peer serve capacity under Nix's parallel downloads
 status: In Progress
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
-updated_date: '2026-12-05T10:34:00Z'
+updated_date: '2026-12-05T18:20:00Z'
 labels:
   - performance
   - lan-share
@@ -71,4 +71,14 @@ Remaining 13 upstream NARs c/w in iter5: holders unknown for them (not a decline
 Gates on 58b29ef code: fmt ok; just lint 18/18; just test rc 0, 1191/0; e2e libp2p-lan-custom-build 37/37, libp2p-lan-custom-private-bootstrap 38/38 (inside flock). just lan-overhead NOT run (time).
 AC#1 NOT met (61% one run; 96% medians of 3 under load). AC#2 met (0 declined / 0 NotOpened over iter5 + final, 26 peer realises). AC#3 met (evidence/task-348/RESULTS.md).
 Open: narinfo race under load (busy holder's LAN metadata answer slower than upstream), holder serve CPU with raw NARs (two dumps + BLAKE3, in-process dump on a tokio worker), consumer admission CPU during the realise (TASK-352), 13 unexplained upstream NARs per realise, lan-overhead gate, none/frozen arms.
+
+## Review (gpt, argon, opus on 05d8a73) and fixes on integrate-348-352 (agent)
+Fixes, each with a test that fails without it (evidence/integrate-348-352/RESULTS.md):
+* e94f376 liveness: data_received no longer touches a DOWN peer (a failed ping after buffered data flipped it UP without a ping and without the kad re-add) and no longer clears suspect (only a metadata answer or ping_ok does); LivenessReader reports at most every 100 ms. Tests data_never_brings_a_down_peer_back, data_does_not_clear_suspect, a_frozen_peer_without_data_still_goes_overdue_and_down, received_nar_data_keeps_a_busy_peer_from_going_overdue_or_down.
+* b93cccf raw-NAR rule: rtt/srtt/min_rtt forgotten on the last disconnect and when the remote host changes. Test a_new_path_forgets_the_old_rtts.
+* 3ae1fc5 sampling: staleness and the claim window are checked before wire bytes and the holders closure; tests use injected TransferStats, not the global. Test holders_are_not_looked_up_while_sampling_is_closed.
+* b0c94cd redirect: --no-nar-redirect (NixOS libp2p.narRedirect, default true); redirect only under lan-share on a loopback --listen, otherwise proxy and log why. nar-redirect-vm-test covers http 127.0.0.1 -> https upstream (test CA in the VM only): Nix 2.34.8 follows it (HTTP/2 on :443). The e2e harness listens on 0.0.0.0, so e2e now runs the proxy path.
+Gates on b0c94cd: fmt ok; just lint 18/18; just test rc 0 (1211/0); nar-redirect-vm-test ok; e2e libp2p-lan-custom-build 37/37, libp2p-lan-custom-private-bootstrap 38/38 (inside the measure lock).
+Quick tournaments on b0c94cd (one repeat, load 28-46): graphviz 20 ms all arms <= direct (none 67/83, half 73/40, full 52/45, frozen 89/40 %; 0 peer NARs, peer known slower). mpv 1 ms: none 120/101, half 195/204, full 199/142, frozen 83/97. A/B the same on 05d8a73 (load 28-33): half 229/184, full 193/105, frozen 152/110: the mpv half/full penalty predates the fixes; full-arm raw misses rose 0 -> 170 (holder unusable at NAR time) but the 05d8a73 full arm asked the peer for only 19 NARs; needs paired medians.
+Not addressed (out of scope here): RTT is not bandwidth (raw on slow low-RTT Wi-Fi); serve caps not exposed as flags; uncorrelated .nar tokens still go upstream (predates); redirect with upstreamRelay goes to the loopback relay; 302 counted by record_upstream_serve; owner rule "never slower under load" still unmet (AC#1 interleaved harness, TASK-310/353 raw-miss 404s).
 <!-- SECTION:NOTES:END -->
