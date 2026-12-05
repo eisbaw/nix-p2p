@@ -2281,11 +2281,13 @@ class Libp2pMdnsTopology:
     oracle (no bootstrap, no provider-addr) AND by the mutation the caller runs (different
     `--libp2p-scope` => the scoped kad protocol refuses the join => upstream fallback).
 
-    Consumers are launched with `--libp2p-leech` (honest consume-only). KNOWN OPEN: daemon-libp2p
-    runs consume-only as a kad CLIENT, so a leech consumer does not store the provider's
-    put-record; whether a two-node P+C topology still reaches the lone provider's put-quorum with
-    no dedicated router is unverified on this binary (the retired composite ran leeches as kad
-    servers, which is what this topology was designed around).
+    Consumers are launched with `--libp2p-leech` (honest consume-only). daemon-libp2p runs
+    consume-only as a kad CLIENT, so a leech cannot store the provider's put-record: with only
+    leeches beside it, a lone provider fails its put-quorum and exits (TASK-331; the retired
+    composite ran leeches as kad servers). `quorum_router=True` adds a content-less
+    `--libp2p-router` (a kad SERVER that serves and announces nothing) in the provider's scope,
+    itself found only via mDNS, so the topology stays zero-bootstrap and no node can serve the
+    target except the provider.
     """
 
     SUBNET = "10.211.33.0/24"
@@ -2294,6 +2296,7 @@ class Libp2pMdnsTopology:
     IP_PROVIDER = "10.211.33.11"
     # Consumer-like roles get their own IPs; the provider always discovers them via mDNS.
     ROLE_IPS = {"lp-consumer": "10.211.33.10", "lp-helper": "10.211.33.14"}
+    IP_ROUTER = "10.211.33.15"
 
     def __init__(
         self,
@@ -2324,8 +2327,13 @@ class Libp2pMdnsTopology:
         # `DISCOVERY-LATENCY-*` markers surface in `podman logs`. Empty by default so every OTHER
         # scenario sharing this topology stays byte-for-byte unchanged (no subscriber installed).
         daemon_env: dict[str, str] | None = None,
+        # TASK-331: start a content-less kad-server router in the provider's scope (mDNS-only,
+        # no bootstrap) as the lone provider's put-quorum peer. Needed whenever every other
+        # same-scope node is a consume-only leech (a kad client).
+        quorum_router: bool = False,
     ):
         self.ctx = ctx
+        self.quorum_router = quorum_router
         self._pm = ctx.podman
         self.daemon_env = dict(daemon_env or {})
         self.prefix = f"{POD_PREFIX}-{name}"
@@ -2367,7 +2375,14 @@ class Libp2pMdnsTopology:
         return args
 
     def roles(self) -> list[str]:
-        return ["origin", "proxy", "lp-provider", *[r for r, _ in self.consumers]]
+        router = ["lp-router"] if self.quorum_router else []
+        return [
+            "origin",
+            "proxy",
+            *router,
+            "lp-provider",
+            *[r for r, _ in self.consumers],
+        ]
 
     def _create(self) -> None:
         pm = self._pm
@@ -2525,6 +2540,39 @@ class Libp2pMdnsTopology:
                     ]
                 )
                 self._await_http_ready(role, ip)
+
+        if self.quorum_router:
+            # The provider's put-quorum peer: a kad SERVER holding no content (TASK-331), on the
+            # provider's scope, mDNS-live before the provider announces. NO bootstrap.
+            run(
+                [
+                    pm,
+                    "run",
+                    "-d",
+                    "--label",
+                    PROJECT_LABEL,
+                    "--name",
+                    self._c("lp-router"),
+                    "--network",
+                    self.NET,
+                    "--ip",
+                    self.IP_ROUTER,
+                    *self._env_args(),
+                    self.ctx.image,
+                    "/bin/daemon-libp2p",
+                    "--listen",
+                    f"0.0.0.0:{DAEMON_PORT}",
+                    "--upstream",
+                    proxy_url,
+                    "--libp2p-router",
+                    "--libp2p-mdns",
+                    "--libp2p-listen",
+                    f"/ip4/{self.IP_ROUTER}/tcp/{LIBP2P_BASE_PORT}",
+                    "--libp2p-scope",
+                    self.provider_scope,
+                ]
+            )
+            self._await_http_ready("lp-router", self.IP_ROUTER)
 
         # PROVIDER LAST: same-scope, seeds the target, proves each seed public through the
         # trusted-key allowlist door, announces over the mDNS-formed DHT. NO bootstrap. A DURABLE
@@ -7576,9 +7624,10 @@ def scenario_narinfo_default_cache_offload(ctx: Ctx, expect) -> None:
 
 
 def scenario_libp2p_mdns_bootstrap(ctx: Ctx, expect) -> None:
-    """TASK-257: two daemons on ONE LAN segment, NEITHER given `--libp2p-bootstrap`, discover
-    each other purely via `--libp2p-mdns` and the consumer fetches a byte-identical NAR from the
-    provider with 0 upstream NAR egress. This is the zero-config LAN/org-pool proof: mDNS
+    """TASK-257: daemons on ONE LAN segment, NONE given `--libp2p-bootstrap`, discover each
+    other purely via `--libp2p-mdns` and the consumer fetches a byte-identical NAR from the
+    provider with 0 upstream NAR egress. A content-less router (TASK-331) is the provider's
+    put-quorum peer; it holds nothing, so the bytes can only come from the provider. This is the zero-config LAN/org-pool proof: mDNS
     supplies the peer ADDRESS (fed to kad's bootstrap path), kad supplies WHO-holds-content, and
     NO address was injected (the consumer argv carries no bootstrap and no provider-addr).
     """
@@ -7594,6 +7643,7 @@ def scenario_libp2p_mdns_bootstrap(ctx: Ctx, expect) -> None:
         provider_scope=LIBP2P_SCOPE,
         consumers=(("lp-consumer", LIBP2P_SCOPE),),
         libp2p_trusted_key=fixtures.public_key,
+        quorum_router=True,
     ) as topo:
         prov_id = topo.provider_identity[0] if topo.provider_identity else ""
         argv = topo.consumer_argv("lp-consumer")
@@ -7699,6 +7749,7 @@ def scenario_measure_discovery_latency(ctx: Ctx, expect) -> None:
         provider_scope=LIBP2P_SCOPE,
         consumers=(("lp-consumer", LIBP2P_SCOPE),),
         libp2p_trusted_key=fixtures.public_key,
+        quorum_router=True,
         daemon_env={"RUST_LOG": "info"},
     ) as topo:
         # Drive a REAL discovery: converge mDNS, then fetch the target so the consumer daemon
@@ -7792,9 +7843,11 @@ def scenario_libp2p_mdns_scope_isolation(ctx: Ctx, expect) -> None:
         prov_seeds,
         expect,
         provider_scope=scope_a,
-        # H shares the provider's scope (its quorum peer + positive control); C is cross-scope.
+        # H shares the provider's scope (positive control); C is cross-scope. The router (also
+        # scope A) is the provider's put-quorum peer, since H is a consume-only kad client.
         consumers=(("lp-helper", scope_a), ("lp-consumer", scope_b)),
         libp2p_trusted_key=fixtures.public_key,
+        quorum_router=True,
     ) as topo:
         time.sleep(LIBP2P_MDNS_CONVERGE_S)
 
