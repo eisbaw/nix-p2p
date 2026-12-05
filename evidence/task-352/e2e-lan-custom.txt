@@ -1,0 +1,8 @@
+  => libp2p-lan-custom-private-bootstrap: PASS
+
+=== summary ===
+  PASS libp2p-lan-custom-build (37/37 checks, 209.8s)
+  PASS libp2p-lan-custom-private-bootstrap (38/38 checks, 383.9s)
+  ---- 2 scenarios, 593.7s total
+
+e2e: ALL SCENARIOS PASSED

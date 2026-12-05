@@ -1,0 +1,7 @@
+VM tournament: graphviz (28 paths fetched, 15 MiB compressed); upstream RTT 46 ms, 9256 kB/s; LAN RTT 1 ms; median of 1
+arm        cold ms   warm ms  cold vs direct  warm vs direct  NARs upstream c/w  NARs peer c/w  peer reachable c/w  daemon up KiB c/w  CPU ms consumer c/w  CPU ms peer c/w
+direct        3175      2646            100%            100%              28/28            0/0                   -                0/0                33/28            19/18
+none          3880      2604            122%             98%              28/28            0/0       1 of 1/1 of 1                0/0               199/83           116/64
+half          3639      2692            114%            101%              14/14          14/14       1 of 1/1 of 1                0/0              441/292          375/369
+full          2258      1366             71%             51%                0/0          28/28       1 of 1/1 of 1                0/0             1013/830        1238/1164
+frozen        3029      3127             95%            118%              28/28            0/0       1 of 1/1 of 1                0/0               160/39             73/3
