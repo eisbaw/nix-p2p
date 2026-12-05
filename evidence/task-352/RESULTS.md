@@ -87,3 +87,57 @@ scripts ok after the fixture fix); e2e libp2p-lan-custom-build 37/37 + libp2p-la
 unreachable narinfo p50/p99 78/83 vs direct 60/66 ms: the c16 narinfo probe pays one ~20 ms LAN head start
 toward a SIGSTOPped holder (72-76 ms vs control 53-60 ms; narinfo path, unchanged by this work;
 TASK-347 AC#3 / TASK-341 run 2 showed the same).
+
+## Upstream bandwidth sampling (owner decision 2026-12-05; be01fb8)
+Rule (daemon-core/src/nar_redirect.rs `sample_this_nar`): proxy instead of redirect when the last
+upstream bulk sample is missing or older than 10 min (`UPSTREAM_SAMPLE_STALE_AFTER`), no usable LAN
+peer is known to hold the NAR (`known_holders` == Some(0); unknown holdings count as "may hold"),
+its upstream FileSize is >= 512 KiB, and no other NAR was claimed for a sample in the last 60 s
+(`SAMPLE_CLAIM_TIMEOUT`). FallbackNarSource records the transfer; link memory persists it. A restored
+link memory is an estimate, not a fresh sample (`TransferStats::upstream_bulk_sample_age`), so each
+daemon start samples once. No probe, no extra upstream bytes.
+
+### Quick (1 repeat), after sampling
+| run | arm | % c/w | peer NARs c/w | daemon upstream KiB c/w | consumer CPU c/w | load |
+|---|---|---|---|---|---|---|
+| graphviz 20 ms | none | 93/140 | 0/0 | 842/0 | 324/94 | 22.3 -> 45.4 |
+| graphviz 20 ms | half | 126/110 | 0/0 (no-sampling: 4/12) | 842/0 | 672/159 | |
+| graphviz 20 ms | full | 82/213 | 0/0 (no-sampling: 26/26) | 597/0 | 297/1215 | |
+| graphviz 20 ms | frozen | 153/117 | 0/0 | 842/0 | 582/60 | |
+| mpv 1 ms | none | 99/88 | 0/0 | 5434/0 | 1278/731 | 45.4 -> 32.6 |
+| mpv 1 ms | half | 79/83 | 19/19 | 1225/0 | 3424/5991 | |
+| mpv 1 ms | full | 178/137 | 37/85 | 874/6 | 5652/11620 | |
+| mpv 1 ms | frozen | 96/90 | 0/0 | 5434/0 | 1385/1311 | |
+mpv full: the rule is not the cost. 95 cold NAR requests were raw keys whose peer attempt failed
+("no live LAN peer holds" 74, "every LAN holder stopped answering" 19: liveness flags the loaded peer
+unusable), and their upstream fallback 404s on the raw URL (179 status=404), after which Nix refetches
+from the priority-50 substituter: TASK-310/TASK-353.
+
+### Medians of 3, after sampling (cold/warm ms, % of direct; per-run ms in results.json)
+| run | load start -> end | direct | none | half | full | frozen |
+|---|---|---|---|---|---|---|
+| graphviz 1 ms | 31.4 -> 23.8 | 3126/2651 | 132/102 | 175/97 | 64/96 | 126/115 |
+| graphviz 20 ms | 23.8 -> 10.9 | 5725/2784 | 74/103 | 69/94 | 175/98 | 55/117 |
+| mpv 1 ms | 10.9 -> 28.4 | 26663/36579 | 141/62 | 160/61 | 70/53 | 106/63 |
+Peer NARs c/w: graphviz 1 ms half 14/14, full 28/28; 20 ms half 2/6, full 2/8 ('peer known slower'
+fires); mpv half 5/59, full 129/143. Daemon-fetched upstream KiB per realise: one sample per cold
+realise (824-905 graphviz, 5434 mpv), 0-3 warm. Consumer CPU c/w: graphviz 1 ms none 260/63 vs
+direct 106/26; mpv none 7550/3821 vs direct 2239/11915 (mpv direct warm 35-48 s: load-inflated).
+* graphviz 1 ms none cold +1 s: not the sample (the proxied 862788-byte NAR took 359-456 ms in
+  parallel with the closure); the cold-daemon floor seen at every rev (108-208 % cold).
+* graphviz 20 ms full cold 6.6-11.8 s: 6-9 raw-key peer misses per realise falling back to a 404
+  on the raw URL (TASK-310/TASK-353), not the rule (27 of 29 narinfos from upstream).
+
+### Under host CPU load, after sampling (stress-ng --cpu 28 for the whole run, graphviz 1 ms, 1 repeat)
+Load 42.9 at start (stress + other sessions), 64.8 when stress stopped. % of direct cold/warm (direct
+5784/4440 ms): none 138/72, half 83/95, full 98/97, frozen 72/83. Daemon upstream KiB: one sample per
+cold realise (842-905), 0 warm. Consumer CPU c/w: none 723/136, frozen 352/71, direct 222/979.
+
+### Gates on be01fb8 (sampling)
+cargo fmt --all --check ok; just lint 18/18; just test exit 0 (cargo 1201 passed / 0 failed).
+e2e lan-custom NOT obtained: run 1 (17:13) failed before any check ("subnet 10.211.35.0/24 is already
+used": another session's lan-custom e2e, label nix-p2p-e2e=qa2d, running outside the measure lock);
+run 2 (17:21, after that network was gone) failed in setup ("network ... not found" / "producer failed
+startup") while another session's `just e2e-full` (label nix-p2p-e2e=1, outside the lock) was running
+and cleaning the shared label. The last green lan-custom e2e is on 644d762 (redirect without sampling,
+37/37 + 38/38). Logs: e2e-lan-custom-be01fb8-blocked.txt.

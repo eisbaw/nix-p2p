@@ -4,7 +4,7 @@ title: No penalty over cache.nixos.org under host load
 status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-05T15:07:00Z'
+updated_date: '2026-12-05T16:24:00Z'
 labels:
   - performance
 dependencies: []
@@ -61,4 +61,17 @@ Host load 11-41 during these runs (other sessions). Direct-arm daemon idle CPU 3
 ## lan-overhead: unreachable narinfo +20 ms (note, not fixed here)
 lan-overhead 20261205T094409Z (load 3-6, code 644d762): every realise arm <= direct, but the gate FAILED on unreachable@0 narinfo c16 p50/p99 78/83 vs direct 60/66 ms (gate +10 ms; noise |control - direct| 6/3 ms). The c16 probe's NARINFO-SERVE fetch_ms cluster at 72-76 ms in unreachable vs 53-60 ms in control: one ~20 ms LAN head start toward a holder that is SIGSTOPped but not yet flagged unusable by liveness. Narinfo path, unchanged by the redirect; the same shape as TASK-347 AC#3 and TASK-341 lan-overhead run 2. Fix direction: skip the head start once a holder misses a ping, or bound it by its own last answer time.
 Half-arm stall filed as TASK-353 (depends on TASK-310, TASK-339).
+
+## Upstream bandwidth sampling (owner decision 2026-12-05) - be01fb8
+Rule: when the last upstream bulk sample is missing or older than 10 min, the next NAR that no usable LAN peer is known to hold (known_holders == Some(0); unknown holdings count as may-hold), whose upstream FileSize is >= 512 KiB, is PROXIED (and recorded via FallbackNarSource, persisted by link memory) instead of redirected. One at a time: a claim blocks other samples for 60 s. A restored link memory is an estimate, not a fresh sample, so each daemon start samples once. Unit tests: sample_rule, no_sample_no_holder_big_nar_is_proxied_once_and_recorded, a_fresh_sample_means_redirect, a_small_nar_is_redirected, with_a_holder_the_nar_is_never_proxied_to_measure, only_a_measured_upstream_bulk_transfer_is_a_fresh_sample.
+| run (after sampling) | load | direct c/w ms | none | half | full | frozen | peer NARs half / full c/w |
+|---|---|---|---|---|---|---|---|
+| quick graphviz 20 ms | 22->45 | 5406/2837 | 93/140 | 126/110 | 82/213 | 153/117 | 0/0 / 0/0 (no sampling: 4/12 / 26/26) |
+| quick mpv 1 ms | 45->33 | 27139/25651 | 99/88 | 79/83 | 178/137 | 96/90 | 19/19 / 37/85 |
+| median3 graphviz 1 ms | 31->24 | 3126/2651 | 132/102 | 175/97 | 64/96 | 126/115 | 14/14 / 28/28 |
+| median3 graphviz 20 ms | 24->11 | 5725/2784 | 74/103 | 69/94 | 175/98 | 55/117 | 2/6 / 2/8 |
+| median3 mpv 1 ms | 11->28 | 26663/36579 | 141/62 | 160/61 | 70/53 | 106/63 | 5/59 / 129/143 |
+| stress-ng --cpu 28 graphviz 1 ms | 43->65 | 5784/4440 | 138/72 | 83/95 | 98/97 | 72/83 | 14/14 / 27/27 |
+'peer known slower' fires again at 20 ms (full 2/8 peer NARs vs 26/26 without sampling). Daemon-fetched upstream KiB: one sample per cold realise (824-905 graphviz, 5434 mpv), 0-6 warm. Remaining penalties are not the rule: raw-key peer misses whose upstream fallback 404s on the raw URL (mpv full cold 95 misses, 179 x 404; 20 ms full cold 6-9 misses) -> TASK-310/TASK-353; the graphviz 1 ms none cold +1 s is the cold-daemon floor (the sampled 862788-byte NAR took 359-456 ms in parallel). mpv medians at load up to 28 (direct warm 35-48 s) are noisy.
+Gates be01fb8: fmt ok, just lint 18/18, just test exit 0 (1201/0); e2e lan-custom blocked twice by other sessions' unlocked e2e runs on the shared podman label (subnet in use; network removed mid-run); last green on 644d762. See evidence/task-352/RESULTS.md.
 <!-- SECTION:NOTES:END -->

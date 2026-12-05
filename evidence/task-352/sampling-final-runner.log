@@ -1,0 +1,11 @@
+== sampling-median3 small start 2026-12-05T15:21:12Z uptime:  16:21:12  up 1 day 22:52,  2 users,  load average: 31,43, 37,82, 32,77
+== sampling-median3 small rc=0 end 2026-12-05T15:26:10Z uptime:  16:26:10  up 1 day 22:57,  2 users,  load average: 23,81, 25,94, 28,78
+== sampling-median3 small-wg start 2026-12-05T15:26:10Z uptime:  16:26:10  up 1 day 22:57,  2 users,  load average: 23,81, 25,94, 28,78
+== sampling-median3 small-wg rc=0 end 2026-12-05T15:33:27Z uptime:  16:33:27  up 1 day 23:05,  2 users,  load average: 10,86, 18,25, 24,84
+== sampling-median3  start 2026-12-05T15:33:27Z uptime:  16:33:27  up 1 day 23:05,  2 users,  load average: 10,86, 18,25, 24,84
+== sampling-median3  rc=0 end 2026-12-05T15:57:55Z uptime:  16:57:55  up 1 day 23:29,  2 users,  load average: 28,44, 28,02, 27,20
+== stress start 2026-12-05T15:57:55Z  16:57:55  up 1 day 23:29,  2 users,  load average: 28,44, 28,02, 27,20
+stress running:  16:58:15  up 1 day 23:29,  2 users,  load average: 36,87, 29,89, 27,82
+wrote evidence/task-352/sampling-stress-ng-cpu28/20261205T160346Z-vm-tournament-quick-small-all-cpu28
+stress stopped rc=0:  17:03:47  up 1 day 23:35,  2 users,  load average: 64,84, 54,28, 39,53
+== stress end 2026-12-05T16:03:47Z  17:03:47  up 1 day 23:35,  2 users,  load average: 64,84, 54,28, 39,53
