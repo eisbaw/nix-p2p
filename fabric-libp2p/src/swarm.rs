@@ -765,6 +765,31 @@ pub(crate) enum NarStreamOutcome {
     OpenedThenFailed(TransferError),
 }
 
+/// Reports every chunk read from a provider's NAR stream to
+/// [`PeerLiveness::data_received`](crate::liveness::PeerLiveness::data_received), so a holder
+/// busy serving us stays usable.
+struct LivenessReader<R> {
+    inner: R,
+    peer: PeerId,
+    liveness: Arc<crate::liveness::PeerLiveness>,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for LivenessReader<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(n)) = read
+            && n != 0
+        {
+            self.liveness.data_received(self.peer);
+        }
+        read
+    }
+}
+
 /// A pass-through [`AsyncRead`] that counts exact `/nar/4` response protocol bytes and records
 /// first response byte against the request-write origin. Measurement-only; not a network-layer
 /// byte counter (Noise/yamux/TCP overhead and retransmissions are outside this unit).
@@ -1809,6 +1834,11 @@ impl SwarmHandle {
         // byte, hence before a 200 could be committed), then spawns a producer that pumps the
         // wire, verifies each leaf against `content`, and forwards it into a depth-bounded,
         // metered handoff.
+        let stream = LivenessReader {
+            inner: stream,
+            peer,
+            liveness: Arc::clone(&self.liveness),
+        };
         match nar::open_nar_response_stream(
             stream,
             expected_size,

@@ -4,7 +4,7 @@ title: Peer serve capacity under Nix's parallel downloads
 status: In Progress
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
-updated_date: '2026-12-05T07:43:00Z'
+updated_date: '2026-12-05T08:26:00Z'
 labels:
   - performance
   - lan-share
@@ -24,3 +24,28 @@ Found by TASK-341 (mpv, 1 ms LAN, peer holds the closure): warm realise 80-87% o
 - [ ] #2 No 'declined to serve' or 'NotOpened' fallbacks at Nix's default parallelism with one healthy peer
 - [ ] #3 Cause and limits documented
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+## Findings (agent)
+Limits on the serve path (lan-share), all at master a21ea5d:
+| bound | where | value | fired in mpv full? |
+|---|---|---|---|
+| concurrent-serve count | artifacts/profile-budget-v1.json concurrent_serves_count; fabric-libp2p/src/swarm.rs accept_loop_core (~3431) | 64 | no (Nix opens 16: max-substitution-jobs=16, http-connections=25) |
+| in-flight NAR bytes | daemon-core/src/operator.rs:507 -> nar.rs admit_plan | 1 GiB | no |
+| upload rate | profile upload_rate_bytes_compressed_wire_per_window, daemon-core/src/upload_ledger.rs | 128 MiB / 1 s | no |
+| serve amplification (2x NarSize per process serve > 4 MiB) | daemon-core/src/operator.rs:525-527, charged in nar.rs prepare_process_outboard | 1 GiB/min per peer, 4 GiB global | YES: all 'declined' (7 of 7 in iter1 warm) |
+| yamux streams | swarm.rs:4259 yamux::Config::default | libp2p default | not involved |
+All Busy declines show on the consumer as 'serve in-flight budget is full' (DeclineReason::Busy covers upload-rate, in-flight and amplification); the peer logged nothing at info. Added target serve_decline=debug naming the bound.
+'substream NotOpened' (14 in TASK-341 quick mpv): provider 4bd7840c... = the CONSUMER's own NodeId (decoded from its PeerId). After the cold realise the consumer announces the paths; fresh_store deletes them; the warm realise discovers 2 records (peer + self) and dials itself -> kad peer-routing miss. Not yamux. Fix 76756c4: never use this node's own record (fetch and raw rewrite), test own_provider_record_is_never_a_source (bites on revert).
+Serve CPU (iter1 journal): process serves ran 1-5 MB/s per stream cold, 10-24 MB/s warm, all zstd (wire 21-56%). Host measurement, 27 MiB NAR: zstd -3 221 ms, nix-store --dump 44 ms, b3sum 16 ms, sha256 13 ms: zstd is ~5x everything else. Peer daemon CPU 22.6 s per cold full realise. Fix a72b53b: offer zstd only when the peer's best calibration is < 32 MB/s (unknown -> zstd), peer_fabric::transfer_stats::offer_zstd.
+Amplification cap raised to 8 GiB/min per peer, 16 GiB global (~68 MiB/s raw sustained per peer; 1 GiB was ~8.5 MiB/s raw, below the upstream's raw-equivalent rate).
+Also seen (not this task): consumer daemon CPU 6.0/5.4 s per realise even in the DIRECT arm (iter1): the consumer's LAN store admission verifies every newly substituted path (453 'LAN custom metadata published with verified store supply' over the run) while Nix is still substituting -> TASK-352. 'LAN holder stopped answering while the stream opened' 7x in iter1 cold: liveness under CPU load.
+### iter1 (76756c4, quick-mpv, load 10.4 -> 18.2)
+| arm | cold ms | warm ms | cold/warm % | NARs upstream c/w | consumer CPU ms c/w | peer CPU ms c/w |
+|---|---|---|---|---|---|---|
+| direct | 31566 | 24072 | 100/100 | 182/182 | 6044/5375 | 1243/1396 |
+| full | 40386 | 16089 | 127/66 | 80/70 | 17600/6707 | 22557/8569 |
+cold full: 271 of 288 narinfos from upstream (LAN answer lost the 30-58 ms head start: peer CPU-bound) -> 80 NARs upstream.
+<!-- SECTION:NOTES:END -->

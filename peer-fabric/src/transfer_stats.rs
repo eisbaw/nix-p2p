@@ -127,22 +127,6 @@ pub fn peer_known_slower(
     }
 }
 
-/// Calibrated peer link rate from which NARs are asked for raw instead of zstd. zstd level 3
-/// compresses ~120 MB/s per core (measured on the VM tournament host) and NARs shrink to
-/// ~40%, so on a link this fast compressing only moves the bottleneck to the holder's CPU,
-/// which Nix's 16 parallel downloads share: at a 1 ms LAN a holder served 1-24 MB/s per
-/// stream with zstd, against the 9 MB/s upstream. WireGuard-like links (5-9 MB/s
-/// calibrated) and slower keep zstd.
-pub const RAW_LINK_MIN_BYTES_PER_S: u64 = 32_000_000;
-
-/// Whether to offer zstd to a peer whose best calibrated link rate is `calibrated`
-/// (bytes/s; `None` before any probe). Unknown links keep zstd, the safe choice on a slow
-/// link. The calibration probe is incompressible and runs alone, so it measures the link,
-/// not the holder's serve CPU (which real NAR transfers mix in, codec included).
-pub fn offer_zstd(calibrated: Option<u64>) -> bool {
-    calibrated.is_none_or(|bytes_per_s| bytes_per_s < RAW_LINK_MIN_BYTES_PER_S)
-}
-
 /// Wire bytes per raw byte of the upstream narinfos seen, as running totals.
 #[derive(Debug, Default)]
 struct WireSizes {
@@ -247,12 +231,6 @@ impl TransferStats {
         self.summary(peer)
             .or_else(|| self.calibration(peer))
             .map(|s| s.bytes_per_s.median)
-    }
-
-    /// [`offer_zstd`] for `peer`, from its best calibration in the window (a probe that
-    /// overlapped real transfers reads low; the best one is the link).
-    pub fn offer_zstd_to(&self, peer: &str) -> bool {
-        offer_zstd(self.calibration(peer).map(|c| c.bytes_per_s.max))
     }
 
     /// Every source with its summary, sorted by key (for the periodic stats log).
@@ -490,23 +468,6 @@ mod tests {
             bytes,
             total_ms,
         }
-    }
-
-    #[test]
-    fn zstd_is_offered_unless_the_calibrated_link_is_fast() {
-        let stats = TransferStats::new();
-        assert!(stats.offer_zstd_to("p"), "no calibration: keep zstd");
-        // 1 MB in 125 ms body = 8 MB/s: a WireGuard-like link keeps zstd.
-        stats.record_calibration("p", sample(5, 1_000_000, 130));
-        assert!(stats.offer_zstd_to("p"));
-        // 1 MB in 20 ms body = 50 MB/s: the best probe says fast LAN, raw.
-        stats.record_calibration("p", sample(5, 1_000_000, 25));
-        assert!(!stats.offer_zstd_to("p"));
-        // A slow NAR transfer (holder CPU-bound) does not count: only calibration does.
-        stats.record("q", sample(5, 10_000_000, 2_005));
-        assert!(stats.offer_zstd_to("q"));
-        assert!(offer_zstd(Some(RAW_LINK_MIN_BYTES_PER_S - 1)));
-        assert!(!offer_zstd(Some(RAW_LINK_MIN_BYTES_PER_S)));
     }
 
     #[test]

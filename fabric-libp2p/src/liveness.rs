@@ -165,6 +165,21 @@ impl PeerLiveness {
         peers.get(peer).is_some_and(|s| s.suspect)
     }
 
+    /// NAR bytes arrived from `peer`: proof of life, like an answered ping. A holder busy
+    /// sending us NARs answers pings and metadata requests late (they queue behind its data
+    /// on the same connection and its CPU), and must not look overdue, suspect or on its way
+    /// DOWN while its data flows. A frozen peer sends nothing, so it is still caught. Leaves
+    /// a DOWN peer down: only a ping brings it back (and its address back into kad).
+    pub fn data_received(&self, peer: PeerId) {
+        self.with(peer, |s| {
+            s.missed = 0;
+            s.suspect = false;
+            if s.last_ok.is_some() {
+                s.last_ok = Some(std::time::Instant::now());
+            }
+        });
+    }
+
     /// The last connection to `peer` closed: forget when it last answered a ping.
     pub fn disconnected(&self, peer: PeerId) {
         let mut peers = self.peers.lock().expect("peer liveness poisoned");
@@ -249,6 +264,34 @@ mod tests {
         live.with(p, |s| s.last_ok = ago(Duration::from_millis(200)));
         live.disconnected(p);
         assert!(!live.overdue(&p), "a disconnected peer is not overdue");
+    }
+
+    #[test]
+    fn received_nar_data_keeps_a_busy_peer_usable() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        live.ping_ok(p, Duration::from_millis(1));
+        let ago = |d| Some(std::time::Instant::now() - PING_INTERVAL - d);
+        live.with(p, |s| s.last_ok = ago(Duration::from_millis(200)));
+        live.mark_suspect(p);
+        assert!(!live.ping_failed(p), "one late ping");
+        assert!(live.overdue(&p) && live.is_suspect(&p));
+        live.data_received(p);
+        assert!(!live.overdue(&p), "its data is an answer");
+        assert!(!live.is_suspect(&p));
+        assert!(
+            !live.ping_failed(p),
+            "the miss count restarted: still not down"
+        );
+        assert!(!live.is_down(&p));
+        // A DOWN peer stays down until a ping answers (kad re-add rides on that).
+        assert!(live.ping_failed(p));
+        live.data_received(p);
+        assert!(live.is_down(&p));
+        // Unknown peers do not become known-answered by data alone.
+        let q = PeerId::random();
+        live.data_received(q);
+        assert!(!live.overdue(&q));
     }
 
     #[test]
