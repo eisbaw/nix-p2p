@@ -65,7 +65,9 @@
 //!     fails on a reused connection (closed or reset by the upstream meanwhile)
 //!     is retried once on a fresh one (GET is idempotent). A header TIMEOUT is
 //!     never retried: the upstream is slow, not gone, and a second GET would
-//!     double its load with no budget left to wait for the answer.
+//!     double its load with no budget left to wait for the answer. A pooled
+//!     connection older than [`MAX_IDLE_AGE`] is closed rather than reused, so a
+//!     connection that died silently while idle rarely costs a header timeout.
 //!   * HTTP/1.1 only, over both plain and TLS. cache.nixos.org serves h1.1 on
 //!     the same origin, so the daemon reaches it; an h2-ONLY upstream still fails
 //!     closed (above). h2/ALPN negotiation remains a later concern.
@@ -460,8 +462,9 @@ pub struct UpstreamHttp {
     transport: Transport,
     /// The frozen `tls-upstream-v1` connect budget; used only on the TLS path.
     tls_budget: TlsBudget,
-    /// Keep-alive connections, shared by clones. See the module doc.
-    idle: Arc<std::sync::Mutex<Vec<http1::SendRequest<Empty<Bytes>>>>>,
+    /// Keep-alive connections with the time each was pooled, shared by clones.
+    /// See the module doc.
+    idle: Arc<std::sync::Mutex<Vec<(PooledSender, Instant)>>>,
 }
 
 /// What one [`UpstreamHttp::send`] did, for its `request_timing` debug line.
@@ -496,6 +499,16 @@ impl RequestError {
         }
     }
 }
+
+/// The request half of a pooled keep-alive connection.
+type PooledSender = http1::SendRequest<Empty<Bytes>>;
+
+/// A pooled connection older than this is closed rather than reused. A header
+/// timeout is never retried (see [`RequestError`]), so a connection that died
+/// silently while idle (NAT/firewall state expired, host gone, no FIN or RST) would
+/// otherwise cost a full header timeout and a 502; bounding its age keeps that
+/// rare. 90 s is hyper-util's default pool idle timeout.
+pub const MAX_IDLE_AGE: Duration = Duration::from_secs(90);
 
 /// Bound on pooled keep-alive upstream connections (Nix runs 16 jobs by default).
 pub const MAX_IDLE_CONNECTIONS: usize = 32;
@@ -692,13 +705,16 @@ impl UpstreamHttp {
         // A send failure on a pooled connection (closed by the upstream meanwhile)
         // falls through to one fresh connection below; any other failure is final.
         if let Some(mut sender) = self.take_idle() {
+            trace.reused = true;
             match self.request_on(&mut sender, path, budget, hop_start).await {
                 Ok(response) => {
-                    trace.reused = true;
                     self.put_idle(sender);
                     return Ok(response);
                 }
-                Err(RequestError::Send(_)) => trace.stale_pooled = true,
+                Err(RequestError::Send(_)) => {
+                    trace.reused = false;
+                    trace.stale_pooled = true;
+                }
                 Err(RequestError::Final(e)) => return Err(e),
             }
         }
@@ -831,12 +847,13 @@ impl UpstreamHttp {
     }
 
     /// Take a pooled connection that is ready for a new request (its previous
-    /// response body fully read), dropping closed ones.
+    /// response body fully read), dropping closed ones and ones pooled longer than
+    /// [`MAX_IDLE_AGE`] ago.
     fn take_idle(&self) -> Option<http1::SendRequest<Empty<Bytes>>> {
         let mut idle = self.idle.lock().expect("upstream pool poisoned");
-        idle.retain(|s| !s.is_closed());
-        let ready = idle.iter().position(http1::SendRequest::is_ready)?;
-        Some(idle.swap_remove(ready))
+        idle.retain(|(s, pooled)| !s.is_closed() && pooled.elapsed() < MAX_IDLE_AGE);
+        let ready = idle.iter().position(|(s, _)| s.is_ready())?;
+        Some(idle.swap_remove(ready).0)
     }
 
     /// Return a connection to the pool; it becomes reusable once the response
@@ -844,7 +861,7 @@ impl UpstreamHttp {
     fn put_idle(&self, sender: http1::SendRequest<Empty<Bytes>>) {
         let mut idle = self.idle.lock().expect("upstream pool poisoned");
         if idle.len() < MAX_IDLE_CONNECTIONS && !sender.is_closed() {
-            idle.push(sender);
+            idle.push((sender, Instant::now()));
         }
     }
 
@@ -2712,10 +2729,13 @@ mod streaming_bounds_tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = requests.clone();
+        let accepted = accepts.clone();
         tokio::spawn(async move {
             loop {
                 let (mut sock, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let counter = counter.clone();
                 tokio::spawn(async move {
                     // Count only complete requests: a client hanging up is not one.
@@ -2750,6 +2770,11 @@ mod streaming_bounds_tests {
             requests.load(std::sync::atomic::Ordering::Relaxed),
             2,
             "the timed-out GET reached the upstream exactly once"
+        );
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "both GETs used the one pooled connection (the slow one was not sent fresh)"
         );
     }
 
