@@ -1,0 +1,168 @@
+start 09:47:03Z load 6.17 6.59 10.68 5/1778 3065860
+"${NIX_P2P_PYTHON}/bin/python3" scripts/gen-fixtures.py --large
+gen-fixtures: nix-p2p-fixture-workload-v1 already published at /home/mpedersen/topics/nix-p2p-task-348/fixtures/out/generations/gen-d2ab43402b88715a - reused
+"${NIX_P2P_PYTHON}/bin/python3" scripts/check-fixtures.py --require-tier full
+check-fixtures: verifying nix-p2p-fixture-workload-v1 tier=full paths=4 at /home/mpedersen/topics/nix-p2p-task-348/fixtures/out/generations/gen-d2ab43402b88715a
+check-fixtures: ok - TESTING.md records workload version nix-p2p-fixture-workload-v1
+check-fixtures: ok - is the pinned workload for tier=full: 4 payload(s), metadata and NAR bytes verified against the generation's own lock.json
+check-fixtures: ok - client trusted-public-keys is exactly [nix-p2p-test-1:empdFBu9wVZG12rPKToHMOTsU1qzWzeCcLdq/KQH0JQ=]
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.hpUiFr/nix-p2p-collector-bites-ajnmudpe/locked; retained ['gen-current', 'gen-previous']
+check-fixtures: ok - collector shares publication locking, retains current+previous, and refuses absent-anchor, unowned, malformed, or symlink-redirected roots
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-kjcxxc73/malformed/generations/gen-5d7eeaa6c216842d
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-kjcxxc73/dangling/generations/gen-5d7eeaa6c216842d
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-kjcxxc73/both-invalid/generations/gen-5d7eeaa6c216842d
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-kjcxxc73/both-invalid; retained ['gen-5d7eeaa6c216842d']
+gen-fixtures: repair-control-v1 already published at /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-kjcxxc73/warm-malformed-previous/generations/gen-warm-current - reused
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-kjcxxc73/warm-malformed-previous; retained ['gen-warm-current']
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-kjcxxc73/malformed-previous/generations/gen-5d7eeaa6c216842d
+check-fixtures: ok - generator repairs malformed/dangling current, repairs a fully malformed retention pair, repairs malformed previous on real warm reuse for strict collection, and never re-reads anchors after flip
+check-fixtures: ok - baseline-write failure with stderr=/dev/full exits 0 after publication; current stays authoritative and the review baseline visibly lags
+check-fixtures: ok - direct reclaim with pinned Python unset reports both skipped collectors and continues through the later cargo cleanup stage
+check-fixtures: ok - nix-cache-info served with explicit {'StoreDir': '/nix/store', 'WantMassQuery': '1', 'Priority': '40'}
+check-fixtures: ok - positive control - app (xz, 260 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - big (none, 115343872 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - lib (none, 66048 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - zstd (zstd, 524649 B on the wire) imports with only the test key trusted
+check-fixtures: ok - bite - corrupted Sig (nix: 'lacks a signature by a trusted key')
+check-fixtures: ok - bite - valid signature by an untrusted key (nix: 'lacks a signature by a trusted key')
+check-fixtures: ok - bite - NarHash mutated and re-signed by the trusted key (nix: 'hash mismatch importing path')
+check-fixtures: ok - EXPORT repeatable across 19 files (tier=full): re-serialising, recompressing and re-signing already-realised store paths is byte-identical. Build determinism is NOT covered here - see `just fixtures-verify-rebuild`
+"${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py --only libp2p-lan-custom-build --only libp2p-lan-custom-private-bootstrap
+e2e: tmp-byte probe self-test passed
+check-fixtures: verifying nix-p2p-fixture-workload-v1 tier=full paths=4 at /home/mpedersen/topics/nix-p2p-task-348/fixtures/out/generations/gen-d2ab43402b88715a
+check-fixtures: ok - TESTING.md records workload version nix-p2p-fixture-workload-v1
+check-fixtures: ok - is the pinned workload for tier=full: 4 payload(s), metadata and NAR bytes verified against the generation's own lock.json
+check-fixtures: ok - client trusted-public-keys is exactly [nix-p2p-test-1:empdFBu9wVZG12rPKToHMOTsU1qzWzeCcLdq/KQH0JQ=]
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.hpUiFr/nix-p2p-collector-bites-lehl3tvl/locked; retained ['gen-current', 'gen-previous']
+check-fixtures: ok - collector shares publication locking, retains current+previous, and refuses absent-anchor, unowned, malformed, or symlink-redirected roots
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-4bxi8ppx/malformed/generations/gen-5d7eeaa6c216842d
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-4bxi8ppx/dangling/generations/gen-5d7eeaa6c216842d
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-4bxi8ppx/both-invalid/generations/gen-5d7eeaa6c216842d
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-4bxi8ppx/both-invalid; retained ['gen-5d7eeaa6c216842d']
+gen-fixtures: repair-control-v1 already published at /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-4bxi8ppx/warm-malformed-previous/generations/gen-warm-current - reused
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-4bxi8ppx/warm-malformed-previous; retained ['gen-warm-current']
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.hpUiFr/nix-p2p-generator-repair-bites-4bxi8ppx/malformed-previous/generations/gen-5d7eeaa6c216842d
+check-fixtures: ok - generator repairs malformed/dangling current, repairs a fully malformed retention pair, repairs malformed previous on real warm reuse for strict collection, and never re-reads anchors after flip
+check-fixtures: ok - baseline-write failure with stderr=/dev/full exits 0 after publication; current stays authoritative and the review baseline visibly lags
+check-fixtures: ok - direct reclaim with pinned Python unset reports both skipped collectors and continues through the later cargo cleanup stage
+check-fixtures: ok - nix-cache-info served with explicit {'StoreDir': '/nix/store', 'WantMassQuery': '1', 'Priority': '40'}
+check-fixtures: ok - positive control - app (xz, 260 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - big (none, 115343872 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - lib (none, 66048 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - zstd (zstd, 524649 B on the wire) imports with only the test key trusted
+check-fixtures: ok - bite - corrupted Sig (nix: 'lacks a signature by a trusted key')
+check-fixtures: ok - bite - valid signature by an untrusted key (nix: 'lacks a signature by a trusted key')
+check-fixtures: ok - bite - NarHash mutated and re-signed by the trusted key (nix: 'hash mismatch importing path')
+check-fixtures: PARTIAL - repeatability NOT checked (--skip-determinism); this run does not license any claim that regeneration is byte-stable
+e2e: 2 scenarios registered
+
+=== scenario: libp2p-lan-custom-build ===
+CUSTOM-LAN-IDLE: first custom lookup after 65 seconds idle
+CUSTOM-LAN-REALIZE 0 /nix/store/7l3biv9f3bw2j9wsphlsdlvph8gz7b5k-lan_custom_09f0a9d604d54b87af8ed65b192efc95
+ this path will be fetched (0.2 KiB download, 0.2 KiB unpacked):
+  /nix/store/7l3biv9f3bw2j9wsphlsdlvph8gz7b5k-lan_custom_09f0a9d604d54b87af8ed65b192efc95
+copying path '/nix/store/7l3biv9f3bw2j9wsphlsdlvph8gz7b5k-lan_custom_09f0a9d604d54b87af8ed65b192efc95' from 'http://127.0.0.1:8082'...
+warning: you did not specify '--add-root'; the result might be removed by the garbage collector
+
+  ok   custom LAN: identical derivation and registered builder inputs
+  ok   custom LAN: producer starts without output
+  ok   custom LAN: consumer starts without output
+  ok   custom LAN: untrusted starts without output
+  ok   custom LAN: producer builds once with substitution disabled
+  ok   custom LAN: producer content matches runtime nonce
+  ok   custom LAN: consumer realizes custom drv with local and remote builds disabled
+  ok   custom LAN: consumer bytes match freshly built content
+  ok   custom LAN: no upstream metadata dependency
+  ok   custom LAN: producer and consumer NarHash match
+  ok   custom LAN: producer completed actual libp2p store-backed payload serve
+  ok   custom LAN: Nix verifies non-empty signed References
+  ok   custom LAN: warm metadata works after original claim expiry
+  ok   custom LAN: producer supply survives restart with warm Nix and daemon metadata
+  ok   custom LAN: restart realization uses persisted supply without regenerating metadata
+  ok   custom LAN: alias derivation inputs agree
+  ok   custom LAN: admits equal-NAR alias
+  ok   custom LAN: alias derivation inputs agree
+  ok   custom LAN: admits equal-NAR alias
+  ok   custom LAN: distinct store paths have identical NARs
+  ok   custom LAN: alias supply survives restart and GC of another equal-NAR path
+  ok   custom LAN: surviving alias content is exact
+  ok   custom LAN: alias recovery uses durable supply with warm Nix metadata
+  ok   custom LAN: surviving alias is freshly served by the restarted provider
+  ok   custom LAN: Nix rejects untrusted pool signer
+  ok   custom LAN: negative fails at Nix signature verification
+  ok   custom LAN: daemon rejects untrusted peer metadata
+  ok   custom LAN: rejection occurred at daemon signature gate
+  ok   custom LAN: sharing-disabled consumer obtains the custom output
+  ok   custom LAN: third node has valid metadata before original provider is disabled
+  ok   custom LAN: sharing-disabled consumer does not serve its retained custom output
+  ok   custom LAN: disabled-sharing control retains the valid output on consumer B
+  ok   custom LAN: disabling custom sharing stops serving existing output
+  ok   custom LAN: re-enabling sharing restores actual realization before tampering
+  ok   custom LAN: recovered bytes match original build
+  ok   custom LAN: corrupt provider payload cannot realize
+  ok   custom LAN: payload rejection is the provider's content-root verification
+  => libp2p-lan-custom-build: PASS
+
+=== scenario: libp2p-lan-custom-private-bootstrap ===
+CUSTOM-LAN-IDLE: first custom lookup after 65 seconds idle
+CUSTOM-LAN-REALIZE 0 /nix/store/b58p1gcglmmv9iglm30nhnkc0xs0vzwk-lan_custom_93b549f61900454391142dcbb076ea97
+ this path will be fetched (0.2 KiB download, 0.2 KiB unpacked):
+  /nix/store/b58p1gcglmmv9iglm30nhnkc0xs0vzwk-lan_custom_93b549f61900454391142dcbb076ea97
+copying path '/nix/store/b58p1gcglmmv9iglm30nhnkc0xs0vzwk-lan_custom_93b549f61900454391142dcbb076ea97' from 'http://127.0.0.1:8082'...
+warning: you did not specify '--add-root'; the result might be removed by the garbage collector
+
+  ok   custom LAN: identical derivation and registered builder inputs
+  ok   custom LAN: producer starts without output
+  ok   custom LAN: consumer starts without output
+  ok   custom LAN: untrusted starts without output
+  ok   custom LAN: producer builds once with substitution disabled
+  ok   custom LAN: producer content matches runtime nonce
+  ok   custom private bootstrap: mDNS disabled on every process
+  ok   custom LAN: consumer realizes custom drv with local and remote builds disabled
+  ok   custom LAN: consumer bytes match freshly built content
+  ok   custom LAN: no upstream metadata dependency
+  ok   custom LAN: producer and consumer NarHash match
+  ok   custom LAN: producer completed actual libp2p store-backed payload serve
+  ok   custom LAN: Nix verifies non-empty signed References
+  ok   custom LAN: warm metadata works after original claim expiry
+  ok   custom LAN: producer supply survives restart with warm Nix and daemon metadata
+  ok   custom LAN: restart realization uses persisted supply without regenerating metadata
+  ok   custom LAN: alias derivation inputs agree
+  ok   custom LAN: admits equal-NAR alias
+  ok   custom LAN: alias derivation inputs agree
+  ok   custom LAN: admits equal-NAR alias
+  ok   custom LAN: distinct store paths have identical NARs
+  ok   custom LAN: alias supply survives restart and GC of another equal-NAR path
+  ok   custom LAN: surviving alias content is exact
+  ok   custom LAN: alias recovery uses durable supply with warm Nix metadata
+  ok   custom LAN: surviving alias is freshly served by the restarted provider
+  ok   custom LAN: Nix rejects untrusted pool signer
+  ok   custom LAN: negative fails at Nix signature verification
+  ok   custom LAN: daemon rejects untrusted peer metadata
+  ok   custom LAN: rejection occurred at daemon signature gate
+  ok   custom LAN: sharing-disabled consumer obtains the custom output
+  ok   custom LAN: third node has valid metadata before original provider is disabled
+  ok   custom LAN: sharing-disabled consumer does not serve its retained custom output
+  ok   custom LAN: disabled-sharing control retains the valid output on consumer B
+  ok   custom LAN: disabling custom sharing stops serving existing output
+  ok   custom LAN: re-enabling sharing restores actual realization before tampering
+  ok   custom LAN: recovered bytes match original build
+  ok   custom LAN: corrupt provider payload cannot realize
+  ok   custom LAN: payload rejection is the provider's content-root verification
+  => libp2p-lan-custom-private-bootstrap: PASS
+
+=== summary ===
+  PASS libp2p-lan-custom-build (37/37 checks, 224.3s)
+  PASS libp2p-lan-custom-private-bootstrap (38/38 checks, 189.6s)
+  ---- 2 scenarios, 413.9s total
+
+e2e: ALL SCENARIOS PASSED
+rc=0 end 09:54:51Z load 15.78 16.76 14.46 13/1828 3156265
