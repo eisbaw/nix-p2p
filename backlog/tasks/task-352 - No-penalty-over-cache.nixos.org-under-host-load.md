@@ -4,7 +4,7 @@ title: No penalty over cache.nixos.org under host load
 status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-05T10:24:00Z'
+updated_date: '2026-12-05T15:07:00Z'
 labels:
   - performance
 dependencies: []
@@ -57,4 +57,8 @@ Host load 11-41 during these runs (other sessions). Direct-arm daemon idle CPU 3
 * Half-arm stall, pre-existing (before 20 ms half cold 30.8 s, after 1 ms 47.9 s): the consumer commits to raw NARs the peer is still admitting (peer verify 12-17 s + announce 5-14 s per path, serial, under load; the harness's 6 s settle rule ends too early). kad get_providers ends in 5-8 ms, but discovery returns 5-38 s later, each time ~1.5 s after the peer publishes that path, which outlives the 5 s discovery deadline. Fallback would 404 (raw URL upstream, TASK-310). Needs a follow-up: holdings/LAN narinfo must not claim a path before its record exists, plus a bounded raw-NAR wait with a working fallback (TASK-310/339).
 * Gates (644d762): fmt ok; just lint 18/18; just test exit 0 (cargo 1195/0); e2e lan-custom-build 37/37, lan-custom-private-bootstrap 38/38; just lan-overhead (1 run, load 3-6): every realise arm <= direct; FAIL on unreachable narinfo p50/p99 78/83 vs 60/66 ms: one ~20 ms LAN head start toward a SIGSTOPped holder in the c16 probe (narinfo path, unchanged; same as TASK-347 AC#3).
 * Not done (time, lock held by TASK-348): medians of 3 (before and after), a second lan-overhead run, AC#1 interleaved harness, AC#4 loaded lan-overhead gate.
+
+## lan-overhead: unreachable narinfo +20 ms (note, not fixed here)
+lan-overhead 20261205T094409Z (load 3-6, code 644d762): every realise arm <= direct, but the gate FAILED on unreachable@0 narinfo c16 p50/p99 78/83 vs direct 60/66 ms (gate +10 ms; noise |control - direct| 6/3 ms). The c16 probe's NARINFO-SERVE fetch_ms cluster at 72-76 ms in unreachable vs 53-60 ms in control: one ~20 ms LAN head start toward a holder that is SIGSTOPped but not yet flagged unusable by liveness. Narinfo path, unchanged by the redirect; the same shape as TASK-347 AC#3 and TASK-341 lan-overhead run 2. Fix direction: skip the head start once a holder misses a ping, or bound it by its own last answer time.
+Half-arm stall filed as TASK-353 (depends on TASK-310, TASK-339).
 <!-- SECTION:NOTES:END -->
