@@ -128,8 +128,9 @@ Where it applies:
 * Narinfo from the upstream (`PeerFabricRawServe::will_serve_raw_sized`, public by
   definition): not rewritten to raw when every listed holder is known slower.
 * LAN narinfo race (`LanNarinfoSource`): if every candidate's holdings say "public" and
-  every candidate is known slower at every NAR size (1 byte and 1 GiB), the head start
-  is skipped (upstream asked at once). Otherwise, once a valid LAN answer arrives, its
+  every candidate is known slower for small or for large NARs (1 byte or 1 GiB; the
+  size is not known yet), the head start is skipped: the upstream is asked at once and
+  its 200 is used if it comes first (a public path has no hash to protect). Otherwise, once a valid LAN answer arrives, its
   NarSize decides: public and all holders known slower -> the upstream's 200 is
   preferred (the LAN answer stays the fallback); custom and below the minimum -> 404;
   else the LAN answer is used.

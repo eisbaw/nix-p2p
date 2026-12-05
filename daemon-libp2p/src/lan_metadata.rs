@@ -1391,7 +1391,9 @@ impl LanNarinfoSource {
     }
 
     /// Before the race: are all `holders` listed as holding a PUBLIC copy and known slower
-    /// than the upstream at every NAR size? Then the head start buys nothing (TASK-341).
+    /// than the upstream for small or for large NARs? Then the upstream is asked at once
+    /// (no head start; the LAN lookup still runs and its answer is judged if it comes
+    /// first). Public paths have no hash to protect (TASK-341).
     fn holders_public_and_slower(&self, hash: &StoreHash, holders: &[PeerId]) -> bool {
         let holdings = self.handle.lan_holdings();
         let stats = peer_fabric::transfer_stats::global();
@@ -1400,7 +1402,7 @@ impl LanNarinfoSource {
                 holdings.may_be_custom(peer, hash.as_str()) == Some(false)
                     && self
                         .peer_inputs(peer)
-                        .is_some_and(|(key, rtt)| stats.peer_known_slower_any_size(&key, rtt))
+                        .is_some_and(|(key, rtt)| stats.peer_known_slower_at_either_end(&key, rtt))
             })
     }
 
@@ -1498,7 +1500,7 @@ impl NarinfoSource for LanNarinfoSource {
         let (candidates, skipped) = self.candidates(hash).await;
         let candidates_ms = started.elapsed().as_millis() as u64;
         let holders = candidates.len();
-        // TASK-341: a public path whose every holder is known slower goes upstream at once.
+        // TASK-341: a public path whose holders are all known slower goes upstream at once.
         let skip_head_start = self.holders_public_and_slower(hash, &candidates);
         let head_start = if skip_head_start {
             Duration::ZERO

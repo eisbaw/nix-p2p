@@ -300,10 +300,14 @@ impl TransferStats {
         (u128::from(nar_size) * wire.file_total / wire.nar_total) as u64
     }
 
-    /// Is `peer` known slower than the upstream for EVERY NAR size? Both costs are linear in
-    /// size, so it is known slower at 1 byte and at 1 GiB (upstream wire bytes from the
-    /// compression ratio). Lets a consumer skip the LAN head start before it knows the size.
-    pub fn peer_known_slower_any_size(&self, peer: &str, peer_rtt_ms: Option<u64>) -> bool {
+    /// Is `peer` known slower than the upstream for small NARs (1 byte: latency) or for
+    /// large ones (1 GiB: bandwidth, upstream wire bytes from the compression ratio)? A
+    /// consumer then asks the upstream for a public path at once, before it knows the size
+    /// (TASK-341): at 20 ms the peer's 3 x RTT (60 ms) and the upstream's TTFB (50-60 ms)
+    /// are too close for "slower at every size" to hold, and waiting out the head start
+    /// cost every closure level about one LAN round trip. A LAN answer that arrives first is
+    /// still judged for its own size.
+    pub fn peer_known_slower_at_either_end(&self, peer: &str, peer_rtt_ms: Option<u64>) -> bool {
         const LARGE: u64 = 1 << 30;
         let estimate = |raw: u64| {
             peer_known_slower(
@@ -317,7 +321,7 @@ impl TransferStats {
                 self.estimated_wire_bytes(raw),
             )
         };
-        estimate(1) && estimate(LARGE)
+        estimate(1) || estimate(LARGE)
     }
 
     /// What a restarted daemon should still know (TASK-341): the upstream's estimate and the
@@ -648,7 +652,25 @@ mod tests {
         stats.observe_upstream_narinfo(NAR, 20_000_000, 6_800_000);
         // 3 ms + 0.5 s from the peer vs 52 ms + 0.73 s from the upstream.
         assert!(!stats.peer_known_slower("p", Some(1), &NAR, 20_000_000));
-        assert!(!stats.peer_known_slower_any_size("p", Some(1)));
+        assert!(!stats.peer_known_slower_at_either_end("p", Some(1)));
+    }
+
+    /// The 20 ms VM tournament: the WireGuard peer's 3 x RTT (60 ms) equals the upstream's
+    /// TTFB, so it is not slower for a 1-byte NAR, but at 8 MB/s raw vs 9 MB/s compressed it
+    /// is slower for large ones: a public path is asked of the upstream at once.
+    #[test]
+    fn a_wireguard_peer_slower_for_large_nars_skips_the_head_start() {
+        let stats = TransferStats::new();
+        stats.record(UPSTREAM, sample(61, 9_000_000, 1061));
+        stats.observe_upstream_narinfo(NAR, 3_000_000, 1_000_000);
+        stats.record_calibration("wg", sample(42, 1_000_000, 167));
+        assert!(!stats.peer_known_slower("wg", Some(20), &[3; 32], 1));
+        assert!(stats.peer_known_slower_at_either_end("wg", Some(20)));
+        // A fast LAN peer is slower at neither end.
+        stats.record_calibration("lan", sample(4, 1_000_000, 29));
+        assert!(!stats.peer_known_slower_at_either_end("lan", Some(1)));
+        // Unmeasured: never.
+        assert!(!stats.peer_known_slower_at_either_end("new", Some(20)));
     }
 
     /// A remembered slow upstream still restores as a bulk measurement.
@@ -673,12 +695,9 @@ mod tests {
         // 1 MB the upstream serves as 100 kB: 105 ms vs 55 ms: slower.
         stats.observe_upstream_narinfo(NAR, 1_000_000, 100_000);
         assert!(stats.peer_known_slower("p", Some(1), &NAR, 1_000_000));
-        // A tiny NAR: 5 ms vs 50 ms: the peer wins, so it is not slower at every size.
+        // A tiny NAR: 5 ms vs 50 ms: the peer wins; a 1 GiB one at 10 vs 20 MB/s it loses.
         assert!(!stats.peer_known_slower("p", Some(1), &[3; 32], 100));
-        assert!(!stats.peer_known_slower_any_size("p", Some(1)));
-        // A busy peer (400 ms TTFB, 10 MB/s) is slower at every size.
-        stats.record("busy", sample(400, 1_000_000, 500));
-        assert!(stats.peer_known_slower_any_size("busy", Some(1)));
+        assert!(stats.peer_known_slower_at_either_end("p", Some(1)));
         assert_eq!(stats.estimate_ms(UPSTREAM, 1_000_000), Some(100));
     }
 }
