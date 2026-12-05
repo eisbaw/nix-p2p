@@ -164,9 +164,11 @@ the TCB. A peer serves the **raw** NAR — the addressed unit, `RawNarV1`, the e
 `nix-store --dump` bytes keyed by plain BLAKE3 — verified BLAKE3/bao on arrival and again
 by Nix's own signature and NarHash check.
 
-**No enumeration, by construction.** Peers answer yes/no about a NarHash you already
-name. There is no call that lists a node's holdings, so an outsider cannot discover
-which private paths you hold.
+**No enumeration outside the LAN pool, by construction.** Peers answer yes/no about a
+NarHash you already name. On the DHT and over `public-share` / `consume-only` there is no
+call that lists a node's holdings, so an outsider cannot discover which private paths you
+hold. The one exception is a `lan-share` pool: on LAN-confined connections its members push
+each other fingerprints of what they can serve, so the pool is trusted with that list.
 
 **Frozen surfaces** (deep-reviewed because changing them splits the network, and pinned
 in bytes by golden vectors): the addressed unit; the claim wire schema; and the discovery
@@ -228,7 +230,7 @@ real `nix build`, multi-provider fail-over, and a clean upstream fallback on a m
 
 **Works today**
 
-- **Decentralized discovery** — libp2p-kad `get_providers`; nothing injected; no holdings enumeration, by construction.
+- **Decentralized discovery** — libp2p-kad `get_providers`; nothing injected; no holdings enumeration on the DHT, by construction.
 - **Hash-verified peer transfer** — raw `RawNarV1` NAR, BLAKE3/bao-checked on arrival, then Nix's own signature + NarHash check.
 - **Streaming serve** — the shipped libp2p `/nar` path streams peer bytes straight to Nix with no whole-NAR RAM collector; each chunk is Bao-verified before it leaves the node, and a mid-transfer peer failure still yields a correct build via Nix's fallback to another substituter (proven against a real Nix client).
 - **Transparent substituter** — additive, with the configured client fallback policy and cache.nixos.org as a second cache; serves by regenerating NARs from `/nix/store` on demand, nothing held at rest.
@@ -249,7 +251,7 @@ real `nix build`, multi-provider fail-over, and a clean upstream fallback on a m
 **Not yet / out of scope**
 
 - **A public internet swarm at scale** — real residential uplinks and a real-cache deployment are unproven.
-- **Proactive whole-store publication** — there is no inventory broadcast. Opt-in custom sharing resolves a named local path on demand, including outputs built after daemon startup; static provisions and announce-after-fetch remain available.
+- **Proactive whole-store publication** — there is no inventory broadcast beyond a `lan-share` pool's holdings list. Opt-in custom sharing resolves a named local path on demand, including outputs built after daemon startup; static provisions and announce-after-fetch remain available.
 - **Authenticated private pools** — LAN custom signing adds an explicit metadata authority, not pool membership or a confidentiality boundary against other LAN peers.
 - **A compressed-NAR cache** (compress once, serve many) — the lever that would push peer transport bytes below on-the-fly zstd-3, toward the CDN's ratio; measured-but-deferred.
 - **A settled speed thesis** — the transport-**bytes** half is measured (peers supplement at near-parity; see [Does this help?](#does-this-help)); the **speed** half needs nix's *parallel* CDN throughput, not a single-stream sample, and stays caveated.

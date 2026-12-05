@@ -34,7 +34,8 @@ the output through the existing peer transfer. This includes builds completed
 after daemon startup and absent from public caches. Producers must enable custom
 sharing; consumers explicitly configure trust. Nix still verifies signatures and
 content. Trusting a LAN key alone does not enable re-sharing fetched custom
-outputs. There is no whole-store inventory broadcast or public publication.
+outputs. Beyond the pool's LAN-confined holdings list there is no inventory broadcast,
+and there is no public publication.
 See [configuration and trust boundaries](lan-custom-builds.md) and the
 `libp2p-lan-custom-build` multi-store regression in `TESTING.md`.
 
