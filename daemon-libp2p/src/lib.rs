@@ -492,7 +492,9 @@ pub fn init_tracing() {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     if let Ok(v) = std::env::var("RUST_LOG") {
+        // The builder's own INFO cap would hide the debug targets; `log_filter` decides.
         let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
             .with_writer(std::io::stderr)
             .finish()
             .with(log_filter(&v))
