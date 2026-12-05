@@ -4,7 +4,7 @@ title: Peer serve capacity under Nix's parallel downloads
 status: In Progress
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
-updated_date: '2026-12-05T09:30:00Z'
+updated_date: '2026-12-05T10:34:00Z'
 labels:
   - performance
   - lan-share
@@ -21,8 +21,8 @@ Found by TASK-341 (mpv, 1 ms LAN, peer holds the closure): warm realise 80-87% o
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [ ] #1 mpv full warm <= 54% of direct at 1 ms LAN
-- [ ] #2 No 'declined to serve' or 'NotOpened' fallbacks at Nix's default parallelism with one healthy peer
-- [ ] #3 Cause and limits documented
+- [x] #2 No 'declined to serve' or 'NotOpened' fallbacks at Nix's default parallelism with one healthy peer
+- [x] #3 Cause and limits documented
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -60,4 +60,15 @@ cold full: 271 of 288 narinfos from upstream (LAN answer lost the 30-58 ms head 
 | iter5 | 58b29ef | +raw by MIN ping RTT | **71/61** | 13/13 | 0 | 0 | 16533/11873, 17952/17177 | 12.2/9.8 |
 iter2: calibration read 9-34 MB/s at 1 ms under load (and 6-20 MB/s at 20 ms in TASK-341), so it could not pick the codec; zstd stayed on. iter4: smoothed ping RTT under load is inflated by pings queueing behind the bulk NAR data, so zstd stayed on again (wire 21-44%). iter5: min ping RTT -> raw (wire 100%), per-stream 3-20 MB/s (median 4), 169/182 NARs from the peer, 0 NotOpened / declined. Liveness fix (iter3+) took 'stopped answering' fallbacks from 60 to 0-1.
 Remaining 13 upstream NARs c/w in iter5: holders unknown for them (not a decline, not a fallback).
+
+## Final (agent): medians of 3, mpv direct/half/full, vm-tournament-mpv-serve at 58b29ef code, load 8.6 -> 14.5-23
+| arm | cold/warm % of direct | NARs upstream c/w | NARs peer c/w |
+|---|---|---|---|
+| direct | 100/100 (23632/23284 ms) | 182/182 | 0/0 |
+| half | 103/84 | 114/100 | 74/82 |
+| full | 135/96 | 97/146 | 92/36 |
+18 realises: 0 Busy declines (any bound), 0 NotOpened. Full lost in the narinfo phase: 482 held narinfos came from upstream (LAN answer lost the head start under load; 39 overruled), and warm reuses Nix's cached narinfos, so those NARs went upstream without asking the peer. iter5 (1 run, load 12->10): 71/61, 169/182 from the peer.
+Gates on 58b29ef code: fmt ok; just lint 18/18; just test rc 0, 1191/0; e2e libp2p-lan-custom-build 37/37, libp2p-lan-custom-private-bootstrap 38/38 (inside flock). just lan-overhead NOT run (time).
+AC#1 NOT met (61% one run; 96% medians of 3 under load). AC#2 met (0 declined / 0 NotOpened over iter5 + final, 26 peer realises). AC#3 met (evidence/task-348/RESULTS.md).
+Open: narinfo race under load (busy holder's LAN metadata answer slower than upstream), holder serve CPU with raw NARs (two dumps + BLAKE3, in-process dump on a tokio worker), consumer admission CPU during the realise (TASK-352), 13 unexplained upstream NARs per realise, lan-overhead gate, none/frozen arms.
 <!-- SECTION:NOTES:END -->

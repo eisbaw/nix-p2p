@@ -54,6 +54,24 @@ and the VM tournament counts each per realise.
 
 Direct-arm daemon CPU in the same runs: consumer 0.6-7.4 s, peer 0.2-1.4 s per realise.
 
+## Final: mpv direct + half + full, medians of 3 (vm-tournament-mpv-serve, 58b29ef code)
+
+final/20261205T103348Z, load 8.6 before / 14.5-23 after (TASK-352 stress-ng ran just before).
+
+| arm | cold ms | warm ms | cold/warm % | NARs upstream c/w | NARs peer c/w |
+|---|---|---|---|---|---|
+| direct | 23632 | 23284 | 100/100 | 182/182 | 0/0 |
+| half | 24346 | 19568 | 103/84 | 114/100 | 74/82 |
+| full | 31919 | 22564 | 135/96 | 97/146 | 92/36 |
+
+Serve side over all 18 realises: 0 Busy declines (any bound), 0 NotOpened, fallbacks 35
+(19 'stopped answering' under load, 13 'no usable offer', 3 holdings). The full arm lost in
+the NARINFO phase, not the serve path: 482 narinfos with a known LAN holder came from the
+upstream (the LAN metadata answer lost the head start; 39 more overruled by the cost rule),
+and the warm realises reuse Nix's narinfo cache from the cold ones, so those NARs went to
+the upstream (146 warm) without asking the peer. iter5 (one run, load 12 -> 10) had 71/61
+with 169/182 from the peer; the difference is load and the narinfo race, not declines.
+
 ## Gates (58b29ef code)
 fmt ok; `just lint` 18/18; `just test` rc 0, 1191 passed 0 failed (just-test.log); e2e
 libp2p-lan-custom-build 37/37 and libp2p-lan-custom-private-bootstrap 38/38 under the shared
@@ -62,8 +80,11 @@ before its first scenario finished (e2e-killed-1.log). `just lan-overhead` not r
 
 ## Open
 
-* AC#1 (full warm <= 54% of direct): 61% in one run (iter5). Not met, and no medians of 3.
-* The final mpv direct/full/half/none/frozen medians of 3 were not run (time; host load 10-40).
+* AC#1 (full warm <= 54% of direct): not met. 61% in one run (iter5), 96% in the medians of 3
+  (load 9-23). The remaining loss is the narinfo race under load: the LAN metadata answer of
+  a busy holder loses to a 46 ms upstream, and the per-NAR cost rule then sees a CPU-bound
+  holder (3-20 MB/s per stream raw) as slower than the upstream's compressed bytes.
+* none/frozen arms were not rerun (time).
 * Serve CPU is still high with raw NARs: peer daemon ~17-18 s and consumer ~12-17 s per full
   realise; per-stream serve 3-20 MB/s (median 4). Candidates: two `nix-store --dump` passes +
   BLAKE3 per process serve; the in-process dump (<= 4 MiB) runs synchronously in
