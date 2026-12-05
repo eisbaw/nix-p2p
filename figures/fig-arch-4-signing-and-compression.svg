@@ -76,7 +76,7 @@
 
   <!-- c1 upstream -->
   <rect x="36" y="516" width="360" height="166" rx="6" fill="#eef3fa" stroke="#4a6fa5"/>
-  <text x="48" y="536" font-size="12" font-weight="bold" fill="#2c4a72">1 · cache.nixos.org today</text>
+  <text x="48" y="536" font-size="12" font-weight="bold" fill="#2c4a72">1 · cache.nixos.org (an xz sample)</text>
   <text x="48" y="556" font-size="11" font-family="monospace" fill="#2c4a72">Compression: xz</text>
   <text x="48" y="578" font-size="11" fill="#333">wire = <tspan font-weight="bold">0.278 ×</tspan> NarSize</text>
   <text x="48" y="596" font-size="10.5" fill="#555">measured on 20 signed paths &gt; 10 MiB<tspan x="48" dy="13">from the live cache (median 0.216)</tspan></text>
@@ -84,7 +84,7 @@
 
   <!-- c2 peer today -->
   <rect x="410" y="516" width="360" height="166" rx="6" fill="#fdecea" stroke="#c62828"/>
-  <text x="422" y="536" font-size="12" font-weight="bold" fill="#b71c1c">2 · peer today — the problem</text>
+  <text x="422" y="536" font-size="12" font-weight="bold" fill="#b71c1c">2 · peer serving raw leaves</text>
   <text x="422" y="556" font-size="11" font-family="monospace" fill="#b71c1c">Compression: none  (rewritten)</text>
   <text x="422" y="571" font-size="11" font-family="monospace" fill="#b71c1c">FileHash = NarHash, FileSize = NarSize</text>
   <text x="422" y="593" font-size="11" fill="#333">wire = <tspan font-weight="bold">1.00 ×</tspan> NarSize  →  <tspan font-weight="bold">3.6 ×</tspan> upstream</text>
@@ -92,11 +92,11 @@
 
   <!-- c3 proposed -->
   <rect x="784" y="516" width="360" height="166" rx="6" fill="#e8f5e9" stroke="#2e7d32"/>
-  <text x="796" y="536" font-size="12" font-weight="bold" fill="#1b5e20">3 · peer proposed — compress the link</text>
+  <text x="796" y="536" font-size="12" font-weight="bold" fill="#1b5e20">3 · peer with zstd leaves (shipped /nar/4)</text>
   <text x="796" y="556" font-size="11" font-family="monospace" fill="#1b5e20">addressed unit UNCHANGED:</text>
   <text x="796" y="571" font-size="11" font-family="monospace" fill="#1b5e20">BLAKE3(RAW NAR) — still shareable</text>
-  <text x="796" y="593" font-size="11" fill="#333">zstd on the QUIC stream, not on the content</text>
-  <text x="796" y="615" font-size="10.5" fill="#1b5e20">wire ≈ <tspan font-weight="bold">0.3 ×</tspan> NarSize → parity with the CDN,<tspan x="796" dy="13">while every peer still computes the same</tspan><tspan x="796" dy="13">blob id, so multi-peer fanout survives.</tspan><tspan x="796" dy="13">PRD round 3 reserved exactly this:</tspan><tspan x="796" dy="13">“a policy surface, not frozen”.</tspan></text>
+  <text x="796" y="593" font-size="11" fill="#333">zstd-3 per 64 KiB leaf on the wire, not on the content</text>
+  <text x="796" y="615" font-size="10.5" fill="#1b5e20">measured: <tspan font-weight="bold">1.02–1.15 ×</tspan> the CDN’s .nar.zst<tspan x="796" dy="13">(3 paths, docs/task-282-value-thesis.md),</tspan><tspan x="796" dy="13">while every peer still computes the same</tspan><tspan x="796" dy="13">blob id, so multi-peer fanout survives.</tspan><tspan x="796" dy="13">Near-parity: a supplement, not a win.</tspan></text>
 
   <!-- ================= SECTION D : gates + trust boundary ================= -->
   <rect x="20" y="726" width="1140" height="188" rx="8" fill="#fbfcfe" stroke="#4a6fa5"/>

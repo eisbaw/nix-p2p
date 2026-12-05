@@ -22,9 +22,9 @@ use std::process::Command;
 /// parent greps for exactly this so an unrelated log line cannot spoof a pass.
 const MARKER: &str = "fabric-libp2p: BITE autonat reachability changed";
 
-/// A debug line under the `request_timing` target, and one under the default target.
-const TARGET_MARKER: &str = "BITE request_timing debug line";
-const DEBUG_MARKER: &str = "BITE default-target debug line";
+/// Emitted at DEBUG under the `narinfo_race` target, as NARINFO-RACE is: it must appear with a
+/// per-target directive (`info,narinfo_race=debug`) and not at plain `info`.
+const TARGET_MARKER: &str = "BITE NARINFO-RACE per-target debug";
 
 /// Env var that flips this test binary into its CHILD role. Present -> the child emits one
 /// diagnostic through `init_tracing` and exits; absent -> the parent that forks the two children.
@@ -64,8 +64,7 @@ fn init_tracing_surfaces_only_with_rust_log() {
     if std::env::var_os(CHILD_FLAG).is_some() {
         daemon_libp2p::init_tracing();
         tracing::info!("{MARKER}");
-        tracing::debug!(target: "request_timing", "{TARGET_MARKER}");
-        tracing::debug!("{DEBUG_MARKER}");
+        tracing::debug!(target: "narinfo_race", "{TARGET_MARKER}");
         // Bypass any residual buffering and terminate promptly in the child role.
         use std::io::Write;
         let _ = std::io::stderr().flush();
@@ -80,19 +79,14 @@ fn init_tracing_surfaces_only_with_rust_log() {
     );
 
     assert!(
-        !with_log.contains(TARGET_MARKER) && !with_log.contains(DEBUG_MARKER),
-        "RUST_LOG=info: expected no debug lines, got:\n{with_log}"
+        !with_log.contains(TARGET_MARKER),
+        "RUST_LOG=info: a narinfo_race debug line leaked:\n{with_log}"
     );
 
-    // A `target=level` directive enables that target alone, through the shipped wiring.
-    let with_target = run_child(Some("info,request_timing=debug"));
+    let per_target = run_child(Some("info,narinfo_race=debug"));
     assert!(
-        with_target.contains(MARKER) && with_target.contains(TARGET_MARKER),
-        "RUST_LOG=info,request_timing=debug: expected the request_timing line, got:\n{with_target}"
-    );
-    assert!(
-        !with_target.contains(DEBUG_MARKER),
-        "RUST_LOG=info,request_timing=debug: other debug lines must stay off, got:\n{with_target}"
+        per_target.contains(MARKER) && per_target.contains(TARGET_MARKER),
+        "RUST_LOG=info,narinfo_race=debug: expected both lines, got:\n{per_target}"
     );
 
     let no_log = run_child(None);

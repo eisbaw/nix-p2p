@@ -7,8 +7,9 @@
 > This setting defaults off. Missing upstream signatures never mean disabled
 > signature checking: Nix verifies the configured LAN signature and content.
 > Public-cache trust and public-publication eligibility remain unchanged.
-> Metadata lookup is bounded, exact-key, and LAN confined; no holdings list or
-> public publication is introduced. The signer/local store are trusted for
+> Metadata lookup is bounded, exact-key, and LAN confined; this extension adds no
+> holdings list or public publication (the LAN-confined holdings list came later,
+> TASK-335: see the privacy invariant). The signer/local store are trusted for
 > custom output attestations. This does not supply authenticated private pool
 > membership. Configuration, wire scope and bounds are in
 > [docs/lan-custom-builds.md](docs/lan-custom-builds.md); acceptance requires the
@@ -260,9 +261,9 @@ Non-goals (explicit):
 | **Seeding scope** | **Whole /nix/store via `--dump`**, but strictly **query-answer only: yes/no per NarHash, no enumeration** (round 3, owner) | Largest supply at zero storage cost; listing endpoint would leak secret path names — see privacy invariant below |
 | **Announce policy** | **On-demand only**: publish a claim only when a path is fetched through the daemon (round 3, owner) | Demand-proven records; minimal DHT load; supply lags demand — un-announced holdings reachable via peer yes/no queries |
 | **Kill criterion (historical; superseded by TASK-114)** | **<20% net cache-egress cut on the favorable testbed kills the p2p thesis**; p95 build latency regression must stay <10% (round 3, owner) | Preserved provenance; Wave 2c now applies profile-specific margins plus hard latency/privacy/resource constraints rather than killing every context at once |
-| Transport | iroh / iroh-blobs (one `NarTransfer` backend behind the `PeerFabric` seam) | BLAKE3 incremental verified streaming, QUIC + holepunching; not the fixed stack — see P2P substrate row |
+| Transport | libp2p `/nar/4` streams (BLAKE3/Bao-verified 64 KiB leaves) behind the `PeerFabric` seam; the iroh / iroh-blobs backend was removed (TASK-327) | BLAKE3 incremental verified streaming, QUIC + holepunching; not the fixed stack — see P2P substrate row |
 | Discovery (historical; superseded by TASK-114/TASK-126) | DHT-authoritative, gossip as accelerant (round 1, owner) | Preserved provenance; the chosen substrate remains evidence-gated, but production now requires a passing decentralized exact-key mechanism |
-| **P2P substrate** (2026-08-12) | **libp2p-PRIMARY behind the `PeerFabric` seam: libp2p-kad is the mandatory discovery layer; iroh is an OPTIONAL transport** | iroh is a connectivity substrate with NO content-provider routing ("who has hash X?") — only address lookup; so discovery is `libp2p-kad` `get_providers`/`start_providing` (robust, IPFS-proven), adopted not invented (no hand-roll, no Kademlia-over-iroh). iroh-blobs is kept as an optional `NarTransfer` for its NAT traversal, measured vs libp2p transport in the tournament; discovery is libp2p-kad regardless. Serving core stays stack-neutral. See `docs/peer-fabric-seam.md` |
+| **P2P substrate** (2026-08-12) | **libp2p-PRIMARY behind the `PeerFabric` seam: libp2p-kad is the mandatory discovery layer; iroh is an OPTIONAL transport** | iroh is a connectivity substrate with NO content-provider routing ("who has hash X?") — only address lookup; so discovery is `libp2p-kad` `get_providers`/`start_providing` (robust, IPFS-proven), adopted not invented (no hand-roll, no Kademlia-over-iroh). iroh-blobs was kept as an optional `NarTransfer` for its NAT traversal and removed unmeasured (TASK-327); discovery is libp2p-kad regardless. Serving core stays stack-neutral. See `docs/peer-fabric-seam.md` |
 | Latency guardrails | Prefetch + hedge (throughput-abort) | The only thing keeping DHT seconds off the user path — load-bearing |
 | Metadata | cache.nixos.org only + daemon disk cache | Bandwidth offload MVP (round 1, owner) |
 | Privacy (historical; superseded by TASK-114/TASK-120) | Public swarm, documented risk, leech opt-out (round 1, owner) | Preserved provenance; fresh installs are upstream-only/private and LAN/public participation is explicit opt-in |
@@ -847,9 +848,14 @@ iroh is Rust" lines: still Rust, iroh still serves and transfers the bytes, but
 **content discovery is libp2p-kad** and iroh is now one backend behind the seam
 rather than the substrate itself. The default is therefore **dual-stack** — an
 evidence-forced flip of the original iroh-first single-stack preference, not an
-aesthetic choice.
+aesthetic choice. (Superseded by TASK-327: with the iroh backend removed, the shipped
+daemon is single-stack libp2p.)
 
 ### Execution order (libp2p-primary — reconciled 2026-08-15)
+
+*Note (TASK-327):* the iroh backend is removed, so the iroh transport arm and the
+iroh-vs-libp2p transport tournament below have nothing to measure unless iroh is
+restored from commit 6868d31. The libp2p items stand.
 
 **Reconciliation note (2026-08-15, TASK-202).** This subsection historically
 read as an "Iroh-first execution order" whose gate was to "prove global Iroh

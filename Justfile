@@ -819,7 +819,8 @@ profile-ram: _toolchain
 # and the shaping is asserted. Quick grid ~20 min; `--full` for the wide one; `--self-test`
 # is in `just test`. Writes artifacts/lan-overhead/<run>/. Uses its own podman label
 # (`--clean` removes it), but do NOT run it concurrently with e2e/profile/scale-sweep: they
-# compete for the CPU the numbers depend on. Reports only; gates nothing.
+# compete for the CPU the numbers depend on. Fails when an arm is slower than direct beyond
+# max(5%, 10 ms, |control - direct|).
 # Profile lan-share overhead and first-priority stalls in podman (TASK-329).
 lan-overhead *ARGS: _headroom _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/lan_overhead.py {{ARGS}}
