@@ -49,7 +49,8 @@ whole mpv closure (182 paths) served 31-62 of them.
   an answered ping brings it back, together with its kad address.
 * Serving under Nix's parallelism (TASK-348): a peer at smallest ping RTT <= 5 ms is asked for
   raw NARs (zstd level 3 was the holder's CPU bottleneck at a 1 ms LAN); a slower or
-  unpinged one is offered zstd. A node never fetches from its own provider record
+  unpinged one is offered zstd. The RTTs are forgotten on disconnect and when the peer's
+  remote host changes, so a peer that moves to a slower path is measured again. A node never fetches from its own provider record
   (left behind when its store loses a path). The serve amplification cap allows 8 GiB
   of regeneration per peer and minute (16 GiB global), ~68 MiB/s of raw NARs above
   the 4 MiB in-process size; at 1 GiB it declined a second mpv realise Busy.

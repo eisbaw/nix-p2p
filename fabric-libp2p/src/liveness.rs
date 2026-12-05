@@ -45,6 +45,22 @@ struct State {
     suspect: bool,
 }
 
+impl State {
+    /// RTTs describe one network path; a new path must be measured afresh (raw NARs are
+    /// chosen by `min_rtt`, timeouts by `srtt`).
+    fn forget_path(&mut self) {
+        self.rtt = None;
+        self.srtt = None;
+        self.min_rtt = None;
+    }
+}
+
+/// The host part of a connection address (its first component, e.g. `/ip4/10.0.0.2`); the
+/// port of an inbound connection is ephemeral and does not name a path.
+fn remote_host(addr: &Multiaddr) -> Option<libp2p::multiaddr::Protocol<'_>> {
+    addr.iter().next()
+}
+
 /// Slack on top of [`PING_INTERVAL`] + RTT timeout for timer jitter on a loaded host.
 pub const PING_STALE_SLACK: Duration = Duration::from_millis(100);
 
@@ -108,8 +124,14 @@ impl PeerLiveness {
     }
 
     /// Remember the address a connection to `peer` used, to re-add it to kad on recovery.
+    /// A different remote host is a different path: its RTTs start over.
     pub fn remember_addr(&self, peer: PeerId, addr: Multiaddr) {
-        self.with(peer, |s| s.addr = Some(addr));
+        self.with(peer, |s| {
+            if s.addr.as_ref().map(remote_host) != Some(remote_host(&addr)) {
+                s.forget_path();
+            }
+            s.addr = Some(addr);
+        });
     }
 
     pub fn addr(&self, peer: &PeerId) -> Option<Multiaddr> {
@@ -190,11 +212,13 @@ impl PeerLiveness {
         });
     }
 
-    /// The last connection to `peer` closed: forget when it last answered a ping.
+    /// The last connection to `peer` closed: forget when it last answered a ping, and its
+    /// RTTs (the next connection may take a slower path, e.g. Wi-Fi or a VPN).
     pub fn disconnected(&self, peer: PeerId) {
         let mut peers = self.peers.lock().expect("peer liveness poisoned");
         if let Some(s) = peers.get_mut(&peer) {
             s.last_ok = None;
+            s.forget_path();
         }
     }
 
@@ -294,6 +318,36 @@ mod tests {
         assert!(
             live.srtt(&p).unwrap() > Duration::from_millis(5),
             "srtt is inflated"
+        );
+    }
+
+    #[test]
+    fn a_new_path_forgets_the_old_rtts() {
+        let live = PeerLiveness::default();
+        let p = PeerId::random();
+        let lan: Multiaddr = "/ip4/10.0.0.2/tcp/4001".parse().unwrap();
+        let lan_other_port: Multiaddr = "/ip4/10.0.0.2/tcp/53122".parse().unwrap();
+        let vpn: Multiaddr = "/ip4/100.64.0.2/tcp/4001".parse().unwrap();
+        live.remember_addr(p, lan.clone());
+        live.ping_ok(p, Duration::from_millis(1));
+        live.remember_addr(p, lan_other_port);
+        assert_eq!(
+            live.min_rtt(&p),
+            Some(Duration::from_millis(1)),
+            "same host, another (ephemeral) port: same path"
+        );
+        live.remember_addr(p, vpn);
+        assert_eq!(live.min_rtt(&p), None, "another host: measure again");
+        assert_eq!(live.srtt(&p), None);
+        live.ping_ok(p, Duration::from_millis(20));
+        assert_eq!(live.min_rtt(&p), Some(Duration::from_millis(20)));
+        live.disconnected(p);
+        assert_eq!(live.min_rtt(&p), None, "a reconnect may take another path");
+        assert_eq!(live.srtt(&p), None);
+        assert_eq!(live.rtt(&p), None);
+        assert_eq!(
+            live.addr(&p),
+            Some("/ip4/100.64.0.2/tcp/4001".parse().unwrap())
         );
     }
 
