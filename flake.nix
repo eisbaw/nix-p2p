@@ -417,6 +417,24 @@
           runs = 1;
           arms = [ "direct" "half" "full" ];
         };
+        # The lan-share daemon's own floor (TASK-347): direct + none only.
+        vm-tournament-quick-small-none = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          runs = 1;
+          arms = [ "direct" "none" ];
+        };
+        vm-tournament-small-none = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          arms = [ "direct" "none" ];
+        };
+        vm-tournament-mpv-none = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          arms = [ "direct" "none" ];
+        };
         vm-tournament-quick-mpv = import ./nixos/vm-tournament-test.nix {
           inherit pkgs daemonLibp2p;
           runs = 1;
