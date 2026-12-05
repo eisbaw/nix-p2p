@@ -343,6 +343,10 @@
           inherit pkgs daemonLibp2p;
         };
 
+        # TASK-352: does Nix follow a 302 for a substituter's NAR, and fall back when the
+        # redirected fetch fails? nginx only, no daemon. `nix build .#nar-redirect-vm-test`.
+        nar-redirect-vm-test = import ./nixos/nar-redirect-vm-test.nix { inherit pkgs; };
+
         # The NAT-traversal NixOS VM test (TASK-207): two VMs each behind its own
         # NAT + a public circuit-v2 relay, driving the SHIPPED `services.nix-p2p`
         # module + daemon-libp2p. GATED proofs: the real-NAT boundary, relay
