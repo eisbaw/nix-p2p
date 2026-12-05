@@ -77,9 +77,10 @@ from e2e_substituter_errors import scenario_substituter_errors
 # Concurrent runs also need distinct NIX_P2P_E2E_HOST_PORT_BASE values (below).
 LABEL_KEY = "nix-p2p-e2e"
 RUN_ID = os.environ.get("NIX_P2P_E2E_RUN_ID", "")
-if RUN_ID and not re.fullmatch(r"[A-Za-z0-9_.-]{1,24}", RUN_ID):
+if RUN_ID and (RUN_ID == "1" or not re.fullmatch(r"[A-Za-z0-9_.-]{1,24}", RUN_ID)):
     raise SystemExit(
         f"e2e: NIX_P2P_E2E_RUN_ID={RUN_ID!r} must be 1-24 of [A-Za-z0-9_.-] "
+        "and not '1', the unset run's label value "
         "(it becomes part of podman object names and a label value)"
     )
 PROJECT_LABEL = f"{LABEL_KEY}={RUN_ID or '1'}"
