@@ -258,7 +258,10 @@ def foreign_inputs(drv: str, seen: set[str]) -> set[str]:
     """The non-fixture input derivations of `drv` and of every fixture it depends on."""
     found: set[str] = set()
     refs = subprocess.run(
-        ["nix-store", "-q", "--references", drv], capture_output=True, text=True, check=True
+        ["nix-store", "-q", "--references", drv],
+        capture_output=True,
+        text=True,
+        check=True,
     ).stdout.split()
     for ref in refs:
         if not ref.endswith(".drv") or ref in seen:
