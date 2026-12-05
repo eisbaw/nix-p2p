@@ -1,9 +1,10 @@
 ---
 id: TASK-347
 title: Daemon's own upstream fetch is slower than direct
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
+updated_date: '2026-12-05T02:16:00Z'
 labels:
   - performance
 dependencies: []
