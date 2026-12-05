@@ -29,6 +29,11 @@ TASK-219 carries three local production-source deltas:
   `Receiver::try_recv` API. The dial-failure regression test verifies that every queued open
   request still receives the terminal error.
 
+The manifest drops upstream's `rust-version = "1.83.0"`. As a workspace member it set the MSRV
+the resolver targets (Cargo.toml `resolver = "3"`), so `cargo update` downgraded dependencies to
+suit rustc 1.83 although the project builds only with the toolchain in `rust-toolchain.toml`
+(the trap recorded in TASK-265). With no member declaring one, the resolver targets that toolchain.
+
 All other production source remains the upstream 0.4.0-alpha implementation. The standalone
 manifest is normalized for this workspace and omits upstream dev-only dependencies and test files
 that are not shipped here; focused local unit tests cover the exact-connection and drain deltas.
