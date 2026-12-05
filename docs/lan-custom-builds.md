@@ -144,7 +144,8 @@ LAN-only scope. Private authenticated pools remain a separate feature.
    asked once (holdings lag a store change by one rescan and one push). A custom
    path is never asked of the upstream first. With `--lan-min-peer-bandwidth <B/s>`
    (NixOS `libp2p.lanMinPeerBandwidth`, default off) a custom path whose holders are
-   all measured below that bandwidth is answered 404, so Nix builds it locally
+   all measured below that bandwidth is answered 404 (Nix then builds it or tries
+   its next substituter)
    ([lan-holdings.md](lan-holdings.md#peer-or-upstream-per-nar-task-341)).
 2. The producer answers from its store index: every path that appears in the
    store while the daemon runs is signed (standard Nix fingerprint, including
