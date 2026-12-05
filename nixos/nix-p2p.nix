@@ -255,6 +255,12 @@ in
         description = "Bytes per second below which a lan-share custom path is not fetched from a LAN peer (`--lan-min-peer-bandwidth`, docs/lan-holdings.md); Nix then builds it. `null` keeps the daemon default (no minimum).";
       };
 
+      narRedirect = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "lan-share: answer a NAR the daemon sends upstream with a 302 to the upstream file, so Nix downloads it itself (the daemon listens on loopback, so Nix reaches what the daemon reaches). `false` passes `--no-nar-redirect`: the daemon proxies those NARs.";
+      };
+
       announceBudget = lib.mkOption {
         type = lib.types.nullOr lib.types.ints.positive;
         default = null;
@@ -565,6 +571,7 @@ in
             ++ lib.optionals (lcfg.announceBudget != null) [ "--libp2p-announce-budget" (toString lcfg.announceBudget) ]
             ++ lib.optionals (lcfg.lanHoldingsEncoding != null) [ "--lan-holdings-encoding" lcfg.lanHoldingsEncoding ]
             ++ lib.optionals (lcfg.lanMinPeerBandwidth != null) [ "--lan-min-peer-bandwidth" (toString lcfg.lanMinPeerBandwidth) ]
+            ++ lib.optionals (!lcfg.narRedirect) [ "--no-nar-redirect" ]
             ++ lib.optionals lcfg.customBuilds.enable [ "--lan-share-custom-builds" "--lan-signing-key-file" "%d/lan-signing-key" ]
             ++ lib.concatMap (k: [ "--lan-trusted-public-key" k ]) lcfg.customBuilds.trustedPublicKeys
             ++ lib.optionals (!lcfg.relayServer) [ "--libp2p-no-relay-server" ]
