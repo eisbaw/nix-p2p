@@ -591,6 +591,8 @@ vm-tournament variant="" flake="." evidence="evidence/task-340": _headroom
     dest="{{ evidence }}/$(date -u +%Y%m%dT%H%M%SZ)-${attr}"
     mkdir -p "${dest}"
     cp "${out}/results.json" "${out}/results.txt" "${dest}/"
+    # The store output may be garbage-collected later; keep the daemon journals.
+    for log in "${out}"/*.log; do gzip -c "${log}" > "${dest}/$(basename "${log}").gz"; done
     printf 'before %s\nafter %s\n' "${load_before}" "$(cat /proc/loadavg)" > "${dest}/host-loadavg.txt"
     printf '%s\n' "${out}" > "${dest}/out-path.txt"
     cat "${dest}/results.txt"

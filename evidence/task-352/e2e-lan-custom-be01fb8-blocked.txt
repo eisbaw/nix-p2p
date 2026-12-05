@@ -1,0 +1,22 @@
+/tmp/task352-e2e2.log:start  16:58:02  up 1 day 23:29,  2 users,  load average: 30,52, 28,47, 27,35
+/tmp/task352-e2e2.log:e2e: tmp-byte probe self-test passed
+/tmp/task352-e2e2.log:e2e: 2 scenarios registered
+/tmp/task352-e2e2.log:  FAIL scenario raised  [HarnessError('command failed (125): /run/current-system/sw/bin/podman network create --internal --subnet 10.211.35.0/24 --label nix-p2p-e2e=1 nix-p2p-custom-391f8b55af-net\nstdout: \nstderr: Error: subnet 10.211.35.0/24 is already used on the host or by
+/tmp/task352-e2e2.log:  => libp2p-lan-custom-build: FAIL
+/tmp/task352-e2e2.log:  FAIL scenario raised  [HarnessError('command failed (125): /run/current-system/sw/bin/podman network create --internal --subnet 10.211.35.0/24 --label nix-p2p-e2e=1 nix-p2p-custom-96b789514c-net\nstdout: \nstderr: Error: subnet 10.211.35.0/24 is already used on the host or by
+/tmp/task352-e2e2.log:  => libp2p-lan-custom-private-bootstrap: FAIL
+/tmp/task352-e2e2.log:  FAIL libp2p-lan-custom-build (0/1 checks, 1.2s)
+/tmp/task352-e2e2.log:  FAIL libp2p-lan-custom-private-bootstrap (0/1 checks, 1.6s)
+/tmp/task352-e2e2.log:e2e: FAILURES PRESENT
+/tmp/task352-e2e2.log:rc=1 end  17:13:08  up 1 day 23:44,  2 users,  load average: 40,68, 37,78, 37,66
+/tmp/task352-e2e3.log:start  17:21:34  up 1 day 23:53,  2 users,  load average: 15,88, 25,06, 32,09
+/tmp/task352-e2e3.log:e2e: tmp-byte probe self-test passed
+/tmp/task352-e2e3.log:e2e: 2 scenarios registered
+/tmp/task352-e2e3.log:  FAIL scenario raised  [RuntimeError('producer failed startup: ')]
+/tmp/task352-e2e3.log:  => libp2p-lan-custom-build: FAIL
+/tmp/task352-e2e3.log:  FAIL scenario raised  [HarnessError('command failed (127): /run/current-system/sw/bin/podman run -d --name nix-p2p-custom-8a64666180-producer --network nix-p2p-custom-8a64666180-net --ip 10.211.35.10 --label nix-p2p-e2e=1 localhost/nix-p2p-e2e:glwwnqm1hl0rz9z9ns86a4bc2a5iqyvf
+/tmp/task352-e2e3.log:  => libp2p-lan-custom-private-bootstrap: FAIL
+/tmp/task352-e2e3.log:  FAIL libp2p-lan-custom-build (0/1 checks, 55.0s)
+/tmp/task352-e2e3.log:  FAIL libp2p-lan-custom-private-bootstrap (0/1 checks, 10.9s)
+/tmp/task352-e2e3.log:e2e: FAILURES PRESENT
+/tmp/task352-e2e3.log:rc=1 end  17:23:44  up 1 day 23:55,  2 users,  load average: 9,57, 19,87, 29,29

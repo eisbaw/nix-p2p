@@ -251,13 +251,50 @@ def nix(*args: str, capture: bool = True) -> str:
     return result.stdout if capture else ""
 
 
+FIXTURE_DRV_MARKER = "-nix-p2p-fixture-"
+
+
+def foreign_inputs(drv: str, seen: set[str]) -> set[str]:
+    """The non-fixture input derivations of `drv` and of every fixture it depends on."""
+    found: set[str] = set()
+    refs = subprocess.run(
+        ["nix-store", "-q", "--references", drv],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    for ref in refs:
+        if not ref.endswith(".drv") or ref in seen:
+            continue
+        seen.add(ref)
+        if FIXTURE_DRV_MARKER in ref:
+            found |= foreign_inputs(ref, seen)
+        else:
+            found.add(ref)
+    return found
+
+
 def build_payload(repo: Path, attr: str) -> str:
-    """Realise one workload derivation and return its store path."""
+    """Realise one workload derivation and return its store path.
+
+    The fixtures themselves are built here, never substituted: a host whose substituters
+    include a nix-p2p daemon holding LAN-signed e2e outputs (and that trusts those keys)
+    otherwise hands back a LAN-signed copy, which `assert_closure_is_planned` rejects.
+    Their inputs (stdenv, ...) are substituted as usual first.
+    """
+    installable = f"{repo}#fixture-{attr}"
+    drv = nix("eval", "--raw", f"{installable}.drvPath").strip()
+    inputs = sorted(foreign_inputs(drv, set()))
+    if inputs:
+        nix("build", "--no-link", *(f"{d}^*" for d in inputs))
     out = nix(
         "build",
+        "--option",
+        "substitute",
+        "false",
         "--no-link",
         "--print-out-paths",
-        f"{repo}#fixture-{attr}",
+        installable,
     ).strip()
     if not out:
         fail(f"nix build of fixture-{attr} printed no store path")

@@ -46,9 +46,13 @@
 # `arms` restricts the arm list; `probeLinks` adds a link probe after the arms
 # (iperf3 LAN and upstream, 1 and 8 streams; the daemon's peer NAR path for the largest
 # NAR alone and the 8 largest in parallel), recorded under "link_probe".
+# `loadNote` records the host load the runner applies (e.g. a stress-ng command line);
+# it also makes the loaded variant a distinct derivation, so Nix does not reuse an
+# unloaded result.
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
 , closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null
-, arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false }:
+, arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false
+, loadNote ? null }:
 
 let
   lib = pkgs.lib;
@@ -180,6 +184,7 @@ let
     arms = arms;
     probe_links = probeLinks;
     holdings_encoding = holdingsEncoding;
+    load_note = loadNote;
   };
 in
 assert runs >= 1 && minFetched >= 1 && rttMs >= 0 && bandwidthBytesPerS > 0 && lanRttMs >= 0;
@@ -409,9 +414,19 @@ pkgs.testers.runNixOSTest {
     def upstream_gets_since(start):
         log = upstream.succeed(f"tail -n +{start + 1} /var/log/nginx/access.log")
         lines = [l for l in log.splitlines() if l.startswith(CONSUMER_WAN + " ")]
+        # nginx "combined": ... "GET /nar/x HTTP/1.1" 200 <bytes> "<referer>" "<agent>".
+        # Nix's curl names itself (".. Nix/2.x"); the daemon sends no User-Agent.
+        def nar_bytes(l):
+            fields = l.split('"')[2].split()
+            return int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else 0
+        nars = [l for l in lines if " /nar/" in l]
+        by_daemon = [l for l in nars if " Nix/" not in l]
         return {
             "narinfo": sum(".narinfo " in l for l in lines),
-            "nar": sum(" /nar/" in l for l in lines),
+            "nar": len(nars),
+            "nar_via_daemon": len(by_daemon),
+            "nar_bytes_via_daemon": sum(nar_bytes(l) for l in by_daemon),
+            "nar_bytes_by_nix": sum(nar_bytes(l) for l in nars if " Nix/" in l),
         }
 
     def journal_cursor(m):
@@ -614,7 +629,8 @@ pkgs.testers.runNixOSTest {
         f"{P['upstream_bandwidth_bytes_per_s'] // 1000} kB/s; LAN RTT {P['lan_rtt_ms']} ms; "
         f"median of {RUNS}",
         f"{'arm':<8} {'cold ms':>9} {'warm ms':>9} {'cold vs direct':>15} {'warm vs direct':>15} "
-        f"{'NARs upstream c/w':>18} {'NARs peer c/w':>14} {'peer reachable c/w':>19}",
+        f"{'NARs upstream c/w':>18} {'NARs peer c/w':>14} {'peer reachable c/w':>19} "
+        f"{'daemon up KiB c/w':>18} {'CPU ms consumer c/w':>20} {'CPU ms peer c/w':>16}",
     ]
 
     def median_pair(r, pick):
@@ -628,10 +644,15 @@ pkgs.testers.runNixOSTest {
             str(sum(x["peer_reachable_wait_ms"] is not None for x in r[k])) + f" of {RUNS}"
             for k in ("cold_runs", "warm_runs")
         ) if arm != "direct" else "-"
+        via = median_pair(r, lambda x: x["upstream_gets"]["nar_bytes_via_daemon"] // 1024)
+        cpu = {
+            n: median_pair(r, lambda x, n=n: x["daemon_usage"][n]["daemon_cpu_ms"] or 0)
+            for n in ("consumer", "peer")
+        }
         rows.append(
             f"{arm:<8} {r['cold_median_ms']:>9} {r['warm_median_ms']:>9} "
             f"{str(r['cold_vs_direct_pct']) + '%':>15} {str(r['warm_vs_direct_pct']) + '%':>15} "
-            f"{up:>18} {lan:>14} {reach:>19}"
+            f"{up:>18} {lan:>14} {reach:>19} {via:>18} {cpu['consumer']:>20} {cpu['peer']:>16}"
         )
     table = "\n".join(rows)
     print(table)
