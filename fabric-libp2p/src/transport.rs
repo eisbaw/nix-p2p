@@ -222,7 +222,7 @@ impl NarTransfer for Libp2pTransport {
                         expected_size,
                         stream_budget,
                         body_idle_timeout,
-                        true,
+                        peer_fabric::transfer_stats::global().offer_zstd_to(&node.to_hex()),
                     ),
                 )
                 .await
@@ -324,7 +324,7 @@ impl NarTransfer for Libp2pTransport {
                         expected_size,
                         stream_budget,
                         body_idle_timeout,
-                        true,
+                        peer_fabric::transfer_stats::global().offer_zstd_to(&node.to_hex()),
                     ),
                     Arc::clone(&meter),
                     transfer_deadline,
