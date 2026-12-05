@@ -61,9 +61,11 @@
 //!     body has been read (`idle`, at most [`MAX_IDLE_CONNECTIONS`]). A fresh
 //!     connection per request cost TCP + TLS setup (2-3 round trips to
 //!     cache.nixos.org) on every narinfo and NAR, which Nix's own pooled client
-//!     does not pay (lan-share overhead goal, 2026-12-03). A request that fails
-//!     on a reused connection before its headers arrive is retried once on a
-//!     fresh one (GET is idempotent).
+//!     does not pay (lan-share overhead goal, 2026-12-03). A request whose send
+//!     fails on a reused connection (closed or reset by the upstream meanwhile)
+//!     is retried once on a fresh one (GET is idempotent). A header TIMEOUT is
+//!     never retried: the upstream is slow, not gone, and a second GET would
+//!     double its load with no budget left to wait for the answer.
 //!   * HTTP/1.1 only, over both plain and TLS. cache.nixos.org serves h1.1 on
 //!     the same origin, so the daemon reaches it; an h2-ONLY upstream still fails
 //!     closed (above). h2/ALPN negotiation remains a later concern.
@@ -475,6 +477,26 @@ struct SendTrace {
     tls: Option<Duration>,
 }
 
+/// Why [`UpstreamHttp::request_on`] failed, which decides whether a request on a
+/// pooled connection may be retried on a fresh one.
+enum RequestError {
+    /// The connection failed the exchange (closed, reset, incomplete response): on
+    /// a pooled connection, the upstream dropped it while it sat idle. Retryable.
+    Send(SourceError),
+    /// No response headers within the wait, or an unsendable request. The upstream
+    /// is slow (or the request bad), not gone: retrying would repeat the GET with
+    /// the budget already spent.
+    Final(SourceError),
+}
+
+impl RequestError {
+    fn into_source(self) -> SourceError {
+        match self {
+            RequestError::Send(e) | RequestError::Final(e) => e,
+        }
+    }
+}
+
 /// Bound on pooled keep-alive upstream connections (Nix runs 16 jobs by default).
 pub const MAX_IDLE_CONNECTIONS: usize = 32;
 
@@ -667,15 +689,18 @@ impl UpstreamHttp {
         // the header wait we grant the upstream is decremented by our own connect
         // setup - a genuine shrinking shared deadline, not a fresh full timeout.
         let hop_start = Instant::now();
-        // A failure on a pooled connection (closed by the upstream meanwhile) falls
-        // through to one fresh connection below.
+        // A send failure on a pooled connection (closed by the upstream meanwhile)
+        // falls through to one fresh connection below; any other failure is final.
         if let Some(mut sender) = self.take_idle() {
-            if let Ok(response) = self.request_on(&mut sender, path, budget, hop_start).await {
-                trace.reused = true;
-                self.put_idle(sender);
-                return Ok(response);
+            match self.request_on(&mut sender, path, budget, hop_start).await {
+                Ok(response) => {
+                    trace.reused = true;
+                    self.put_idle(sender);
+                    return Ok(response);
+                }
+                Err(RequestError::Send(_)) => trace.stale_pooled = true,
+                Err(RequestError::Final(e)) => return Err(e),
             }
-            trace.stale_pooled = true;
         }
         let connect_start = Instant::now();
         match &self.transport {
@@ -799,7 +824,8 @@ impl UpstreamHttp {
         });
         let response = self
             .request_on(&mut sender, path, budget, hop_start)
-            .await?;
+            .await
+            .map_err(RequestError::into_source)?;
         self.put_idle(sender);
         Ok(response)
     }
@@ -829,10 +855,12 @@ impl UpstreamHttp {
         path: &str,
         budget: Option<Duration>,
         hop_start: Instant,
-    ) -> Result<hyper::Response<hyper::body::Incoming>, SourceError> {
-        let uri: Uri = path
-            .parse()
-            .map_err(|e| SourceError::Upstream(format!("bad upstream path {path:?}: {e}")))?;
+    ) -> Result<hyper::Response<hyper::body::Incoming>, RequestError> {
+        let uri: Uri = path.parse().map_err(|e| {
+            RequestError::Final(SourceError::Upstream(format!(
+                "bad upstream path {path:?}: {e}"
+            )))
+        })?;
 
         // Compose the header wait from our own timeout and the downstream budget,
         // decremented by whatever setup (connect + handshake) we already spent, and
@@ -848,14 +876,19 @@ impl UpstreamHttp {
                 hop_budget_ms,
             )
             .body(Empty::<Bytes>::new())
-            .map_err(|e| SourceError::Upstream(format!("build request: {e}")))?;
+            .map_err(|e| {
+                RequestError::Final(SourceError::Upstream(format!("build request: {e}")))
+            })?;
 
         let response = timeout(header_wait, sender.send_request(request))
             .await
             .map_err(|_| {
-                SourceError::Unreachable(format!("no response headers from {}", self.authority))
+                RequestError::Final(SourceError::Unreachable(format!(
+                    "no response headers from {}",
+                    self.authority
+                )))
             })?
-            .map_err(|e| SourceError::Upstream(format!("send request: {e}")))?;
+            .map_err(|e| RequestError::Send(SourceError::Upstream(format!("send request: {e}"))))?;
         Ok(response)
     }
 
@@ -2669,6 +2702,55 @@ mod streaming_bounds_tests {
         let r = client.get("/x").await.unwrap();
         assert_eq!(r.body.collect().await.unwrap().to_bytes().as_ref(), b"ok");
         assert_eq!(accepts.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    /// A header timeout on a pooled connection is final: the upstream is slow, not
+    /// gone, so the GET must not be sent a second time on a fresh connection (the
+    /// chain-timeout-boundary e2e saw every timed-out narinfo reach the upstream twice).
+    #[tokio::test]
+    async fn header_timeout_on_reused_connection_is_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    // Count only complete requests: a client hanging up is not one.
+                    while read_request_checked(&mut sock).await.is_ok() {
+                        // Answer the first request at once, every later one too late.
+                        if counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0 {
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                        }
+                        if sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let mut client = plain_client(addr, Duration::from_millis(1000));
+        client.header_timeout = Duration::from_millis(200);
+        let r = client.get("/x").await.unwrap();
+        assert_eq!(r.body.collect().await.unwrap().to_bytes().as_ref(), b"ok");
+        let slow = client.get("/x").await;
+        assert!(
+            matches!(slow, Err(SourceError::Unreachable(_))),
+            "header timeout surfaces as Unreachable"
+        );
+        // Room for a (wrong) retry to reach the upstream before counting.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "the timed-out GET reached the upstream exactly once"
+        );
     }
 
     /// Read a request's headers off `sock` (up to the blank line) and discard them.
