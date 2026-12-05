@@ -1,9 +1,10 @@
 ---
 id: TASK-353
 title: A half-holding peer stalls a realise for tens of seconds
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-05T15:06:00Z'
+updated_date: '2026-12-05T19:37:00Z'
 labels:
   - performance
   - lan-share
