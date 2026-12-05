@@ -46,9 +46,13 @@
 # `arms` restricts the arm list; `probeLinks` adds a link probe after the arms
 # (iperf3 LAN and upstream, 1 and 8 streams; the daemon's peer NAR path for the largest
 # NAR alone and the 8 largest in parallel), recorded under "link_probe".
+# `loadNote` records the host load the runner applies (e.g. a stress-ng command line);
+# it also makes the loaded variant a distinct derivation, so Nix does not reuse an
+# unloaded result.
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
 , closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null
-, arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false }:
+, arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false
+, loadNote ? null }:
 
 let
   lib = pkgs.lib;
@@ -179,6 +183,7 @@ let
     arms = arms;
     probe_links = probeLinks;
     holdings_encoding = holdingsEncoding;
+    load_note = loadNote;
   };
 in
 assert runs >= 1 && minFetched >= 1 && rttMs >= 0 && bandwidthBytesPerS > 0 && lanRttMs >= 0;

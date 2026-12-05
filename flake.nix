@@ -458,6 +458,14 @@
           lanRttMs = 20;
           runs = 1;
         };
+        # The same under host CPU load the runner starts (2x the 14 host cores).
+        vm-tournament-quick-small-all-cpu28 = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          runs = 1;
+          loadNote = "host: stress-ng --cpu 28 for the whole run";
+        };
         vm-tournament-quick-mpv-all = import ./nixos/vm-tournament-test.nix {
           inherit pkgs daemonLibp2p;
           runs = 1;
