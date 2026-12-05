@@ -155,11 +155,10 @@ Where it applies:
 Each narinfo race ends in one `NARINFO-RACE` event (hash, elapsed, status, whether
 the LAN answered, holders, head start, whether the rule overruled a LAN answer,
 time to find candidates). It is a `debug` event under the tracing target
-`narinfo_race`, and calibrations log `LAN-CALIBRATION` at info. Today
-`daemon_libp2p::init_tracing` takes `RUST_LOG` only as a global level: `debug` or
-`trace` enables debug events, any other value means info. So `RUST_LOG=debug` shows
-`NARINFO-RACE`, while a per-target value such as `info,narinfo_race=debug` (what the
-VM tournament and `just lan-overhead` set) runs at info and drops it.
+`narinfo_race`, and calibrations log `LAN-CALIBRATION` at info. `RUST_LOG` takes
+per-target directives, so `RUST_LOG=info,narinfo_race=debug` (what the VM tournament
+and `just lan-overhead` set) shows `NARINFO-RACE` without the rest of the debug output;
+`RUST_LOG=debug` shows everything. A value that does not parse means info.
 
 ## Peer side
 

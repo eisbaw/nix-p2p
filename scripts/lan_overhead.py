@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """`just lan-overhead`: what does a lan-share daemon-libp2p cost when Nix puts it FIRST?
 
-Reports only; gates nothing. Reproduces, in rootless podman and offline, the stalls the
+Gates vs direct (TASK-332): exits 1 when an arm is slower than direct beyond
+max(5%, 10 ms, |control - direct|). Reproduces, in rootless podman and offline, the stalls the
 owner sees with lan-share as the first-priority substituter, and splits them into numbers
 that TASK-309 / 310 / 311 / 314 can be fixed against.
 
