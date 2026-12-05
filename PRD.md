@@ -186,6 +186,13 @@ Standing test topologies (settled, round 4, owner):
 - `nix build` tail latency bounded at (cache latency + hedge window),
   holding even with completely cold daemon state. Cold start degrades
   offload ratio, never latency.
+- **No penalty over cache.nixos.org, under load too** (owner, 2026-12-05):
+  with nix-p2p first, a realise is never slower than Nix fetching from
+  cache.nixos.org directly, in every peer state (none, healthy, busy,
+  frozen, slow link) and also when the host is under CPU or I/O load.
+  Load is a test condition, not noise: it is measured by running both
+  sides interleaved under the same bounded load, and the daemon's own
+  CPU per realise counts, because under load it becomes wall time.
 - A daemon started with empty state can resolve claims via the DHT
   and fetch from peers on its first request — no warm-up requirement.
 - **Additive invariant, precisely**: the daemon advertises correct
