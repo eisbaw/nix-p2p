@@ -1,9 +1,9 @@
 # nix-p2p
 
 A decentralized Nix binary cache. A localhost substituter daemon speaks the standard
-binary-cache HTTP API. By default it passes signed metadata through from cache.nixos.org
-and fetches NAR payloads from peers it discovers over a DHT. Every payload is hash-verified against
-the signed NarHash.
+binary-cache HTTP API. It passes signed metadata through from cache.nixos.org and, once
+you opt into sharing, fetches NAR payloads from peers it discovers over a DHT. Every
+payload is hash-verified against the signed NarHash.
 
 **Why.** cache.nixos.org is a single point of failure for the Nix ecosystem's
 *bandwidth*. Signing narinfos (its trust role) is cheap and easy to replicate; serving the
@@ -50,8 +50,8 @@ a provider, and a consumer told *only* the bootstrap — and drives a real `nix 
 whose NAR is discovered over the DHT, resolved, fetched, and served from the peer, with
 no injected addresses and upstream untouched on a hit.
 
-**Run it as your substituter.** The daemon is additive: it advertises a priority below
-cache.nixos.org. Configure a second cache and the client error-fallback policy
+**Run it as your substituter.** The daemon is additive: it advertises priority 30, so Nix
+prefers it over cache.nixos.org (40). Configure a second cache and the client error-fallback policy
 below so a failed preferred cache does not strand older Nix clients.
 
 ```sh
@@ -94,7 +94,7 @@ peers find it with zero config — decline that LAN presence disclosure with
 
 ## How it works
 
-![nix-p2p architecture: the three seams, libp2p/iroh backends behind the PeerFabric seam, the trust boundary, and the crate topology](figures/fig-arch-5-peer-fabric.svg)
+![nix-p2p architecture: the three seams, the libp2p backend behind the PeerFabric seam, the trust boundary, and the crate topology](figures/fig-arch-5-peer-fabric.svg)
 
 **Three seams.** Serving sits behind `NarinfoSource` (narinfo lookup) and `NarSource`
 (resolve a signed NarHash to a verified byte stream). All P2P sits behind the
@@ -110,7 +110,8 @@ iroh crate ever appears.
 answers "*where is this node?*", never "*who has hash X?*". So discovery uses
 libp2p-kad's `get_providers`, adopted from a mainnet-proven library rather than
 hand-rolled. (An iroh backend existed and was removed as unused; it is recoverable
-from git commit 6868d31.)
+from git commit 6868d31.) Kad keeps a provider index (`get_providers`) and, per provider,
+a signed record in its value store (`get_record`).
 
 **Bootstrapping the first peer.** A DHT can't start from nothing. On a **LAN** this is
 zero-config: mDNS finds neighbours by multicast and hands their addresses to the kad
@@ -132,16 +133,26 @@ Residential NAT hole-punching / relay is separate, unfinished work.
 
 **Serving costs no disk.** A node holds no second copy of anything: it regenerates a
 path's raw NAR from `/nix/store` on demand via `nix-store --dump`, so there is no blob
-store, no retention policy, and nothing at rest. Note the current limit — *which* paths a
-node offers is still per-path: either named explicitly with `--libp2p-provide-store`, or
-picked up automatically for paths fetched through the daemon
-(`--libp2p-announce-after-fetch`). Offering a store's existing contents wholesale is not
-wired up yet.
+store, no retention policy, and nothing at rest. *Which* paths a node offers depends on
+the profile. Outside a LAN pool it is per-path: named explicitly with
+`--libp2p-provide-store`, or picked up for paths fetched through the daemon
+(`--libp2p-announce-after-fetch`). A `lan-share` node with
+[custom-build sharing](docs/lan-custom-builds.md) on signs and admits every path that
+appears in its store, answers older paths on demand, and pushes its LAN peers the list of
+what it can serve ([LAN holdings](docs/lan-holdings.md)). Offering a whole store to the
+public DHT is not wired up.
 
-Crates: `peer-fabric/` (the seam, zero p2p deps) · `fabric-libp2p/` (primary backend) ·
-`daemon-core/` (stack-neutral frontend) ·
-`daemon-libp2p/` (the primary binary) · `testproxy/` (permanent test fixture owning all
-fault injection). Design: `docs/peer-fabric-seam.md`.
+**Peer or upstream, per NAR.** In a `lan-share` pool the consumer measures each peer
+(ping RTT, a 1 MB bandwidth probe per peer per minute, real transfers) and the upstream.
+A public path goes to the upstream only when every holder is known slower for that NAR; a
+custom path is never asked of the upstream first. A peer that stops answering pings is
+not a candidate, and dials to it are refused for a while. Details: `docs/lan-holdings.md`.
+
+Crates: `peer-fabric/` (the seam, zero p2p deps) · `fabric-libp2p/` (the backend) ·
+`daemon-core/` (stack-neutral frontend) · `daemon-libp2p/` (the binary) ·
+`proc-supervisor/` (supervised subprocess groups for `nix-store --dump`) ·
+`mainline-rendezvous/` (the opt-in Mainline bootstrap) · `testproxy/` (permanent test
+fixture owning all fault injection). Design: `docs/peer-fabric-seam.md`.
 
 ## Trust and verification
 
@@ -222,11 +233,12 @@ real `nix build`, multi-provider fail-over, and a clean upstream fallback on a m
 - **Streaming serve** — the shipped libp2p `/nar` path streams peer bytes straight to Nix with no whole-NAR RAM collector; each chunk is Bao-verified before it leaves the node, and a mid-transfer peer failure still yields a correct build via Nix's fallback to another substituter (proven against a real Nix client).
 - **Transparent substituter** — additive, with the configured client fallback policy and cache.nixos.org as a second cache; serves by regenerating NARs from `/nix/store` on demand, nothing held at rest.
 - **Zero-config org/LAN same-pin sharing** — mDNS bootstrap, cross-host serving, and a LAN↔public isolation guarantee.
+- **LAN pool decisions without a round trip** — `lan-share` peers push each other what they hold (`/lan-holdings/2`), measure each other's bandwidth, and pick peer or upstream per NAR; a frozen peer stops being a candidate within about a second of missed pings.
 - **Sharing profiles** — the `upstream-only` default gives nothing away; `consume-only` / `lan-share` / `public-share` / `router` opt in; a profile that contradicts a flag fails closed at startup.
 - **Durable seeding** — a node advertising a path stays discoverable across the record TTL (periodic re-sign), not just for the first hour.
 - **Opt-in internet bootstrap** — a Mainline (BitTorrent DHT) rendezvous, strictly client, membership-only, refused under `lan-share`.
 - **Robustness** — multi-provider fail-over; replay/rollback-rejecting signed provider records; restart-durable identity + anti-rollback sequence floor; a supply-integrity floor that re-verifies a path's NarHash before advertising it.
-- **Packaging** — a NixOS module and a VM test.
+- **Packaging** — a NixOS module and NixOS VM tests.
 
 **In progress**
 
@@ -261,14 +273,20 @@ Slow tier (containers / VMs):
 just e2e         # rootless-podman subset
 just e2e-full    # every e2e scenario
 just e2e-vm      # NixOS VM test (needs /dev/kvm)
+just e2e-nat-vm  # relay circuit over real NAT, NixOS VMs
+just lan-overhead  # lan-share cost vs direct in podman; fails if slower than direct beyond the noise
+just vm-tournament # nix-p2p vs direct on a real closure, NixOS VMs (variants: wg, small, large, bloom, ...)
 just measure     # egress / latency / gap report
-just profile     # p2p resource / throughput report
+just profile --discovery-only  # discovery arm; the swarm/size/speedup arms are not ported to libp2p yet
 just bench       # criterion + hyperfine micro / wall-clock benchmarks
 just profile-cpu # flamegraph (or callgrind) CPU attribution
 just profile-ram # dhat allocation profile
 ```
 
-`nix flake check` re-runs build/lint/test in the CI sandbox.
+`nix flake check` re-runs build/lint/test in the Nix sandbox. CI runs the same
+`nix develop -c just <recipe>` steps on GitHub (`.github/workflows/ci.yml`) and on a
+self-hosted GitLab (`.gitlab-ci.yml`): build, lint, test and the commit-message policy
+block; `just audit` is informational; e2e and an upstream-routing VM test follow.
 
 ## Testing
 
@@ -300,7 +318,9 @@ Correctness is gated, not asserted — the suite spans several kinds of test:
   independent build/test runner, an architecture review, *and* a separate cross-model
   reviewer, because same-model self-review repeatedly passes real defects.
 - **Measurement** — egress / latency / throughput and CPU / RAM profiling (`just measure` ·
-  `just profile` · `just bench` · `just profile-cpu` · `just profile-ram`).
+  `just profile` · `just bench` · `just profile-cpu` · `just profile-ram`), the lan-share
+  overhead gate (`just lan-overhead`) and the VM tournament (`just vm-tournament`); see
+  `docs/profiling.md`.
 
 The `testproxy/` crate is a permanent fixture over a deliberately disjoint TLS stack, owning
 all fault injection so the product and the fixture stay independent witnesses. `TESTING.md`
@@ -311,6 +331,10 @@ defines what "good" and "bad" observably mean.
 - **`PRD.md`** — the durable design record: decisions, the irreversibility map, risks.
 - **`docs/status.md`** — the full capability inventory.
 - **`docs/peer-fabric-seam.md`** — the `PeerFabric` seam design.
+- **`docs/lan-custom-builds.md`** — sharing locally built outputs in a LAN pool: keys, config, trust.
+- **`docs/lan-holdings.md`** — the lan-share holdings exchange, liveness, and the per-NAR peer-or-upstream rule.
+- **`docs/profiling.md`** — benchmarks, profiling, and the overhead and tournament measurements.
+- **`docs/task-282-value-thesis.md`** — the peer-vs-CDN bytes measurement.
 - **`TESTING.md`** — what "good" and "bad" observably mean; the oracles the gates enforce.
 - **`backlog/`** — the task tracker (use the `backlog` CLI, not direct edits).
 
