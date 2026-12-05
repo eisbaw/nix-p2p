@@ -184,8 +184,10 @@ async fn handle(req: Request<Incoming>, app: Arc<App>) -> Response<NarBody> {
     match classify(&path) {
         Route::CacheInfo => respond_cache_info(&app.cache_info, is_head),
         Route::Narinfo(hash) => {
+            let started = Instant::now();
             let fetched = app.narinfo.fetch_within(&hash, hop_budget).await;
-            respond_narinfo(
+            let fetch_ms = started.elapsed().as_millis() as u64;
+            let response = respond_narinfo(
                 fetched,
                 &hash,
                 &app.catalog,
@@ -193,7 +195,16 @@ async fn handle(req: Request<Incoming>, app: Arc<App>) -> Response<NarBody> {
                 app.public_allowlist.as_ref(),
                 is_head,
             )
-            .await
+            .await;
+            tracing::debug!(
+                target: "request_timing",
+                hash = hash.as_str(),
+                status = response.status().as_u16(),
+                fetch_ms,
+                total_ms = started.elapsed().as_millis() as u64,
+                "NARINFO-SERVE"
+            );
+            response
         }
         Route::Nar(token) => {
             // Correlate: if the daemon saw this NAR's narinfo, carry the SIGNED
@@ -247,6 +258,13 @@ async fn handle(req: Request<Incoming>, app: Arc<App>) -> Response<NarBody> {
                 .nar
                 .resolve_within(&key, expected_size, hop_budget)
                 .await;
+            tracing::debug!(
+                target: "request_timing",
+                path = nar_token.as_str(),
+                correlated = announce_target.is_some(),
+                headers_ms = started.elapsed().as_millis() as u64,
+                "NAR-HEADERS"
+            );
             // TASK-77: a successful (200) fetch of a correlated NAR triggers announce-after-fetch,
             // so this node becomes a discoverable holder and the swarm GROWS. Fire-and-forget: the
             // hook offloads onto its own task (a bounded wait for the local nix to materialise the

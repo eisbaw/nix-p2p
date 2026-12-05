@@ -756,6 +756,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "webpki-roots",
 ]
 

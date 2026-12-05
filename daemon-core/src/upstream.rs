@@ -462,6 +462,19 @@ pub struct UpstreamHttp {
     idle: Arc<std::sync::Mutex<Vec<http1::SendRequest<Empty<Bytes>>>>>,
 }
 
+/// What one [`UpstreamHttp::send`] did, for its `request_timing` debug line.
+#[derive(Debug, Default)]
+struct SendTrace {
+    /// Answered on a pooled keep-alive connection.
+    reused: bool,
+    /// A pooled connection was tried and failed (closed by the upstream meanwhile).
+    stale_pooled: bool,
+    /// TCP connect time of a fresh connection.
+    connect: Option<Duration>,
+    /// TLS handshake time of a fresh connection.
+    tls: Option<Duration>,
+}
+
 /// Bound on pooled keep-alive upstream connections (Nix runs 16 jobs by default).
 pub const MAX_IDLE_CONNECTIONS: usize = 32;
 
@@ -627,18 +640,44 @@ impl UpstreamHttp {
         path: &str,
         budget: Option<Duration>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, SourceError> {
+        let started = Instant::now();
+        let mut trace = SendTrace::default();
+        let result = self.send_traced(path, budget, &mut trace).await;
+        tracing::debug!(
+            target: "request_timing",
+            path,
+            reused = trace.reused,
+            stale_pooled = trace.stale_pooled,
+            connect_ms = trace.connect.map(|d| d.as_millis() as u64),
+            tls_ms = trace.tls.map(|d| d.as_millis() as u64),
+            headers_ms = started.elapsed().as_millis() as u64,
+            ok = result.is_ok(),
+            "UPSTREAM-SEND"
+        );
+        result
+    }
+
+    async fn send_traced(
+        &self,
+        path: &str,
+        budget: Option<Duration>,
+        trace: &mut SendTrace,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, SourceError> {
         // Anchor the end-to-end budget clock at the START of this hop's work so
         // the header wait we grant the upstream is decremented by our own connect
         // setup - a genuine shrinking shared deadline, not a fresh full timeout.
         let hop_start = Instant::now();
         // A failure on a pooled connection (closed by the upstream meanwhile) falls
         // through to one fresh connection below.
-        if let Some(mut sender) = self.take_idle()
-            && let Ok(response) = self.request_on(&mut sender, path, budget, hop_start).await
-        {
-            self.put_idle(sender);
-            return Ok(response);
+        if let Some(mut sender) = self.take_idle() {
+            if let Ok(response) = self.request_on(&mut sender, path, budget, hop_start).await {
+                trace.reused = true;
+                self.put_idle(sender);
+                return Ok(response);
+            }
+            trace.stale_pooled = true;
         }
+        let connect_start = Instant::now();
         match &self.transport {
             Transport::Plain => {
                 let stream = timeout(
@@ -652,6 +691,7 @@ impl UpstreamHttp {
                 .map_err(|e| {
                     SourceError::Unreachable(format!("connect to {}: {e}", self.authority))
                 })?;
+                trace.connect = Some(connect_start.elapsed());
                 let _ = stream.set_nodelay(true);
                 self.send_over(TokioIo::new(stream), path, budget, hop_start)
                     .await
@@ -692,6 +732,7 @@ impl UpstreamHttp {
                     SourceError::Unreachable(format!("tls connect to {}: {e}", self.authority))
                 })?;
 
+                trace.connect = Some(connect_start.elapsed());
                 let _ = stream.set_nodelay(true);
                 let handshake_cap = tls_stage_cap(
                     stage_budget(
@@ -720,6 +761,7 @@ impl UpstreamHttp {
                 .map_err(|e| {
                     SourceError::Upstream(format!("tls handshake to {}: {e}", self.authority))
                 })?;
+                trace.tls = trace.connect.map(|c| connect_start.elapsed().saturating_sub(c));
                 self.send_over(TokioIo::new(tls), path, budget, hop_start)
                     .await
             }

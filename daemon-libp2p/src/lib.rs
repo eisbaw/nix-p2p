@@ -489,16 +489,62 @@ impl ProviderRelayReadiness {
 ///
 /// SINGLE SOURCE OF TRUTH for the binary's tracing wiring (TASK-272). The `try_init` is idempotent: a second call is a no-op, never a panic.
 pub fn init_tracing() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
     if let Ok(v) = std::env::var("RUST_LOG") {
-        let level = if v.eq_ignore_ascii_case("debug") || v.eq_ignore_ascii_case("trace") {
-            tracing::Level::DEBUG
-        } else {
-            tracing::Level::INFO
-        };
         let _ = tracing_subscriber::fmt()
-            .with_max_level(level)
             .with_writer(std::io::stderr)
+            .finish()
+            .with(log_filter(&v))
             .try_init();
+    }
+}
+
+/// The filter for a `RUST_LOG` value: the coarse default level of [`init_tracing`], plus
+/// `target=level` directives that enable one target alone (measurement lines such as
+/// `narinfo_race=debug` or `request_timing=debug`). A directive that does not parse is
+/// ignored; it never raises the default level.
+fn log_filter(rust_log: &str) -> tracing_subscriber::filter::Targets {
+    let coarse_debug =
+        rust_log.eq_ignore_ascii_case("debug") || rust_log.eq_ignore_ascii_case("trace");
+    let default = if coarse_debug {
+        tracing::Level::DEBUG
+    } else {
+        tracing::Level::INFO
+    };
+    rust_log
+        .split(',')
+        .filter_map(|directive| directive.split_once('='))
+        .filter_map(|(target, level)| Some((target.trim(), level.trim().parse().ok()?)))
+        .filter(|(target, _): &(&str, tracing::Level)| !target.is_empty())
+        .fold(
+            tracing_subscriber::filter::Targets::new().with_default(default),
+            |filter, (target, level)| filter.with_target(target, level),
+        )
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::log_filter;
+    use tracing::Level;
+
+    #[test]
+    fn coarse_levels_are_unchanged() {
+        assert!(log_filter("info").would_enable("fabric_libp2p", &Level::INFO));
+        assert!(!log_filter("info").would_enable("fabric_libp2p", &Level::DEBUG));
+        assert!(!log_filter("warn").would_enable("x", &Level::DEBUG));
+        assert!(log_filter("debug").would_enable("x", &Level::DEBUG));
+    }
+
+    #[test]
+    fn a_target_directive_enables_that_target_only() {
+        let filter = log_filter("info,narinfo_race=debug,request_timing=debug");
+        assert!(filter.would_enable("narinfo_race", &Level::DEBUG));
+        assert!(filter.would_enable("request_timing", &Level::DEBUG));
+        assert!(!filter.would_enable("fabric_libp2p", &Level::DEBUG));
+        assert!(filter.would_enable("fabric_libp2p", &Level::INFO));
+        // A garbled level is ignored, not an error and not a wider filter.
+        assert!(!log_filter("info,x=loud").would_enable("x", &Level::DEBUG));
     }
 }
 
