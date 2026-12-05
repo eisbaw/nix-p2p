@@ -1,9 +1,10 @@
 ---
 id: TASK-348
 title: Peer serve capacity under Nix's parallel downloads
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
+updated_date: '2026-12-05T07:43:00Z'
 labels:
   - performance
   - lan-share
