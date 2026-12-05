@@ -4252,7 +4252,7 @@ mod tests {
 // hand; these properties STATE the invariants (round-trip, fail-closed, the
 // caps) instead of sampling them. Each is proven to BITE by mutation - see the
 // task report. Determinism policy: `crate::prop_support::runner` (FIXED seed in
-// `just test`, FREE seed in `just prop`).
+// `just cargo-test`, FREE seed in `just prop`).
 // -------------------------------------------------------------------------
 #[cfg(test)]
 mod properties {

@@ -122,8 +122,9 @@
       # TASK-112). It is added here and does NOT force pytest: hypothesis's
       # `@given` wraps a plain function this repo calls directly through the same
       # `--check`/`--explore` convention the other gate scripts use, so no test
-      # framework enters the closure (AC#5).
-      pythonEnv = pkgs.python3.withPackages (ps: [ ps.cryptography ps.blake3 ps.jsonschema ps.hypothesis ]);
+      # framework enters the closure (AC#5). pyyaml: scripts/check-ci-scenarios.py
+      # parses the CI files to prove every e2e scenario has its job.
+      pythonEnv = pkgs.python3.withPackages (ps: [ ps.cryptography ps.blake3 ps.jsonschema ps.hypothesis ps.pyyaml ]);
 
       commonArgs = {
         inherit src;
@@ -270,7 +271,8 @@
       # through the chain under test.
       e2eImage = pkgs.dockerTools.buildImageWithNixDb {
         name = "nix-p2p-e2e";
-        tag = "latest";
+        # No fixed tag: nixpkgs derives it from the content, so concurrent e2e runs
+        # loading different builds into one podman never share a mutable name.
         copyToRoot = pkgs.buildEnv {
           name = "nix-p2p-e2e-root";
           paths = with pkgs; [
@@ -324,7 +326,7 @@
         inherit daemon testproxy;
         # The same derivation under its crate name (TASK-207 consumers).
         daemon-libp2p = daemonLibp2p;
-        # The e2e container image (task-5). Slow-tier: built by `just e2e`, kept
+        # The e2e container image (task-5). Slow-tier: built by `just e2e-scenario`, kept
         # out of `checks` so `nix flake check` and the devshell closure stay
         # lean (like the 110 MiB fixture payload).
         e2e-image = e2eImage;
@@ -545,7 +547,7 @@
           touch $out
         '';
 
-        # Runs here as well as in `just lint`, because it is a check on SOURCE
+        # Runs here as well as in the CI lint gate, because it is a check on SOURCE
         # and needs no generated fixture - so there is no reason for it to be
         # reachable only from a developer's local loop. Plain python3: the
         # guard deliberately has no third-party dependency so it can live in
@@ -560,7 +562,7 @@
         # Enforces the round-8 single-runtime-source-of-truth boundary: the
         # authoritative fixture lock is resolved through current -> gen/lock.json,
         # and no runtime/gate code (nor publish()) opens the git-tracked baseline.
-        # Stdlib-only AST check, so it runs in both `just lint` and here; passed
+        # Stdlib-only AST check, so it runs in both `just script check-lock-sources` and here; passed
         # the scripts/ tree explicitly because a store copy has no siblings.
         lock-sources = pkgs.runCommand "check-lock-sources"
           { nativeBuildInputs = [ pkgs.python3 ]; } ''
@@ -568,7 +570,7 @@
           touch $out
         '';
 
-        # Same script `just independence` runs - one implementation, two entry
+        # Same script `just script check-independence` runs - one implementation, two entry
         # points. Living only in the Justfile would let a shared crate fail the
         # local gate and sail through CI.
         independence = craneLib.mkCargoDerivation (commonArgs // {

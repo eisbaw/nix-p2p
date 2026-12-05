@@ -1,6 +1,6 @@
 # Canonical gates for nix-p2p (TESTING.md "Negative feedback").
 # Run these inside `nix develop`; `_toolchain` below enforces it.
-# `nix flake check` runs build/lint/fmt/test/independence again inside the
+# `nix flake check` runs build/clippy/fmt/test/independence again inside the
 # sandbox - use it for CI and to catch anything that only passes against a
 # warm ./target.
 
@@ -87,137 +87,49 @@ _python:
         test -x "${tool}" || { echo "${tool} is not executable" >&2; exit 1; }
     done
 
+# ---- Gates: one recipe per check ----
+# Each recipe below runs exactly one check, and CI runs each as its own job:
+# .gitlab-ci.yml is the list of what gates a change. Locally, compose them at
+# the call site, e.g. `just build clippy fmt-check cargo-test`. `script` takes
+# the rest of the line as its arguments, so give it its own `just` call.
+
 # Compile the whole workspace, tests and benches included.
 build: _toolchain
     cargo build --locked --workspace --all-targets
 
-# scripts/ is linted too: the gate scripts are safety-critical and would
-# otherwise be the only unchecked files in a repo gated at -D warnings. The
-# fixture source guard runs here rather than only in `test` because it is a
-# source-policy check like `independence`, and it needs no generated fixture.
-#
-# NON-MASKABLE (TASK-288): this recipe is a single bash block that runs EVERY
-# stage even when an earlier one fails, then exits 0 iff all passed / 1 otherwise.
-# `just` normally halts at the first non-zero line, so a clippy RED used to short-
-# circuit the recipe and HIDE a tree-wide `ruff format --check` RED -- which rode
-# past multiple "lint green" Done claims. Accumulating (not aborting) makes a green
-# `just lint` provably mean every stage passed, and surfaces ALL reds in one run.
-# CI's `just lint` step (.github/workflows/ci.yml) captures this exit code, so the
-# gate is the recipe's real exit, not a self-report. `set +e` is deliberate: we
-# capture each stage's rc and decide at the end. Do NOT add `-`/`|| true` swallowers
-# and do NOT weaken any stage -- that would reintroduce the masking this fixes.
-# `independence` runs first (as before, when it was a prereq) as one accumulated
-# stage via `just independence`; the self-test guards still run immediately before
-# their real scan so the "guard bites, then real scan passes" ordering is preserved.
-# Clippy (warnings are errors), rustfmt drift, and the source-policy guards.
-lint: _toolchain _python
-    #!/usr/bin/env bash
-    set -uo pipefail
-    set +e
-    fail_count=0
-    summary=()
-    # run "<label>" <cmd...>: execute one stage, record PASS/FAIL, never abort.
-    run() {
-        local label="$1"; shift
-        "$@"
-        local rc=$?
-        if [ "${rc}" -eq 0 ]; then
-            summary+=("PASS  ${label}")
-        else
-            summary+=("FAIL  ${label} (exit ${rc})")
-            fail_count=$(( fail_count + 1 ))
-        fi
-    }
-    run "independence (source-policy guards)" just independence
-    run "clippy: workspace all-targets -D warnings" \
-        cargo clippy --locked --workspace --all-targets -- -D warnings
-    run "rustfmt: workspace --check" cargo fmt --all --check
-    run "ruff check: scripts" ruff check scripts
-    run "ruff format --check: scripts" ruff format --check scripts
-    run "check-source-guard.py" "${NIX_P2P_PYTHON}/bin/python3" scripts/check-source-guard.py
-    run "check-lock-sources.py" "${NIX_P2P_PYTHON}/bin/python3" scripts/check-lock-sources.py
-    # TASK-103 AC#9: the shipped libp2p discovery path must be kad-exclusive (no LAN/tracker
-    # substitute). --self-test first proves the guard bites, then the real scan must pass.
-    run "check-discovery-no-shortcut.py --self-test" \
-        "${NIX_P2P_PYTHON}/bin/python3" scripts/check-discovery-no-shortcut.py --self-test
-    run "check-discovery-no-shortcut.py (real scan)" \
-        "${NIX_P2P_PYTHON}/bin/python3" scripts/check-discovery-no-shortcut.py
-    # TASK-154 AC#3: the shipped kad path stays off the PUBLIC IPFS DHT and bakes in no
-    # default bootstrap. --self-test proves the guard bites, then the real scan must pass.
-    run "check-public-dht-isolation.py --self-test" \
-        "${NIX_P2P_PYTHON}/bin/python3" scripts/check-public-dht-isolation.py --self-test
-    run "check-public-dht-isolation.py (real scan)" \
-        "${NIX_P2P_PYTHON}/bin/python3" scripts/check-public-dht-isolation.py
-    # TASK-284 AC#5: the SHIPPED Mainline rendezvous bootstrap builds only a client — never
-    # server_mode/DhtRole::Server (which would serve the public BitTorrent DHT). --self-test
-    # proves the guard bites, then the real scan must pass.
-    run "check-mainline-client-only.py --self-test" \
-        "${NIX_P2P_PYTHON}/bin/python3" scripts/check-mainline-client-only.py --self-test
-    run "check-mainline-client-only.py (real scan)" \
-        "${NIX_P2P_PYTHON}/bin/python3" scripts/check-mainline-client-only.py
-    # TASK-284 AC#5 SEMANTIC oracle: the vendored `mainline` client-only patch. Runs BOTH the
-    # negative test (a no_adaptive node stays a client when not firewalled) AND its positive
-    # control (a stock node under the identical condition DOES promote). The `adaptive` substring
-    # selects exactly those two (a plain `no_adaptive` filter would miss the `stock_adaptive_...`
-    # control). Reverting the `if self.no_adaptive { return; }` guard turns this stage RED.
-    run "vendored mainline client-only oracle (neg + positive control)" \
-        cargo test --locked --manifest-path vendor/mainline/Cargo.toml adaptive
-    # TASK-62 AC#8: the streaming acceptance manifest is PRE-REGISTERED and frozen.
-    # --self-test proves the guard bites (missing/float/post-hoc-edited threshold),
-    # then the real scan must verify the frozen BLAKE3(JCS) content hash + schema.
-    run "check-streaming-manifest.py --self-test" \
-        "${NIX_P2P_PYTHON}/bin/python3" scripts/check-streaming-manifest.py --self-test
-    run "check-streaming-manifest.py (freeze + schema + no-float)" \
-        "${NIX_P2P_PYTHON}/bin/python3" scripts/check-streaming-manifest.py
-    # TASK-120 AC#3: the shipped NixOS unit installs the OS resource bounds (LimitNOFILE from the
-    # frozen open_fds_count, MemoryMax = 2x the inflight envelope) for the active profile. --self-test
-    # proves absence is detected (libp2p-disabled unit omits them), then the real scan nix-evals the
-    # module and verifies the values match the artifact. Removing either assignment reddens.
-    run "check-nixos-os-limits.py --self-test" \
-        "${NIX_P2P_PYTHON}/bin/python3" scripts/check-nixos-os-limits.py --self-test
-    run "check-nixos-os-limits.py (nix-eval unit values)" \
-        "${NIX_P2P_PYTHON}/bin/python3" scripts/check-nixos-os-limits.py
-    echo
-    echo "== just lint stage summary =="
-    printf '%s\n' "${summary[@]}"
-    if [ "${fail_count}" -ne 0 ]; then
-        echo "just lint: ${fail_count} stage(s) FAILED -- see FAIL lines above" >&2
-        exit 1
-    fi
-    echo "just lint: all ${#summary[@]} stages passed"
+# Clippy over every workspace target; warnings are errors.
+clippy: _toolchain
+    cargo clippy --locked --workspace --all-targets -- -D warnings
 
-# Source-policy guards: daemon/testproxy stay strictly separated (PRD round 5/6),
-# link-shaping stays out of the shipped binary, and no float creeps into a gate/
-# decision or serialized-integrity field (owner no-floats rule). NON-MASKABLE
-# (TASK-288, same rationale as `lint`): all three guards run even if one fails, so
-# one RED never hides another; exits 0 iff all passed. Also called as a `just lint`
-# stage, so this is the single source of truth for the source-policy guard set.
-independence: _toolchain
-    #!/usr/bin/env bash
-    set -uo pipefail
-    set +e
-    fail_count=0
-    summary=()
-    run() {
-        local label="$1"; shift
-        "$@"
-        local rc=$?
-        if [ "${rc}" -eq 0 ]; then
-            summary+=("PASS  ${label}")
-        else
-            summary+=("FAIL  ${label} (exit ${rc})")
-            fail_count=$(( fail_count + 1 ))
-        fi
-    }
-    run "check-independence.py" python3 scripts/check-independence.py
-    run "check_shaping_out_of_daemon.py" python3 scripts/check_shaping_out_of_daemon.py
-    run "check-no-floats.py" python3 scripts/check-no-floats.py
-    if [ "${fail_count}" -ne 0 ]; then
-        echo "== independence stage summary =="
-        printf '%s\n' "${summary[@]}"
-        echo "independence: ${fail_count} guard(s) FAILED" >&2
-        exit 1
-    fi
+# rustfmt drift over the workspace (`just fmt` fixes it).
+fmt-check: _toolchain
+    cargo fmt --all --check
+
+# Ruff lint over scripts/: the gate scripts are safety-critical and the repo gates at -D warnings.
+ruff-check: _python
+    ruff check scripts
+
+# Ruff format drift over scripts/.
+ruff-format-check: _python
+    ruff format --check scripts
+
+# The vendored `mainline` client-only patch, semantically: a no_adaptive node
+# stays a client when not firewalled, and its positive control (a stock node
+# under the same condition) does promote. The `adaptive` filter selects exactly
+# those two tests; reverting the `if self.no_adaptive { return; }` guard fails it.
+# Vendored mainline client-only oracle (negative test + positive control).
+mainline-client-only-oracle: _toolchain
+    cargo test --locked --manifest-path vendor/mainline/Cargo.toml adaptive
+
+# One gate script from scripts/ with the pinned Python: a source-policy guard
+# (check-no-floats, check-independence, ...), a guard's `--self-test` that
+# proves it bites, a container-free self-test of an evidence instrument
+# (measure, scalefit, ...), or a check over the fast fixture tier
+# (check-fixtures, check-golden-vectors, ...), which fails closed until
+# `just fixtures` has generated that tier.
+# Run one gate script, e.g. `just script check-no-floats` or `just script measure --self-test`.
+script name *args: _toolchain _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/{{ name }}.py {{ args }}
 
 # Standalone (no _toolchain prereq) because cargo-deny reads Cargo.lock directly
 # and does not use the pinned rustc, and because TASK-230's CI must call this
@@ -264,77 +176,33 @@ check-commit-msg range="HEAD~1..HEAD":
     done <<< "${shas}"
     exit "${bad}"
 
-# Depends on the fast fixture tier because the signing and tamper assertions
-# live in scripts/, not in cargo (rationale: scripts/check-fixtures.py).
-# Unit and integration tests plus the fixture gate (in-process, no containers).
-# measure.py --self-test unit-tests the egress validator (classify_run) and the
-# provenance fail-closed path with synthetic inputs - no containers, so it runs
-# in the fast tier alongside the fixture gate.
-# Run the fast unit, integration, fixture, and evidence self-test suite.
-test: _headroom build _python fixtures
+# Rust unit and integration tests, in-process (no containers). The Rust `prop_*`
+# properties run here at a FIXED seed (prop_support::runner); `just prop` runs
+# the same properties at a free seed for exploration.
+# Run the workspace's unit and integration tests.
+cargo-test: _headroom _toolchain
     cargo test --locked --workspace
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/check-fixtures.py
-    # task-53: NO --allow-missing-fixtures here. `fixtures` is a dependency of
-    # this recipe, so the tree IS present; absence is a real failure and must
-    # fail-CLOSED (exit 1), never soft-skip the addressed-unit byte-check.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/check-golden-vectors.py --self-test
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/check-golden-vectors.py
-    # TASK-126: the INDEPENDENT second-implementation half of the ProviderRecord /
-    # ContentKey freeze - recompute the discovery key with stock blake3 derive_key and
-    # re-verify the record signature with stock ed25519, against the same golden JSON
-    # the Rust byte-pin test reads. A wrong recipe or a moved preimage fails here.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/check-content-key-derivation.py
-    # TASK-156: independently decode the additive schema-v1 libp2p tag-2 layout,
-    # validate its bounded strict relay identities and signatures, and prove a
-    # historical tag-0/tag-1 reader fails closed with UnknownOffer.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/check-provider-record-libp2p-tag2.py
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/measure.py --self-test
-    # task-18: the S5 fitter and the sweep's honesty logic are container-free by
-    # design, so the machinery that decides "is this growth superlinear" and
-    # "is this number labelled as a model output" is covered on EVERY cycle -
-    # not only when someone runs the slow sweep. Both prove their oracles by
-    # mutation (a report stripped of its labels must be REJECTED).
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/scalefit.py --self-test
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/scale_sweep.py --self-test
-    # TASK-155: the decentralized-content-discovery-v1 finalizer's full mutation set -
-    # harness/ac9 bites, WIRE-level pcap bites (mdns / multicast / external unicast /
-    # truncated pcap / kernel drop / no peer transfer), and TASK-126 frozen-tree bites
-    # (anchor absent / golden ContentKey drift). Container-free; every bite must fire.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/decentralized_discovery_evidence.py --self-test
-    # task-42: the profiler's unit gate (NarSize vs FileSize can never share an
-    # unlabelled `_bytes` key), its S9 class-recovery bite (a known-O(n^2) law is
-    # NEVER fitted linear), the disk walk and the arm scoring are all
-    # container-free, so the honesty machinery is covered on EVERY cycle. Every
-    # rule is proven by mutation.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/profile_p2p.py --self-test
-    # TASK-329: the lan-overhead harness's parsing, percentiles, shaping judge and
-    # stall/attribution verdict, container-free and proven by mutation.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/lan_overhead.py --self-test
-    # task-49: real nix accepts the daemon's rewritten narinfo + raw nar
-    # (none/xz/zstd) and rejects a signed-field mutation. Needs the `daemon-libp2p`
-    # binary (hence the `build` dep) and the fast-tier fixtures.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/check-rewrite-realnix.py
-    # TASK-112: the Python PROPERTY tests (hypothesis) with a FIXED seed + bounded
-    # examples - deterministic, so they belong in the flake-gated fast suite. The
-    # Rust `prop_*` properties ran above inside `cargo test` (fixed seed by default
-    # via prop_support::runner). `just prop` runs the SAME properties with a FREE
-    # seed for exploration.
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/prop_tests.py --check
 
-# Property tests with a FREE/random seed + many cases (EXPLORATION mode). Run
-# deliberately, NOT on every cycle: `just test` runs the SAME properties with a
-# FIXED seed so the fast gate stays deterministic (TASK-109/112). Rust proptest is
-# seeded via daemon-core's prop_support::runner (PROPTEST_FREE_SEED); Python via
-# hypothesis. Override the count with PROPTEST_CASES (Rust) / the explore profile
-# (Python).
-prop: _toolchain _python
+# Real nix accepts the daemon's rewritten narinfo + raw nar (none/xz/zstd) and
+# rejects a signed-field mutation. Depends on `build` for the daemon-libp2p
+# binary the check drives, built exactly as the workspace build builds it.
+# Prove real nix accepts the daemon's narinfo rewrite and rejects a mutated one.
+rewrite-realnix: build _python fixtures
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/check-rewrite-realnix.py
+
+# Rust property tests at a FREE/random seed and many cases (EXPLORATION mode).
+# Run deliberately, not on every cycle: `cargo-test` runs the SAME properties at
+# a FIXED seed so the gate stays deterministic. Seeded via daemon-core's
+# prop_support::runner (PROPTEST_FREE_SEED); override the count with
+# PROPTEST_CASES. The Python counterpart is `just script prop_tests --explore`.
+# Explore the Rust property tests at a free seed.
+prop: _toolchain
     PROPTEST_FREE_SEED=1 PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --locked -p daemon-core prop_
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/prop_tests.py --explore
 
 # BROAD/SLOW fuzz tier (TASK-282 AC#4; folds TASK-113): structured proptest fuzzers
 # over the untrusted wire/parse surfaces - the multiaddr LAN-provenance classifier,
 # the /nar/4 bao leaf+proof decoder, the signed provider-record decode+verify, and
-# the narinfo parser. DELIBERATELY NOT a `just test`/`just lint` dependency: fuzzing
+# the narinfo parser. DELIBERATELY NOT a CI gate: fuzzing
 # stays out of the fast loop (TESTING.md fast/slow split). Targets are `#[ignore]`d
 # so `cargo test` never runs them; here they run BOUNDED (PROPTEST_CASES cases, a
 # FREE seed for exploration) under a per-target wall-clock cap, and ANY crash fails
@@ -376,7 +244,7 @@ fuzz-smoke: _toolchain
 fixtures: _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/gen-fixtures.py
 
-# The slow-tier counterpart of `just test`: deliberately not a `just test`
+# The slow-tier counterpart of `just fixtures`: deliberately not a gate
 # dependency and not a flake check, because the payload must stay out of the
 # fast loop and out of the devshell closure - but the 110 MiB path still has
 # to be verified by something, so this recipe gates it rather than only
@@ -392,8 +260,8 @@ fixtures-wide: _headroom _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/check-fixtures.py --require-tier wide
 
 # Rebuilds every payload derivation and compares against the realised output.
-# Slow by construction, so it is not in `just test` - but it is REQUIRED before
-# the J2 baseline is recorded: `just test` only proves export is repeatable,
+# Slow by construction, so it is not a CI gate - but it is REQUIRED before
+# the J2 baseline is recorded: `just script check-fixtures` only proves export is repeatable,
 # which a nondeterministic payload would pass forever once realised.
 # Prove the fixture payloads BUILD deterministically, not just export so.
 fixtures-verify-rebuild: _python
@@ -411,7 +279,7 @@ fixtures-wide-verify-rebuild: _headroom _python
 fixtures-serve port="8080": _python
     "${NIX_P2P_PYTHON}/bin/python3" -m http.server --bind 127.0.0.1 --directory fixtures/out/current/cache {{ port }}
 
-# Apply rustfmt in place; `just lint` is what enforces it.
+# Apply rustfmt in place; `just fmt-check` is what enforces it.
 fmt: _toolchain
     cargo fmt --all
 
@@ -423,83 +291,26 @@ package:
 # client(real nix) -> daemon -> testproxy -> mock-origin, asserting the
 # TESTING.md oracles. Depends on the full-tier fixtures (the 110 MiB payload is
 # part of S1's byte/egress oracles) and on the fail-closed check-fixtures gate,
-# which the harness itself invokes before serving anything. SLOW tier: container
-# runs are minutes, deliberately out of the fast `build lint test` loop.
-#
-# ONE BREADTH-FIRST SCENARIO PER DISTINCT PATH, not a random sample. Each entry
-# below is here because NOTHING ELSE in the fast set covers its path, so dropping
-# any one of them makes a whole capability unguarded in the common loop:
-#   s1-byte-and-counts    the core S1 acceptance signal - byte identity + the
-#                         upstream-hit counts every other oracle is paired against
-#   narinfo-default-cache-offload  TASK-29: the default-on daemon narinfo cache
-#                         offloads the REPEAT narinfo (0 upstream PAIRED with N
-#                         served-locally), with an --no-narinfo-cache negative
-#                         control that reddens the oracle - the only scenario
-#                         guarding the narinfo-offload path
-#   s2-fallback           daemon down -> nix still resolves (the additive invariant)
-#   tamper-narhash        THE SAFETY BITE. Deliberately kept in the fast set: it
-#                         proves nix REJECTS mutated content, and a fast gate that
-#                         cannot catch a verification regression is the one gap
-#                         worth paying seconds for.
-#   chain-s1-and-counts   depth-3 composition - proves the daemon composes with
-#                         itself, which single-hop scenarios cannot show
-#
-# NOT covered here, and the reason `e2e-full` still exists as the real gate: the
-# crash suite (6 scenarios), the 7-fault x depth matrix, the timeout boundary,
-# and the remaining tamper variants. Those are where regressions HIDE, so
-# `e2e-full` is what must pass before a commit that touches the serving path.
-#
-# MEASURED 2026-08-10 (the harness prints per-scenario seconds, so this is data
-# and not an impression): full 26 scenarios = 439.2s; this subset = 83.3s, about
-# a 5x cut, 1m41s wall including fixtures and preflight.
-# Two things that measurement CORRECTED, recorded so the next person tuning this
-# list does not repeat them:
-#   * fault-depth-matrix is NOT the long pole. It runs 29 checks in 11.8s because
-#     it reuses one pod. The expensive scenarios are the ones that wait on real
-#     process death: chain-kill-middle-daemon 37.3s, crash-kill-mid-nar 32.6s,
-#     crash-sigstop-stall 28.9s, chain-timeout-boundary 26.0s.
-#   * There is a ~11s floor per scenario (pod setup), so the COUNT of scenarios
-#     dominates the cost far more than which ones are chosen. Adding a sixth
-#     "cheap" scenario here costs ~11s, not ~1s.
-E2E_FAST := "--only libp2p-lan-custom-build --only libp2p-lan-custom-private-bootstrap --only s1-byte-and-counts --only narinfo-default-cache-offload --only s2-fallback --only substituter-errors --only tamper-narhash --only chain-s1-and-counts --only s9-libp2p-grow --only s10-libp2p-seed-and-grow --only libp2p-leech --only libp2p-bootstrap-outage --only libp2p-mdns-bootstrap --only libp2p-mdns-scope-isolation --only libp2p-lan-share-zeroconfig --only libp2p-lan-share-cross-host-serve --only libp2p-lan-share-isolation-bridge --only nix-midbody-abort-retry"
+# which the harness itself invokes before serving anything. SLOW tier: a
+# scenario takes from ~11 s (the pod-setup floor) to a few minutes.
+# One scenario per invocation; CI runs each scenario as its own job and
+# scripts/check-ci-scenarios.py keeps that list complete. Concurrent runs need
+# distinct NIX_P2P_E2E_RUN_ID and NIX_P2P_E2E_HOST_PORT_BASE (CI sets both).
+# Run one e2e scenario, e.g. `just e2e-scenario s1-byte-and-counts`.
+e2e-scenario name: _headroom _python fixtures-large
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py --only {{ quote(name) }}
 
-# Run the fast breadth-first e2e subset - the common pre-commit loop.
-# NB: libp2p-lan-share-isolation-bridge (TASK-280 AC#4) needs rootless two-network podman
-# (LAN 10.211.34.0/24 + PUBLIC 203.0.113.0/24 TEST-NET-3); validated GREEN with the scope-split
-# KEY+END-TO-END system oracles proven RED-at-HEAD on revert (TASK-282 hardened its attribution).
-e2e scenarios=E2E_FAST: _headroom _python fixtures-large
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py {{scenarios}}
-
-# Required before shipping a serving-path change: it is the only run whose green
-# means what `just e2e` used to mean, since the fast subset omits the crash
-# suite, the fault x depth matrix and the timeout boundary.
-# Run EVERY e2e scenario (the real gate; slower than `just e2e`).
-e2e-full: _headroom _python fixtures-large
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py
-
-# TASK-282 AC#5: the adversarial / pathological / soak negative-control breadth (FIRST slice).
-# BROAD cadence, NOT the fast pre-commit loop: heavy multi-container topologies plus a BOUNDED
-# concurrency soak (SOAK_N overlapping clients, single shot — not a stress farm; the box is
-# shared). Each scenario carries an ATTRIBUTABLE oracle: the soak's kill-P control (0 -> >=1
-# upstream) and the dead-holder's peer_source fold (mutation-reddened). Registered in SCENARIOS.
-E2E_ADVERSARIAL := "--only libp2p-concurrency-soak --only libp2p-dead-holder"
-
-# Run the adversarial/pathological/soak e2e breadth (TASK-282 AC#5; BROAD, heavy).
-e2e-adversarial: _headroom _python fixtures-large
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py {{E2E_ADVERSARIAL}}
-
-# TASK-272: mDNS + kad get_providers discovery-latency measurement (instrument, not a gate).
-# Reuses the zero-bootstrap mDNS topology with RUST_LOG=info and writes integer-ms latencies +
-# raw daemon logs to evidence/task-272/. See the discovery-latency section of docs/profiling.md.
-# Measure discovery latency (mDNS + kad get_providers) to evidence/task-272/.
-discovery-latency: _headroom _python fixtures-large
-    "${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py --only measure-discovery-latency
+# Every scenario in turn, locally: `just e2e-list | xargs -n1 just e2e-scenario`.
+# List the e2e scenario names.
+e2e-list: _python
+    @"${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py --list
 
 # Scoped to the harness's own label - never the fixture tree. Also the manual
-# counterpart of the Ctrl-C leak trap. Beyond pods/containers/networks it also
-# prunes dangling podman images and unused volumes (TASK-54 AC#1) - the leftovers
-# a bare `pod rm` leaves behind. For a deeper reclaim (cargo target, fixtures,
-# build cache) use `just reclaim`.
+# counterpart of the Ctrl-C leak trap. With NIX_P2P_E2E_RUN_ID set (CI does) it
+# removes only that run's objects, so concurrent runs survive. Without it, it sweeps
+# every e2e run's pods/containers/networks and also prunes dangling podman images
+# and unused volumes - the leftovers a bare `pod rm` leaves behind.
+# For a deeper reclaim (cargo target, fixtures, build cache) use `just reclaim`.
 # Tear down every pod/container/network the e2e harness created + prune dangling images/volumes.
 e2e-clean:
     "${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py --clean
@@ -627,8 +438,9 @@ measure *ARGS: _headroom _python fixtures-large
 # fails the run. Each point is run 3x (--repeats) and the replicates are fitted
 # as separate observations: single-draw sweeps picked a DIFFERENT growth class
 # for the same metric on consecutive runs. SLOW tier: ~12 minutes of container
-# runs at the default grid (the fast-tier half is the --self-test wired into
-# `just test`). Cleans up label-scoped, like `e2e-clean`, on exit and SIGTERM.
+# runs at the default grid (the fast-tier half is the CI gate
+# `just script scale_sweep --self-test`). Cleans up label-scoped, like `e2e-clean`,
+# on exit and SIGTERM.
 # Run the S5 scale sweep and emit the fitted/extrapolated report.
 scale-sweep *ARGS: _headroom _python fixtures-large
     "${NIX_P2P_PYTHON}/bin/python3" scripts/scale_sweep.py {{ ARGS }}
@@ -655,12 +467,13 @@ scale-sweep *ARGS: _headroom _python fixtures-large
 # a residency oracle that is NOT peak RSS: what the holder's blob store says it
 # HOLDS. Its payloads are synthesised into a scratch cache and deleted with it.
 # Full-tier fixtures + the fail-closed check-fixtures gate. SLOW tier: ~45
-# minutes of container runs at the default grid (the fast-tier half is the
-# --self-test wired into `just test`, which now covers sizeaxis too). Use
+# minutes of container runs at the default grid (the fast-tier half is the CI
+# gate `just script profile_p2p --self-test`, which covers sizeaxis too). Use
 # `--skip-size` / `--skip-speedup` for a dev loop. Label-scoped cleanup on exit
 # and SIGTERM.
-# Do NOT run this concurrently with `e2e`/`measure`/`scale-sweep`: they share one
-# podman label and would tear down each other's pods mid-run (TASK-58).
+# Do NOT run this concurrently with `e2e-scenario`/`measure`/`scale-sweep` unless each has its
+# own NIX_P2P_E2E_RUN_ID and NIX_P2P_E2E_HOST_PORT_BASE: by default they share one
+# podman label and would tear down each other's pods mid-run.
 # Run the p2p profile (RAM/disk/latency/throughput/speedup) and emit the report.
 profile *ARGS: _headroom _python fixtures-large
     "${NIX_P2P_PYTHON}/bin/python3" scripts/profile_p2p.py {{ ARGS }}
@@ -729,7 +542,7 @@ discovery-evidence-verify out="artifacts/decentralized-content-discovery": _pyth
     "${NIX_P2P_PYTHON}/bin/python3" scripts/decentralized_discovery_evidence.py --verify --out {{ quote(out) }}
 
 # ---- TASK-253 profiling & benchmark toolchain (INSTRUMENTATION, not the value thesis) ----
-# All three recipes target the claim/hold-query WIRE CODEC (daemon-core/src/claim.rs) - the
+# The bench and profile recipes target the claim/hold-query WIRE CODEC (daemon-core/src/claim.rs) - the
 # frozen format the PRIMARY libp2p discovery+serve path speaks (consumed by daemon-libp2p;
 # NOT the deprioritized iroh path). They produce NO policy evidence, NO PRD success claim,
 # and gate nothing (owner: this is TASK-253, explicitly not TASK-237). Every derived number
@@ -737,19 +550,19 @@ discovery-evidence-verify out="artifacts/decentralized-content-discovery": _pyth
 # BOUNDED and documented per recipe - the box is SHARED, so none of these is a soak or a
 # parallel farm. Tool choices + the perf privilege note live in docs/profiling.md.
 
-# Benchmark the libp2p claim-wire codec two ways: (1) a criterion in-process microbench
-# (per-op time estimate) and (2) a hyperfine whole-process wall-clock A/B (small vs large
-# claim payload). BOUNDED: criterion sample_size=20 / 2s measure / 0.5s warmup (in the
-# harness's bounded() config); hyperfine --warmup 2 --runs 10, each invocation --iters 20000.
-# JSON is exported under artifacts/profiling/ for a later report layer.
-# Benchmark the libp2p claim-wire codec: criterion microbench + hyperfine A/B (bounded).
-bench: _toolchain
+# Claim-wire benchmarks, two independent instruments. BOUNDED: criterion runs
+# sample_size=20 / 2s measure / 0.5s warmup (the harness's bounded() config);
+# hyperfine --warmup 2 --runs 10, each invocation --iters 20000. JSON goes under
+# artifacts/profiling/ for a later report layer.
+# Criterion in-process microbench of the libp2p claim-wire codec (per-op estimate).
+bench-criterion: _toolchain
+    cargo bench --locked -p daemon-core --bench claim_wire
+
+# Hyperfine whole-process wall-clock A/B of the claim-wire codec, small vs large payload.
+bench-hyperfine: _toolchain
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p artifacts/profiling
-    # (1) criterion microbench - in-process, statistical per-op estimate (bounded config).
-    cargo bench --locked -p daemon-core --bench claim_wire
-    # (2) hyperfine A/B - whole-process wall-clock, small vs large claim payload.
     cargo build --locked --release -p daemon-core --example claim_wire_load
     bin="${CARGO_TARGET_DIR:-$PWD/target}/release/examples/claim_wire_load"
     hyperfine --warmup 2 --runs 10 \
@@ -819,7 +632,7 @@ profile-ram: _toolchain
 # with the LAN peer absent / healthy / busy / unreachable (SIGSTOPped), over a small and a
 # 50k-entry /nix/store and a concurrency sweep including 16. The testproxy is shaped to a WAN
 # and the shaping is asserted. Quick grid ~20 min; `--full` for the wide one; `--self-test`
-# is in `just test`. Writes artifacts/lan-overhead/<run>/. Uses its own podman label
+# is a CI gate (`just script lan_overhead --self-test`). Writes artifacts/lan-overhead/<run>/. Uses its own podman label
 # (`--clean` removes it), but do NOT run it concurrently with e2e/profile/scale-sweep: they
 # compete for the CPU the numbers depend on. Fails when an arm is slower than direct beyond
 # max(5%, 10 ms, |control - direct|).

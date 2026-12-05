@@ -253,7 +253,7 @@ bound, consumer-side TTL-cap enforcement, a durable-reload sweep/cap, fail-close
 consumer durability, a shared-state-dir advisory lock, save-before-publish for
 withdrawals, and per-line persistence integrity.
 
-**Swarm-level profiling.** `just bench` / `profile-cpu` / `profile-ram` cover the claim
+**Swarm-level profiling.** `just bench-criterion` / `bench-hyperfine` / `profile-cpu` / `profile-ram` cover the claim
 wire codec only, and `just profile` runs only `--discovery-only`: its swarm, speedup and
 size arms ran on the removed iroh topology and are not ported to libp2p yet
 (`docs/profiling.md`).

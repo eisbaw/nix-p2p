@@ -55,7 +55,7 @@ import sys
 from pathlib import Path
 
 # The scripts/ directory to audit. Defaults to this file's own directory (the
-# `just lint` case); a Nix check copies this script to the store alone, so it
+# `just script check-lock-sources` case); a Nix check copies this script to the store alone, so it
 # passes the source scripts/ tree explicitly as argv[1].
 SCRIPTS = (
     Path(sys.argv[1]).resolve()

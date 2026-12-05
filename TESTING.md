@@ -26,10 +26,10 @@ foreign signatures and mismatched signed hashes must remain rejected.
 The same status matrix runs with Nix 2.31.2 (separately pinned compatibility
 package) and the main toolchain's Nix 2.34.8. The older client must demonstrate
 the error with fallback disabled; the newer client already tries the next cache.
-Run `nix develop -c just e2e '--only substituter-errors'` on CI. Registration
+Run `nix develop -c just e2e-scenario substituter-errors` (its own CI job). Registration
 is not execution evidence: TASK-308.1 records the actual red/green runs.
 
-TASK-305 adds `libp2p-lan-custom-build` to the `just e2e`/CI gate. It uses
+TASK-305 adds `libp2p-lan-custom-build` to the e2e CI gate. It uses
 separate Podman stores on an internal bridge, runtime nonce derivations built
 after producer startup, profile-default mDNS, and an empty local upstream.
 Consumer realization has `require-sigs=true`, `max-jobs=0`, empty remote builders,
@@ -124,26 +124,35 @@ clients, chain depth); the p2p wave points it at peer count.
 
 ## Negative feedback — how the system tells us it is wrong
 
-Fast/slow split (owner requirement, 2026-08-08): the suite is
-explicitly two-tier to keep the iteration cycle fast. FAST =
-`just build lint test` + e2e smoke — runs on every cycle, minutes.
-SLOW = full e2e matrix, VM tests, soaks, sweeps, fuzzing — runs on a
-cadence (wave boundaries, before handoff) via dedicated `just`
-recipes (`e2e`, `e2e-vm`, and later `test-slow`). A cycle that ran
-only FAST must say so; slow-tier results are never implied.
+One recipe per check: every gate below is its own `just` recipe and its
+own CI job, and `.gitlab-ci.yml` is the list of what gates a change (CI
+runs them all in parallel). Locally, run the recipes your change touches,
+composing them on one line (`just build clippy fmt-check cargo-test`);
+the parameterised ones (`script`, `e2e-scenario`) take one call each.
+A cycle that ran only some gates must say which; results of gates that
+did not run are never implied. Not gates, run on a cadence: VM truth
+layers (`e2e-vm`, `e2e-nat-vm`), soaks, sweeps, fuzzing.
 
 Gates (all must pass; `just` recipes are the canonical entry points):
 1. `just build` — workspace compiles.
-2. `just lint` — clippy, `-D warnings`.
-3. `just test` — unit + integration (in-process, mock upstream). Also
-   runs the PROPERTY tests (proptest for Rust, hypothesis for Python:
+2. Lint: `just clippy` (`-D warnings`), `just fmt-check`, `just ruff-check`,
+   `just ruff-format-check`, `just mainline-client-only-oracle`, and each
+   source-policy guard as `just script <guard>` (plus `--self-test` where
+   the guard has one, proving it bites).
+3. Tests: `just cargo-test` — unit + integration (in-process, mock
+   upstream); `just rewrite-realnix`; and the container-free checks as
+   `just script <name> [args]` (fixture, golden-vector and record checks
+   after `just fixtures`, and the evidence instruments' `--self-test`s).
+   These include the PROPERTY tests (proptest for Rust, hypothesis for Python:
    claim-wire round-trip / fail-closed / offer caps, safe_key
    containment, flake_rate.classify fail-closed, narinfo parse
    round-trip/fail-closed) at a FIXED seed + bounded case count, so a
    randomized test lives in the flake-gated fast suite without
-   reintroducing the task-109 non-determinism.
-   `just prop` — the SAME properties at a FREE seed + many cases
-   (`PROPTEST_FREE_SEED`, hypothesis `explore` profile). Exploration
+   reintroducing the task-109 non-determinism (Rust in `cargo-test`,
+   Python as `just script prop_tests --check`).
+   `just prop` / `just script prop_tests --explore` — the SAME properties
+   at a FREE seed + many cases (`PROPTEST_FREE_SEED`, hypothesis
+   `explore` profile). Exploration
    mode, run deliberately, NOT on every cycle. A failure in either mode
    persists a replayable reproducer (proptest `.proptest-regressions` /
    hypothesis "Falsifying example").
@@ -173,18 +182,20 @@ Gates (all must pass; `just` recipes are the canonical entry points):
    `scripts/check-discovery-no-shortcut.py --self-test` permits only the exact bounded
    signed `RelayHints` association and mutation-proves that auxiliary provider-keyed
    relay maps/caches still fail the structural guard.
-4. `just e2e` — container harness, FAST subset selected by `E2E_FAST`
-   in the Justfile. It covers proxy byte/count invariants, fallback,
-   tampering, chain composition, peer discovery and serving, LAN
-   isolation, custom builds, and interrupted-transfer retry.
-   `just e2e-full` — every scenario, including the crash suite, the
-   fault × depth matrix and the timeout boundary. Those are where
-   regressions hide, so **`e2e-full` is the gate that must be green
-   before shipping a serving-path change**; a green `just e2e` is a
-   smoke signal, not that gate. E2E failures BLOCK commits (repo
-   policy). Both print per-scenario seconds, so the split stays
-   defensible from timings rather than from an impression of which
-   scenario feels slow.
+4. `just e2e-scenario <name>` — container harness, one scenario per
+   call (`just e2e-list` names them). CI runs every registered scenario
+   as its own job except the `measure-discovery-latency` instrument, and
+   `scripts/check-ci-scenarios.py` fails when a scenario has no job.
+   The scenarios cover proxy byte/count invariants, fallback, tampering,
+   chain composition, the crash suite, the fault × depth matrix, the
+   timeout boundary, peer discovery and serving, LAN isolation, custom
+   builds, and interrupted-transfer retry. All of them must be green
+   before shipping a serving-path change; E2E failures BLOCK commits
+   (repo policy). Locally, in turn: `just e2e-list | xargs -n1 just
+   e2e-scenario`. Concurrent runs need distinct `NIX_P2P_E2E_RUN_ID` and
+   `NIX_P2P_E2E_HOST_PORT_BASE`; the scenarios on fixed podman subnets
+   (`s7-libp2p-netns`, the mDNS and lan-share topologies) take turns on
+   a host-wide lock.
 5. `just e2e-vm` — NixOS VM test (real nix-daemon + systemd
    semantics; slower; standing, and required before wave exit). It
    builds ONE dedicated flake output, `packages.x86_64-linux.vm-test`
@@ -399,9 +410,9 @@ none is claimed. (The task-8 restart property above covers narinfo
 byte-identity across a daemon restart, still unit level.)
 
 **Structured wire/parse fuzzing — BROAD tier, `just fuzz-smoke`** (TASK-282
-AC#4; folds TASK-113). The seeded loops above run in the FAST `just test`
-loop and stay there. SEPARATELY, `just fuzz-smoke` is a **SLOW/BROAD**
-recipe — **never** a `just test`/`just lint` dependency — that runs
+AC#4; folds TASK-113). The seeded loops above run in the `cargo-test`
+gate and stay there. SEPARATELY, `just fuzz-smoke` is a **SLOW/BROAD**
+recipe — **never** a CI gate — that runs
 `proptest`-driven fuzz targets over the untrusted decoders: the **multiaddr
 LAN-provenance classifier**, the **`/nar/4` bao leaf+proof decoder**, the
 **signed provider-record decode+verify**, and the **narinfo parser**. The
@@ -417,7 +428,7 @@ nightly + `-Zsanitizer`, which the reproducibility pin forbids
 (rust-toolchain.toml); a nightly `cargo-fuzz` tier is a deferred follow-up.
 On a crash: proptest shrinks + persists the minimal repro, which is committed
 to the corpus and pinned as a **non-ignored** regression replayed by
-`just test` (that path is what closes the loop from fuzz find → fast-loop
+`just cargo-test` (that path is what closes the loop from fuzz find → fast-loop
 guard).
 
 **Write-failure fail-closed — the precise two-layer statement** (the two
@@ -789,6 +800,11 @@ upper bound on the peer side — task-70 owns closing that.
    explicit direct fallback substituter — S2 requires a real
    fallback target, and its scenarios assert the fallback actually
    served the bytes (request counts), not merely exit 0.
+   Concurrent runs on one host (parallel CI jobs) each set
+   `NIX_P2P_E2E_RUN_ID` (object names, and the label cleanup is
+   scoped to) and a distinct `NIX_P2P_E2E_HOST_PORT_BASE`; the
+   multi-network scenarios' fixed subnets are taken in turns under a
+   host-wide flock (`address_plan_lock` in `scripts/e2e_harness.py`).
 4. **NixOS VM tests** (`nixos/vm-test.nix`, via the NixOS module
    `nixos/nix-p2p.nix`): real nix-daemon + systemd; the truth layer for
    S2 (store-open behavior, service ordering). Wave-1 scope: S1
@@ -956,7 +972,7 @@ not over-read:
   is a lease: a reader idle across **two** publications can still have
   its generation collected, so long-lived consumers should re-resolve
   `current` on ENOENT.
-- **`just test` proves EXPORT repeatability, not build determinism.**
+- **`just script check-fixtures` proves EXPORT repeatability, not build determinism.**
   Regeneration finds the payloads already realised in the store, so it
   re-serialises, recompresses and re-signs them — it never rebuilds.
   A payload that built nondeterministically would be realised once and
@@ -964,7 +980,7 @@ not over-read:
   --rebuild`) is what covers that, and it is a **required step before
   the J2 baseline is recorded**. Neither proves byte-stability across
   machines or nixpkgs revisions; the lock file is the instrument for
-  that case. `just test` also verifies whichever tier is *published*,
+  that case. `check-fixtures` also verifies whichever tier is *published*,
   and a full tier satisfies a fast request — so on a warm machine it
   may verify four payloads while a cold CI run verifies three. The
   fast tier is the coverage that can be relied on; `just
@@ -982,8 +998,8 @@ not over-read:
 
 The fixture gate deliberately does **not** run inside `nix flake
 check`: the tree is generated and gitignored, so a sandboxed run would
-find no fixture and go vacuously green. It runs under `just test`
-(fast tier) and `just fixtures-large` (full tier, gates the 110 MiB
+find no fixture and go vacuously green. It runs as `just fixtures`
+then `just script check-fixtures` (fast tier) and `just fixtures-large` (full tier, gates the 110 MiB
 payload). Any CI must invoke those inside `nix develop`, not rely on
 `nix flake check` alone.
 
@@ -1269,7 +1285,7 @@ described:
   31 114 B, and the same response with a distinct per-content locator for
   every key is 58 910 B (~10% spare, the honest limit). Raising the cap
   to 1024 fails the TEST `a_full_batch_fits_the_wire_cap_with_headroom`
-  — `cargo build` still exits 0, so this is caught by `just test`, not
+  — `cargo build` still exits 0, so this is caught by `just cargo-test`, not
   by `just build`. (It was documented as "fails the build", which sends
   a reader to the wrong gate.) Over-cap is rejected, never truncated — on
   encode, on decode, in the responder, and in the compatibility shim.
@@ -1281,7 +1297,8 @@ The measured win lives in `just discovery` (or `profile_p2p.py
 --discovery-only`), whose honesty rules — both arms must ask about the
 same number of keys; the injected RTT must be recovered from the
 measurement, not trusted from the knob — are proven by mutation in
-`discoveryaxis --self-test`, which `just test` runs every cycle.
+`discoveryaxis --self-test`, which `just script profile_p2p --self-test`
+runs as a CI gate.
 
 ## Wave-2c experiment contract: two stages, training, then sealed holdout
 

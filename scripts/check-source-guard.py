@@ -19,7 +19,7 @@ check-independence.py.
 Limits, stated plainly. This is a substring scan, so `env!()`, a const, or
 string concatenation all evade it; it catches the accident, not the
 determined. It has no dependencies beyond the standard library precisely so it
-can run BOTH in `just lint` and as a flake check - the guard is about source,
+can run BOTH in the CI lint gate and as a flake check - the guard is about source,
 needs no fixture, and would be worth little if the only thing running it were
 a developer's local loop.
 
@@ -77,7 +77,7 @@ def main(argv: list[str]) -> int:
             print(f"  - {violation}", file=sys.stderr)
         print(
             "\nFixture- and dev-shell-dependent assertions belong in scripts/, "
-            "which runs under `just test` where both actually exist.",
+            "which runs under the CI test gate where both actually exist.",
             file=sys.stderr,
         )
         return 1

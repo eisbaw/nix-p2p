@@ -86,6 +86,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import signal
@@ -107,9 +108,11 @@ DEFAULT_TRACKED = REPO / "artifacts" / "decentralized-content-discovery-v1.json"
 EVIDENCE_SCENARIOS = ("s7-libp2p", "s7-libp2p-miss")
 REQUIRED_SCENARIOS = ("s7-libp2p", "s7-libp2p-miss")
 
-# The pod (from e2e_harness POD_PREFIX + "s7") whose netns carries the POSITIVE
+# The pod (e2e_harness POD_PREFIX + "-s7"; the prefix carries NIX_P2P_E2E_RUN_ID when
+# set, and the harness subprocess inherits our env) whose netns carries the POSITIVE
 # discovery arm's wire traffic. Its member containers all share one netns.
-PCAP_POD = "nix-p2p-e2e-s7"
+_RUN_ID = os.environ.get("NIX_P2P_E2E_RUN_ID", "")
+PCAP_POD = f"nix-p2p-e2e-{_RUN_ID}-s7" if _RUN_ID else "nix-p2p-e2e-s7"
 # The pod members the watcher will try to attach to, in order. All share the pod's
 # single netns, so any one is a valid capture point; the origin comes up first.
 PCAP_ATTACH_TARGETS = (

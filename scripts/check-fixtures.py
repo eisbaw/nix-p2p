@@ -108,7 +108,10 @@ def ok(message: str) -> None:
 def pinned_nix() -> str:
     root = os.environ.get("NIX_P2P_NIX")
     if not root:
-        fail("NIX_P2P_NIX not set - run inside: nix develop -c just test", code=2)
+        fail(
+            "NIX_P2P_NIX not set - run inside: nix develop -c just script check-fixtures",
+            code=2,
+        )
     binary = Path(root) / "bin" / "nix"
     if not binary.is_file():
         fail(f"NIX_P2P_NIX={root} has no bin/nix", code=2)

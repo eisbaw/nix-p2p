@@ -24,7 +24,7 @@ the installed `blake3` were somehow a keyed variant, this catches it before the
 fixture comparison and the whole run is meaningless.
 
 Fixtures-absent polarity (task-53). The generated fixture NAR bytes are NOT
-committed; they exist only after `just fixtures`. The `just test` gate depends
+committed; they exist only after `just fixtures`. The CI fixture checks depend
 on `fixtures`, so at the gate they are always present. If they are absent the
 addressed-unit byte cannot be value-checked - and a silent "nothing proven"
 skip is a fail-OPEN gate. So the DEFAULT is fail-CLOSED: absent fixtures exit 1

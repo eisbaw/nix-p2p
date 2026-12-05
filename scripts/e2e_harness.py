@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""E2E container harness: the canonical `just e2e` (task-5).
+"""E2E container harness: the canonical `just e2e-scenario` (task-5).
 
 Drives the real chain under test - client(real nix) -> daemon -> testproxy ->
 mock-origin - inside a rootless podman POD (host-verified: no Docker daemon;
@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import fcntl
 import json
 import lzma
 import os
@@ -67,10 +68,25 @@ from e2e_substituter_errors import scenario_substituter_errors
 
 # ---- constants -------------------------------------------------------------
 
-# A label stamped on every pod/container we create, so `e2e-clean` can find and
-# remove exactly our objects and nothing else on the host.
-PROJECT_LABEL = "nix-p2p-e2e=1"
-POD_PREFIX = "nix-p2p-e2e"
+# A label stamped on every pod/container/network we create, so cleanup can find and
+# remove exactly our objects and nothing else on the host. The key marks the project
+# (a blanket `--clean` filters on the key alone); the value names the RUN, so
+# concurrent runs on one host (parallel CI jobs) never tear each other down.
+# NIX_P2P_E2E_RUN_ID names the run and suffixes every pod/container/network name;
+# unset is the single default run (label value "1", names without a suffix).
+# Concurrent runs also need distinct NIX_P2P_E2E_HOST_PORT_BASE values (below).
+LABEL_KEY = "nix-p2p-e2e"
+RUN_ID = os.environ.get("NIX_P2P_E2E_RUN_ID", "")
+if RUN_ID and (RUN_ID == "1" or not re.fullmatch(r"[A-Za-z0-9_.-]{1,24}", RUN_ID)):
+    raise SystemExit(
+        f"e2e: NIX_P2P_E2E_RUN_ID={RUN_ID!r} must be 1-24 of [A-Za-z0-9_.-] "
+        "and not '1', the unset run's label value "
+        "(it becomes part of podman object names and a label value)"
+    )
+PROJECT_LABEL = f"{LABEL_KEY}={RUN_ID or '1'}"
+POD_PREFIX = f"{LABEL_KEY}-{RUN_ID}" if RUN_ID else LABEL_KEY
+# The image is content-addressed (tagged by its store hash), so every run shares it.
+IMAGE_REPO = "localhost/nix-p2p-e2e"
 
 # In-pod ports (binary defaults, so the chain needs no reconfiguration).
 ORIGIN_PORT = 8080
@@ -78,10 +94,14 @@ PROXY_PORT = 8081
 DAEMON_PORT = 8082
 # Host-published ports for host-side oracles (proxy admin, daemon cache-info).
 # NIX_P2P_E2E_HOST_PORT_BASE moves all three (default 18080), e.g. on a host whose own
-# deployed nix-p2p daemon already listens on 127.0.0.1:18082.
+# deployed nix-p2p daemon already listens on 127.0.0.1:18082. A run uses
+# base .. base + 1 + MAX_DAEMON_CHAIN, so concurrent runs need bases that far apart.
+# Every port-publishing pod also carries PORTS_LABEL: the base is owned by one run at
+# a time, so pods still carrying it at run start are a dead run's and hold our ports.
 HOST_ORIGIN = int(os.environ.get("NIX_P2P_E2E_HOST_PORT_BASE", "18080"))
 HOST_PROXY = HOST_ORIGIN + 1
 HOST_DAEMON = HOST_ORIGIN + 2
+PORTS_LABEL = f"{LABEL_KEY}.ports={HOST_ORIGIN}"
 # Ceiling on `daemon_chain=N` (task-11): daemon i takes in-pod port DAEMON_PORT+i
 # and host port HOST_DAEMON+i, so an unbounded N would eventually collide with
 # other host services. Depth-3 is the standing test; 32 is a generous band
@@ -97,7 +117,7 @@ DAEMON_STATE_MOUNT = "/srv/state"
 
 # The DoD honesty marker (Justfile `stub_marker`). A real harness with zero
 # scenarios registered is a stub pretending to pass; we print this and fail
-# closed if that ever happens, and `just e2e` succeeding proves it absent.
+# closed if that ever happens, and `just e2e-scenario` succeeding proves it absent.
 STUB_MARKER = "0 scenarios registered - NOT a pass"
 
 # The four fixture payloads (task-3 workload v1); the closure `app -> lib`
@@ -187,7 +207,7 @@ class HarnessError(RuntimeError):
     """A raisable Pod-seam failure - replaces die()'s process-exit control flow.
 
     die() used to sys.exit(code). That is correct for the top-level scenario
-    runner (`just e2e`) but wrong for the sweep INSTRUMENTS (profile_p2p,
+    runner (`just e2e-scenario`) but wrong for the sweep INSTRUMENTS (profile_p2p,
     scale_sweep, sizeaxis): those must invalidate a single sweep POINT and record
     WHY, not abandon a multi-hour run. The old workaround caught SystemExit and
     sniffed `code == 2`, which LOST the message (only a stderr scrollback pointer)
@@ -209,7 +229,7 @@ def die(message: str, code: int = 2) -> None:
 
     Deliberately does NOT print: printing is deferred to the boundaries. The
     top-level scenario/journey/measure runners translate HarnessError back to a
-    single `e2e: FATAL` line + `sys.exit(code)` (so `just e2e` is unchanged); the
+    single `e2e: FATAL` line + `sys.exit(code)` (so `just e2e-scenario` is unchanged); the
     sweep instruments catch it and record `str(err)` as the point's reason. A die
     that is caught-and-recorded therefore does not also spam stderr, and the
     message is never lost to a scrollback."""
@@ -241,6 +261,64 @@ def run(argv: list[str], *, check: bool = True, timeout: float | None = None):
             f"stdout: {result.stdout.strip()}\nstderr: {result.stderr.strip()}"
         )
     return result
+
+
+def _address_plan_lock_path() -> Path:
+    # Scoped like the conflict itself: one rootless podman instance per user, whose
+    # runtime dir is XDG_RUNTIME_DIR (podman's own fallback without it is /tmp).
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return Path(runtime) / f"nix-p2p-e2e-{os.getuid()}-address-plan.lock"
+
+
+@contextlib.contextmanager
+def address_plan_lock(pm: str, subnets: tuple[str, ...]):
+    """Hold the host-wide lock on the e2e's FIXED podman subnets (the 10.211.x and
+    203.0.113.0/24 address plans the multi-network topologies and their oracles are
+    written against). Podman refuses a second network on a subnet already in use, so
+    two concurrent runs of such a topology would collide; per-run names cannot help.
+
+    The lock is an flock, so the kernel releases it when its holder dies. Every network
+    on these subnets is created and removed under it, hence any key-labelled network
+    still on one of `subnets` once we hold the lock belongs to a run that died without
+    tearing down: it is reclaimed (`network rm -f` also removes its containers)."""
+    path = _address_plan_lock_path()
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(
+                f"e2e: another e2e run holds the podman address plan ({path}); waiting",
+                flush=True,
+            )
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        listing = run(
+            [
+                pm,
+                "network",
+                "ls",
+                "--filter",
+                f"label={LABEL_KEY}",
+                "--format",
+                "{{.Name}} {{range .Subnets}}{{.Subnet}} {{end}}",
+            ]
+        ).stdout
+        for line in listing.splitlines():
+            name, *in_use = line.split()
+            if set(in_use) & set(subnets):
+                print(f"e2e: reclaiming stale network {name} on {in_use}", flush=True)
+                run([pm, "network", "rm", "-f", name])
+        yield
+
+
+def create_on_address_plan(topology) -> contextlib.ExitStack:
+    """Run `topology._create()` holding the address-plan lock on `topology.SUBNETS`.
+    Returns the stack whose close() runs `topology.stop()` and then unlocks, so the
+    subnets stay locked until the networks are gone; on a raise it runs here."""
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(address_plan_lock(topology._pm, topology.SUBNETS))
+        stack.callback(topology.stop)
+        topology._create()
+        return stack.pop_all()
 
 
 def http_get(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
@@ -927,6 +1005,8 @@ class Pod:
                 self.pod,
                 "--label",
                 PROJECT_LABEL,
+                "--label",
+                PORTS_LABEL,
                 *publish,
             ]
         )
@@ -1813,11 +1893,11 @@ class Libp2pNetnsTopology:
 
     NET_C = f"{POD_PREFIX}-netns-c"
     NET_P = f"{POD_PREFIX}-netns-p"
-    # Fixed /24s + IPs. The e2e runner is serialised (the Justfile warns against
-    # running e2e/measure concurrently), so fixed names + a rm-first are
-    # collision-safe; a stale network from a crashed run is torn down in `_create`.
+    # Fixed /24s + IPs: `address_plan_lock` serialises them across concurrent runs
+    # and reclaims a crashed run's network; the names are per run (POD_PREFIX).
     SUBNET_C = "10.211.31.0/24"
     SUBNET_P = "10.211.32.0/24"
+    SUBNETS = (SUBNET_C, SUBNET_P)
     IP_CONSUMER = "10.211.31.10"
     IP_BOOT = "10.211.32.10"
     IP_PROVIDER = "10.211.32.11"
@@ -1860,11 +1940,11 @@ class Libp2pNetnsTopology:
         )
         if leaked:
             raise RuntimeError(f"AC#5 abort (netns): secret key(s) {leaked} present")
-        self._create()
+        self._held = create_on_address_plan(self)
         return self
 
     def __exit__(self, *_exc) -> None:
-        self.stop()
+        self._held.close()
 
     def _c(self, role: str) -> str:
         return f"{self.prefix}-{role}"
@@ -2291,6 +2371,7 @@ class Libp2pMdnsTopology:
     """
 
     SUBNET = "10.211.33.0/24"
+    SUBNETS = (SUBNET,)
     IP_ORIGIN = "10.211.33.13"
     IP_PROXY = "10.211.33.12"
     IP_PROVIDER = "10.211.33.11"
@@ -2357,11 +2438,11 @@ class Libp2pMdnsTopology:
         )
         if leaked:
             raise RuntimeError(f"AC#5 abort (mdns): secret key(s) {leaked} present")
-        self._create()
+        self._held = create_on_address_plan(self)
         return self
 
     def __exit__(self, *_exc) -> None:
-        self.stop()
+        self._held.close()
 
     def _c(self, role: str) -> str:
         return f"{self.prefix}-{role}"
@@ -2840,6 +2921,7 @@ class Libp2pLanShareServeTopology:
     """
 
     SUBNET = "10.211.34.0/24"
+    SUBNETS = (SUBNET,)
     IP_ORIGIN = "10.211.34.13"
     IP_PROXY = "10.211.34.12"
     IP_A = "10.211.34.11"  # server: bare lan-share, seeds, AC#2 auto-resolves this IP
@@ -2867,11 +2949,11 @@ class Libp2pLanShareServeTopology:
             raise RuntimeError(
                 f"AC#5 abort (lan-serve): secret key(s) {leaked} present"
             )
-        self._create()
+        self._held = create_on_address_plan(self)
         return self
 
     def __exit__(self, *_exc):
-        self.stop()
+        self._held.close()
 
     def _c(self, role):
         return f"{self.prefix}-{role}"
@@ -3270,11 +3352,12 @@ class Libp2pIsolationBridgeTopology:
     the exact codex leak — restored -> GREEN. The DIAL/identify legs are UNIT-mutation-proven at their
     production functions; their system-level single-mitigation RED is entangled by the layered
     defenses (needs a multi-mitigation revert + image rebuild), so they are corroboration/unit, not
-    faked system bites. Registered in E2E_FAST.
+    faked system bites. A CI gate (its own e2e job).
     """
 
     LAN_SUBNET = "10.211.34.0/24"
     PUB_SUBNET = "203.0.113.0/24"
+    SUBNETS = (LAN_SUBNET, PUB_SUBNET)
     # LAN net
     IP_LAN_ORIGIN = "10.211.34.13"
     IP_LAN_PROXY = "10.211.34.12"
@@ -3316,11 +3399,11 @@ class Libp2pIsolationBridgeTopology:
             raise RuntimeError(
                 f"AC#4 abort (isolation-bridge): secret key(s) {leaked} present"
             )
-        self._create()
+        self._held = create_on_address_plan(self)
         return self
 
     def __exit__(self, *_exc):
-        self.stop()
+        self._held.close()
 
     def _c(self, role):
         return f"{self.prefix}-{role}"
@@ -3341,10 +3424,8 @@ class Libp2pIsolationBridgeTopology:
         pm = self._pm
         for role in self.roles():
             run([pm, "rm", "-f", "--ignore", self._c(role)], check=False)
-        # TODO(TASK-280 validate): two networks with DISTINCT subnets so podman never rejects a
-        # duplicate-subnet coexistence (10.211.34.0/24 is also used by the cross-host-serve
-        # topology, but that scenario tears its net down first; if a run ever overlaps, bump the
-        # third octet here). Both are needed: the LAN net is RFC1918 (classifies LAN), the PUBLIC
+        # Two networks with DISTINCT subnets (10.211.34.0/24 is shared with the cross-host-serve
+        # topology; `address_plan_lock` keeps the two from coexisting across concurrent runs). Both are needed: the LAN net is RFC1918 (classifies LAN), the PUBLIC
         # net is TEST-NET-3 (classifies NON-LAN) — the whole exploit hinges on that split.
         run([pm, "network", "rm", "-f", self.LAN_NET], check=False)
         run([pm, "network", "rm", "-f", self.PUB_NET], check=False)
@@ -8293,7 +8374,7 @@ def scenario_libp2p_lan_share_isolation_bridge(ctx: Ctx, expect) -> None:
     dial paths emit no address-bearing log; coarse RUST_LOG maps non-exact-debug to INFO) — BOTH
     removed. Load-bearing SYSTEM bites: KEY + END-TO-END + the positive control + (c)'s presence
     disclosure. Remaining hard system bites (DIAL, cross-scope identify) tracked in TASK-295.
-    Registered in E2E_FAST.
+    A CI gate (its own e2e job).
     """
     fixtures = ctx.fixtures
     seed_dir, prov_seeds, target_sp = _s7_seeds(ctx, "isobridge", S7_TARGET)
@@ -9261,7 +9342,7 @@ SCENARIOS = [
     # a dual-homed standard `v1` bridge P meets over mDNS, P_pub is a PUBLIC `v1` leech bootstrapped
     # to X. SYSTEM bites: KEY leg (scope split -> get_providers(K) empty), END-TO-END (P_pub gets K
     # from public upstream, never from P), and (c) SERVE (P's deterministic LAN-CONFINED serve-gate
-    # disclosure). VALIDATED + registered in the Justfile E2E_FAST gate: reverting ONLY the scope split
+    # disclosure). VALIDATED + a CI gate (its own e2e job): reverting ONLY the scope split
     # positively logs the Kad provider-discovery leak and yields pub upstream.nar=0 (RED-at-HEAD ->
     # GREEN, codex-verified).
     # HONEST CAVEAT — the scope-split KEY+END-TO-END legs (+ (c)'s presence disclosure) are the
@@ -9275,7 +9356,7 @@ SCENARIOS = [
     # are tracked in TASK-295. Heavy tier (two-network dual-homed topology).
     ("libp2p-lan-share-isolation-bridge", scenario_libp2p_lan_share_isolation_bridge),
     # TASK-282 AC#5: adversarial/pathological/soak negative-control breadth (FIRST slice).
-    # BROAD/heavy tier (own recipe `just e2e-adversarial`), NOT the fast pre-commit loop.
+    # Heavy multi-container topologies; each runs as its own CI e2e job.
     # (1) a BOUNDED concurrency soak of the libp2p peer-serve path (coordinate TASK-14/247):
     #     SOAK_N overlapping clients served byte-identically with 0 upstream egress; the
     #     kill-P control (0 -> >=1 upstream) is the deterministic peer-serve-load-bearing bite.
@@ -9291,8 +9372,8 @@ SCENARIOS = [
     # (survives via the invisible S2 fallback). DIRECT evidence: this kill lands PRE-HEAD (a
     # fresh failure before B has a COMPLETE /nar/4 header, so B commits no HTTP 200); it proves
     # peer-path build-survival, NOT the committed-head mid-body Nix-retry (that is
-    # nix-midbody-abort-retry's job). Heavy tier (110 MiB store-realise + two peer serves); NOT
-    # in the fast loop - run via `--only libp2p-peer-kill-mid-nar` or the full `just e2e-full`.
+    # nix-midbody-abort-retry's job). Heavy tier (110 MiB store-realise + two peer serves); a CI
+    # gate as its own e2e job: `just e2e-scenario libp2p-peer-kill-mid-nar`.
     ("libp2p-peer-kill-mid-nar", scenario_libp2p_peer_kill_mid_nar),
 ]
 
@@ -9305,7 +9386,7 @@ def preflight_gate(out_root: Path | None = None) -> None:
     gate finding: never serve an unverified tree). --skip-determinism because
     the blob/sig/bite verification is what "unverified tree" means here;
     regeneration determinism is separately gated by `just fixtures-large`, which
-    `just e2e` depends on.
+    `just e2e-scenario` depends on.
 
     `out_root` MUST be the SAME publication root the caller then MEASURES/SERVES:
     a report that verifies the default tree but measures a custom `--out` tree is
@@ -9336,33 +9417,31 @@ def load_image() -> str:
         die("nix build .#e2e-image produced no output path")
     tarball = built[-1]
     tag = Path(tarball).name.split("-", 1)[0]
-    ref = f"localhost/{POD_PREFIX}:{tag}"
+    ref = f"{IMAGE_REPO}:{tag}"
     pm = podman()
     if run([pm, "image", "exists", ref], check=False).returncode == 0:
         return ref
     loaded = run([pm, "load", "-i", tarball])
-    # Parse "Loaded image: <name>" to find what to retag.
-    name = None
-    for line in (loaded.stdout + loaded.stderr).splitlines():
-        if ":" in line and "Loaded image" in line:
-            name = line.split(":", 1)[1].strip()
-            if name.startswith(" "):
-                name = name.strip()
-            name = line.split("image", 1)[1].lstrip(" (s):").strip()
-    if not name:
-        name = f"{POD_PREFIX}:latest"
+    # The flake leaves the image tag unset, so nixpkgs derives it from the content
+    # and the loaded name is unique to this image: a concurrent run loading a
+    # different build cannot retarget it before we tag (a fixed `:latest` could).
+    names = re.findall(r"Loaded image(?:\(s\))?: *(\S+)", loaded.stdout + loaded.stderr)
+    if not names:
+        die(f"podman load printed no image name: {loaded.stdout} {loaded.stderr}")
+    name = names[-1]
     run([pm, "tag", name, ref])
     return ref
 
 
-def cleanup_pods(reason: str = "") -> int:
-    """Remove every pod/container this harness created (the Ctrl-C leak trap and
-    `e2e-clean`). Targets ONLY our label - never the fixture tree, which the
-    generator owns."""
+def cleanup_pods(reason: str = "", label: str = PROJECT_LABEL) -> int:
+    """Remove every pod/container/network carrying `label` (the Ctrl-C leak trap and
+    `e2e-clean`). The default is THIS run's label, so a concurrent run's objects
+    are never touched; LABEL_KEY alone matches every run. Never touches the fixture
+    tree, which the generator owns."""
     pm = podman()
     removed = 0
     listing = run(
-        [pm, "pod", "ps", "--filter", f"label={PROJECT_LABEL}", "-q"], check=False
+        [pm, "pod", "ps", "--filter", f"label={label}", "-q"], check=False
     ).stdout.split()
     for pod_id in listing:
         run([pm, "pod", "rm", "-f", pod_id], check=False)
@@ -9370,7 +9449,7 @@ def cleanup_pods(reason: str = "") -> int:
     # Any stray labelled containers not in a pod (the S7 separate-netns topology
     # runs its daemons as standalone --network containers, not pod members).
     stray = run(
-        [pm, "ps", "-a", "--filter", f"label={PROJECT_LABEL}", "-q"], check=False
+        [pm, "ps", "-a", "--filter", f"label={label}", "-q"], check=False
     ).stdout.split()
     for cid in stray:
         run([pm, "rm", "-f", cid], check=False)
@@ -9378,7 +9457,7 @@ def cleanup_pods(reason: str = "") -> int:
     # networks per arm). Removed AFTER the containers that attach to them, so the
     # rm cannot fail on an in-use network. Label-scoped like everything else here.
     nets = run(
-        [pm, "network", "ls", "--filter", f"label={PROJECT_LABEL}", "-q"], check=False
+        [pm, "network", "ls", "--filter", f"label={label}", "-q"], check=False
     ).stdout.split()
     for net in nets:
         run([pm, "network", "rm", "-f", net], check=False)
@@ -9394,7 +9473,7 @@ def prune_images_and_volumes() -> None:
     BETWEEN scenarios, where pruning would delete the very image the next scenario
     needs). `image prune` (no `-a`) removes only DANGLING images - untagged layers
     orphaned by a rebuilt e2e image - so a still-referenced image is never touched;
-    a fresh `just e2e` reloads its image regardless. Rootless podman scopes both to
+    a fresh `just e2e-scenario` reloads its image regardless. Rootless podman scopes both to
     THIS user's objects. Podman prints the bytes it reclaimed."""
     pm = podman()
     print("e2e-clean: pruning dangling images")
@@ -9421,7 +9500,7 @@ def run_scenarios(ctx: Ctx, selected) -> int:
             # it sys.exit'd: propagate to the top-level translation, which
             # reproduces the historical exit code. MUST precede `except Exception`
             # (HarnessError is a RuntimeError) or a die would be demoted to a
-            # per-scenario check failure and `just e2e` would not exit 2.
+            # per-scenario check failure and `just e2e-scenario` would not exit 2.
             raise
         except SystemExit:
             raise
@@ -9430,9 +9509,8 @@ def run_scenarios(ctx: Ctx, selected) -> int:
         finally:
             cleanup_pods()  # never leak a pod between scenarios
         # Measured INSIDE the cleanup, so a scenario is charged for the pods it
-        # leaves behind. `just e2e` selects a subset of these by name, and that
-        # selection has to be defensible from timings rather than from a guess
-        # about which scenario "feels" slow.
+        # leaves behind, so the seconds that size each CI job's timeout come from
+        # timings rather than from a guess about which scenario "feels" slow.
         elapsed = time.monotonic() - started
         passed = bool(checks) and all(c.ok for c in checks)
         results.append((name, passed, checks, elapsed))
@@ -9494,14 +9572,21 @@ def main() -> int:
             print(name)
         return 0
     if args.clean:
-        cleanup_pods("(--clean)")
-        prune_images_and_volumes()
+        # A named run (CI's after_script) removes only its own objects; without
+        # NIX_P2P_E2E_RUN_ID this is the manual sweep of every run, plus the prune
+        # (which would also hit other users of this podman, so never per run).
+        if RUN_ID:
+            cleanup_pods(f"(--clean, run {RUN_ID})")
+        else:
+            cleanup_pods("(--clean, all runs)", label=LABEL_KEY)
+            prune_images_and_volumes()
         return 0
 
     preflight_gate()
     fixtures = resolve_fixtures(args.out.resolve())
     image = load_image()
-    cleanup_pods()  # clear any stale pods from a crashed prior run
+    cleanup_pods()  # clear stale pods from a crashed prior run with this run id
+    cleanup_pods(label=PORTS_LABEL)  # and a dead run's pods still holding our ports
 
     scratch = Path(os.environ.get("TMPDIR", "/tmp")) / f"nix-p2p-e2e-{os.getpid()}"
     scratch.mkdir(parents=True, exist_ok=True)
@@ -9530,7 +9615,7 @@ if __name__ == "__main__":
         # die() no longer exits the process; translate it back here so the
         # scenario runner keeps its historical contract (e.g. an unknown --only
         # scenario -> the single `e2e: FATAL` line + exit 2). This is the one
-        # place `just e2e` turns a Pod-seam failure into a process exit.
+        # place `just e2e-scenario` turns a Pod-seam failure into a process exit.
         print(f"e2e: FATAL - {err}", file=sys.stderr)
         sys.exit(err.code)
     except KeyboardInterrupt:
