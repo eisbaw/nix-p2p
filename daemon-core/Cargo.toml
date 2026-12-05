@@ -79,6 +79,11 @@ dhat = { version = "0.3", optional = true }
 # Per-phase request timing under the `request_timing` target (debug), off unless RUST_LOG
 # names it; the daemon-libp2p binary installs the subscriber.
 tracing = "0.1"
+# Raw-NAR fallback (TASK-353, daemon-core/src/raw_fallback.rs): a raw narinfo the daemon
+# handed out is backed by the upstream's compressed file, decompressed here. zstd (the
+# cache.nixos.org default) is already in the tree via peer-fabric; lzma-rs is pure Rust (xz).
+zstd = "0.13"
+lzma-rs = "0.3"
 
 [features]
 # Opt-in heap profiling for the `claim_wire_load` example (TASK-253 `just profile-ram`).

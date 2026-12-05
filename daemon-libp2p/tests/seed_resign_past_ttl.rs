@@ -306,6 +306,7 @@ async fn seed_stays_discoverable_and_fetchable_past_ttl_with_resign() {
         post_fetch_announce: None,
         observability: None,
         admin_listener: None,
+        upstream_files: None,
     };
     let fabric_dyn: Arc<dyn PeerFabric> = consumer.clone();
     let run_task = tokio::spawn(run(fabric_dyn, run_cfg));

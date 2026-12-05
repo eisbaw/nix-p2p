@@ -78,6 +78,10 @@ pub struct RunConfig {
     /// binary (OFF by default — `None` means no admin surface at all, the fail-safe posture). Served
     /// only when `observability` is also set, and torn down with `run` via the owned supervisor.
     pub admin_listener: Option<TcpListener>,
+    /// The upstream's narinfo and file endpoints that back a raw NAR URL when no peer can
+    /// serve it (TASK-310/353, [`crate::raw_fallback`]). `None`: a peer miss on a raw URL
+    /// goes to `upstream` as is.
+    pub upstream_files: Option<crate::raw_fallback::UpstreamFiles>,
 }
 
 /// Serve the Nix binary-cache frontend over `fabric` until the listener errors (or the
@@ -100,7 +104,29 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
         p2p = p2p.with_metrics(m.clone());
     }
     let p2p_source: Arc<dyn NarSource> = Arc::new(p2p);
-    let mut fallback = FallbackNarSource::new(p2p_source, cfg.upstream.clone());
+    let catalog = Arc::new(NarCatalog::new());
+    // A raw URL the daemon handed out is backed by the upstream's file when the peer fails or
+    // is over its bound (TASK-353); the peer is bounded only when that fallback exists.
+    let (primary, secondary): (Arc<dyn NarSource>, Arc<dyn NarSource>) = match cfg.upstream_files
+    {
+        Some(files) => {
+            let raw = Arc::new(crate::raw_fallback::UpstreamRawNar::new(
+                files.narinfo,
+                files.nar,
+                catalog.clone(),
+                cfg.upstream.clone(),
+            ));
+            (
+                Arc::new(crate::raw_fallback::BoundedRawPeer::new(
+                    p2p_source,
+                    raw.clone(),
+                )),
+                raw,
+            )
+        }
+        None => (p2p_source, cfg.upstream.clone()),
+    };
+    let mut fallback = FallbackNarSource::new(primary, secondary);
     if let Some(m) = &metrics {
         fallback = fallback.with_metrics(m.clone());
     }
@@ -135,7 +161,7 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
         nar,
         passthrough: cfg.passthrough,
         cache_info: cfg.cache_info,
-        catalog: Arc::new(NarCatalog::new()),
+        catalog,
         upstream_label: cfg.upstream_label,
         correlation: cfg.correlation,
         raw_serve,

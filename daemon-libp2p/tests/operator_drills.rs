@@ -202,6 +202,7 @@ async fn start_daemon(
         post_fetch_announce: announce,
         observability: Some(observability),
         admin_listener: Some(admin_listener),
+        upstream_files: None,
     };
     let task = tokio::spawn(async move {
         let _ = run(fabric, cfg).await;

@@ -51,6 +51,7 @@ mod fuzz;
 #[cfg(test)]
 mod prop_support;
 pub mod public_allowlist;
+pub mod raw_fallback;
 pub mod rewrite;
 pub mod run;
 pub mod server;
