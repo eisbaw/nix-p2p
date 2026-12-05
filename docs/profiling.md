@@ -1,10 +1,12 @@
 # Profiling & benchmark toolchain (TASK-253)
 
-The reusable CPU/RAM/wall-clock instrument for the **primary libp2p path**. This is
-**instrumentation only** — it produces no policy evidence, no PRD success claim, and gates
-nothing. The value-thesis measurement is TASK-237, a separate thing; the bespoke iroh-path
-harnesses (`scripts/profile_p2p.py`, task-65 fitters) are not what this replaces; their
-swarm/size arms refuse to run since the iroh backend was removed (re-port: TASK-330).
+The reusable CPU/RAM/wall-clock instrument for the **libp2p path**, followed by the
+measurements taken with it and with the heavier harnesses. The codec recipes are
+**instrumentation only** — they produce no policy evidence, no PRD success claim, and gate
+nothing. The peer-vs-CDN bytes measurement is in `docs/task-282-value-thesis.md`. The older
+bespoke harnesses (`scripts/profile_p2p.py`, task-65 fitters) ran on the removed iroh
+topology: `just profile` now runs only `--discovery-only` and `--self-test`, and its
+swarm/size/speedup arms refuse to start until they are ported to libp2p (TASK-330).
 
 ## What it targets
 
@@ -287,7 +289,7 @@ unit's state directory) can't be cleared by the caller, so a path is cold for th
 only once. The tool keeps a ledger of the hashes it has requested and never reuses one for
 a cold measurement.
 
-First run: one host, a profile with LAN trusted keys and `--lan-share-custom-builds`, two
+First run (before the LAN holdings exchange): one host, a profile with LAN trusted keys and `--lan-share-custom-builds`, two
 peers on a private tunnel (RTT 17-20 ms). This is a single topology, so read it as a
 profile, not a benchmark of record.
 
@@ -307,10 +309,12 @@ daemon and the control reuse upstream connections. Daemon vs control is like-for
 
 NAR transfers run concurrently (up to 11-16 in flight, mean 3.5-7 while busy), so NAR transfer
 is not where the overhead is. The overhead is per narinfo that misses the disk cache, and Nix
-resolves a closure level by level, so that cost multiplies:
+resolves a closure level by level, so that cost multiplies. The causes found then:
 
-- TASK-309: the LAN metadata lookup runs serially before the upstream fetch; it scans all of
-  /nix/store under a global lock, locally and on every peer.
+- TASK-309: the LAN metadata lookup ran serially before the upstream fetch and scanned all of
+  /nix/store under a global lock, locally and on every peer. Since replaced: the upstream is
+  asked after an RTT-derived head start and races the LAN, and peers answer from a store index
+  and pre-signed map ([lan-holdings.md](lan-holdings.md)).
 - TASK-314: leaf paths (narinfo without `References:`) are never written to the disk cache, so
   they pay the cold cost on every request.
 - TASK-310: when a peer declines or is unreachable after the narinfo was rewritten to raw, Nix
@@ -318,3 +322,43 @@ resolves a closure level by level, so that cost multiplies:
 - TASK-311: peers decline NAR serves as Busy under Nix's default 16 substitution jobs.
 - TASK-312: the daemon picks itself as the only provider and dials itself.
 - TASK-313: profile why peer hits are slower than the CDN.
+
+## lan-share overhead in podman (`just lan-overhead`)
+
+`scripts/lan_overhead.py` (its docstring has the topology and limits) asks what a lan-share
+`daemon-libp2p` costs when Nix puts it first. It runs offline in rootless podman: a
+synthetic signed upstream behind the testproxy shaped to a WAN (the shaping is asserted, not
+assumed), a content-free router, the consumer, a lan-share peer, and a loader for the busy
+arm. Arms: `direct` (Nix straight to the upstream), `control` (an `upstream-only` daemon in
+front: the daemon hop alone), then lan-share with the peer `absent`, holding the `full`
+closure, `healthy` (part of it), `busy` and `unreachable` (SIGSTOPped). It measures cold
+narinfo latency over a concurrency sweep and `nix-store --realise` walls, over a small and a
+50,000-entry store. Quick grid about 20 min; `--full` for the wide one; `--self-test` runs in
+`just test`. Results go to `artifacts/lan-overhead/<run>/`. Do not run it next to e2e,
+profile or scale-sweep: they compete for the CPU the numbers depend on.
+
+**The gate.** The run exits 1 when any non-direct arm is slower than `direct` on a metric
+(narinfo p50 and p99 per concurrency, realise wall, warm realise wall) by more than
+max(5% of direct, 10 ms, noise). Noise is |control − direct| for that metric in the same
+run: control runs none of the LAN code, so its deviation from direct is the host's
+run-to-run floor. Faster-than-direct metrics are listed, not gated.
+
+## NixOS VM tournament (`just vm-tournament`)
+
+`nixos/vm-tournament-test.nix` (header comment has the details) times `nix-store --realise`
+of a real nixpkgs closure through the deployed setup against Nix fetching straight from a
+cache.nixos.org-shaped upstream. Three KVM VMs: consumer and peer on a LAN vlan, both plus
+an nginx upstream on a WAN vlan that serves the locked closure verbatim (real narinfos and
+`.nar.zst` bodies). The upstream link is shaped from `nixos/vm-tournament/cdn-link.json`
+(`just vm-tournament-measure` measures this host's link to cache.nixos.org). Arms: `direct`,
+`none` (peer holds nothing), `half`, `full`, and `frozen` (full, peer daemon SIGSTOPped).
+Each arm runs cold and warm realisations; every number is integer milliseconds taken inside
+the consumer VM. It reports only; it gates nothing.
+
+`just vm-tournament [variant]` builds the flake attribute `vm-tournament[-variant]` and
+copies `results.json` / `results.txt` to `evidence/task-340/<time>-<attr>/`. Variants:
+`wg` (20 ms LAN), `small` (graphviz) and `large` (texliveSmall) closures, `small-wg`,
+`small-wg100` (100 ms LAN), `bloom` encodings, `probe` (adds iperf3 and peer NAR path link
+probes) and `quick-*` (one repeat, few arms). `just vm-tournament-lock --attr <attr>` locks
+a new closure from cache.nixos.org. Nix caches a result, so a re-run needs a changed input.
+Results so far: `evidence/task-335/`, `evidence/task-341/RESULTS.md`.
