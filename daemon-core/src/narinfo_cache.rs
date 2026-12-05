@@ -1494,7 +1494,7 @@ NarSize: 40";
     /// joined to a directory. It also pins the equivalence acceptance <=> (exact
     /// STORE_HASH_LEN AND every byte in NIX_BASE32), whose length half bites if
     /// the `!= STORE_HASH_LEN` guard is ever loosened. Determinism via
-    /// `crate::prop_support::runner` (fixed seed in `just test`).
+    /// `crate::prop_support::runner` (fixed seed in `just cargo-test`).
     #[test]
     fn prop_safe_key_containment_and_acceptance() {
         use proptest::prelude::*;

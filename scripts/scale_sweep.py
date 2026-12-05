@@ -58,7 +58,7 @@ never recorded as 0. An axis left with fewer than `scalefit.MIN_POINTS` DISTINCT
 valid n is reported as unfitted with the reason, never fitted on what survived.
 
 `--self-test` runs the pure logic (proc parsing, point validity, report
-assembly, the red-flag wiring) with NO containers, so `just test` covers the
+assembly, the red-flag wiring) with NO containers, so the CI test gate covers the
 honesty machinery on every cycle.
 """
 
@@ -1168,10 +1168,10 @@ def _synthetic_axis(name: str, variable: str, model: str, metric: str) -> Axis:
 def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads better here
     """Pure tests of the sweep's own logic: /proc parsing, knob readback,
     marker parsing, aggregation, report assembly and the red-flag wiring. No
-    containers, no nix - runs in the FAST `just test` tier.
+    containers, no nix - runs in the fast CI test tier.
 
     The fitter's own oracles live in `scalefit.py --self-test`; both are wired
-    into `just test`, and both prove their rules by MUTATION.
+    into the CI test gate, and both prove their rules by MUTATION.
     """
     ok = True
 

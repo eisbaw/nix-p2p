@@ -37,7 +37,7 @@ disk-constrained shared box, deferred deliberately this cycle, not overlooked.
 
 ## Cadence: BROAD only — never the fast loop
 
-Every target is a `#[test]` marked **`#[ignore]`**, so `just test` / `cargo test`
+Every target is a `#[test]` marked **`#[ignore]`**, so `just cargo-test` / `cargo test`
 (the fast loop) **never** runs it. They run **only** via:
 
 ```
@@ -47,7 +47,7 @@ just fuzz-smoke
 which is a **BROAD/SLOW tier** recipe (TESTING.md fast/slow split). It runs each
 target under a **bounded** `PROPTEST_CASES` with a `PROPTEST_FREE_SEED` (fresh
 entropy for exploration) and a wall-clock `timeout` guard, and **fails on any
-crash**. It is deliberately **not** wired into `just lint` or `just test`.
+crash**. It is deliberately **not** wired into any CI gate.
 
 ## Targets and invariants (beyond "doesn't panic")
 
@@ -89,7 +89,7 @@ When a target fails:
 4. **Fix the root cause**, not the symptom (per project standards).
 5. **Pin a regression.** Add a **non-`#[ignore]`** `#[test]` (a named
    `regression_*` case) that replays the minimal input through the production path,
-   so `just test` (the fast loop) guards it forever. This is what satisfies
+   so `just cargo-test` (the fast loop) guards it forever. This is what satisfies
    TASK-113 AC#4 ("every crash → a regression replayed by `just test`").
 
 This cycle found **no crash**: these surfaces already carry unit coverage (TASK-280
@@ -102,8 +102,8 @@ proof of absence.
 TASK-113 (coverage-guided fuzzing) is **folded into this work**:
 
 - **Kept:** a dedicated fuzz tier behind its own recipe, named SLOW/BROAD in
-  TESTING.md and kept out of `just test` (AC#1); ≥2 targets with real seed corpora
-  (AC#2 — here: 4 targets); the crash → committed-regression → `just test` replay
+  TESTING.md and kept out of `just cargo-test` (AC#1); ≥2 targets with real seed corpora
+  (AC#2 — here: 4 targets); the crash → committed-regression → `just cargo-test` replay
   path (AC#4); honest statement of what is *not* reached (AC#6); the toolchain
   decision recorded (AC#9 — stable proptest, nightly cargo-fuzz explicitly deferred
   with evidence).
@@ -113,4 +113,4 @@ TASK-113 (coverage-guided fuzzing) is **folded into this work**:
   picked up); they are not implemented.
 - **Preserved (AC#5):** the existing TASK-13/112 seeded loops (narinfo_cache
   `safe_key`, testproxy `cache.rs`, the narinfo-identity fuzz) are untouched and
-  still run in `just test`; this adds targets, it does not replace them.
+  still run in `just cargo-test`; this adds targets, it does not replace them.

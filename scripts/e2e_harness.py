@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""E2E container harness: the canonical `just e2e` (task-5).
+"""E2E container harness: the canonical `just e2e-scenario` (task-5).
 
 Drives the real chain under test - client(real nix) -> daemon -> testproxy ->
 mock-origin - inside a rootless podman POD (host-verified: no Docker daemon;
@@ -117,7 +117,7 @@ DAEMON_STATE_MOUNT = "/srv/state"
 
 # The DoD honesty marker (Justfile `stub_marker`). A real harness with zero
 # scenarios registered is a stub pretending to pass; we print this and fail
-# closed if that ever happens, and `just e2e` succeeding proves it absent.
+# closed if that ever happens, and `just e2e-scenario` succeeding proves it absent.
 STUB_MARKER = "0 scenarios registered - NOT a pass"
 
 # The four fixture payloads (task-3 workload v1); the closure `app -> lib`
@@ -207,7 +207,7 @@ class HarnessError(RuntimeError):
     """A raisable Pod-seam failure - replaces die()'s process-exit control flow.
 
     die() used to sys.exit(code). That is correct for the top-level scenario
-    runner (`just e2e`) but wrong for the sweep INSTRUMENTS (profile_p2p,
+    runner (`just e2e-scenario`) but wrong for the sweep INSTRUMENTS (profile_p2p,
     scale_sweep, sizeaxis): those must invalidate a single sweep POINT and record
     WHY, not abandon a multi-hour run. The old workaround caught SystemExit and
     sniffed `code == 2`, which LOST the message (only a stderr scrollback pointer)
@@ -229,7 +229,7 @@ def die(message: str, code: int = 2) -> None:
 
     Deliberately does NOT print: printing is deferred to the boundaries. The
     top-level scenario/journey/measure runners translate HarnessError back to a
-    single `e2e: FATAL` line + `sys.exit(code)` (so `just e2e` is unchanged); the
+    single `e2e: FATAL` line + `sys.exit(code)` (so `just e2e-scenario` is unchanged); the
     sweep instruments catch it and record `str(err)` as the point's reason. A die
     that is caught-and-recorded therefore does not also spam stderr, and the
     message is never lost to a scrollback."""
@@ -3352,7 +3352,7 @@ class Libp2pIsolationBridgeTopology:
     the exact codex leak — restored -> GREEN. The DIAL/identify legs are UNIT-mutation-proven at their
     production functions; their system-level single-mitigation RED is entangled by the layered
     defenses (needs a multi-mitigation revert + image rebuild), so they are corroboration/unit, not
-    faked system bites. Registered in E2E_FAST.
+    faked system bites. A CI gate (its own e2e job).
     """
 
     LAN_SUBNET = "10.211.34.0/24"
@@ -8374,7 +8374,7 @@ def scenario_libp2p_lan_share_isolation_bridge(ctx: Ctx, expect) -> None:
     dial paths emit no address-bearing log; coarse RUST_LOG maps non-exact-debug to INFO) — BOTH
     removed. Load-bearing SYSTEM bites: KEY + END-TO-END + the positive control + (c)'s presence
     disclosure. Remaining hard system bites (DIAL, cross-scope identify) tracked in TASK-295.
-    Registered in E2E_FAST.
+    A CI gate (its own e2e job).
     """
     fixtures = ctx.fixtures
     seed_dir, prov_seeds, target_sp = _s7_seeds(ctx, "isobridge", S7_TARGET)
@@ -9342,7 +9342,7 @@ SCENARIOS = [
     # a dual-homed standard `v1` bridge P meets over mDNS, P_pub is a PUBLIC `v1` leech bootstrapped
     # to X. SYSTEM bites: KEY leg (scope split -> get_providers(K) empty), END-TO-END (P_pub gets K
     # from public upstream, never from P), and (c) SERVE (P's deterministic LAN-CONFINED serve-gate
-    # disclosure). VALIDATED + registered in the Justfile E2E_FAST gate: reverting ONLY the scope split
+    # disclosure). VALIDATED + a CI gate (its own e2e job): reverting ONLY the scope split
     # positively logs the Kad provider-discovery leak and yields pub upstream.nar=0 (RED-at-HEAD ->
     # GREEN, codex-verified).
     # HONEST CAVEAT — the scope-split KEY+END-TO-END legs (+ (c)'s presence disclosure) are the
@@ -9356,7 +9356,7 @@ SCENARIOS = [
     # are tracked in TASK-295. Heavy tier (two-network dual-homed topology).
     ("libp2p-lan-share-isolation-bridge", scenario_libp2p_lan_share_isolation_bridge),
     # TASK-282 AC#5: adversarial/pathological/soak negative-control breadth (FIRST slice).
-    # BROAD/heavy tier (own recipe `just e2e-adversarial`), NOT the fast pre-commit loop.
+    # Heavy multi-container topologies; each runs as its own CI e2e job.
     # (1) a BOUNDED concurrency soak of the libp2p peer-serve path (coordinate TASK-14/247):
     #     SOAK_N overlapping clients served byte-identically with 0 upstream egress; the
     #     kill-P control (0 -> >=1 upstream) is the deterministic peer-serve-load-bearing bite.
@@ -9372,8 +9372,8 @@ SCENARIOS = [
     # (survives via the invisible S2 fallback). DIRECT evidence: this kill lands PRE-HEAD (a
     # fresh failure before B has a COMPLETE /nar/4 header, so B commits no HTTP 200); it proves
     # peer-path build-survival, NOT the committed-head mid-body Nix-retry (that is
-    # nix-midbody-abort-retry's job). Heavy tier (110 MiB store-realise + two peer serves); NOT
-    # in the fast loop - run via `--only libp2p-peer-kill-mid-nar` or the full `just e2e-full`.
+    # nix-midbody-abort-retry's job). Heavy tier (110 MiB store-realise + two peer serves); a CI
+    # gate as its own e2e job: `just e2e-scenario libp2p-peer-kill-mid-nar`.
     ("libp2p-peer-kill-mid-nar", scenario_libp2p_peer_kill_mid_nar),
 ]
 
@@ -9386,7 +9386,7 @@ def preflight_gate(out_root: Path | None = None) -> None:
     gate finding: never serve an unverified tree). --skip-determinism because
     the blob/sig/bite verification is what "unverified tree" means here;
     regeneration determinism is separately gated by `just fixtures-large`, which
-    `just e2e` depends on.
+    `just e2e-scenario` depends on.
 
     `out_root` MUST be the SAME publication root the caller then MEASURES/SERVES:
     a report that verifies the default tree but measures a custom `--out` tree is
@@ -9473,7 +9473,7 @@ def prune_images_and_volumes() -> None:
     BETWEEN scenarios, where pruning would delete the very image the next scenario
     needs). `image prune` (no `-a`) removes only DANGLING images - untagged layers
     orphaned by a rebuilt e2e image - so a still-referenced image is never touched;
-    a fresh `just e2e` reloads its image regardless. Rootless podman scopes both to
+    a fresh `just e2e-scenario` reloads its image regardless. Rootless podman scopes both to
     THIS user's objects. Podman prints the bytes it reclaimed."""
     pm = podman()
     print("e2e-clean: pruning dangling images")
@@ -9500,7 +9500,7 @@ def run_scenarios(ctx: Ctx, selected) -> int:
             # it sys.exit'd: propagate to the top-level translation, which
             # reproduces the historical exit code. MUST precede `except Exception`
             # (HarnessError is a RuntimeError) or a die would be demoted to a
-            # per-scenario check failure and `just e2e` would not exit 2.
+            # per-scenario check failure and `just e2e-scenario` would not exit 2.
             raise
         except SystemExit:
             raise
@@ -9509,9 +9509,8 @@ def run_scenarios(ctx: Ctx, selected) -> int:
         finally:
             cleanup_pods()  # never leak a pod between scenarios
         # Measured INSIDE the cleanup, so a scenario is charged for the pods it
-        # leaves behind. `just e2e` selects a subset of these by name, and that
-        # selection has to be defensible from timings rather than from a guess
-        # about which scenario "feels" slow.
+        # leaves behind, so the seconds that size each CI job's timeout come from
+        # timings rather than from a guess about which scenario "feels" slow.
         elapsed = time.monotonic() - started
         passed = bool(checks) and all(c.ok for c in checks)
         results.append((name, passed, checks, elapsed))
@@ -9616,7 +9615,7 @@ if __name__ == "__main__":
         # die() no longer exits the process; translate it back here so the
         # scenario runner keeps its historical contract (e.g. an unknown --only
         # scenario -> the single `e2e: FATAL` line + exit 2). This is the one
-        # place `just e2e` turns a Pod-seam failure into a process exit.
+        # place `just e2e-scenario` turns a Pod-seam failure into a process exit.
         print(f"e2e: FATAL - {err}", file=sys.stderr)
         sys.exit(err.code)
     except KeyboardInterrupt:

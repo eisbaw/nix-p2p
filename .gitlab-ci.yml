@@ -1,26 +1,23 @@
 # nix-p2p CI on the homelab GitLab (10.200.200.10), mirroring .github/workflows/ci.yml.
 #
-# Same rule as the GitHub workflow: every gate step is `nix develop -c just <recipe>`
-# and nothing else, so a CI failure reproduces locally with the identical command.
+# Every gate step is `nix develop -c just <recipe>` and nothing else, so a CI failure
+# reproduces locally with the identical command. Each recipe does one thing and each
+# runs as its own job: this file is the list of what gates a change. No job consumes
+# another's output, so every job has `needs: []` and they all fan out over the
+# runner's slots at once; stages only group them for reading.
 #
 # Runner: the instance runner `ci-nix` (tags nix, linux/nix, kvm), a shell executor
 # with the host's Nix store and podman, shared with other projects. No image to pin;
 # `nix develop` supplies the toolchain. The dev shell keeps CARGO_TARGET_DIR under the
-# runner user's ~/.cache, so builds carry over between jobs and pipelines.
+# runner user's ~/.cache, so builds carry over between jobs and pipelines; cargo jobs
+# running at once take turns on that directory's lock.
 #
-# Jobs (as on GitHub):
-#   fast-gate         build, lint, test, commit-msg policy. Blocking.
-#   audit             cargo-deny; allow_failure while TASK-236's advisories are open.
-#   e2e               the rootless-podman integration oracle (fast set + full set).
-#   upstream-routing  NixOS VM regression for systemd interface confinement (needs kvm).
-#   vm-tests          the broader NixOS VM truth layers; manual only, never on push.
-#
-# Heavy jobs run in parallel, also across pipelines; nothing serialises them. The VM
-# jobs are nix builds (own sandbox and QEMU network each, nix locks shared outputs).
-# Concurrent e2e jobs share one rootless podman, isolated by the harness: per-job
-# NIX_P2P_E2E_RUN_ID (pod/container/network names and the label that cleanup is
-# scoped to), per-slot host ports, and an flock around the fixed podman subnets the
-# multi-network scenarios need (those scenarios alone take turns across jobs).
+# e2e: one job per scenario. Concurrent e2e jobs share one rootless podman, isolated
+# by the harness: per-job NIX_P2P_E2E_RUN_ID (pod/container/network names and the
+# label that cleanup is scoped to), per-slot host ports, and an flock around the fixed
+# podman subnets the multi-network scenarios need. Those scenarios are the
+# `e2e-address-plan` jobs: they take turns with each other, across pipelines too.
+# scripts/check-ci-scenarios.py fails when a registered scenario has no job here.
 
 workflow:
   auto_cancel:
@@ -40,31 +37,150 @@ variables:
   GIT_DEPTH: "0"
 
 stages:
-  - gate
-  - integration
+  - lint
+  - test
+  - e2e
+  - vm
 
-fast-gate:
-  stage: gate
-  timeout: 90m
+# ---- lint ----
+
+build:
+  stage: lint
+  needs: []
+  timeout: 60m
   script:
     - nix develop -c just build
-    - nix develop -c just lint
-    - nix develop -c just test
+
+clippy:
+  stage: lint
+  needs: []
+  timeout: 60m
+  script:
+    - nix develop -c just clippy
+
+fmt-check:
+  stage: lint
+  needs: []
+  timeout: 15m
+  script:
+    - nix develop -c just fmt-check
+
+ruff-check:
+  stage: lint
+  needs: []
+  timeout: 15m
+  script:
+    - nix develop -c just ruff-check
+
+ruff-format-check:
+  stage: lint
+  needs: []
+  timeout: 15m
+  script:
+    - nix develop -c just ruff-format-check
+
+mainline-client-only-oracle:
+  stage: lint
+  needs: []
+  timeout: 30m
+  script:
+    - nix develop -c just mainline-client-only-oracle
+
+# Source-policy guards. A `--self-test` entry proves its guard bites; the bare entry
+# runs the real scan. Rationale for each lives in the script's docstring.
+lint-script:
+  stage: lint
+  needs: []
+  timeout: 15m
+  parallel:
+    matrix:
+      - SCRIPT:
+          - check-independence
+          - check_shaping_out_of_daemon
+          - check-no-floats
+          - check-source-guard
+          - check-lock-sources
+          - check-discovery-no-shortcut --self-test
+          - check-discovery-no-shortcut
+          - check-public-dht-isolation --self-test
+          - check-public-dht-isolation
+          - check-mainline-client-only --self-test
+          - check-mainline-client-only
+          - check-streaming-manifest --self-test
+          - check-streaming-manifest
+          - check-nixos-os-limits --self-test
+          - check-nixos-os-limits
+          - check-ci-scenarios --self-test
+          - check-ci-scenarios
+  script:
+    # Unquoted on purpose: an entry is a script name plus its arguments.
+    - nix develop -c just script $SCRIPT
+
+check-commit-msg:
+  stage: lint
+  needs: []
+  timeout: 15m
+  script:
     # The recipe falls back to HEAD when the base is absent (first push, new branch).
     - nix develop -c just check-commit-msg "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-$CI_COMMIT_BEFORE_SHA}..HEAD"
 
 audit:
-  stage: gate
+  stage: lint
+  needs: []
   timeout: 30m
-  # RED against real RustSec advisories tracked in TASK-236; visible, not blocking.
+  # Advisories are published independently of any diff, so a new one would block
+  # unrelated changes; it stays visible here without blocking.
   allow_failure: true
   script:
     - nix develop -c just audit
 
-e2e:
-  stage: integration
-  needs: [fast-gate]
-  timeout: 3h
+# ---- test ----
+
+cargo-test:
+  stage: test
+  needs: []
+  timeout: 60m
+  script:
+    - nix develop -c just cargo-test
+
+rewrite-realnix:
+  stage: test
+  needs: []
+  timeout: 60m
+  script:
+    - nix develop -c just rewrite-realnix
+
+# Container-free checks over the fast fixture tier and the evidence instruments'
+# self-tests (each proves its oracle bites by mutation). Every entry gets the
+# fixture tier, which is cheap when warm, rather than tracking which ones read it.
+test-script:
+  stage: test
+  needs: []
+  timeout: 30m
+  parallel:
+    matrix:
+      - SCRIPT:
+          - check-fixtures
+          - check-golden-vectors --self-test
+          - check-golden-vectors
+          - check-content-key-derivation
+          - check-provider-record-libp2p-tag2
+          - measure --self-test
+          - scalefit --self-test
+          - scale_sweep --self-test
+          - decentralized_discovery_evidence --self-test
+          - profile_p2p --self-test
+          - lan_overhead --self-test
+          - prop_tests --check
+  script:
+    - nix develop -c just fixtures
+    - nix develop -c just script $SCRIPT
+
+# ---- e2e: one job per scenario ----
+
+.e2e:
+  stage: e2e
+  needs: []
   variables:
     # Names this job's podman objects; after_script cleans exactly these.
     NIX_P2P_E2E_RUN_ID: "$CI_JOB_ID"
@@ -72,21 +188,92 @@ e2e:
     # A run publishes base..base+33 on 127.0.0.1. CI_CONCURRENT_ID is unique among the
     # runner's running jobs, so a stride of 100 keeps concurrent e2e jobs apart (and the
     # harness clears a dead job's pods left on its slot). Below 48 concurrent slots the
-    # ports stay under the kernel's ephemeral range (32768+),
-    # and off 18080, where a host nix-p2p daemon may listen. Locally the default is 18080.
+    # ports stay under the kernel's ephemeral range (32768+), and off 18080, where a
+    # host nix-p2p daemon may listen. Locally the default is 18080.
     - export NIX_P2P_E2E_HOST_PORT_BASE=$((28000 + 100 * CI_CONCURRENT_ID))
-    - echo "e2e run ${NIX_P2P_E2E_RUN_ID}, host ports from ${NIX_P2P_E2E_HOST_PORT_BASE}"
+    - echo "e2e ${SCENARIO}, run ${NIX_P2P_E2E_RUN_ID}, host ports from ${NIX_P2P_E2E_HOST_PORT_BASE}"
   script:
-    - nix develop -c just e2e '--only libp2p-lan-share-isolation-bridge'
-    - nix develop -c just e2e '--only substituter-errors'
-    - nix develop -c just e2e
-    - nix develop -c just e2e-full
+    - nix develop -c just e2e-scenario "$SCENARIO"
   after_script:
     - nix develop -c just e2e-clean || true
 
+# Scenarios on per-run podman networks: they run fully in parallel. The timeout
+# covers a cold e2e image build plus the longest scenario under load.
+e2e:
+  extends: .e2e
+  timeout: 30m
+  parallel:
+    matrix:
+      - SCENARIO:
+          - libp2p-lan-custom-build
+          - libp2p-lan-custom-private-bootstrap
+          - topology
+          - nix-midbody-abort-retry
+          - s1-byte-and-counts
+          - narinfo-default-cache-offload
+          - s2-fallback
+          - substituter-errors
+          - daemon-positive-control
+          - tamper-corrupt-sig
+          - tamper-foreign-key
+          - tamper-narhash
+          - corrupt-nar
+          - absent-404
+          - crash-daemon-absent
+          - crash-kill-mid-nar
+          - crash-kill-during-narinfo
+          - crash-kill-between-narinfo-nar
+          - crash-sigstop-stall
+          - crash-keepalive-desync
+          - chain-s1-and-counts
+          - chain-corrupt-bite
+          - chain-absent-404
+          - chain-timeout-invariant
+          - chain-kill-middle-daemon
+          - fault-depth-matrix
+          - chain-timeout-boundary
+          - s7-libp2p
+          - libp2p-bootstrap-outage
+          - s7-libp2p-miss
+          - s8-libp2p-store
+          - s9-libp2p-grow
+          - s10-libp2p-seed-and-grow
+          - libp2p-leech
+          - libp2p-concurrency-soak
+          - libp2p-dead-holder
+          - libp2p-peer-kill-mid-nar
+
+# Scenarios on the fixed podman subnets: each holds the address-plan flock while its
+# networks exist, so these queue behind each other; the timeout covers the queue.
+e2e-address-plan:
+  extends: .e2e
+  timeout: 60m
+  parallel:
+    matrix:
+      - SCENARIO:
+          - s7-libp2p-netns
+          - libp2p-mdns-bootstrap
+          - libp2p-mdns-scope-isolation
+          - libp2p-lan-share-zeroconfig
+          - libp2p-lan-share-cross-host-serve
+          - libp2p-lan-share-isolation-bridge
+
+# An instrument, not a gate: mDNS + kad discovery latency to evidence/task-272/
+# (docs/profiling.md). Uses the fixed-subnet mDNS topology. Manual only.
+discovery-latency:
+  extends: .e2e
+  timeout: 60m
+  variables:
+    SCENARIO: measure-discovery-latency
+  rules:
+    - when: manual
+      allow_failure: true
+
+# ---- vm ----
+
 upstream-routing:
-  stage: integration
-  needs: [fast-gate]
+  stage: vm
+  needs: []
   timeout: 60m
   tags:
     - linux/nix
@@ -94,9 +281,10 @@ upstream-routing:
   script:
     - nix develop -c just e2e-vm upstream-routing-vm-test
 
-vm-tests:
-  stage: integration
-  needs: [fast-gate]
+# The broader NixOS VM truth layers: manual only, never on push.
+e2e-vm:
+  stage: vm
+  needs: []
   timeout: 3h
   tags:
     - linux/nix
@@ -106,4 +294,16 @@ vm-tests:
       allow_failure: true
   script:
     - nix develop -c just e2e-vm
+
+e2e-nat-vm:
+  stage: vm
+  needs: []
+  timeout: 3h
+  tags:
+    - linux/nix
+    - kvm
+  rules:
+    - when: manual
+      allow_failure: true
+  script:
     - nix develop -c just e2e-nat-vm

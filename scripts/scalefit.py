@@ -4,7 +4,7 @@
 STANDALONE BY DESIGN. This module imports nothing but the Python standard
 library - no numpy/scipy (the pinned env is `python3.withPackages [cryptography
 blake3]`, flake.nix), no containers, no `e2e_harness`. That is what lets it be
-(a) unit-tested in the FAST `just test` tier and (b) imported by a different
+(a) unit-tested in the fast CI test tier and (b) imported by a different
 sweep runner: task-18 points it at concurrent-client count and chain depth,
 task-42 will point the SAME fitter at peer count. The sweep runner supplies
 (n, y) samples; this module owns the statistics and the honesty rules.
@@ -987,7 +987,7 @@ def red_flags_for(models: dict) -> list[dict]:
     return flags
 
 
-# ---- self-test (pure; no containers, wired into `just test`) ----------------
+# ---- self-test (pure; no containers, wired into the CI test gate) ----------------
 
 
 def _synthetic(

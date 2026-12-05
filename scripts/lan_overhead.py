@@ -102,7 +102,7 @@ import sizeaxis as sz
 
 # ---- constants --------------------------------------------------------------
 
-# Own label, not e2e's PROJECT_LABEL: `just e2e` clears its label at start, and a run sharing
+# Own label, not e2e's PROJECT_LABEL: `just e2e-scenario` clears its label at start, and a run sharing
 # it would be torn down mid-grid by any e2e/profile/scale-sweep started meanwhile.
 LABEL = "nix-p2p-lan-overhead=1"
 PREFIX = "nix-p2p-lan-overhead"

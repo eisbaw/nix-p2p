@@ -246,7 +246,7 @@ unmeasured leg. This is the first real measurement of the **shipped** libp2p dis
 mDNS peer-discovery + kad `get_providers` — in **integer milliseconds**. It is produced, not
 modelled: `fabric-libp2p` emits a `DISCOVERY-LATENCY-*` `tracing::info!` marker at each real
 boundary (`swarm.rs`), `daemon-libp2p` installs the subscriber when `RUST_LOG` is
-set (TASK-272 `init_tracing`), and `just discovery-latency` drives a real two-node zero-bootstrap
+set (TASK-272 `init_tracing`), and `just e2e-scenario measure-discovery-latency` drives a real two-node zero-bootstrap
 mDNS fetch and parses the integers **from the raw daemon logs** into `evidence/task-272/`
 (`discovery-latency.json` + `lp-provider.log` / `lp-consumer.log`).
 
@@ -333,8 +333,8 @@ arm. Arms: `direct` (Nix straight to the upstream), `control` (an `upstream-only
 front: the daemon hop alone), then lan-share with the peer `absent`, holding the `full`
 closure, `healthy` (part of it), `busy` and `unreachable` (SIGSTOPped). It measures cold
 narinfo latency over a concurrency sweep and `nix-store --realise` walls, over a small and a
-50,000-entry store. Quick grid about 20 min; `--full` for the wide one; `--self-test` runs in
-`just test`. Results go to `artifacts/lan-overhead/<run>/`. Do not run it next to e2e,
+50,000-entry store. Quick grid about 20 min; `--full` for the wide one; `--self-test` is a CI
+gate (`just script lan_overhead --self-test`). Results go to `artifacts/lan-overhead/<run>/`. Do not run it next to e2e,
 profile or scale-sweep: they compete for the CPU the numbers depend on.
 
 **The gate.** The run exits 1 when any non-direct arm is slower than `direct` on a metric

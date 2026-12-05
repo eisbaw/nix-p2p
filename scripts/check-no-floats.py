@@ -11,7 +11,7 @@ report field). The Rust trust path (daemon/fabric) is already integer-by-type;
 the remaining risk lives in the Python measurement/evidence/gate scripts, and
 nothing prevented a float from creeping back into a gate. This guard is that
 prevention, in the shape of `check-independence.py`/`check_shaping_out_of_daemon.py`:
-a CI check wired into `just lint`, proven non-vacuous by a self-test that BITES.
+a CI lint gate (`just script check-no-floats`), proven non-vacuous by a self-test that BITES.
 
 WHAT IT FLAGS (AST, not regex):
 
