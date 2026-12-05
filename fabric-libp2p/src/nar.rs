@@ -1859,6 +1859,8 @@ async fn serve_stream_with_process_pools<S>(
                     // The honest per-bound accounting is `refused_amplification`.
                     gate.refused_amplification.fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(
+                        target: "serve_decline",
+                        bound = "amplification",
                         %content,
                         %peer,
                         declared = source.declared_size,
@@ -2813,6 +2815,13 @@ impl ServeGate {
             && !shaper.admit_upload()
         {
             self.refused_upload_rate.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                target: "serve_decline",
+                %content,
+                declared,
+                bound = "upload_rate",
+                "libp2p serve: declined Busy - this window's upload-rate budget is spent"
+            );
             return Err(NarResponse::Declined(DeclineReason::Busy));
         }
         // Reserve against the in-flight ceiling with a CAS loop (TASK-193). Before this
@@ -2830,6 +2839,14 @@ impl ServeGate {
             };
             if want > self.budget.max_inflight_bytes_uncompressed_nar {
                 self.declined_busy.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    target: "serve_decline",
+                    %content,
+                    declared,
+                    inflight = held,
+                    bound = "inflight_bytes",
+                    "libp2p serve: declined Busy - in-flight byte ceiling full"
+                );
                 return Err(NarResponse::Declined(DeclineReason::Busy));
             }
             if self

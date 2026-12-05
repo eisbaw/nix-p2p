@@ -1,0 +1,80 @@
+warning: Git tree '/home/mpedersen/topics/nix-p2p-task-348' is dirty
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+"${NIX_P2P_PYTHON}/bin/python3" scripts/gen-fixtures.py --large
+copying 1 paths...
+copying path '/nix/store/0a0lslqb6gbqnj6xqjlaljjqg6kgb3wz-nix-p2p-fixture-lib' to 'file:///home/mpedersen/topics/nix-p2p-task-348/fixtures/out/generations/.building.1796463743980614828-3021776/cache'...
+copying 1 paths...
+copying path '/nix/store/l30jg5xg904s62jvw5znmr682xpr993c-nix-p2p-fixture-app' to 'file:///home/mpedersen/topics/nix-p2p-task-348/fixtures/out/generations/.building.1796463743980614828-3021776/cache'...
+copying 1 paths...
+copying path '/nix/store/n4gcfilnaljqkqsadj7mcwyd6p0rvv0c-nix-p2p-fixture-zstd' to 'file:///home/mpedersen/topics/nix-p2p-task-348/fixtures/out/generations/.building.1796463743980614828-3021776/cache'...
+copying 1 paths...
+copying path '/nix/store/537fv8f7v6i3qq7l6yrcmcc54kdccd4x-nix-p2p-fixture-big' to 'file:///home/mpedersen/topics/nix-p2p-task-348/fixtures/out/generations/.building.1796463743980614828-3021776/cache'...
+gen-fixtures: published gen-d2ab43402b88715a
+gen-fixtures: nix-p2p-fixture-workload-v1 tier=full paths=4 -> /home/mpedersen/topics/nix-p2p-task-348/fixtures/out/generations/gen-d2ab43402b88715a
+"${NIX_P2P_PYTHON}/bin/python3" scripts/check-fixtures.py --require-tier full
+check-fixtures: verifying nix-p2p-fixture-workload-v1 tier=full paths=4 at /home/mpedersen/topics/nix-p2p-task-348/fixtures/out/generations/gen-d2ab43402b88715a
+check-fixtures: ok - TESTING.md records workload version nix-p2p-fixture-workload-v1
+check-fixtures: ok - is the pinned workload for tier=full: 4 payload(s), metadata and NAR bytes verified against the generation's own lock.json
+check-fixtures: ok - client trusted-public-keys is exactly [nix-p2p-test-1:empdFBu9wVZG12rPKToHMOTsU1qzWzeCcLdq/KQH0JQ=]
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.LAQm6Q/nix-p2p-collector-bites-r981njs9/locked; retained ['gen-current', 'gen-previous']
+check-fixtures: ok - collector shares publication locking, retains current+previous, and refuses absent-anchor, unowned, malformed, or symlink-redirected roots
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-wiu8e5nh/malformed/generations/gen-5d7eeaa6c216842d
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-wiu8e5nh/dangling/generations/gen-5d7eeaa6c216842d
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-wiu8e5nh/both-invalid/generations/gen-5d7eeaa6c216842d
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-wiu8e5nh/both-invalid; retained ['gen-5d7eeaa6c216842d']
+gen-fixtures: repair-control-v1 already published at /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-wiu8e5nh/warm-malformed-previous/generations/gen-warm-current - reused
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-wiu8e5nh/warm-malformed-previous; retained ['gen-warm-current']
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-wiu8e5nh/malformed-previous/generations/gen-5d7eeaa6c216842d
+check-fixtures: ok - generator repairs malformed/dangling current, repairs a fully malformed retention pair, repairs malformed previous on real warm reuse for strict collection, and never re-reads anchors after flip
+check-fixtures: ok - baseline-write failure with stderr=/dev/full exits 0 after publication; current stays authoritative and the review baseline visibly lags
+check-fixtures: ok - direct reclaim with pinned Python unset reports both skipped collectors and continues through the later cargo cleanup stage
+check-fixtures: ok - nix-cache-info served with explicit {'StoreDir': '/nix/store', 'WantMassQuery': '1', 'Priority': '40'}
+check-fixtures: ok - positive control - app (xz, 260 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - big (none, 115343872 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - lib (none, 66048 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - zstd (zstd, 524649 B on the wire) imports with only the test key trusted
+check-fixtures: ok - bite - corrupted Sig (nix: 'lacks a signature by a trusted key')
+check-fixtures: ok - bite - valid signature by an untrusted key (nix: 'lacks a signature by a trusted key')
+check-fixtures: ok - bite - NarHash mutated and re-signed by the trusted key (nix: 'hash mismatch importing path')
+check-fixtures: ok - EXPORT repeatable across 19 files (tier=full): re-serialising, recompressing and re-signing already-realised store paths is byte-identical. Build determinism is NOT covered here - see `just fixtures-verify-rebuild`
+"${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py --only libp2p-lan-custom-build --only libp2p-lan-custom-private-bootstrap
+e2e: tmp-byte probe self-test passed
+check-fixtures: verifying nix-p2p-fixture-workload-v1 tier=full paths=4 at /home/mpedersen/topics/nix-p2p-task-348/fixtures/out/generations/gen-d2ab43402b88715a
+check-fixtures: ok - TESTING.md records workload version nix-p2p-fixture-workload-v1
+check-fixtures: ok - is the pinned workload for tier=full: 4 payload(s), metadata and NAR bytes verified against the generation's own lock.json
+check-fixtures: ok - client trusted-public-keys is exactly [nix-p2p-test-1:empdFBu9wVZG12rPKToHMOTsU1qzWzeCcLdq/KQH0JQ=]
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.LAQm6Q/nix-p2p-collector-bites-v4ol3d_o/locked; retained ['gen-current', 'gen-previous']
+check-fixtures: ok - collector shares publication locking, retains current+previous, and refuses absent-anchor, unowned, malformed, or symlink-redirected roots
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-frf_plml/malformed/generations/gen-5d7eeaa6c216842d
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-frf_plml/dangling/generations/gen-5d7eeaa6c216842d
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-frf_plml/both-invalid/generations/gen-5d7eeaa6c216842d
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-frf_plml/both-invalid; retained ['gen-5d7eeaa6c216842d']
+gen-fixtures: repair-control-v1 already published at /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-frf_plml/warm-malformed-previous/generations/gen-warm-current - reused
+gen-fixtures: collected unreferenced generations under /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-frf_plml/warm-malformed-previous; retained ['gen-warm-current']
+gen-fixtures: published gen-5d7eeaa6c216842d
+gen-fixtures: repair-control-v1 tier=fast paths=0 -> /tmp/nix-shell.LAQm6Q/nix-p2p-generator-repair-bites-frf_plml/malformed-previous/generations/gen-5d7eeaa6c216842d
+check-fixtures: ok - generator repairs malformed/dangling current, repairs a fully malformed retention pair, repairs malformed previous on real warm reuse for strict collection, and never re-reads anchors after flip
+check-fixtures: ok - baseline-write failure with stderr=/dev/full exits 0 after publication; current stays authoritative and the review baseline visibly lags
+check-fixtures: ok - direct reclaim with pinned Python unset reports both skipped collectors and continues through the later cargo cleanup stage
+check-fixtures: ok - nix-cache-info served with explicit {'StoreDir': '/nix/store', 'WantMassQuery': '1', 'Priority': '40'}
+check-fixtures: ok - positive control - app (xz, 260 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - big (none, 115343872 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - lib (none, 66048 B on the wire) imports with only the test key trusted
+check-fixtures: ok - positive control - zstd (zstd, 524649 B on the wire) imports with only the test key trusted
+check-fixtures: ok - bite - corrupted Sig (nix: 'lacks a signature by a trusted key')
+check-fixtures: ok - bite - valid signature by an untrusted key (nix: 'lacks a signature by a trusted key')
+check-fixtures: ok - bite - NarHash mutated and re-signed by the trusted key (nix: 'hash mismatch importing path')
+check-fixtures: PARTIAL - repeatability NOT checked (--skip-determinism); this run does not license any claim that regeneration is byte-stable
+e2e: 2 scenarios registered
+
+=== scenario: libp2p-lan-custom-build ===
+error: recipe `e2e` was terminated on line 471 by signal 15
