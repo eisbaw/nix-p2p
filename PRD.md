@@ -7,8 +7,9 @@
 > This setting defaults off. Missing upstream signatures never mean disabled
 > signature checking: Nix verifies the configured LAN signature and content.
 > Public-cache trust and public-publication eligibility remain unchanged.
-> Metadata lookup is bounded, exact-key, and LAN confined; no holdings list or
-> public publication is introduced. The signer/local store are trusted for
+> Metadata lookup is bounded, exact-key, and LAN confined; this extension adds no
+> holdings list or public publication (the LAN-confined holdings list came later,
+> TASK-335: see the privacy invariant). The signer/local store are trusted for
 > custom output attestations. This does not supply authenticated private pool
 > membership. Configuration, wire scope and bounds are in
 > [docs/lan-custom-builds.md](docs/lan-custom-builds.md); acceptance requires the
@@ -847,9 +848,14 @@ iroh is Rust" lines: still Rust, iroh still serves and transfers the bytes, but
 **content discovery is libp2p-kad** and iroh is now one backend behind the seam
 rather than the substrate itself. The default is therefore **dual-stack** — an
 evidence-forced flip of the original iroh-first single-stack preference, not an
-aesthetic choice.
+aesthetic choice. (Superseded by TASK-327: with the iroh backend removed, the shipped
+daemon is single-stack libp2p.)
 
 ### Execution order (libp2p-primary — reconciled 2026-08-15)
+
+*Note (TASK-327):* the iroh backend is removed, so the iroh transport arm and the
+iroh-vs-libp2p transport tournament below have nothing to measure unless iroh is
+restored from commit 6868d31. The libp2p items stand.
 
 **Reconciliation note (2026-08-15, TASK-202).** This subsection historically
 read as an "Iroh-first execution order" whose gate was to "prove global Iroh
