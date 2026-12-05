@@ -7,7 +7,7 @@
 //! namespace and mDNS uses real UDP multicast (224.0.0.251:5353) on the host's
 //! multicast-capable interface(s), delivered between the local sockets by kernel
 //! multicast loopback. They de-risk and complement the container e2e scenario
-//! (`libp2p-mdns-bootstrap`), which proves the SAME thing across two podman containers
+//! (`libp2p-mdns-bootstrap`), which proves the SAME thing across podman containers
 //! on a shared multicast-capable L2 segment.
 //!
 //! THE HONEST BITE STRUCTURE. mDNS multicast reachability is a property of the host, so
@@ -33,7 +33,7 @@
 //! sibling REUSEPORT socket in the same netns. This is a HOST/namespace limitation, not an
 //! mDNS-wiring defect (the wiring is proven deterministically by `mdns_toggle_...` below,
 //! by the guard `check-discovery-no-shortcut.py --self-test`, and — the real cross-node
-//! bite — by the e2e `libp2p-mdns-bootstrap` scenario, where the two daemons run in
+//! bite — by the e2e `libp2p-mdns-bootstrap` scenario, where the daemons run in
 //! SEPARATE netns on a shared multicast-capable podman bridge and genuinely discover each
 //! other). These tests still pass on a host/LAN where each node reaches a distinct
 //! multicast interface, so they are kept (not deleted) for that environment.

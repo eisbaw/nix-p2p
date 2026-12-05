@@ -23,30 +23,10 @@ yanked = "deny"
 unmaintained = "workspace"
 # No blanket ignores. Add a specific `ID = "..."` here ONLY with a filed
 # follow-up task explaining why the advisory does not apply to our usage.
-# The two below are BOTH DoS-class (never a bad store path — the integrity TCB
-# is untouched), verified N/A or bounded on our SHIPPED usage, and carry a
-# follow-up (TASK-265) to remove them once libp2p/hickory is bumped. Provenance
-# verified via `cargo tree -e features` on 2026-08-19 (TASK-260, codex-gated).
-# NOTE: RUSTSEC-2026-0258 (h2 empty DATA frames) is NOT ignored — it was FIXED
-# directly by bumping h2 0.4.15 -> 0.4.16 (codex 260R1: `cargo update -p h2
-# --precise 0.4.16` changes only h2; TASK-202 is Done and retains iroh, so an
-# ignore-with-prune-follow-up would have been unsound).
-ignore = [
-    # hickory-proto 0.25.2 NSEC3 closest-encloser unbounded loop (DoS). Provenance:
-    # hickory-proto 0.25.2 -> libp2p-mdns 0.48 / libp2p-dns 0.44 -> libp2p 0.56 (TASK-257).
-    # DOES NOT APPLY: triggers only with the dnssec-ring/dnssec-aws-lc-rs feature +
-    # DNSSEC validation. Verified via `cargo tree -e features`: hickory-proto's
-    # enabled features are futures-io/std/mdns/socket2 ONLY — no dnssec node in the
-    # tree, so DnssecDnsHandle / DNSSEC validation is never constructed.
-    # Follow-up: TASK-265 (libp2p/hickory bump to >=0.26.1, blocked on MSRV resolution).
-    { id = "RUSTSEC-2026-0118", reason = "hickory dnssec-ring/dnssec-aws-lc-rs feature NOT enabled (features=futures-io/std/mdns/socket2); DNSSEC validation never runs; bump=TASK-265" },
-    # hickory-proto 0.25.2 O(n^2) name-compression CPU on ENCODE (DoS). Provenance:
-    # same hickory-proto 0.25.2 via libp2p-mdns 0.48 (TASK-257). Bounded on our usage:
-    # the amplification is on ENCODING a message with many candidate labels; libp2p-mdns
-    # encodes our OWN node's mDNS service records (a bounded, small, self-authored set),
-    # not attacker-controlled input. Follow-up: TASK-265 (libp2p/hickory bump).
-    { id = "RUSTSEC-2026-0119", reason = "encode-side O(n^2) over our own bounded mDNS service records, not attacker-controlled; bump=TASK-265" },
-]
+# None is needed today: RUSTSEC-2026-0118/-0119 (hickory-proto 0.25) were ignored
+# until TASK-265 moved libp2p to 0.57 (hickory-proto 0.26.4); RUSTSEC-2026-0258
+# was fixed by bumping h2 (TASK-260).
+ignore = []
 
 [licenses]
 # version = 2 semantics: a crate passes iff its SPDX expression is satisfied by
