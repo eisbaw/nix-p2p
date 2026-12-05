@@ -54,6 +54,12 @@ and the VM tournament counts each per realise.
 
 Direct-arm daemon CPU in the same runs: consumer 0.6-7.4 s, peer 0.2-1.4 s per realise.
 
+## Gates (58b29ef code)
+fmt ok; `just lint` 18/18; `just test` rc 0, 1191 passed 0 failed (just-test.log); e2e
+libp2p-lan-custom-build 37/37 and libp2p-lan-custom-private-bootstrap 38/38 under the shared
+measurement lock (e2e.log, load 6.2 -> 15.8). An earlier e2e attempt was killed (signal 15)
+before its first scenario finished (e2e-killed-1.log). `just lan-overhead` not run (time).
+
 ## Open
 
 * AC#1 (full warm <= 54% of direct): 61% in one run (iter5). Not met, and no medians of 3.
