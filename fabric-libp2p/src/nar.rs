@@ -4835,6 +4835,14 @@ mod tests {
         serve_elapsed: Duration,
     }
 
+    /// The two-pass process serves below assert outcomes (wire, counters, observations,
+    /// cleanup), never the absolute deadline itself; the deadline tests use their own fixture.
+    /// Two `sh` passes plus Bao hashing take seconds on a loaded host, so a tight deadline here
+    /// would cut a healthy serve short. The deadline is set out of reach of the wait below, so a
+    /// serve that ends at all ended on its own outcome, not on the deadline.
+    const TWO_PASS_SERVE_DEADLINE: Duration = Duration::from_secs(600);
+    const TWO_PASS_SERVE_WAIT: Duration = Duration::from_secs(30);
+
     async fn run_two_pass_process_serve(
         announced: &[u8],
         pass1: &[u8],
@@ -4899,7 +4907,7 @@ mod tests {
                 ServeBudget {
                     max_nar_bytes_uncompressed_nar: 1 << 20,
                     max_inflight_bytes_uncompressed_nar: 1 << 30,
-                    max_serve_duration: Duration::from_secs(2),
+                    max_serve_duration: TWO_PASS_SERVE_DEADLINE,
                 },
                 Arc::new(CatalogNarSupplier::new(probe, "unused-helper")),
                 supervisor.handle(),
@@ -4916,13 +4924,16 @@ mod tests {
         let captured = Arc::clone(&mock.written);
         let serve_started = std::time::Instant::now();
         tokio::time::timeout(
-            Duration::from_secs(3),
+            TWO_PASS_SERVE_WAIT,
             serve_stream(mock, Some(Arc::clone(&gate)), test_peer()),
         )
         .await
-        .expect("two-pass serve stays within its absolute deadline");
+        .expect(
+            "two-pass serve must end on its own outcome; it is still running long before its \
+             absolute deadline, so a terminal path is waiting for the deadline instead of unwinding",
+        );
         let serve_elapsed = serve_started.elapsed();
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(TWO_PASS_SERVE_WAIT, async {
             while supervisor.process_jobs().active_len() != 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
@@ -4972,7 +4983,7 @@ mod tests {
     }
 
     async fn wait_for_process_cleanup(supervisor: &TaskSupervisor, gate: &ServeGate, pids: &[u32]) {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if supervisor.process_jobs().active_len() == 0
                     && gate.inflight_bytes.load(Ordering::Acquire) == 0
@@ -5069,7 +5080,8 @@ mod tests {
         fixture: &BackpressuredProcessFixture,
         blocked: &AtomicBool,
     ) -> (u32, u32) {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        // Liveness bound only: callers assert their own timing against the serve deadline.
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let pid = std::fs::read_to_string(&fixture.pass2_pid)
                     .ok()
@@ -5187,9 +5199,11 @@ mod tests {
             !result.wire.ends_with(nar_v4::COMPLETE_MARKER),
             "a failed socket must never receive COMPLETE"
         );
+        // Generous for a loaded host (about 1.5 s observed at load 30+), yet far below the
+        // serve deadline: a socket failure must unwind on its own, not wait for anything.
         assert!(
-            result.serve_elapsed < Duration::from_secs(1),
-            "socket failure took {:?}, suggesting the encoder channel stayed open until the 2 s serve deadline",
+            result.serve_elapsed < Duration::from_secs(10),
+            "socket failure took {:?}, so the serve waited on something instead of unwinding",
             result.serve_elapsed
         );
         assert_eq!(result.counters.admitted, 0);
@@ -5293,8 +5307,15 @@ mod tests {
 
     #[tokio::test]
     async fn absolute_deadline_reaps_a_backpressured_pass2_and_releases_its_reservation() {
-        let serve_limit = Duration::from_millis(500);
-        let fixture = backpressured_process_fixture(serve_limit, "0.05");
+        // Each pass sleeps `pass_delay` before emitting, so pass 2 starts no earlier than
+        // `pass_delay` after the serve. A deadline re-armed at pass 2 (or at the blocked write)
+        // therefore ends no earlier than `serve_limit + pass_delay`; one absolute deadline ends
+        // just after `serve_limit`. The delay is also the slack for the post-deadline reap, and
+        // `serve_limit` leaves room for both passes to reach backpressure on a loaded host.
+        let pass_delay = Duration::from_millis(500);
+        let serve_limit = Duration::from_secs(6);
+        let fixture =
+            backpressured_process_fixture(serve_limit, &pass_delay.as_secs_f64().to_string());
         let proof_bytes = bao_tree::BaoTree::new(fixture.raw_size as u64, nar_v4::BAO_BLOCK_SIZE)
             .outboard_size() as usize;
         let accepted_before_block = 10 + proof_bytes + (64 * 1024);
@@ -5308,6 +5329,11 @@ mod tests {
             test_peer(),
         ));
         let (pass2_pid, pass2_grandchild) = observe_backpressured_pass2(&fixture, &blocked).await;
+        let backpressured_after = started.elapsed();
+        assert!(
+            backpressured_after < serve_limit,
+            "precondition: pass 2 must reach backpressure before the deadline, took {backpressured_after:?}"
+        );
         assert_eq!(
             written.lock().unwrap().len(),
             accepted_before_block,
@@ -5316,12 +5342,12 @@ mod tests {
         serve.await.expect("deadline-bounded serve task joins");
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= Duration::from_millis(400),
+            elapsed >= serve_limit,
             "serve returned before its configured absolute deadline: {elapsed:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(900),
-            "pass delays plus blocked write must share one 500-ms absolute deadline: {elapsed:?}"
+            elapsed < serve_limit + pass_delay,
+            "pass delays plus blocked write must share one {serve_limit:?} absolute deadline: {elapsed:?}"
         );
         assert_eq!(
             std::fs::read_to_string(&fixture.counter).unwrap().trim(),
@@ -6030,6 +6056,30 @@ mod tests {
     /// BITE: an unbounded / O(NarSize) handoff (an unbounded channel, or forwarding without
     /// the depth-bounded `send` backpressure) drives `hwm` past the bound and makes
     /// `hwm(large) >> hwm(small)` - this asserts the opposite, by integer cross-multiplication.
+    /// Wait until the stream's producer can make no more progress without the reader: the
+    /// bounded handoff is full and the meter holds a charged leaf beyond the queued ones (the
+    /// producer is parked in `send`), or the producer task has finished.
+    async fn wait_for_parked_producer(stream: &MeteredNarStream) {
+        let leaf = peer_fabric::STREAM_CHUNK_BYTES as u64;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let queued = stream.out.len() as u64;
+                let parked = stream.out.len() == stream.out.max_capacity()
+                    && stream.meter.current() > queued * leaf;
+                let finished = stream
+                    .driver
+                    .as_ref()
+                    .is_none_or(|driver| driver.is_finished());
+                if parked || finished {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the producer fills the bounded handoff or finishes");
+    }
+
     #[tokio::test]
     async fn inflight_hwm_is_bounded_and_size_independent_under_a_slow_reader() {
         async fn drain_slowly(bytes: usize) -> u64 {
@@ -6048,13 +6098,17 @@ mod tests {
             .await
             .expect("stream opens");
             let mut total: u64 = 0;
-            while let Some(chunk) = stream.next_chunk().await {
+            loop {
+                // The slowest possible reader: take a leaf only once the producer is parked on
+                // the full handoff holding one more charged leaf, or has nothing left to send.
+                // A fast reader never fills the channel, so the hwm would be meaningless, and a
+                // timed sleep let a CPU-starved Bao verifier thread fall behind the reader.
+                wait_for_parked_producer(&stream).await;
+                let Some(chunk) = stream.next_chunk().await else {
+                    break;
+                };
                 let chunk = chunk.expect("clean transfer");
                 total += chunk.len() as u64;
-                // Yield + brief sleep so the producer races ahead and FILLS the bounded
-                // channel - a fast reader never fills it, so the hwm would be meaningless.
-                tokio::task::yield_now().await;
-                tokio::time::sleep(Duration::from_micros(50)).await;
             }
             assert_eq!(total, raw.len() as u64, "delivered the whole NAR");
             assert_eq!(
