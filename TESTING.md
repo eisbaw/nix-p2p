@@ -43,6 +43,18 @@ Run on CI or an isolated remote runner; FAST/BROAD suites do not belong on the
 development laptop. Test registration is not a passing result; TASK-305 records
 the actual executions.
 
+The lan-share pool decisions (docs/lan-holdings.md) are pinned by unit and
+property tests next to the code: holdings encodings and a receiver that converges
+under random churn and lost acks, plus a two-node exchange and a `public_share`
+node that never sends or accepts a list (`fabric-libp2p/src/holdings.rs`); ping
+down/overdue/suspect rules (`fabric-libp2p/src/liveness.rs`); and the
+peer-or-upstream rule, bulk-only bandwidth and the `link-memory` round trip
+(`peer-fabric/src/transfer_stats.rs`). Their system-level check is
+`just lan-overhead`, which fails when a lan-share arm is slower than direct
+beyond max(5%, 10 ms, the control arm's deviation from direct). The NixOS VM
+tournament (`just vm-tournament`) measures real closures and gates nothing. Both
+are described in `docs/profiling.md`.
+
 Companion to `PRD.md` (accepted round 6). This document defines what
 "good" and "bad" observably mean, and *how the system tells us it is
 wrong*. Phase 3's review gate and implementer contract lean on this
@@ -652,7 +664,9 @@ mutation-proves each guard bites.
 
 ### Upstream conditions for the speedup arm (task-63)
 
-**Recorded 2026-08-09.** Instrument: `scripts/profile_p2p.py`
+**Recorded 2026-08-09**, on the iroh holder topology; the speedup arm
+refuses to run since that backend was removed and is not ported to libp2p yet.
+Instrument: `scripts/profile_p2p.py`
 (`just profile`), counting rule `net-upstream-egress-v2`. n = 10 valid
 runs per arm, 4 arms, workload `lib` + `big` (110 MiB, `Compression:
 none`, so wire bytes and NarSize coincide by checked precondition).
@@ -1270,6 +1284,12 @@ measurement, not trusted from the knob — are proven by mutation in
 `discoveryaxis --self-test`, which `just test` runs every cycle.
 
 ## Wave-2c experiment contract: two stages, training, then sealed holdout
+
+**Status.** No code implements this contract yet (nothing emits
+`nix-p2p-tournament-v1` artifacts), and its iroh arms have no backend: the iroh
+backend was removed, and no BitTorrent transport was built. The NixOS VM tournament
+(`just vm-tournament`, `docs/profiling.md`) is a separate, simpler measurement,
+not this contract.
 
 This section supersedes earlier Wave-2 policy-grounding prose where it
 conflicts, while preserving the measurements and provenance above. Its contract

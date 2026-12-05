@@ -34,19 +34,18 @@ the output through the existing peer transfer. This includes builds completed
 after daemon startup and absent from public caches. Producers must enable custom
 sharing; consumers explicitly configure trust. Nix still verifies signatures and
 content. Trusting a LAN key alone does not enable re-sharing fetched custom
-outputs. There is no whole-store inventory broadcast or public publication.
+outputs. Beyond the pool's LAN-confined holdings list there is no inventory broadcast,
+and there is no public publication.
 See [configuration and trust boundaries](lan-custom-builds.md) and the
 `libp2p-lan-custom-build` multi-store regression in `TESTING.md`.
 
 **Peer transfer, BLAKE3/bao-verified on arrival.** Bao-authenticated libp2p raw
 substreams run over the same swarm as discovery. Only `/nar/4` is registered: an
-older-protocol peer is an availability failure, never a downgrade. iroh-blobs whole-NAR
-over QUIC exists as an optional second backend (a real `nix build` served from a peer
-across container network namespaces; a corrupt peer fails the build, a dead peer falls
-back to upstream).
+older-protocol peer is an availability failure, never a downgrade. A corrupt peer fails
+gate 1 and a dead peer falls back to the next holder or the upstream.
 
-**The backend is the binary.** The serving core is a stack-neutral crate; the primary
-binary links only libp2p, guaranteed by a crate-graph guard
+**The backend is the binary.** The serving core is a stack-neutral crate; the binary
+(`daemon-libp2p`, the only one) links only libp2p, guaranteed by a crate-graph guard
 (`daemon-libp2p/tests/no_iroh_closure_guard.rs`) that walks the normal-edge `cargo tree`
 and asserts no iroh crate appears, with an explicit non-vacuity check. The choice of
 backend is a compile-time fact, not a runtime flag, so tests can never conflate the two
@@ -81,18 +80,24 @@ TLS stack so the product and the fixture stay independent witnesses of wire beha
 
 **Regenerate-on-demand supply from a live `/nix/store`.** The shipped provider (with
 `--libp2p-provide-store`) serves an announced store path by regenerating its raw NAR
-from `/nix/store` on demand — a supervised, cancellation-safe process group, nothing
-held at rest, no enumeration — and the announce is gated by the supply-integrity floor
-above. Production runs off the swarm poll loop, so a large serve never stalls discovery.
+from `/nix/store` on demand — a supervised, cancellation-safe process group
+(`proc-supervisor`), nothing held at rest, no enumeration — and the announce is gated by
+the supply-integrity floor above. A dump that writes past its declared size has its whole
+process group killed where the overrun is seen; the bytes up to the limit are still
+delivered, so the consumer sees a size failure, not a hang. Production runs off the swarm
+poll loop, so a large serve never stalls discovery.
 
-**Scope limit — mechanism, not coverage.** The regeneration *mechanism* is delivered;
-the set of paths a node actually offers is not. `--libp2p-provide-store` takes one
-`narhash=storepath` pair per occurrence, with the operator supplying the pre-computed
-NarHash, and `--libp2p-announce-after-fetch` covers only paths fetched through the
-daemon. Nothing enumerates or eligibility-checks an existing `/nix/store`, so a freshly
-installed node contributes nothing and a node already holding 40 GB of nixpkgs still
-contributes nothing until those paths are named or re-fetched. This is PRD risk 4
-(supply lags demand) in its most acute form.
+**Scope limit — coverage depends on the profile.** Outside a lan-share pool with custom
+builds on, `--libp2p-provide-store` takes one `narhash=storepath` pair per occurrence,
+with the operator supplying the pre-computed NarHash, and `--libp2p-announce-after-fetch`
+covers only paths fetched through the daemon. Nothing there enumerates or
+eligibility-checks an existing `/nix/store`, so a freshly installed public node
+contributes nothing until paths are named or re-fetched. This is PRD risk 4 (supply lags
+demand) in its most acute form. A `lan-share` node with `--lan-share-custom-builds` is the
+exception: it keeps an index of its store, signs, verifies and announces every path that
+appears while it runs, admits older paths on demand, and lists its servable set to LAN
+peers (bounded by `--libp2p-announce-budget`, at most 4096 paths; see
+[lan-holdings.md](lan-holdings.md)).
 
 **Bao-authenticated bounded transfer pipeline.** `/nar/4` declares exact RawNarV1 size,
 then carries full-range Bao proofs for fixed 64-KiB leaves with raw or independently
@@ -111,8 +116,8 @@ at the seam. Every byte is Bao-verified before it is emitted, and an absolute tr
 deadline bounds a slow-loris peer against the already-committed response. A committed-head
 mid-body abort forwards a terminal body error, so Nix sees a truncated NAR under its
 already-committed `200` and retries the next substituter — the additive invariant proven
-deterministically against a real Nix client (`nix-midbody-abort-retry`, with a bite). This
-was DEEP-gated (qa + mped + three codex rounds). The *biting measurement* oracles for it
+deterministically against a real Nix client (`nix-midbody-abort-retry`, with a bite). The
+*biting measurement* oracles for it
 (client-observed TTFB, backpressure RSS ceiling, RSS-slope across sizes) are deferred
 hardening — see "What does not work yet".
 
@@ -163,6 +168,21 @@ rollback or tombstone; `--libp2p-record-ttl-secs` sets the TTL (default 1h). Whe
 active the host multicasts its presence, NodeId, and listen multiaddrs to the LAN — a disclosed
 presence exposure; opt out with `--libp2p-no-mdns`.
 
+**LAN pool: holdings, liveness, peer or upstream per NAR.** Inside a `lan-share` pool
+(LAN-confined connections only) nodes push each other the fingerprints of what they can
+serve over `/nix-p2p/<scope>/lan-holdings/2`, with a bit that marks a path custom (no
+upstream signature). So "which LAN peer holds X?" is a memory lookup, not a round trip.
+Every LAN peer is pinged each second; a peer that misses two pings in a row is down
+(dropped from kad, dials to it refused for 30 s), and one whose last answer is overdue is
+no candidate. Each node pulls 1 MB from every LAN peer every 60 s
+(`/nix-p2p/<scope>/lan-bandwidth/1`) so bandwidth is known before the first narinfo. A
+public path goes to the upstream only when every holder is known slower for that NAR; a
+custom path is never asked of the upstream first, and with `--lan-min-peer-bandwidth` it is
+answered 404 (Nix builds it) when every holder is below the minimum. With
+`--libp2p-state-dir` the upstream estimate and compression ratio survive restarts in
+`<state>/link-memory`. The narinfo race is logged as `NARINFO-RACE` (a `debug` event,
+target `narinfo_race`). Details and known gaps: [lan-holdings.md](lan-holdings.md).
+
 **Opt-in internet bootstrap via Mainline rendezvous.** mDNS only reaches the LAN, and the kad DHT
 cannot self-bootstrap across the internet (there are no default nodes). `--libp2p-mainline-rendezvous`
 (default OFF) fills that gap with zero infrastructure we own: the node joins the BitTorrent Mainline
@@ -196,14 +216,13 @@ public internet is future work. This is also why Mainline rendezvous (above) can
 home-NAT provider reachable: it can advertise membership, but the announced libp2p address has no
 NAT mapping, so a residential provider stays undialable until that hole-punch/relay path lands.
 
-**The LAN↔public isolation guarantee.** A no-allowlist `lan-share` node's public-internet
-isolation is not yet enforced end-to-end: libp2p connections are bidirectional and address
-ingestion (mDNS/kad/identify) is not yet fully LAN-confined, so a *dual-homed* peer on the
-LAN that is also joined to a public swarm could bridge content keys beyond it. It is
-default-SAFE today (no default public swarm exists — the DHT cannot self-bootstrap) and is
-honestly disclosed at startup and in PRD risk #13; the structural fix (a distinct
-`lan-share.v1` DHT scope + LAN-confined address ingestion + per-connection serve
-provenance) is in progress.
+**Deeper LAN↔public isolation bites.** A no-allowlist `lan-share` node is confined by an
+egress dial veto, per-connection serve provenance, and a distinct `lan-share.v1` protocol
+scope with identify rejection (PRD risk #13), and the `libp2p-lan-share-isolation-bridge`
+e2e proves a dual-homed bridge cannot relay its records or content. The dial veto and the
+identify rejection are proven by unit tests only; still missing are system-level bites for
+them and a system RED that needs several mitigations reverted together. Out of scope by design: an operator who deliberately
+bridges the pool on the same scope.
 
 **The value thesis — BYTES measured (near-parity supplement); SPEED still caveated.**
 TASK-298 (`docs/task-282-value-thesis.md`) resolved the honest UNPROVEN left by TASK-282
@@ -225,10 +244,8 @@ made. Byte-identity across a real NAT relay circuit stays deep-gated by `nixos/n
 streams end to end — the final O(N) `Vec` collector is gone (see "What works") — but the
 *biting* measurement oracles that would prove its streaming properties are deferred to
 TASK-301: a client-observed TTFB bound, a backpressure RSS ceiling under a slow reader,
-and an RSS-slope-across-sizes check. Only the shipped libp2p adapter streams; the
-`iroh`/fake adapters still use the buffering default seam (`iroh` is the deprecated
-post-202 backend, outside the shipped path), so "every backend streams" is not literally
-true. The AC#4 cold-start chunked-framing path (unreachable through the shipped router)
+and an RSS-slope-across-sizes check. The test `FakeFabric` adapter still uses the
+buffering default seam. The AC#4 cold-start chunked-framing path (unreachable through the shipped router)
 is also untested. Hedged/prefetch fetches and deeper eclipse/sybil bounds also remain.
 
 **Record-lifecycle hardening.** The durable floor still needs a fail-closed eviction
@@ -236,10 +253,15 @@ bound, consumer-side TTL-cap enforcement, a durable-reload sweep/cap, fail-close
 consumer durability, a shared-state-dir advisory lock, save-before-publish for
 withdrawals, and per-line persistence integrity.
 
-**Standard profiling.** The project has no hyperfine/criterion/perf/heaptrack
-toolchain; every performance number so far came from a bespoke one-off harness.
+**Swarm-level profiling.** `just bench` / `profile-cpu` / `profile-ram` cover the claim
+wire codec only, and `just profile` runs only `--discovery-only`: its swarm, speedup and
+size arms ran on the removed iroh topology and are not ported to libp2p yet
+(`docs/profiling.md`).
 
-**The iroh transport tournament.** iroh transfer works, but whether its NAT traversal
-earns its place against libp2p's own transport is unmeasured. Deprioritized: discovery
-is libp2p-kad regardless of transport, so the tournament is a nice-to-have, not a
-prerequisite.
+**A LAN pool that is reliably faster than direct.** `just vm-tournament` times real
+closures through nix-p2p against direct fetching in KVM. On a 1 ms LAN with the peer
+holding the whole graphviz closure, a cold realise took about 59% of direct; with no peer
+holdings the lan-share daemon costs 108-120% of direct, and over 20 ms and 100 ms LANs the
+nix-p2p arms were slower than direct (medians of 3 on one loaded host,
+`evidence/task-341/RESULTS.md`). `just lan-overhead` fails when a lan-share arm is slower
+than direct beyond the run's noise floor; it has both passed and failed on the same code.
