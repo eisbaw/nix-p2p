@@ -19,5 +19,10 @@ for job in "$@"; do
   echo "=== $side $v start $(date -u +%FT%TZ) load $(cat /proc/loadavg)"
   nix develop -c just vm-tournament "$attr" "git+file://$PWD?rev=$rev" "evidence/task-341/$side" \
     || echo "=== $side $v FAILED"
+  # Keep the daemon journals: the Nix output may be garbage collected.
+  dest=$(ls -d "evidence/task-341/$side"/*-vm-tournament* | tail -1)
+  out=$(cat "$dest/out-path.txt" 2>/dev/null) && for f in consumer-nix-p2p.log peer-nix-p2p.log; do
+    [ -f "$out/$f" ] && gzip -c "$out/$f" > "$dest/$f.gz"
+  done
 done
 echo "exit=0"
