@@ -14,7 +14,13 @@
 #   e2e               the rootless-podman integration oracle (fast set + full set).
 #   upstream-routing  NixOS VM regression for systemd interface confinement (needs kvm).
 #   vm-tests          the broader NixOS VM truth layers; manual only, never on push.
-# Heavy jobs share resource_group nix-p2p-heavy, so at most one builds VMs or pods at a time.
+#
+# Heavy jobs run in parallel, also across pipelines; nothing serialises them. The VM
+# jobs are nix builds (own sandbox and QEMU network each, nix locks shared outputs).
+# Concurrent e2e jobs share one rootless podman, isolated by the harness: per-job
+# NIX_P2P_E2E_RUN_ID (pod/container/network names and the label that cleanup is
+# scoped to), per-slot host ports, and an flock around the fixed podman subnets the
+# multi-network scenarios need (those scenarios alone take turns across jobs).
 
 workflow:
   auto_cancel:
@@ -32,8 +38,6 @@ default:
 variables:
   # Full history: `just check-commit-msg` scans the pushed range.
   GIT_DEPTH: "0"
-  # The host's own nix-p2p daemon may hold 127.0.0.1:18082; e2e pods use another base.
-  NIX_P2P_E2E_HOST_PORT_BASE: "28080"
 
 stages:
   - gate
@@ -61,7 +65,17 @@ e2e:
   stage: integration
   needs: [fast-gate]
   timeout: 3h
-  resource_group: nix-p2p-heavy
+  variables:
+    # Names this job's podman objects; after_script cleans exactly these.
+    NIX_P2P_E2E_RUN_ID: "$CI_JOB_ID"
+  before_script:
+    # A run publishes base..base+33 on 127.0.0.1. CI_CONCURRENT_ID is unique among the
+    # runner's running jobs, so a stride of 100 keeps concurrent e2e jobs apart (and the
+    # harness clears a dead job's pods left on its slot). Below 48 concurrent slots the
+    # ports stay under the kernel's ephemeral range (32768+),
+    # and off 18080, where a host nix-p2p daemon may listen. Locally the default is 18080.
+    - export NIX_P2P_E2E_HOST_PORT_BASE=$((28000 + 100 * CI_CONCURRENT_ID))
+    - echo "e2e run ${NIX_P2P_E2E_RUN_ID}, host ports from ${NIX_P2P_E2E_HOST_PORT_BASE}"
   script:
     - nix develop -c just e2e '--only libp2p-lan-share-isolation-bridge'
     - nix develop -c just e2e '--only substituter-errors'
@@ -74,7 +88,6 @@ upstream-routing:
   stage: integration
   needs: [fast-gate]
   timeout: 60m
-  resource_group: nix-p2p-heavy
   tags:
     - linux/nix
     - kvm
@@ -85,7 +98,6 @@ vm-tests:
   stage: integration
   needs: [fast-gate]
   timeout: 3h
-  resource_group: nix-p2p-heavy
   tags:
     - linux/nix
     - kvm

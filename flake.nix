@@ -270,7 +270,8 @@
       # through the chain under test.
       e2eImage = pkgs.dockerTools.buildImageWithNixDb {
         name = "nix-p2p-e2e";
-        tag = "latest";
+        # No fixed tag: nixpkgs derives it from the content, so concurrent e2e runs
+        # loading different builds into one podman never share a mutable name.
         copyToRoot = pkgs.buildEnv {
           name = "nix-p2p-e2e-root";
           paths = with pkgs; [

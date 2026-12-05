@@ -789,6 +789,11 @@ upper bound on the peer side — task-70 owns closing that.
    explicit direct fallback substituter — S2 requires a real
    fallback target, and its scenarios assert the fallback actually
    served the bytes (request counts), not merely exit 0.
+   Concurrent runs on one host (parallel CI jobs) each set
+   `NIX_P2P_E2E_RUN_ID` (object names, and the label cleanup is
+   scoped to) and a distinct `NIX_P2P_E2E_HOST_PORT_BASE`; the
+   multi-network scenarios' fixed subnets are taken in turns under a
+   host-wide flock (`address_plan_lock` in `scripts/e2e_harness.py`).
 4. **NixOS VM tests** (`nixos/vm-test.nix`, via the NixOS module
    `nixos/nix-p2p.nix`): real nix-daemon + systemd; the truth layer for
    S2 (store-open behavior, service ordering). Wave-1 scope: S1

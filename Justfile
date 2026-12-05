@@ -496,10 +496,11 @@ discovery-latency: _headroom _python fixtures-large
     "${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py --only measure-discovery-latency
 
 # Scoped to the harness's own label - never the fixture tree. Also the manual
-# counterpart of the Ctrl-C leak trap. Beyond pods/containers/networks it also
-# prunes dangling podman images and unused volumes (TASK-54 AC#1) - the leftovers
-# a bare `pod rm` leaves behind. For a deeper reclaim (cargo target, fixtures,
-# build cache) use `just reclaim`.
+# counterpart of the Ctrl-C leak trap. With NIX_P2P_E2E_RUN_ID set (CI does) it
+# removes only that run's objects, so concurrent runs survive. Without it, it sweeps
+# every e2e run's pods/containers/networks and also prunes dangling podman images
+# and unused volumes - the leftovers a bare `pod rm` leaves behind.
+# For a deeper reclaim (cargo target, fixtures, build cache) use `just reclaim`.
 # Tear down every pod/container/network the e2e harness created + prune dangling images/volumes.
 e2e-clean:
     "${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py --clean
@@ -659,8 +660,9 @@ scale-sweep *ARGS: _headroom _python fixtures-large
 # --self-test wired into `just test`, which now covers sizeaxis too). Use
 # `--skip-size` / `--skip-speedup` for a dev loop. Label-scoped cleanup on exit
 # and SIGTERM.
-# Do NOT run this concurrently with `e2e`/`measure`/`scale-sweep`: they share one
-# podman label and would tear down each other's pods mid-run (TASK-58).
+# Do NOT run this concurrently with `e2e`/`measure`/`scale-sweep` unless each has its
+# own NIX_P2P_E2E_RUN_ID and NIX_P2P_E2E_HOST_PORT_BASE: by default they share one
+# podman label and would tear down each other's pods mid-run.
 # Run the p2p profile (RAM/disk/latency/throughput/speedup) and emit the report.
 profile *ARGS: _headroom _python fixtures-large
     "${NIX_P2P_PYTHON}/bin/python3" scripts/profile_p2p.py {{ ARGS }}

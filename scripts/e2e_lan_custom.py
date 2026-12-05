@@ -5,6 +5,7 @@ Nix realization rather than at argument parsing. No custom output or narinfo is
 supplied by the harness. All containers have separate writable Nix databases.
 """
 
+import contextlib
 import json
 import os
 import shlex
@@ -21,6 +22,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         LIBP2P_BOOT_PEER_ID,
         LIBP2P_BOOT_SEED_HEX,
         PROJECT_LABEL,
+        address_plan_lock,
         run,
     )
 
@@ -29,6 +31,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
     network = name + "-net"
     roles = ("producer", "consumer", "untrusted")
     nodes = {role: name + "-" + role for role in roles}
+    subnet = "10.211.35.0/24"
     ips = {role: f"10.211.35.{10 + i}" for i, role in enumerate(roles)}
     if private_bootstrap:
         nodes["bootstrap"] = name + "-bootstrap"
@@ -181,6 +184,9 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             check=False,
         )
 
+    # Held until the network is removed (end of the `finally` below).
+    plan = contextlib.ExitStack()
+    plan.enter_context(address_plan_lock(pm, (subnet,)))
     try:
         # No public egress is possible, including from the daemon. The only
         # configured upstream is an empty LOCAL cache, never a metadata fixture.
@@ -191,7 +197,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
                 "create",
                 "--internal",
                 "--subnet",
-                "10.211.35.0/24",
+                subnet,
                 "--label",
                 PROJECT_LABEL,
                 network,
@@ -710,4 +716,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
     finally:
         for role in nodes:
             run([pm, "rm", "-f", "--ignore", nodes[role]], check=False)
-        run([pm, "network", "rm", "-f", network], check=False)
+        try:
+            run([pm, "network", "rm", "-f", network], check=False)
+        finally:
+            plan.close()
