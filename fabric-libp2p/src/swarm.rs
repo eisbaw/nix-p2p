@@ -765,14 +765,19 @@ pub(crate) enum NarStreamOutcome {
     OpenedThenFailed(TransferError),
 }
 
-/// Reports every chunk read from a provider's NAR stream to
+/// Reports data read from a provider's NAR stream to
 /// [`PeerLiveness::data_received`](crate::liveness::PeerLiveness::data_received), so a holder
-/// busy serving us stays usable.
+/// busy serving us stays usable. At most once per [`LIVENESS_REPORT_EVERY`] per stream: the
+/// overdue bound is ~1.1 s, and the shared liveness lock need not be taken on every read of
+/// 16 parallel streams.
 struct LivenessReader<R> {
     inner: R,
     peer: PeerId,
     liveness: Arc<crate::liveness::PeerLiveness>,
+    last_report: Option<Instant>,
 }
+
+const LIVENESS_REPORT_EVERY: Duration = Duration::from_millis(100);
 
 impl<R: AsyncRead + Unpin> AsyncRead for LivenessReader<R> {
     fn poll_read(
@@ -783,7 +788,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for LivenessReader<R> {
         let read = Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(n)) = read
             && n != 0
+            && self
+                .last_report
+                .is_none_or(|at| at.elapsed() >= LIVENESS_REPORT_EVERY)
         {
+            self.last_report = Some(Instant::now());
             self.liveness.data_received(self.peer);
         }
         read
@@ -1844,6 +1853,7 @@ impl SwarmHandle {
             inner: stream,
             peer,
             liveness: Arc::clone(&self.liveness),
+            last_report: None,
         };
         match nar::open_nar_response_stream(
             stream,

@@ -41,10 +41,12 @@ whole mpv closure (182 paths) served 31-62 of them.
   RTT timeout marks it *suspect* (unusable) while the request keeps running; any
   answer (metadata or ping) clears it. That catches a peer frozen milliseconds
   ago, before ping liveness can.
-* NAR bytes received from a peer count as an answer (`PeerLiveness::data_received`):
-  a holder busy serving Nix's 16 parallel downloads answers pings and metadata late
-  (they queue behind its data and its CPU) and must not turn overdue or suspect while
-  its data flows. A frozen peer sends nothing, so it is still caught.
+* NAR bytes received from a peer count as a ping answer (`PeerLiveness::data_received`):
+  a holder busy serving Nix's 16 parallel downloads answers pings late (they queue
+  behind its data and its CPU) and must not turn overdue while its data flows. A
+  frozen peer sends nothing, so it is still caught. Bytes do not clear *suspect*
+  (they say nothing about its metadata service) and do not touch a DOWN peer: only
+  an answered ping brings it back, together with its kad address.
 * Serving under Nix's parallelism (TASK-348): a peer at smallest ping RTT <= 5 ms is asked for
   raw NARs (zstd level 3 was the holder's CPU bottleneck at a 1 ms LAN); a slower or
   unpinged one is offered zstd. A node never fetches from its own provider record
