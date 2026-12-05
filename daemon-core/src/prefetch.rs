@@ -184,6 +184,7 @@ impl State {
         if let (Some(decision), Some(c)) =
             (&self.raw_serve, crate::catalog::parse_correlation(&bytes))
         {
+            crate::stats_body::observe_upstream_narinfo(&c, &bytes);
             decision
                 .will_serve_raw_sized(c.nar_hash.as_str(), c.nar_size)
                 .await;

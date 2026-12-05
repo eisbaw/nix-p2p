@@ -408,6 +408,20 @@
           arms = [ "direct" "full" ];
           probeLinks = true;
         };
+        # Quick iterations (TASK-341): one repeat, direct + half + full only.
+        vm-tournament-quick-small-wg = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          lanRttMs = 20;
+          runs = 1;
+          arms = [ "direct" "half" "full" ];
+        };
+        vm-tournament-quick-mpv = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          runs = 1;
+          arms = [ "direct" "full" ];
+        };
         # The same three closures with the Bloom holdings encoding (exact is the default).
         vm-tournament-bloom = import ./nixos/vm-tournament-test.nix {
           inherit pkgs daemonLibp2p;

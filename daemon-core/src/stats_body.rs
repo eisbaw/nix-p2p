@@ -113,6 +113,29 @@ pub fn measured(response: UpstreamResponse, source: String, started: Instant) ->
     }
 }
 
+/// Remember an upstream narinfo's FileSize and NarSize for the peer-or-upstream estimate
+/// (TASK-341). Only compressed narinfos count: a raw one may be a LAN-signed narinfo,
+/// whose FileSize is the peer's raw wire, not the upstream's.
+pub fn observe_upstream_narinfo(correlation: &crate::catalog::Correlation, body: &[u8]) {
+    if correlation.transport.compression != crate::source::NarCompression::Compressed {
+        return;
+    }
+    let (Some(file_size), Ok(key)) = (
+        crate::catalog::file_size(body),
+        correlation
+            .nar_hash
+            .as_str()
+            .parse::<crate::claim::NarHashKey>(),
+    ) else {
+        return;
+    };
+    transfer_stats::global().observe_upstream_narinfo(
+        *key.as_bytes(),
+        correlation.nar_size,
+        file_size,
+    );
+}
+
 /// Record a failed attempt at `source` (no bytes after `started`): a zero-bandwidth sample, so
 /// a peer that keeps failing loses the "faster than upstream" comparison.
 pub fn record_failure(source: &str, started: Instant) {

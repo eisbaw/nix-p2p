@@ -39,21 +39,23 @@ whole mpv closure (182 paths) served 31-62 of them.
 
 ## Protocol
 
-`/nix-p2p/<scope>/lan-holdings/1`, installed only on a LAN-confined node and
+`/nix-p2p/<scope>/lan-holdings/2` (version 2 added the custom set, TASK-341), installed only on a LAN-confined node and
 accepted only on a LAN-provenance connection (the same gate as the LAN metadata
 protocol). The publisher pushes one message per stream; the receiver answers with
 the generation it now holds:
 
 ```
-message := version:u8=1 kind:u8 generation:u64 body
-  full  := set(store hashes) set(NarHashes)
-  delta := base:u64 list(store+) list(store-) list(nar+) list(nar-)
+message := version:u8=2 kind:u8 generation:u64 body
+  full  := set(store hashes) set(NarHashes) set(custom store hashes)
+  delta := base:u64 list(store+) list(store-) list(nar+) list(nar-) list(custom+) list(custom-)
 set     := exact (sorted u64 fingerprints) | bloom (hashes:u8, u64 words)
 ack     := generation:u64   (0: nothing held, send a full set)
 ```
 
 Items are 64-bit fingerprints, `blake3(domain || item)[..8]` with domain `s` for
-the 32-character store hash and `n` for the 32 raw NarHash bytes. The publisher
+the 32-character store hash and `n` for the 32 raw NarHash bytes. The custom set
+holds the store fingerprints of held paths whose narinfo carries no upstream signature
+(below); a Bloom false positive there only makes a public path look custom. The publisher
 diffs its servable set every 200 ms, sends a delta to a peer whose ack is within
 the last 64 generations and a full set otherwise (new connection, restarted
 receiver, Bloom filter stale after churn), and probes in-sync peers every 10 s
@@ -73,6 +75,7 @@ never stored twice.
   ping RTT)` (250 ms for an unmeasured peer, 0 with no candidate). The LAN request
   itself keeps running to its 20 s limit, so a 20-100 ms WireGuard peer or a busy
   one is never cut off or backed off by the RTT timeout; it races the upstream.
+* Which answer is used (TASK-341): see "Peer or upstream per NAR" below.
 * `PeerFabricRawServe::will_serve_raw_sized` decides from the pushed lists alone
   (`PeerFabric::listed_holders`; a peer that never pushed, e.g. a content-free
   router or an older node, counts as not holding): no kad query on the lan-share
@@ -81,6 +84,60 @@ never stored twice.
   every live LAN peer has pushed): a NAR nobody lists falls back at once instead
   of waiting out the discovery deadline. The NAR
   fetch itself still finds the holder's signed provider record through kad.
+
+## Peer or upstream per NAR (TASK-341)
+
+The peer serves the raw NAR, the upstream the compressed file (2.5-3.3x smaller on
+cache.nixos.org), so a peer on a slow or distant link can lose even when it holds the
+path. Owner rule (2026-12-04):
+
+* **Public path** (its narinfo carries a signature by an upstream key:
+  `--libp2p-trusted-public-key`s, else cache.nixos.org's): left to the upstream only
+  when every holder is **known slower** for that NAR; otherwise the peer is used as
+  before (LAN head start, LAN answer wins).
+* **Custom path** (no upstream signature): always from the LAN; the upstream is never
+  asked first, so the privacy property above holds exactly. With
+  `--lan-min-peer-bandwidth <B/s>` (NixOS `libp2p.lanMinPeerBandwidth`, default off) a
+  custom path held only by peers measured below it is answered 404 (logged; Nix then
+  builds it), again without asking the upstream.
+
+"Known slower" (`peer_fabric::transfer_stats::peer_known_slower`, pure): both sides
+have a measured bandwidth and
+
+```
+latency_p + NarSize / bandwidth_p  >=  latency_u + FileSize / bandwidth_u
+```
+
+* Peer: median NAR TTFB and bandwidth over its last 64 transfers; before any, its
+  calibration bandwidth and 3 x its ping RTT (provider lookup, request, first chunk).
+  RTT alone never makes a peer known slower (it is no measure of bandwidth).
+* Calibration (`/nix-p2p/<scope>/lan-bandwidth/1`, `fabric-libp2p/src/calibration.rs`):
+  each lan-share node pulls 1 MB of pseudo-random bytes from every LAN peer within
+  250 ms of connecting and then every 60 s, so the bandwidth is known before the first
+  narinfo. Cost: 1 MB per peer per minute and direction (~17 KB/s), logged as
+  `LAN-CALIBRATION`. LAN-confined and LAN-provenance only, like this exchange.
+* Upstream: medians of real NAR fetches. They are written to `<state>/upstream-link`
+  (when changed, every 2 s) and seed the stats at startup, because a restarted daemon
+  decides a closure's narinfos before its first NAR arrives.
+* FileSize: the upstream narinfo's, remembered per NarHash from every compressed
+  upstream narinfo served or prefetched (at most 65 536, then cleared); otherwise NarSize
+  x the running FileSize/NarSize ratio of those narinfos; NarSize before any.
+
+Where it applies:
+
+* Narinfo from the upstream (`PeerFabricRawServe::will_serve_raw_sized`, public by
+  definition): not rewritten to raw when every listed holder is known slower.
+* LAN narinfo race (`LanNarinfoSource`): if every candidate's holdings say "public" and
+  every candidate is known slower for small or for large NARs (1 byte or 1 GiB; the
+  size is not known yet), the head start is skipped: the upstream is asked at once and
+  its 200 is used if it comes first (a public path has no hash to protect). Otherwise, once a valid LAN answer arrives, its
+  NarSize decides: public and all holders known slower -> the upstream's 200 is
+  preferred (the LAN answer stays the fallback); custom and below the minimum -> 404;
+  else the LAN answer is used.
+* The holder copies its `nix path-info` signatures into the LAN narinfo as extra `Sig:`
+  lines (same fingerprint; Nix accepts several) and derives the custom bit from them.
+  A forged signature does not verify; a LAN host relaying a real one only makes a
+  consumer ask the upstream for a public path.
 
 ## Peer side
 
@@ -117,7 +174,9 @@ retry. The knob (`--lan-holdings-encoding exact|bloom`, NixOS
   ledger (it is not peer-induced).
 * Candidate selection still takes at most eight LAN peers per lookup before the
   holdings filter.
-* A LAN-signed (raw) narinfo commits the NAR to the peer. The transfer-stats
-  comparison is not compression-aware, so with a slow LAN (VM tournament: 13-22 MB/s
-  on the peer path vs 8.5 MB/s compressed upstream) or a high-RTT peer, putting
-  every held NAR on the peer can be slower than splitting with the upstream.
+* The peer-or-upstream rule compares one NAR in isolation: it does not model two links
+  used in parallel (a closure is fastest when both finish together), and per-transfer
+  bandwidth medians are measured under whatever concurrency ran, while a calibration
+  runs alone on the link.
+* Calibration bytes are not authenticated: a peer can claim to be fast (it is then
+  measured on real NARs) or slow (it is then skipped for public paths).

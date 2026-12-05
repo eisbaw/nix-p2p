@@ -63,6 +63,9 @@ struct Config {
     lan_share_custom_builds: bool,
     /// The LAN holdings encoding (`--lan-holdings-encoding exact|bloom`, TASK-335).
     lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding,
+    /// A custom path is not fetched from LAN peers measured below this many bytes/s
+    /// (`--lan-min-peer-bandwidth`, TASK-341); 0: no minimum.
+    lan_min_peer_bandwidth: u64,
     lan_signing_key_file: Option<String>,
     lan_trusted_public_keys: Vec<String>,
     store_dir: String,
@@ -423,6 +426,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         no_narinfo_cache: false,
         lan_share_custom_builds: false,
         lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
+        lan_min_peer_bandwidth: 0,
         lan_signing_key_file: None,
         lan_trusted_public_keys: Vec::new(),
         store_dir: "/nix/store".to_string(),
@@ -484,6 +488,11 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
             "--no-narinfo-cache" => cfg.no_narinfo_cache = true,
             "--lan-share-custom-builds" => cfg.lan_share_custom_builds = true,
             "--lan-holdings-encoding" => cfg.lan_holdings_encoding = value()?.parse()?,
+            "--lan-min-peer-bandwidth" => {
+                cfg.lan_min_peer_bandwidth = value()?
+                    .parse()
+                    .map_err(|_| "--lan-min-peer-bandwidth needs bytes per second")?
+            }
             "--lan-signing-key-file" => cfg.lan_signing_key_file = Some(value()?),
             "--lan-trusted-public-key" => cfg.lan_trusted_public_keys.push(value()?),
             "--store-dir" => cfg.store_dir = value()?,
@@ -1106,7 +1115,10 @@ struct ProviderGuard {
     /// The incremental store index + background admission of new paths (TASK-335).
     _store_index: Option<fabric_libp2p::metadata::LanMetadataServer>,
     /// The LAN holdings exchange (TASK-335); only on a LAN-confined node.
-    _holdings: Option<fabric_libp2p::holdings::LanHoldingsTask>,
+    _holdings: Option<(
+        fabric_libp2p::holdings::LanHoldingsTask,
+        fabric_libp2p::calibration::LanCalibrationTask,
+    )>,
     _serve: ServeHandle,
     _index: Option<Arc<AvailabilityIndex>>,
     /// The ANNOUNCE-AFTER-FETCH hook (TASK-77), present with `--libp2p-announce-after-fetch`. It
@@ -1639,6 +1651,7 @@ async fn install_provider(
                         .chain(cfg.libp2p_provide_store.iter())
                         .map(|(hash, _)| *hash)
                         .collect(),
+                    upstream_keys: lan_upstream_keys(&cfg.libp2p_trusted_public_keys),
                 },
             )?,
         ))
@@ -1668,7 +1681,13 @@ async fn install_provider(
             "LAN holdings exchange enabled (encoding {encoding:?}, publishing: {})",
             source.is_some()
         );
-        Some(fabric.handle().run_lan_holdings(source)?)
+        if let Some(state_dir) = &cfg.libp2p_state_dir {
+            remember_links(state_dir);
+        }
+        Some((
+            fabric.handle().run_lan_holdings(source)?,
+            fabric.handle().run_lan_calibration()?,
+        ))
     } else {
         None
     };
@@ -1819,6 +1838,61 @@ fn first_libp2p_tcp_port(listen_addrs: &[Multiaddr]) -> Option<u16> {
             _ => None,
         })
     })
+}
+
+/// How often the link memory is written to `<state>/link-memory` (when changed).
+const LINK_MEMORY_SAVE_EVERY: Duration = Duration::from_secs(2);
+
+/// Restore the upstream link estimate and compression ratio from `<state>/link-memory` and
+/// keep that file current (TASK-341), so a restarted daemon knows its upstream before its
+/// first NAR. Best effort: a missing or bad file only means an unmeasured upstream.
+fn remember_links(state_dir: &std::path::Path) {
+    let stats = peer_fabric::transfer_stats::global();
+    let path = state_dir.join("link-memory");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match stats.restore(&text) {
+            Ok(()) => println!(
+                "daemon-libp2p: link memory restored: {}",
+                text.trim().replace('\n', ", ")
+            ),
+            Err(err) => eprintln!("daemon-libp2p: ignoring {}: {err}", path.display()),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => eprintln!("daemon-libp2p: reading {}: {err}", path.display()),
+    }
+    tokio::spawn(async move {
+        let mut saved = String::new();
+        loop {
+            tokio::time::sleep(LINK_MEMORY_SAVE_EVERY).await;
+            let Some(text) = stats.memory() else {
+                continue;
+            };
+            if text == saved {
+                continue;
+            }
+            let tmp = path.with_extension("tmp");
+            if let Err(err) =
+                std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &path))
+            {
+                eprintln!("daemon-libp2p: writing {}: {err}", path.display());
+            }
+            saved = text;
+        }
+    });
+}
+
+/// cache.nixos.org's narinfo signing key: a path it signed is public.
+const CACHE_NIXOS_ORG_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
+
+/// Keys that prove a LAN-held path public, so preferring the upstream for it leaks no
+/// custom build (TASK-341): the configured `--libp2p-trusted-public-key`s, else
+/// cache.nixos.org's.
+fn lan_upstream_keys(configured: &[String]) -> TrustedNarKeys {
+    if configured.is_empty() {
+        TrustedNarKeys::from_lines([CACHE_NIXOS_ORG_KEY]).expect("built-in cache public key")
+    } else {
+        TrustedNarKeys::from_lines(configured).expect("validated --libp2p-trusted-public-key")
+    }
 }
 
 #[tokio::main]
@@ -2038,10 +2112,7 @@ async fn main() -> ExitCode {
         !cfg.lan_trusted_public_keys.is_empty() && !cfg.lan_share_custom_builds;
     let public_allowlist = if upstream_only_sharing {
         Arc::new(PublicNarAllowlist::in_memory(
-            TrustedNarKeys::from_lines([
-                "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
-            ])
-            .expect("built-in cache public key"),
+            TrustedNarKeys::from_lines([CACHE_NIXOS_ORG_KEY]).expect("built-in cache public key"),
         ))
     } else {
         public_allowlist
@@ -2354,6 +2425,8 @@ async fn main() -> ExitCode {
                 .and_then(|guard| guard.lan_metadata.clone()),
             keys: TrustedNarKeys::from_lines(&cfg.lan_trusted_public_keys)
                 .expect("validated LAN keys"),
+            upstream_keys: lan_upstream_keys(&cfg.libp2p_trusted_public_keys),
+            min_peer_bytes_per_s: cfg.lan_min_peer_bandwidth,
         })
     };
     // TASK-29: narinfo disk cache ON BY DEFAULT (a default XDG state dir is resolved
@@ -2774,6 +2847,7 @@ mod bootstrap_guard_tests {
             no_narinfo_cache: false,
             lan_share_custom_builds: false,
             lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
+            lan_min_peer_bandwidth: 0,
             lan_signing_key_file: None,
             lan_trusted_public_keys: Vec::new(),
             store_dir: "/nix/store".to_string(),
@@ -4211,6 +4285,7 @@ mod additive_supply_tests {
             no_narinfo_cache: false,
             lan_share_custom_builds: false,
             lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
+            lan_min_peer_bandwidth: 0,
             lan_signing_key_file: None,
             lan_trusted_public_keys: Vec::new(),
             store_dir: "/nix/store".to_string(),
@@ -4377,6 +4452,14 @@ mod lan_custom_config_tests {
         let bloom = config(&["--lan-holdings-encoding", "bloom"]).unwrap();
         assert_eq!(bloom.lan_holdings_encoding, HoldingsEncoding::Bloom);
         assert!(config(&["--lan-holdings-encoding", "cuckoo"]).is_err());
+    }
+
+    #[test]
+    fn lan_min_peer_bandwidth_defaults_off_and_parses_bytes_per_second() {
+        assert_eq!(config(&[]).unwrap().lan_min_peer_bandwidth, 0);
+        let set = config(&["--lan-min-peer-bandwidth", "2000000"]).unwrap();
+        assert_eq!(set.lan_min_peer_bandwidth, 2_000_000);
+        assert!(config(&["--lan-min-peer-bandwidth", "fast"]).is_err());
     }
 
     #[test]

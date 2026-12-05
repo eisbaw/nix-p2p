@@ -409,6 +409,7 @@ async fn respond_narinfo(
     // the narinfo actually correlated (a malformed narinfo is never rewritten).
     let rewrite_to_raw = match correlation.as_ref() {
         Some(c) => {
+            crate::stats_body::observe_upstream_narinfo(c, &bytes);
             raw_serve
                 .will_serve_raw_sized(c.nar_hash.as_str(), c.nar_size)
                 .await

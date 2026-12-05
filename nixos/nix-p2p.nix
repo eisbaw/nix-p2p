@@ -249,6 +249,12 @@ in
         description = "lan-share holdings exchange encoding (`--lan-holdings-encoding`, docs/lan-holdings.md). `null` keeps the daemon default (exact).";
       };
 
+      lanMinPeerBandwidth = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.unsigned;
+        default = null;
+        description = "Bytes per second below which a lan-share custom path is not fetched from a LAN peer (`--lan-min-peer-bandwidth`, docs/lan-holdings.md); Nix then builds it. `null` keeps the daemon default (no minimum).";
+      };
+
       announceBudget = lib.mkOption {
         type = lib.types.nullOr lib.types.ints.positive;
         default = null;
@@ -558,6 +564,7 @@ in
             ++ lib.optionals wantsAnnounceAfterFetch [ "--libp2p-announce-after-fetch" ]
             ++ lib.optionals (lcfg.announceBudget != null) [ "--libp2p-announce-budget" (toString lcfg.announceBudget) ]
             ++ lib.optionals (lcfg.lanHoldingsEncoding != null) [ "--lan-holdings-encoding" lcfg.lanHoldingsEncoding ]
+            ++ lib.optionals (lcfg.lanMinPeerBandwidth != null) [ "--lan-min-peer-bandwidth" (toString lcfg.lanMinPeerBandwidth) ]
             ++ lib.optionals lcfg.customBuilds.enable [ "--lan-share-custom-builds" "--lan-signing-key-file" "%d/lan-signing-key" ]
             ++ lib.concatMap (k: [ "--lan-trusted-public-key" k ]) lcfg.customBuilds.trustedPublicKeys
             ++ lib.optionals (!lcfg.relayServer) [ "--libp2p-no-relay-server" ]

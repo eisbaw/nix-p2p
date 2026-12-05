@@ -124,6 +124,10 @@ impl PeerFabric for LeechFabric {
     fn peer_usable(&self, provider: &NodeId) -> bool {
         self.inner.peer_usable(provider)
     }
+
+    fn peer_rtt(&self, provider: &NodeId) -> Option<std::time::Duration> {
+        self.inner.peer_rtt(provider)
+    }
 }
 
 #[cfg(test)]

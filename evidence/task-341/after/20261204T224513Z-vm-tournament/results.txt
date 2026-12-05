@@ -1,0 +1,7 @@
+VM tournament: mpv (182 paths fetched, 188 MiB compressed); upstream RTT 46 ms, 9256 kB/s; LAN RTT 1 ms; median of 3
+arm        cold ms   warm ms  cold vs direct  warm vs direct  NARs upstream c/w  NARs peer c/w  peer reachable c/w
+direct       24368     23221            100%            100%            182/182            0/0                   -
+none         24166     22829             99%             98%            182/182            0/0       3 of 3/3 of 3
+half         29066     26906            119%            115%            114/162          68/20       3 of 3/3 of 3
+full         18410     16282             75%             70%              29/35        153/157       3 of 3/3 of 3
+frozen       24190     22679             99%             97%            182/182            0/0       3 of 3/3 of 3

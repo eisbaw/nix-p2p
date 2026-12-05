@@ -652,9 +652,12 @@ pub struct SwarmHandle {
     /// The Bao-authenticated NAR protocol name (`/nix-p2p/<scope>/nar/4`).
     nar_protocol: StreamProtocol,
     metadata_protocol: StreamProtocol,
-    /// The LAN holdings push protocol (`/nix-p2p/<scope>/lan-holdings/1`, TASK-335). Only
+    /// The LAN holdings push protocol (`/nix-p2p/<scope>/lan-holdings/2`, TASK-335). Only
     /// ever served or opened on a LAN-confined node (see [`crate::holdings`]).
     holdings_protocol: StreamProtocol,
+    /// LAN peer bandwidth calibration (`/nix-p2p/<scope>/lan-bandwidth/1`, TASK-341); LAN
+    /// confined like the holdings exchange (see [`crate::calibration`]).
+    calibration_protocol: StreamProtocol,
     /// What each LAN peer last pushed as its holdings; read by the narinfo and raw-serve probes.
     lan_holdings: Arc<crate::holdings::PeerHoldings>,
     metadata_lan_conns: Option<LanServeConns>,
@@ -828,6 +831,13 @@ impl SwarmHandle {
         }
         Ok(self.holdings_protocol.clone())
     }
+    /// The calibration protocol, refused without LAN confinement.
+    pub(crate) fn lan_calibration_protocol(&self) -> Result<StreamProtocol, String> {
+        if self.metadata_lan_conns.is_none() {
+            return Err("LAN calibration requires LAN confinement".into());
+        }
+        Ok(self.calibration_protocol.clone())
+    }
 
     /// What LAN peers pushed as their holdings (empty on a node without LAN confinement).
     pub fn lan_holdings(&self) -> &Arc<crate::holdings::PeerHoldings> {
@@ -846,6 +856,11 @@ impl SwarmHandle {
             .iter()
             .filter_map(|(peer, ids)| ids.iter().copied().min().map(|id| (*peer, id)))
             .collect()
+    }
+
+    /// The smoothed LAN ping round trip to `peer`; `None` before the first answered ping.
+    pub fn lan_srtt(&self, peer: &PeerId) -> Option<Duration> {
+        self.liveness.srtt(peer)
     }
 
     /// The per-peer LAN timeout from measured ping RTT, max(20 ms, 4 x smoothed RTT);
@@ -4218,8 +4233,12 @@ impl Node {
             StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/narinfo/1"))
                 .map_err(|e| NodeError::Build(format!("invalid metadata protocol name: {e:?}")))?;
         let holdings_protocol =
-            StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/lan-holdings/1"))
+            StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/lan-holdings/2"))
                 .map_err(|e| NodeError::Build(format!("invalid holdings protocol name: {e:?}")))?;
+        let calibration_protocol = StreamProtocol::try_from_owned(format!(
+            "/nix-p2p/{scope}/lan-bandwidth/1"
+        ))
+        .map_err(|e| NodeError::Build(format!("invalid calibration protocol name: {e:?}")))?;
         let id_protocol = format!("/nix-p2p/{scope}/id/1.0.0");
         // Same string, kept for the worker's identify receive-gate (the closure below moves
         // `id_protocol` into `identify::Config`). One formula, so the advertised and the
@@ -4420,6 +4439,7 @@ impl Node {
                 nar_protocol,
                 metadata_protocol,
                 holdings_protocol,
+                calibration_protocol,
                 lan_holdings: Arc::default(),
                 metadata_lan_conns: lan_serve_conns,
                 metadata_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
