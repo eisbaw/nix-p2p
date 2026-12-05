@@ -52,8 +52,16 @@ unsafe_code = "forbid"
 # `package."*"` glob, whose treatment of workspace members is version-ambiguous). `[profile]`
 # is only honoured in the workspace ROOT. Reclaim stale artifacts with `just reclaim`
 # (cargo-sweep), never a full target wipe.
+#
+# split-debuginfo = "unpacked": the DWARF stays in the object files instead of being
+# copied into every linked executable. Measured on `cargo test --no-run -p daemon-libp2p`
+# (2026-12-05, two runs each): target dir 7.7 -> 4.0 GB, test/bin executables 5.6 ->
+# 2.1 GB. Build-time effect inconclusive at host load 24-77. Debuggers still find the
+# DWARF (it stays next to the binaries in target/). Dependencies at line-tables-only
+# instead of `debug = 1` saved only 1% more, so they keep `debug = 1`.
 [profile.dev]
 debug = 1
+split-debuginfo = "unpacked"
 
 [profile.dev.package.daemon-core]
 debug = 2
