@@ -4,6 +4,7 @@ title: No penalty over cache.nixos.org under host load
 status: To Do
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
+updated_date: '2026-12-05T08:04:00Z'
 labels:
   - performance
 dependencies: []
@@ -22,4 +23,11 @@ Owner requirement 2026-12-05 (PRD 'What good looks like'): even under load, nix-
 - [ ] #2 Daemon CPU per realise with no peer within 2x of the direct arm's idle daemon, with the sinks named
 - [ ] #3 Under load (e.g. 2x cores of CPU load): every arm (none, full, half, frozen) at 1 ms and 20 ms LAN no slower than direct beyond the paired noise
 - [ ] #4 Gate in just lan-overhead includes a loaded variant
+- [ ] #5 NAR requests the decision sends upstream are answered with a redirect to the upstream file; a VM test shows Nix follows it and falls back cleanly when it fails
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Design (owner, 2026-12-05): with holdings known in advance, 'no usable peer' / 'peer slower' is a local decision, so nix-p2p must cost ~nothing for the whole closure. Keep proxying NARINFOS through the daemon (a 200, so Nix never caches a nix-p2p 404 for an hour via narinfo-cache-negative-ttl, and the peer decision stays live), but for a NAR the decision sends upstream, answer the NAR request with an HTTP redirect (302) to the upstream file (cache.nixos.org base + the narinfo URL) instead of proxying the bytes: Nix then downloads from the CDN itself and the daemon does no TLS/copy work for those bytes. NARs a peer wins are served as now. Verify first in a VM test that Nix's file transfer follows the redirect for substituter files, and what Nix does when the redirected fetch fails (expected: falls back to its next substituter). Measure daemon CPU per realise and the none/half/frozen arms before and after.
+<!-- SECTION:NOTES:END -->
