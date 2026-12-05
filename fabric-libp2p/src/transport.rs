@@ -37,18 +37,19 @@ use crate::swarm::{
     AuthorizedConnection, FetchOutcome, NarFetchRequest, NarStreamOutcome, SwarmHandle,
 };
 
-/// Smoothed ping RTT up to which a provider is asked for raw NARs instead of zstd: a LAN
+/// Smallest ping RTT up to which a provider is asked for raw NARs instead of zstd: a LAN
 /// segment, as opposed to a WireGuard-like or wider link. zstd level 3 compresses ~120 MB/s
 /// per core and the holder runs it once per stream, so under Nix's 16 parallel downloads it
 /// was the holder's bottleneck at a 1 ms LAN (1-24 MB/s per stream against the 9 MB/s
 /// upstream; 27 MiB NAR: zstd 221 ms vs dump 44 ms + BLAKE3 16 ms). Bandwidth calibration
-/// cannot draw this line: at 1 ms it read 9-34 MB/s under host load, at 20 ms 6-20 MB/s.
+/// cannot draw this line (at 1 ms it read 9-34 MB/s under host load, at 20 ms 6-20 MB/s),
+/// nor can the smoothed RTT: pings queue behind the bulk data on the same connection.
 pub const RAW_NAR_MAX_RTT: Duration = Duration::from_millis(5);
 
-/// Whether to offer zstd to a provider with smoothed ping RTT `srtt`. Unknown RTT (not a
-/// pinged LAN peer) keeps zstd, the safe choice on a slow link.
-pub fn offer_zstd(srtt: Option<Duration>) -> bool {
-    srtt.is_none_or(|rtt| rtt > RAW_NAR_MAX_RTT)
+/// Whether to offer zstd to a provider with smallest ping RTT `min_rtt`. Unknown RTT (not
+/// a pinged LAN peer) keeps zstd, the safe choice on a slow link.
+pub fn offer_zstd(min_rtt: Option<Duration>) -> bool {
+    min_rtt.is_none_or(|rtt| rtt > RAW_NAR_MAX_RTT)
 }
 
 /// The libp2p [`NarTransfer`]. Holds a [`SwarmHandle`] to drive the shared swarm's NAR
@@ -236,7 +237,7 @@ impl NarTransfer for Libp2pTransport {
                         expected_size,
                         stream_budget,
                         body_idle_timeout,
-                        offer_zstd(self.handle.lan_srtt(&peer)),
+                        offer_zstd(self.handle.lan_min_rtt(&peer)),
                     ),
                 )
                 .await
@@ -338,7 +339,7 @@ impl NarTransfer for Libp2pTransport {
                         expected_size,
                         stream_budget,
                         body_idle_timeout,
-                        offer_zstd(self.handle.lan_srtt(&peer)),
+                        offer_zstd(self.handle.lan_min_rtt(&peer)),
                     ),
                     Arc::clone(&meter),
                     transfer_deadline,

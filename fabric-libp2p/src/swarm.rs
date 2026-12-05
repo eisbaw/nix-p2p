@@ -883,6 +883,12 @@ impl SwarmHandle {
             .collect()
     }
 
+    /// The smallest LAN ping round trip to `peer` (its path delay); `None` before the first
+    /// answered ping.
+    pub fn lan_min_rtt(&self, peer: &PeerId) -> Option<Duration> {
+        self.liveness.min_rtt(peer)
+    }
+
     /// The smoothed LAN ping round trip to `peer`; `None` before the first answered ping.
     pub fn lan_srtt(&self, peer: &PeerId) -> Option<Duration> {
         self.liveness.srtt(peer)

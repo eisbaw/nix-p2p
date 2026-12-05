@@ -45,7 +45,7 @@ whole mpv closure (182 paths) served 31-62 of them.
   a holder busy serving Nix's 16 parallel downloads answers pings and metadata late
   (they queue behind its data and its CPU) and must not turn overdue or suspect while
   its data flows. A frozen peer sends nothing, so it is still caught.
-* Serving under Nix's parallelism (TASK-348): a peer at ping RTT <= 5 ms is asked for
+* Serving under Nix's parallelism (TASK-348): a peer at smallest ping RTT <= 5 ms is asked for
   raw NARs (zstd level 3 was the holder's CPU bottleneck at a 1 ms LAN); a slower or
   unpinged one is offered zstd. A node never fetches from its own provider record
   (left behind when its store loses a path). The serve amplification cap allows 8 GiB
