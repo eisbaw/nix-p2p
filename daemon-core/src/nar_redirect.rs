@@ -54,9 +54,17 @@ pub fn sample_this_nar(
     usable_holders: Option<usize>,
     wire_bytes: u64,
 ) -> bool {
+    sampling_open(sample_age, claim_age)
+        && usable_holders == Some(0)
+        && wire_bytes >= BULK_SAMPLE_BYTES
+}
+
+/// The part of [`sample_this_nar`] that needs nothing about the NAR: the sample is missing
+/// or stale and no other sample is claimed. False nearly always, so it is checked first.
+pub fn sampling_open(sample_age: Option<Duration>, claim_age: Option<Duration>) -> bool {
     let stale = sample_age.is_none_or(|age| age >= UPSTREAM_SAMPLE_STALE_AFTER);
     let unclaimed = claim_age.is_none_or(|age| age >= SAMPLE_CLAIM_TIMEOUT);
-    stale && unclaimed && usable_holders == Some(0) && wire_bytes >= BULK_SAMPLE_BYTES
+    stale && unclaimed
 }
 
 /// Usable LAN holders of a NAR (raw sha256 NarHash), `None` when unknown.
@@ -71,11 +79,19 @@ struct Sampling {
 
 impl Sampling {
     /// Claim this NAR for a sample if [`sample_this_nar`] says so. Decided and claimed under
-    /// one lock, so concurrent requests cannot both claim.
+    /// one lock, so concurrent requests cannot both claim. Runs on every redirected NAR, so
+    /// the per-NAR lookups (wire size, holders: several fabric locks) happen only while
+    /// [`sampling_open`].
     fn claim(&self, key: &NarKey, expected_size: Option<u64>) -> bool {
         let (NarKey::SignedNarHash { hash, .. }, Some(nar_size)) = (key, expected_size) else {
             return false;
         };
+        let mut claimed_at = self.claimed_at.lock().expect("sampling claim poisoned");
+        let sample_age = self.stats.upstream_bulk_sample_age();
+        let claim_age = claimed_at.map(|at| at.elapsed());
+        if !sampling_open(sample_age, claim_age) {
+            return false;
+        }
         let Ok(nar_hash) = NarHashKey::try_from(hash) else {
             return false;
         };
@@ -83,13 +99,7 @@ impl Sampling {
             .stats
             .upstream_wire_bytes(nar_hash.as_bytes(), nar_size);
         let holders = (self.holders)(nar_hash.as_bytes());
-        let mut claimed_at = self.claimed_at.lock().expect("sampling claim poisoned");
-        let take = sample_this_nar(
-            self.stats.upstream_bulk_sample_age(),
-            claimed_at.map(|at| at.elapsed()),
-            holders,
-            wire_bytes,
-        );
+        let take = sample_this_nar(sample_age, claim_age, holders, wire_bytes);
         if take {
             *claimed_at = Some(Instant::now());
         }
@@ -332,41 +342,25 @@ mod tests {
             .with_upstream_sampling(stats, Arc::new(move |_| holders))
     }
 
-    fn empty_stats() -> &'static TransferStats {
-        Box::leak(Box::new(TransferStats::new()))
-    }
-
-    fn big_body() -> &'static [u8] {
-        Box::leak(vec![0u8; BIG as usize].into_boxed_slice())
-    }
-
-    #[tokio::test]
-    async fn no_sample_no_holder_big_nar_is_proxied_once_and_recorded() {
-        let proxy = Serves::new(big_body());
-        let chain = FallbackNarSource::new(
-            Arc::new(RawOnlyPeer(None)),
-            Arc::new(sampling(proxy.clone(), empty_stats(), Some(0))),
+    /// Like [`sampling`], also returning how often the holders were looked up.
+    fn counting_sampling(
+        proxy: Arc<Serves>,
+        stats: &'static TransferStats,
+        holders: Option<usize>,
+    ) -> (UpstreamNarRedirect, Arc<AtomicUsize>) {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let counted = lookups.clone();
+        let redirect = UpstreamNarRedirect::new(BASE, proxy).with_upstream_sampling(
+            stats,
+            Arc::new(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                holders
+            }),
         );
-        let key = canonical(NarCompression::Compressed);
-        let response = chain.resolve(&key, Some(BIG)).await.unwrap();
-        let (status, location, body) = status_location_body(response).await;
-        assert_eq!((status, location, body.len() as u64), (200, None, BIG));
-        assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
-        // FallbackNarSource recorded the proxied body as an upstream bulk transfer.
-        let age = peer_fabric::transfer_stats::global().upstream_bulk_sample_age();
-        assert!(
-            age.is_some_and(|a| a < Duration::from_secs(60)),
-            "not recorded: {age:?}"
-        );
-        // The claim holds: the next NAR is redirected while the sample is pending.
-        let next = chain.resolve(&key, Some(BIG)).await.unwrap();
-        assert_eq!(next.status, 302);
-        assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
+        (redirect, lookups)
     }
 
-    #[tokio::test]
-    async fn a_fresh_sample_means_redirect() {
-        let stats = empty_stats();
+    fn fresh_upstream_sample(stats: &TransferStats) {
         stats.record(
             peer_fabric::transfer_stats::UPSTREAM,
             peer_fabric::transfer_stats::Sample {
@@ -375,6 +369,46 @@ mod tests {
                 total_ms: 300,
             },
         );
+    }
+
+    fn empty_stats() -> &'static TransferStats {
+        Box::leak(Box::new(TransferStats::new()))
+    }
+
+    fn big_body() -> &'static [u8] {
+        Box::leak(vec![0u8; BIG as usize].into_boxed_slice())
+    }
+
+    // These tests call the redirect directly, not through FallbackNarSource: that records
+    // proxied bodies into the process-global TransferStats, which other tests read.
+
+    #[tokio::test]
+    async fn no_sample_no_holder_big_nar_is_proxied_once_then_the_claim_holds() {
+        let stats = empty_stats();
+        let proxy = Serves::new(big_body());
+        let redirect = sampling(proxy.clone(), stats, Some(0));
+        let key = canonical(NarCompression::Compressed);
+        let response = redirect.resolve(&key, Some(BIG)).await.unwrap();
+        let (status, location, body) = status_location_body(response).await;
+        assert_eq!((status, location, body.len() as u64), (200, None, BIG));
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
+        // No sample reached `stats`, so only the claim redirects the next NAR.
+        assert_eq!(stats.upstream_bulk_sample_age(), None);
+        let next = redirect.resolve(&key, Some(BIG)).await.unwrap();
+        assert_eq!(next.status, 302);
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
+        // A claim that yielded no sample within its timeout lets another NAR try.
+        let sampler = redirect.sampling.as_ref().unwrap();
+        *sampler.claimed_at.lock().unwrap() = Some(Instant::now() - SAMPLE_CLAIM_TIMEOUT);
+        let retry = redirect.resolve(&key, Some(BIG)).await.unwrap();
+        assert_eq!(retry.status, 200);
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_sample_means_redirect() {
+        let stats = empty_stats();
+        fresh_upstream_sample(stats);
         let proxy = Serves::new(big_body());
         let redirect = sampling(proxy.clone(), stats, Some(0));
         let response = redirect
@@ -383,6 +417,24 @@ mod tests {
             .unwrap();
         assert_eq!(response.status, 302);
         assert_eq!(proxy.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn holders_are_not_looked_up_while_sampling_is_closed() {
+        let key = canonical(NarCompression::Compressed);
+        // A fresh sample.
+        let stats = empty_stats();
+        fresh_upstream_sample(stats);
+        let (redirect, lookups) = counting_sampling(Serves::new(big_body()), stats, Some(0));
+        assert_eq!(redirect.resolve(&key, Some(BIG)).await.unwrap().status, 302);
+        assert_eq!(lookups.load(Ordering::SeqCst), 0, "fresh sample");
+        // A pending claim: the first NAR looks up and claims, the next does not look up.
+        let (redirect, lookups) =
+            counting_sampling(Serves::new(big_body()), empty_stats(), Some(0));
+        assert_eq!(redirect.resolve(&key, Some(BIG)).await.unwrap().status, 200);
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(redirect.resolve(&key, Some(BIG)).await.unwrap().status, 302);
+        assert_eq!(lookups.load(Ordering::SeqCst), 1, "claim pending");
     }
 
     #[tokio::test]
