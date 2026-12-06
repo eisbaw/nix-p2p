@@ -197,11 +197,12 @@ test-script:
   after_script:
     - nix develop -c just e2e-clean || true
 
-# Scenarios on per-run podman networks: they run fully in parallel. The timeout
-# covers a cold e2e image build plus the longest scenario under load.
+# Scenarios on per-run podman networks: they run fully in parallel. Timeouts
+# only free a slot from a real hang: about 3.5x the slowest healthy job under a
+# full fan-out, which already includes building the e2e image.
 e2e:
   extends: .e2e
-  timeout: 30m
+  timeout: 60m
   parallel:
     matrix:
       - SCENARIO:
@@ -244,10 +245,11 @@ e2e:
           - libp2p-peer-kill-mid-nar
 
 # Scenarios on the fixed podman subnets: each holds the address-plan flock while its
-# networks exist, so these queue behind each other; the timeout covers the queue.
+# networks exist, so these queue behind each other, across pipelines too; the
+# timeout covers that queue with room for a few pipelines at once.
 e2e-address-plan:
   extends: .e2e
-  timeout: 60m
+  timeout: 120m
   parallel:
     matrix:
       - SCENARIO:
@@ -262,7 +264,7 @@ e2e-address-plan:
 # (docs/profiling.md). Uses the fixed-subnet mDNS topology. Manual only.
 discovery-latency:
   extends: .e2e
-  timeout: 60m
+  timeout: 120m
   variables:
     SCENARIO: measure-discovery-latency
   rules:
