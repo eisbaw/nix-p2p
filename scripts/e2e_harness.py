@@ -250,11 +250,28 @@ def podman() -> str:
     return found
 
 
+# Rootless podman refuses, rather than waits, when another podman process holds
+# its state database: "database is locked". Many concurrent e2e runs on one
+# podman hit that; the refused command did nothing, so it is retried.
+PODMAN_DB_LOCKED = "database is locked"
+PODMAN_LOCK_RETRIES = 10
+
+
 def run(argv: list[str], *, check: bool = True, timeout: float | None = None):
     """Run a command, capturing output. Fails loudly with the stderr."""
-    result = subprocess.run(
-        argv, capture_output=True, text=True, timeout=timeout, check=False
-    )
+    for attempt in range(PODMAN_LOCK_RETRIES + 1):
+        result = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout, check=False
+        )
+        if result.returncode == 0 or PODMAN_DB_LOCKED not in result.stderr:
+            break
+        if attempt < PODMAN_LOCK_RETRIES:
+            print(
+                f"e2e: podman database locked, retrying: {' '.join(argv[1:4])}",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(0.2 * (attempt + 1))
     if check and result.returncode != 0:
         die(
             f"command failed ({result.returncode}): {' '.join(argv)}\n"
@@ -308,6 +325,52 @@ def address_plan_lock(pm: str, subnets: tuple[str, ...]):
                 print(f"e2e: reclaiming stale network {name} on {in_use}", flush=True)
                 run([pm, "network", "rm", "-f", name])
         yield
+
+
+def busy_host_ports(ports: list[int]) -> list[int]:
+    """The ports in `ports` that a listener on 127.0.0.1 still holds. SO_REUSEADDR
+    as pasta binds them, so a TIME_WAIT leftover does not count as busy."""
+    busy = []
+    for port in ports:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                busy.append(port)
+    return busy
+
+
+def await_host_ports_free(ports: list[int], deadline_s: float = 60.0) -> None:
+    """Wait until this run's host ports are free before publishing them again.
+
+    A pod still holding them (its removal failed, or is still finishing) would
+    make pasta fail with "Failed to bind port ... Address already in use" and a
+    generic libpod error. A port still busy at the deadline is held by something
+    else: die naming the pods labelled with this base, so the holder is visible."""
+    deadline = time.monotonic() + deadline_s
+    busy = busy_host_ports(ports)
+    while busy and time.monotonic() < deadline:
+        time.sleep(0.1)
+        busy = busy_host_ports(ports)
+    if busy:
+        holders = run(
+            [
+                podman(),
+                "pod",
+                "ps",
+                "--filter",
+                f"label={PORTS_LABEL}",
+                "--format",
+                "{{.Name}} {{.Status}}",
+            ],
+            check=False,
+        ).stdout.strip()
+        die(
+            f"host ports {busy} (base {HOST_ORIGIN}) still in use after {deadline_s:.0f}s; "
+            f"pods labelled with this base: {holders or 'none'}. Another process holds "
+            "them: pick a different NIX_P2P_E2E_HOST_PORT_BASE or stop that process."
+        )
 
 
 def create_on_address_plan(topology) -> contextlib.ExitStack:
@@ -996,6 +1059,10 @@ class Pod:
         ]
         for i, _role in enumerate(self._daemon_roles()):
             publish += ["-p", f"127.0.0.1:{HOST_DAEMON + i}:{DAEMON_PORT + i}"]
+        await_host_ports_free(
+            [HOST_ORIGIN, HOST_PROXY]
+            + [HOST_DAEMON + i for i in range(len(self._daemon_roles()))]
+        )
         run(
             [
                 self._pm,
@@ -1562,7 +1629,17 @@ class Pod:
                 print(result.stdout, result.stderr, file=sys.stderr)
 
     def stop(self) -> None:
-        run([self._pm, "pod", "rm", "-f", "--ignore", self.pod], check=False)
+        result = run([self._pm, "pod", "rm", "-f", "--ignore", self.pod], check=False)
+        if result.returncode != 0:
+            # Not raised: stop() runs on exit paths where a raise would mask the
+            # scenario's own error. The next pod's port wait fails loudly if this
+            # pod still holds the ports.
+            print(
+                f"e2e: WARNING pod rm {self.pod} failed ({result.returncode}): "
+                f"{result.stderr.strip()}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def kill(self, role: str) -> None:
         """Kill one role's container (task-7 crash-injection entry point).
@@ -1829,36 +1906,19 @@ class Pod:
     def unpause(self, role: str) -> None:
         run([self._pm, "unpause", self._c(role)], check=False)
 
-    def nar_tmp_bytes(self) -> int:
-        """Bytes the proxy has streamed into its in-progress NAR cache tmp file.
-
-        The proxy streams a NAR miss origin->cache->client in one loop, so the
-        tmp file size tracks how far the transfer has progressed. Because that
-        loop is flow-controlled by the proxy->daemon egress (one hop upstream of
-        nix), this is a faithful gauge of 'bytes the proxy has pushed toward the
-        daemon' - close enough to mid-transfer progress for the BYTES-OBSERVED
-        kill trigger (AC#1(b)), and necessary because the request record itself
-        is only logged on COMPLETION, so the log cannot report in-flight bytes.
-
-        Sums ALL `.tmp/*` files, which is unambiguous ONLY because the crash
-        client pins `max-substitution-jobs=1` + `http-connections=1` (exactly one
-        NAR in flight). Returns 0 when no NAR is in flight (glob empty).
-
-        FAIL-CLOSED: a failed `podman exec` (proxy dead/gone) must NOT read as
-        '0 bytes in flight' - that would spin the kill loop to its deadline and
-        then fail with a misleading observed=0. A nonzero exec is fatal."""
-        result = self.exec("proxy", ["bash", "-c", _TMP_SIZE_SNIPPET])
-        if result.returncode != 0:
-            die(
-                "proxy tmp-byte probe failed "
-                f"(rc={result.returncode}): {result.stderr.strip()!r}. "
-                "The proxy container is unreachable; the kill trigger cannot observe bytes."
-            )
-        try:
-            return int((result.stdout or "0").strip() or "0")
-        except ValueError:
-            die(f"proxy tmp-byte probe returned non-integer: {result.stdout!r}")
-            raise AssertionError  # unreachable; satisfies type checkers
+    def proxy_held_at(self) -> int | None:
+        """Client bytes at which the armed `hold_nar_at_bytes` fault stopped a NAR
+        stream, or None while nothing is held. Read over the proxy's host-published
+        admin port, so it costs one loopback GET however loaded the host is."""
+        status, body = http_get(f"http://127.0.0.1:{HOST_PROXY}/__testproxy/held")
+        if status != 200:
+            die(f"proxy held returned {status}")
+        value = json.loads(body).get("held_at")
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            die(f"proxy held returned invalid offset: {body!r}")
+        return value
 
 
 class Libp2pNetnsTopology:
@@ -4097,101 +4157,9 @@ def _parse_client(result) -> ClientResult:
 
 # ---- crash-suite driver additions (task-7) ---------------------------------
 #
-# A background client (so the daemon can be killed/frozen mid-build), a
-# proxy-tmp byte gauge for the BYTES-OBSERVED kill trigger, and the crash
+# A background client (so the daemon can be killed/frozen mid-build) and the crash
 # client script (base realise + optional post-crash integrity/orphan/verify
 # trailer). The scenarios themselves live in the SCENARIOS block below.
-
-# Sum every regular in-progress cache file without a shell test/stat race.
-# ENOENT between directory enumeration and stat is benign (the proxy completed
-# or discarded that file); every other metadata error is fatal and contextual.
-_TMP_SIZE_SNIPPET = r"""python3 - <<'PY'
-import os
-import stat
-import sys
-
-root = os.environ.get("NIX_P2P_TMP_PROBE_ROOT", "/tmp/proxy-cache/.tmp")
-test_mode = os.environ.get("NIX_P2P_TMP_PROBE_TEST", "")
-try:
-    entries = list(os.scandir(root))
-except FileNotFoundError:
-    entries = []
-except OSError as error:
-    print(f"tmp-byte probe cannot scan {root!r}: {error}", file=sys.stderr)
-    raise SystemExit(2)
-
-total = 0
-for entry in entries:
-    try:
-        if test_mode == "disappear":
-            os.unlink(entry.path)
-        elif test_mode == "permission":
-            raise PermissionError("injected metadata denial")
-        metadata = entry.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        continue
-    except OSError as error:
-        print(f"tmp-byte probe cannot stat {entry.path!r}: {error}", file=sys.stderr)
-        raise SystemExit(2)
-    if stat.S_ISREG(metadata.st_mode):
-        total += metadata.st_size
-print(total)
-PY
-"""
-
-
-def _self_test_tmp_size_snippet() -> None:
-    """Exercise the exact production snippet's normal, ENOENT and hard-error paths."""
-    root = Path(os.environ.get("TMPDIR", "/tmp")) / (
-        f"nix-p2p-tmp-probe-selftest-{os.getpid()}"
-    )
-    with contextlib.suppress(FileNotFoundError):
-        shutil.rmtree(root)
-    root.mkdir(parents=True)
-
-    def probe(mode: str = "") -> subprocess.CompletedProcess[str]:
-        environment = os.environ.copy()
-        environment["NIX_P2P_TMP_PROBE_ROOT"] = str(root)
-        if mode:
-            environment["NIX_P2P_TMP_PROBE_TEST"] = mode
-        else:
-            environment.pop("NIX_P2P_TMP_PROBE_TEST", None)
-        return subprocess.run(
-            ["bash", "-c", _TMP_SIZE_SNIPPET],
-            text=True,
-            capture_output=True,
-            check=False,
-            env=environment,
-        )
-
-    try:
-        (root / "normal.tmp").write_bytes(b"abc")
-        normal = probe()
-        if normal.returncode != 0 or normal.stdout.strip() != "3":
-            die(
-                "tmp-byte probe self-test normal path failed: "
-                f"rc={normal.returncode} stdout={normal.stdout!r} stderr={normal.stderr!r}"
-            )
-
-        disappearing = probe("disappear")
-        if disappearing.returncode != 0 or disappearing.stdout.strip() != "0":
-            die(
-                "tmp-byte probe self-test ENOENT path failed: "
-                f"rc={disappearing.returncode} stdout={disappearing.stdout!r} "
-                f"stderr={disappearing.stderr!r}"
-            )
-
-        (root / "denied.tmp").write_bytes(b"x")
-        denied = probe("permission")
-        if denied.returncode == 0 or "injected metadata denial" not in denied.stderr:
-            die(
-                "tmp-byte probe self-test hard-error path did not fail closed: "
-                f"rc={denied.returncode} stdout={denied.stdout!r} stderr={denied.stderr!r}"
-            )
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            shutil.rmtree(root)
-
 
 # The crash client: same knobs as `_CLIENT_SCRIPT` plus a per-scenario
 # `{extra_opts}` slot (e.g. a pinned `stalled-download-timeout`), and an ORPHANS
@@ -4318,31 +4286,57 @@ def _host_nar_size(fixtures: Fixtures, attr: str) -> int:
     return (fixtures.cache / fixtures.entry(attr)["url"]).stat().st_size
 
 
+# Upper bound on waiting for the held NAR. The client cannot finish the NAR
+# without reaching the hold, so the wait normally ends at the hold or when the
+# client exits; this only bounds a wedged client, below the CI job timeout.
+HELD_NAR_DEADLINE_S = 900.0
+
+
 def _daemon_action_at_bytes(
     pod: Pod,
+    client: BackgroundClient,
     threshold: int,
     action: str,
     *,
     role: str = "daemon",
-    deadline_s: float = 180.0,
 ) -> int:
-    """Poll the proxy's in-flight NAR byte gauge and fire `action` ("kill" or
-    "pause") on daemon `role` the instant the transfer crosses `threshold`
-    bytes. `role` is "daemon" for the single-daemon crash suite (task-7) and
-    "daemon-2" (etc.) for a middle-of-chain kill (task-11). Returns the observed
-    byte count at the moment of action (or the last reading if the deadline
-    passed without crossing - the caller asserts the crossing, so a miss fails
-    loudly, and `nar_tmp_bytes` dies on a broken probe)."""
+    """Fire `action` ("kill" or "pause") on daemon `role` while the proxy holds the
+    NAR stream at `threshold` bytes, and return the held offset (0 if the client
+    exited first or nothing was held by the deadline - the caller asserts the
+    offset, so a miss fails loudly).
+
+    The caller arms `hold_nar_at_bytes=<threshold>` BEFORE starting the client and
+    clears the faults after this returns, which releases the stream. While held,
+    the transfer cannot finish, so the action lands mid-body at a known offset no
+    matter how slowly the host schedules the client or this poll. There is no
+    short deadline: on a loaded host the client can take minutes to reach the
+    NAR. `role` is "daemon" for the single-daemon crash suite (task-7) and
+    "daemon-2" (etc.) for a middle-of-chain kill (task-11)."""
     fire = {"kill": pod.kill, "pause": pod.pause}[action]
-    deadline = time.time() + deadline_s
-    observed = 0
-    while time.time() < deadline:
-        observed = pod.nar_tmp_bytes()
-        if observed >= threshold:
+    deadline = time.monotonic() + HELD_NAR_DEADLINE_S
+    while time.monotonic() < deadline:
+        held_at = pod.proxy_held_at()
+        if held_at is not None:
+            if held_at < threshold:
+                die(f"proxy held the NAR at {held_at}, before the armed {threshold}")
             fire(role)
-            return observed
-        time.sleep(0.02)
-    return observed
+            return held_at
+        if not client.running():
+            print("  client exited before the proxy held any NAR stream", flush=True)
+            return 0
+        time.sleep(0.05)
+    return 0
+
+
+def _kill_daemon_at_bytes(pod: Pod, client: BackgroundClient, threshold: int) -> int:
+    """SIGKILL the daemon while the proxy holds the NAR at `threshold` bytes."""
+    return _daemon_action_at_bytes(pod, client, threshold, "kill")
+
+
+def _stall_daemon_at_bytes(pod: Pod, client: BackgroundClient, threshold: int) -> int:
+    """FREEZE (pause) the daemon while the NAR is held at `threshold` - the
+    SIGSTOP stall (no RST/FIN)."""
+    return _daemon_action_at_bytes(pod, client, threshold, "pause")
 
 
 def _daemon_reachable_at(index: int, timeout: float = 1.0) -> bool:
@@ -4355,17 +4349,6 @@ def _daemon_reachable_at(index: int, timeout: float = 1.0) -> bool:
     except OSError:
         return False
     return status == 200
-
-
-def _kill_daemon_at_bytes(pod: Pod, threshold: int, deadline_s: float = 180.0) -> int:
-    """SIGKILL the daemon once the NAR transfer crosses `threshold` bytes."""
-    return _daemon_action_at_bytes(pod, threshold, "kill", deadline_s=deadline_s)
-
-
-def _stall_daemon_at_bytes(pod: Pod, threshold: int, deadline_s: float = 180.0) -> int:
-    """FREEZE (pause) the daemon once the NAR crosses `threshold` - the SIGSTOP
-    stall (no RST/FIN)."""
-    return _daemon_action_at_bytes(pod, threshold, "pause", deadline_s=deadline_s)
 
 
 def _wait_proxy_activity(pod: Pod, deadline_s: float = 20.0) -> bool:
@@ -4860,10 +4843,9 @@ def scenario_absent_404(ctx: Ctx, expect) -> None:
 
 BIG_ATTR = "big"
 
-# NAR throttle for the mid-transfer crash cases (proxy fault `throttle_nar_bps`).
-# 8 MiB/s turns the 110 MiB `big` transfer into a ~14 s window - wide enough for
-# an out-of-process observer to catch 50% and kill/freeze, short enough to keep
-# the scenario in the SLOW tier's budget.
+# NAR throttle for the narinfo-phase crash case (proxy fault `throttle_nar_bps`):
+# 8 MiB/s makes any NAR that starts before the kill far too slow to finish. The
+# mid-NAR cases hold the stream instead (`hold_nar_at_bytes`).
 THROTTLE_BPS = 8 * 1024 * 1024
 
 
@@ -4953,19 +4935,20 @@ def scenario_crash_kill_mid_nar(ctx: Ctx, expect) -> None:
         ctx, "crash-midnar", fixtures.cache, with_daemon=True, expect=expect
     ) as pod:
         pod.proxy_reset()
-        # Throttle the NAR so the transfer window is WIDE and deterministic: a
-        # 110 MiB pod-loopback transfer otherwise completes before an
-        # out-of-process kill can land mid-stream (measured: both records full).
-        pod.proxy_faults(f"throttle_nar_bps={THROTTLE_BPS}")
+        # Hold the NAR at half its bytes until the kill has landed: a 110 MiB
+        # pod-loopback transfer otherwise completes before an out-of-process
+        # kill can land mid-stream, and a throttle only narrows that race (on a
+        # loaded CI host the byte poll missed a whole throttled transfer).
+        pod.proxy_faults(f"hold_nar_at_bytes={big_size // 2}")
         client = pod.client_run_async(
             [big],
             ctx.substituter_daemon_and_fallback(),
             fixtures.public_key,
             integrity=True,
         )
-        observed = _kill_daemon_at_bytes(pod, big_size // 2)
+        observed = _kill_daemon_at_bytes(pod, client, big_size // 2)
         pct = (100 * observed // big_size) if big_size else 0
-        pod.proxy_faults("")  # unthrottle so the fallback path serves at full speed
+        pod.proxy_faults("")  # release the held stream; the fallback is not held
         expect(
             observed >= big_size // 2,
             "crash(b): kill fired at >=50% of the NAR by BYTES OBSERVED at the proxy",
@@ -5177,11 +5160,11 @@ def scenario_crash_sigstop_stall(ctx: Ctx, expect) -> None:
         proxy_write_idle_ms=2000,
     ) as pod:
         pod.proxy_reset()
-        # Throttle the NAR so the freeze reliably lands mid-body (same rationale
-        # as crash(b)). The frozen daemon holds the leader's fault snapshot.
-        # Its bounded downstream write must detach that egress and finish the
-        # single shared cache fill, so the fallback can serve the committed NAR.
-        pod.proxy_faults(f"throttle_nar_bps={THROTTLE_BPS}")
+        # Hold the NAR so the freeze lands mid-body (same rationale as crash(b)).
+        # Once released, the proxy writes on toward the frozen daemon; its bounded
+        # downstream write must detach that egress and finish the single shared
+        # cache fill, so the fallback can serve the committed NAR.
+        pod.proxy_faults(f"hold_nar_at_bytes={big_size // 4}")
         # `download-attempts 1` is load-bearing (review finding #2): with nix's
         # default of 5, nix would RETRY the frozen daemon several times before
         # failing over, so `elapsed` would be several x the timeout and the bound
@@ -5198,8 +5181,8 @@ def scenario_crash_sigstop_stall(ctx: Ctx, expect) -> None:
             fixtures.public_key,
             extra_options=extra,
         )
-        observed = _stall_daemon_at_bytes(pod, big_size // 4)
-        pod.proxy_faults("")  # unthrottle so the fallback serves promptly
+        observed = _stall_daemon_at_bytes(pod, client, big_size // 4)
+        pod.proxy_faults("")  # release the held stream; the fallback is not held
         expect(
             observed >= big_size // 4,
             "sigstop: daemon frozen mid-NAR by BYTES OBSERVED (no RST/FIN)",
@@ -5699,17 +5682,17 @@ def scenario_chain_kill_middle_daemon(ctx: Ctx, expect) -> None:
         daemon_chain=CHAIN_DEPTH,
     ) as pod:
         pod.proxy_reset()
-        # Throttle the NAR so the transfer window is wide and the mid-stream kill
-        # lands deterministically (same rationale as task-7 crash(b)).
-        pod.proxy_faults(f"throttle_nar_bps={THROTTLE_BPS}")
+        # Hold the NAR so the mid-stream kill lands deterministically (same
+        # rationale as task-7 crash(b)).
+        pod.proxy_faults(f"hold_nar_at_bytes={big_size // 2}")
         client = pod.client_run_async(
             [big], ctx.substituter_daemon_and_fallback(), fixtures.public_key
         )
         observed = _daemon_action_at_bytes(
-            pod, big_size // 2, "kill", role=f"daemon-{middle}"
+            pod, client, big_size // 2, "kill", role=f"daemon-{middle}"
         )
         pct = (100 * observed // big_size) if big_size else 0
-        pod.proxy_faults("")  # unthrottle so the fallback serves at full speed
+        pod.proxy_faults("")  # release the held stream; the fallback is not held
         expect(
             observed >= big_size // 2,
             f"chain AC#3: killed daemon-{middle} (middle) at >=50% of the NAR by "
@@ -6030,6 +6013,17 @@ def scenario_fault_depth_matrix(ctx: Ctx, expect) -> None:
         )
 
 
+# chain-timeout-boundary: two header budgets T and two upstream latencies L with
+# TIGHT < LATE < WIDE. Each 200 leaves at least 900 ms of T for the chain's own
+# hops, which host load eats into (see the scenario's MARGINS note). Under 16
+# concurrent copies plus a CPU/IO hog on 14 threads the hops took up to 250 ms
+# at L=100 and 1750 ms at L=2000.
+TIMEOUT_BOUNDARY_TIGHT_MS = 1000
+TIMEOUT_BOUNDARY_WIDE_MS = 8000
+TIMEOUT_BOUNDARY_EARLY_MS = 100
+TIMEOUT_BOUNDARY_LATE_MS = 2000
+
+
 def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
     """TASK-33: pin the upstream-latency (L) vs end-to-end header BUDGET (T)
     boundary that flips a narinfo GET 200 -> 502 at FULL chain depth, and PROVE it
@@ -6052,20 +6046,33 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
     validation is deferred to TASK-35 / TASK-111 (loopback cannot do WAN RTT).
 
     FALSIFIABILITY (qa N1): the bite is the PAIR, not either assertion alone -
-    'L=900 -> 502 at T=500' AND 'L=900 -> 200 at T=1200' TOGETHER require the flip
-    to depend on T (T=500 < 900 < T=1200). Either alone could pass on a broken
-    daemon (always-502 or always-200)."""
+    'L=LATE -> 502 at T=TIGHT' AND 'L=LATE -> 200 at T=WIDE' TOGETHER require the
+    flip to depend on T (TIGHT < LATE < WIDE). Either alone could pass on a broken
+    daemon (always-502 or always-200).
+
+    MARGINS: a 200 needs L plus every hop's scheduling and forwarding time (three
+    daemons, the proxy and the origin) to fit inside T, so each 200 assertion keeps
+    a wide gap below T; host load only ever ADDS time, so the 502 assertions are
+    safe by construction and need no extra slack. The claim does not depend on
+    where in the gap the true flip lies. With 250-300 ms gaps the T-side 200 went
+    502 when many e2e jobs shared the CI host. Each probe prints its wall time so a
+    failure shows how much of T the chain itself consumed."""
     fixtures = ctx.fixtures
     present_narinfo = fx.narinfo_name(fixtures.store_path("lib"))
     depths = (1, 2, 3)
     deep = CHAIN_DEPTH  # depth-3 entry (daemon-1): worst case, the full chain
+    tight_ms, wide_ms = TIMEOUT_BOUNDARY_TIGHT_MS, TIMEOUT_BOUNDARY_WIDE_MS
+    early_ms, late_ms = TIMEOUT_BOUNDARY_EARLY_MS, TIMEOUT_BOUNDARY_LATE_MS
 
     def status_at_depth(pod: Pod, depth: int, latency_ms: int) -> int:
         pod.proxy_reset()
         pod.proxy_faults(f"latency_narinfo_ms={latency_ms}")
+        started = time.monotonic()
         st = _raw_get(_matrix_depth_port(pod, depth), present_narinfo, timeout=15.0)[
             "status"
         ]
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        print(f"  TASK-33 probe L={latency_ms}ms depth-{depth}: {st} in {elapsed_ms}ms")
         pod.proxy_faults("")
         _expect_exact_proxy_fault_count(
             pod,
@@ -6095,7 +6102,7 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
         )
         return out
 
-    # Pod A: tight per-hop timeout T=500ms. Assert the L-vs-T flip at FULL depth.
+    # Pod A: tight budget. Assert the L-vs-T flip at FULL depth.
     with Pod(
         ctx,
         "timeout-boundary-a",
@@ -6103,29 +6110,29 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
         with_daemon=False,
         expect=expect,
         daemon_chain=CHAIN_DEPTH,
-        daemon_extra_args=("--no-narinfo-cache", "--header-timeout-ms", "500"),
+        daemon_extra_args=("--no-narinfo-cache", "--header-timeout-ms", str(tight_ms)),
     ) as pod:
-        below = status_at_depth(pod, deep, 250)  # L < T -> served
-        above = status_at_depth(pod, deep, 900)  # L > T -> timed out
+        below = status_at_depth(pod, deep, early_ms)  # L < T -> served
+        above = status_at_depth(pod, deep, late_ms)  # L > T -> timed out
         expect(
             below == 200,
-            "timeout boundary T=500 (full depth-3): L=250ms (<T) serves 200",
+            f"timeout boundary T={tight_ms} (full depth-3): L={early_ms}ms (<T) serves 200",
             f"status={below}",
         )
         expect(
             above == 502,
-            "timeout boundary T=500 (full depth-3): L=900ms (>T) flips to 502",
+            f"timeout boundary T={tight_ms} (full depth-3): L={late_ms}ms (>T) flips to 502",
             f"status={above}",
         )
         print(
-            f"  TASK-33 L-vs-T at T=500ms: L=250->{observe_all(pod, 250)}; "
-            f"L=900->{observe_all(pod, 900)} (all-depths OBSERVATION, loopback: "
+            f"  TASK-33 L-vs-T at T={tight_ms}ms: L={early_ms}->{observe_all(pod, early_ms)}; "
+            f"L={late_ms}->{observe_all(pod, late_ms)} (all-depths OBSERVATION, loopback: "
             "no depth separation - the honest limit)"
         )
 
-    # Pod B: wider per-hop timeout T=1200ms. The SAME L=900ms that 502'd at T=500
-    # now serves 200 at full depth - the boundary MOVED with the timeout (the
-    # bite; falsifiability is this paired with the T=500 L=900->502 above).
+    # Pod B: wide budget. The SAME L that 502'd at the tight budget now serves 200
+    # at full depth - the boundary MOVED with the timeout (the bite; falsifiability
+    # is this paired with the tight-budget 502 above).
     with Pod(
         ctx,
         "timeout-boundary-b",
@@ -6133,18 +6140,18 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
         with_daemon=False,
         expect=expect,
         daemon_chain=CHAIN_DEPTH,
-        daemon_extra_args=("--no-narinfo-cache", "--header-timeout-ms", "1200"),
+        daemon_extra_args=("--no-narinfo-cache", "--header-timeout-ms", str(wide_ms)),
     ) as pod:
-        moved = status_at_depth(pod, deep, 900)  # L < new T -> served again
+        moved = status_at_depth(pod, deep, late_ms)  # L < new T -> served again
         expect(
             moved == 200,
-            "TASK-33 BITE (full depth-3): L=900ms that flipped 502 at T=500 now "
-            "serves 200 at T=1200 - the 200->502 boundary MOVES with the timeout",
+            f"TASK-33 BITE (full depth-3): L={late_ms}ms that flipped 502 at T={tight_ms} "
+            f"now serves 200 at T={wide_ms} - the 200->502 boundary MOVES with the timeout",
             f"status={moved}",
         )
         print(
-            f"  TASK-33 boundary MOVED: L=900 at T=1200 (full depth) -> {moved} "
-            "(was 502 at T=500)"
+            f"  TASK-33 boundary MOVED: L={late_ms} at T={wide_ms} (full depth) -> {moved} "
+            f"(was 502 at T={tight_ms})"
         )
 
 
@@ -9559,13 +9566,8 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.self_test:
-        # Bounded, container-free: the tmp-byte probe bite AND the no-injection bite.
-        _self_test_tmp_size_snippet()
-        print("e2e: tmp-byte probe self-test passed", file=sys.stderr)
+        # Bounded, container-free: the no-injection bite.
         return no_injection_self_test()
-
-    _self_test_tmp_size_snippet()
-    print("e2e: tmp-byte probe self-test passed", file=sys.stderr)
 
     if args.list:
         for name, _ in SCENARIOS:
