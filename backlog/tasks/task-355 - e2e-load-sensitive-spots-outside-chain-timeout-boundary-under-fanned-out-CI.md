@@ -4,7 +4,7 @@ title: 'e2e: load-sensitive spots outside chain-timeout-boundary under fanned-ou
 status: To Do
 assignee: []
 created_date: '2026-12-05T22:42:00Z'
-updated_date: '2026-12-06T15:31:00Z'
+updated_date: '2026-12-06T21:13:00Z'
 labels: []
 dependencies: []
 ---
@@ -36,4 +36,6 @@ Still open (deadlines that ARE the claim, not raised):
 - substituter-errors client nix.conf connect-timeout = 1.
 - testproxy unit tests: unreachable fault fails fast < 500 ms; single-flight 30 s completion oracles vs a ~64 s negative control; 300 ms settle checks.
 - Rust workspace tests were not swept (see TASK-344 for the fabric-libp2p timing tests).
+
+2026-12-06: the still-open deadline-is-the-claim items are filed as subtasks TASK-355.1-.9 (one per item). The announce readiness race is TASK-356; the Rust fabric-libp2p timing tests are TASK-344.
 <!-- SECTION:NOTES:END -->
