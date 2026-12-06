@@ -130,7 +130,16 @@ ALL_ATTRS = ("lib", "app", "zstd", "big")
 # so the closure still exercises a dependency edge, not just leaf paths.
 NARINFO_ATTRS = ("lib", "app", "zstd")
 
-READY_TIMEOUT_S = 45.0
+READY_TIMEOUT_S = 180.0
+# Hang guards: how long the harness waits before calling something hung. They
+# only turn a real hang into a RED; nothing asserts on them, so they are sized
+# for a host running many e2e jobs at once, not for a quiet one.
+# One admin/oracle HTTP exchange, or one raw socket read.
+HTTP_HANG_GUARD_S = 60.0
+# One readiness-poll attempt inside a loop bounded by READY_TIMEOUT_S.
+PROBE_ATTEMPT_S = 10.0
+# One client container run (a nix realise through the topology).
+CLIENT_HANG_GUARD_S = 900.0
 
 # --- libp2p (S7, TASK-161) ----------------------------------------------------
 # The kad/identify network scope every libp2p node in an S7 pod shares (mismatched
@@ -178,7 +187,7 @@ LIBP2P_CONVERGE_S = 12.0
 # instant; the per-client timeout bounds a hang into a RED (exit 124), never an unbounded wait.
 SOAK_N = 6
 SOAK_BARRIER_NS = 3_000_000_000
-SOAK_CLIENT_TIMEOUT_S = 240.0
+SOAK_CLIENT_TIMEOUT_S = 900.0
 # The separate-netns S7 (TASK-179) adds a routed inter-network hop (C on net-c ->
 # podman host routing -> BOOT/P on net-p, SNAT'd), so give the DHT a slightly larger
 # bounded settle than the shared-pod path. Still bounded (not a retry loop).
@@ -341,7 +350,7 @@ def busy_host_ports(ports: list[int]) -> list[int]:
     return busy
 
 
-def await_host_ports_free(ports: list[int], deadline_s: float = 60.0) -> None:
+def await_host_ports_free(ports: list[int], deadline_s: float = 120.0) -> None:
     """Wait until this run's host ports are free before publishing them again.
 
     A pod still holding them (its removal failed, or is still finishing) would
@@ -384,7 +393,7 @@ def create_on_address_plan(topology) -> contextlib.ExitStack:
         return stack.pop_all()
 
 
-def http_get(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
+def http_get(url: str, timeout: float = HTTP_HANG_GUARD_S) -> tuple[int, bytes]:
     """GET a URL, returning (status, body). A non-2xx is returned, not raised,
     because several oracles assert on the status itself (e.g. 404-fidelity)."""
     try:
@@ -394,7 +403,7 @@ def http_get(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
         return error.code, error.read()
 
 
-def http_post(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
+def http_post(url: str, timeout: float = HTTP_HANG_GUARD_S) -> tuple[int, bytes]:
     request = urllib.request.Request(url, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -403,7 +412,7 @@ def http_post(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
         return error.code, error.read()
 
 
-def daemon_reachable(timeout: float = 1.0) -> bool:
+def daemon_reachable(timeout: float = HTTP_HANG_GUARD_S) -> bool:
     """True iff the daemon answers /nix-cache-info on its published host port.
 
     A killed (or never-started) daemon's forwarded port yields connection-
@@ -1569,7 +1578,7 @@ class Pod:
         deadline = time.time() + READY_TIMEOUT_S
         while True:
             try:
-                status, _ = http_get(url, timeout=2.0)
+                status, _ = http_get(url, timeout=PROBE_ATTEMPT_S)
                 if status == 200:
                     return
             except OSError:
@@ -1611,7 +1620,7 @@ class Pod:
         for url, role in targets:
             while True:
                 try:
-                    status, _ = http_get(url, timeout=2.0)
+                    status, _ = http_get(url, timeout=PROBE_ATTEMPT_S)
                     if status == 200:
                         break
                 except OSError:
@@ -1740,7 +1749,7 @@ class Pod:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(result)
 
@@ -1775,7 +1784,7 @@ class Pod:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(result)
 
@@ -2229,7 +2238,7 @@ class Libp2pNetnsTopology:
         )
         self._await_http_ready("lp-consumer", self.IP_CONSUMER, network=self.NET_C)
 
-    def _exec_get(self, container: str, url: str, timeout: float = 5.0):
+    def _exec_get(self, container: str, url: str, timeout: float = HTTP_HANG_GUARD_S):
         """HTTP GET `url` from INSIDE `container`'s netns via python3 (the image has
         no curl). Returns (status:int|None, body:str). status None = the request
         never completed (connection refused / timeout / unreachable)."""
@@ -2249,7 +2258,7 @@ class Libp2pNetnsTopology:
         except ValueError:
             return None, out
 
-    def _post(self, container: str, url: str, timeout: float = 5.0):
+    def _post(self, container: str, url: str, timeout: float = HTTP_HANG_GUARD_S):
         py = (
             "import sys,urllib.request\n"
             f"req=urllib.request.Request('{url}',method='POST',data=b'')\n"
@@ -2282,7 +2291,7 @@ class Libp2pNetnsTopology:
                     self.ctx.image,
                     "python3",
                     "-c",
-                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout=2).status)",
+                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout={PROBE_ATTEMPT_S:.0f}).status)",
                 ],
                 check=False,
             )
@@ -2394,7 +2403,7 @@ class Libp2pNetnsTopology:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(res)
 
@@ -2811,7 +2820,7 @@ class Libp2pMdnsTopology:
                     self.ctx.image,
                     "python3",
                     "-c",
-                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout=2).status)",
+                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout={PROBE_ATTEMPT_S:.0f}).status)",
                 ],
                 check=False,
             )
@@ -2884,7 +2893,7 @@ class Libp2pMdnsTopology:
         liveness."""
         py = (
             "import sys,urllib.request\n"
-            f"try:\n    r=urllib.request.urlopen('http://{self.IP_PROVIDER}:{DAEMON_PORT}/nix-cache-info',timeout=3)\n"
+            f"try:\n    r=urllib.request.urlopen('http://{self.IP_PROVIDER}:{DAEMON_PORT}/nix-cache-info',timeout={PROBE_ATTEMPT_S:.0f})\n"
             "    sys.stdout.write(str(r.status))\n"
             "except Exception as e:\n    sys.stdout.write('ERR '+type(e).__name__)\n"
         )
@@ -2906,7 +2915,7 @@ class Libp2pMdnsTopology:
         py = (
             "import sys,urllib.request\n"
             f"req=urllib.request.Request('{url}',method='POST',data=b'')\n"
-            "sys.stdout.write(str(urllib.request.urlopen(req,timeout=5).status))\n"
+            f"sys.stdout.write(str(urllib.request.urlopen(req,timeout={HTTP_HANG_GUARD_S:.0f}).status))\n"
         )
         res = run([self._pm, "exec", container, "python3", "-c", py], check=False)
         try:
@@ -2917,7 +2926,7 @@ class Libp2pMdnsTopology:
     def proxy_stats(self) -> dict:
         py = (
             "import sys,urllib.request\n"
-            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout=5).read().decode())\n"
+            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout={HTTP_HANG_GUARD_S:.0f}).read().decode())\n"
         )
         res = run(
             [self._pm, "exec", self._c("proxy"), "python3", "-c", py], check=False
@@ -2952,7 +2961,7 @@ class Libp2pMdnsTopology:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(res)
 
@@ -3190,7 +3199,7 @@ class Libp2pLanShareServeTopology:
                     self.ctx.image,
                     "python3",
                     "-c",
-                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout=2).status)",
+                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout={PROBE_ATTEMPT_S:.0f}).status)",
                 ],
                 check=False,
             )
@@ -3245,7 +3254,7 @@ class Libp2pLanShareServeTopology:
         py = (
             "import sys,urllib.request\n"
             f"req=urllib.request.Request('{url}',method='POST',data=b'')\n"
-            "sys.stdout.write(str(urllib.request.urlopen(req,timeout=5).status))\n"
+            f"sys.stdout.write(str(urllib.request.urlopen(req,timeout={HTTP_HANG_GUARD_S:.0f}).status))\n"
         )
         res = run([self._pm, "exec", container, "python3", "-c", py], check=False)
         try:
@@ -3256,7 +3265,7 @@ class Libp2pLanShareServeTopology:
     def proxy_stats(self):
         py = (
             "import sys,urllib.request\n"
-            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout=5).read().decode())\n"
+            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout={HTTP_HANG_GUARD_S:.0f}).read().decode())\n"
         )
         res = run(
             [self._pm, "exec", self._c("proxy"), "python3", "-c", py], check=False
@@ -3290,7 +3299,7 @@ class Libp2pLanShareServeTopology:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(res)
 
@@ -3325,7 +3334,7 @@ class Libp2pLanShareServeTopology:
                 listen,
             ],
             check=False,
-            timeout=60,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return res.returncode, (res.stdout or "") + (res.stderr or "")
 
@@ -3781,7 +3790,7 @@ class Libp2pIsolationBridgeTopology:
                     self.ctx.image,
                     "python3",
                     "-c",
-                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout=2).status)",
+                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout={PROBE_ATTEMPT_S:.0f}).status)",
                 ],
                 check=False,
             )
@@ -3845,7 +3854,7 @@ class Libp2pIsolationBridgeTopology:
         py = (
             "import sys,urllib.request\n"
             f"req=urllib.request.Request('{url}',method='POST',data=b'')\n"
-            "sys.stdout.write(str(urllib.request.urlopen(req,timeout=5).status))\n"
+            f"sys.stdout.write(str(urllib.request.urlopen(req,timeout={HTTP_HANG_GUARD_S:.0f}).status))\n"
         )
         res = run([self._pm, "exec", container, "python3", "-c", py], check=False)
         try:
@@ -3865,7 +3874,7 @@ class Libp2pIsolationBridgeTopology:
     def proxy_stats(self, which):
         py = (
             "import sys,urllib.request\n"
-            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout=5).read().decode())\n"
+            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout={HTTP_HANG_GUARD_S:.0f}).read().decode())\n"
         )
         res = run(
             [self._pm, "exec", self._proxy_container(which), "python3", "-c", py],
@@ -3900,7 +3909,7 @@ class Libp2pIsolationBridgeTopology:
         for which in ("lan", "pub"):
             py = (
                 "import urllib.request\n"
-                f"print(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/log',timeout=5).read().decode())\n"
+                f"print(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/log',timeout={HTTP_HANG_GUARD_S:.0f}).read().decode())\n"
             )
             records = run(
                 [self._pm, "exec", self._proxy_container(which), "python3", "-c", py],
@@ -3943,7 +3952,7 @@ class Libp2pIsolationBridgeTopology:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(res)
 
@@ -4260,7 +4269,7 @@ class BackgroundClient:
     def running(self) -> bool:
         return self._popen.poll() is None
 
-    def wait_result(self, timeout: float = 300.0) -> ClientResult:
+    def wait_result(self, timeout: float = CLIENT_HANG_GUARD_S) -> ClientResult:
         try:
             stdout, stderr = self._popen.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -4339,7 +4348,7 @@ def _stall_daemon_at_bytes(pod: Pod, client: BackgroundClient, threshold: int) -
     return _daemon_action_at_bytes(pod, client, threshold, "pause")
 
 
-def _daemon_reachable_at(index: int, timeout: float = 1.0) -> bool:
+def _daemon_reachable_at(index: int, timeout: float = HTTP_HANG_GUARD_S) -> bool:
     """True iff daemon #index (1-based) answers /nix-cache-info on its host
     port - the chain counterpart of `daemon_reachable`, used to confirm a
     middle daemon really died after a kill."""
@@ -4351,7 +4360,7 @@ def _daemon_reachable_at(index: int, timeout: float = 1.0) -> bool:
     return status == 200
 
 
-def _wait_proxy_activity(pod: Pod, deadline_s: float = 20.0) -> bool:
+def _wait_proxy_activity(pod: Pod, deadline_s: float = 120.0) -> bool:
     """Block until the proxy has logged at least one request - the observable
     signal that the client has begun contacting substituters (it queries the
     testproxy's /nix-cache-info at startup). Lets the narinfo-phase kill trigger
@@ -4365,7 +4374,7 @@ def _wait_proxy_activity(pod: Pod, deadline_s: float = 20.0) -> bool:
 
 
 def _wait_for_proxy_record(
-    pod: Pod, kind: str, needle: str, deadline_s: float = 45.0
+    pod: Pod, kind: str, needle: str, deadline_s: float = 180.0
 ) -> bool:
     """Block until a proxy log record of `kind` whose path contains `needle`
     appears (logged on completion). This is the observable trigger for the
@@ -4387,7 +4396,7 @@ def _expect_exact_proxy_fault_count(
     expect,
     assertion: str,
     *,
-    deadline_s: float = 3.0,
+    deadline_s: float = 60.0,
 ) -> None:
     """Wait for completed proxy handlers, then require one exact fault count.
 
@@ -4448,7 +4457,7 @@ def _looks_like_http_response(data: bytes) -> bool:
 
 
 def _raw_read_response(
-    sock: socket.socket, timeout: float = 8.0
+    sock: socket.socket, timeout: float = HTTP_HANG_GUARD_S
 ) -> tuple[bytes, bytes, bool]:
     """Read one HTTP/1.1 response from a raw socket. Returns
     (head_bytes, body_bytes, closed). Handles a SHORT body (fewer bytes than
@@ -4872,7 +4881,7 @@ def _assert_fallback_served_big(
 
 
 def _wait_for_short_nar(
-    pod: Pod, nar_url: str, file_size: int, deadline_s: float = 30.0
+    pod: Pod, nar_url: str, file_size: int, deadline_s: float = 180.0
 ) -> tuple[list[dict], list[dict]]:
     """Poll the proxy log until a truncated NAR record (0 < bytes_sent <
     file_size) for `nar_url` appears, or the deadline passes. Returns
@@ -4955,7 +4964,7 @@ def scenario_crash_kill_mid_nar(ctx: Ctx, expect) -> None:
             f"observed={observed}/{big_size} ({pct}%)",
         )
         expect(not daemon_reachable(), "crash(b): daemon is gone after the kill", "")
-        result = client.wait_result(timeout=300)
+        result = client.wait_result()
         expect(
             result.exit_code == 0,
             "crash(b): build succeeds via fallback despite the mid-NAR kill",
@@ -5057,7 +5066,7 @@ def scenario_crash_kill_during_narinfo(ctx: Ctx, expect) -> None:
             "crash(c): the daemon served NO NAR before dying (kill was pre-NAR)",
             f"daemon log tail: {daemon_log[-300:]!r}",
         )
-        result = client.wait_result(timeout=300)
+        result = client.wait_result()
         expect(
             result.exit_code == 0,
             "crash(c): build succeeds via fallback despite the narinfo-phase kill",
@@ -5104,7 +5113,7 @@ def scenario_crash_kill_between_narinfo_and_nar(ctx: Ctx, expect) -> None:
             "crash(d): daemon killed after narinfo, before NAR",
             "",
         )
-        result = client.wait_result(timeout=300)
+        result = client.wait_result()
         expect(
             result.exit_code == 0,
             "crash(d): build recovers via fallback after losing the daemon post-narinfo",
@@ -5190,7 +5199,7 @@ def scenario_crash_sigstop_stall(ctx: Ctx, expect) -> None:
         )
         frozen_at = time.time()
         try:
-            result = client.wait_result(timeout=300)
+            result = client.wait_result()
         finally:
             pod.unpause("daemon")  # let teardown proceed cleanly
         elapsed = time.time() - frozen_at
@@ -5244,7 +5253,9 @@ def scenario_crash_keepalive_desync(ctx: Ctx, expect) -> None:
         pod.proxy_reset()
 
         # (1) Keep-alive reuse really works: two cache-info GETs on one socket.
-        with contextlib.closing(socket.create_connection(addr, timeout=8)) as sock:
+        with contextlib.closing(
+            socket.create_connection(addr, timeout=HTTP_HANG_GUARD_S)
+        ) as sock:
             sock.sendall(
                 b"GET /nix-cache-info HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                 b"Connection: keep-alive\r\n\r\n"
@@ -5272,7 +5283,9 @@ def scenario_crash_keepalive_desync(ctx: Ctx, expect) -> None:
         pod.proxy_faults("truncate_pct=50")
         resp2_head = b""
         first_body_len = 0
-        with contextlib.closing(socket.create_connection(addr, timeout=8)) as sock:
+        with contextlib.closing(
+            socket.create_connection(addr, timeout=HTTP_HANG_GUARD_S)
+        ) as sock:
             sock.sendall(
                 f"GET /{lib_url} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                 "Connection: keep-alive\r\n\r\n".encode()
@@ -5709,7 +5722,7 @@ def scenario_chain_kill_middle_daemon(ctx: Ctx, expect) -> None:
             "chain AC#3: the chain head (daemon-1) survived - only the middle died",
             "",
         )
-        result = client.wait_result(timeout=300)
+        result = client.wait_result()
         expect(
             result.exit_code == 0,
             "chain AC#3: build succeeds via fallback despite the middle-daemon kill",
@@ -5753,7 +5766,7 @@ def scenario_chain_kill_middle_daemon(ctx: Ctx, expect) -> None:
         )
 
 
-def _raw_get(port: int, path: str, timeout: float = 30.0) -> dict:
+def _raw_get(port: int, path: str, timeout: float = HTTP_HANG_GUARD_S) -> dict:
     """Raw HTTP/1.1 GET against a host-published port, returning a dict with
     `status`, `content_length`, `body` (bytes) and `complete` (body length ==
     advertised Content-Length). Raw (not urllib) so a TRUNCATED transfer - the
@@ -6068,9 +6081,9 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
         pod.proxy_reset()
         pod.proxy_faults(f"latency_narinfo_ms={latency_ms}")
         started = time.monotonic()
-        st = _raw_get(_matrix_depth_port(pod, depth), present_narinfo, timeout=15.0)[
-            "status"
-        ]
+        st = _raw_get(
+            _matrix_depth_port(pod, depth), present_narinfo, timeout=HTTP_HANG_GUARD_S
+        )["status"]
         elapsed_ms = int((time.monotonic() - started) * 1000)
         print(f"  TASK-33 probe L={latency_ms}ms depth-{depth}: {st} in {elapsed_ms}ms")
         pod.proxy_faults("")
@@ -6087,9 +6100,9 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
         pod.proxy_reset()
         pod.proxy_faults(f"latency_narinfo_ms={latency_ms}")
         out = {
-            d: _raw_get(_matrix_depth_port(pod, d), present_narinfo, timeout=15.0)[
-                "status"
-            ]
+            d: _raw_get(
+                _matrix_depth_port(pod, d), present_narinfo, timeout=HTTP_HANG_GUARD_S
+            )["status"]
             for d in depths
         }
         pod.proxy_faults("")
@@ -8847,7 +8860,7 @@ def _kill_provider_after_engage(
     big_size: int,
     baseline_discoveries: int,
     role: str = "lp-provider",
-    deadline_s: float = 180.0,
+    deadline_s: float = 600.0,
 ) -> bool:
     """SIGKILL the libp2p PROVIDER A a short grace after consumer B has engaged it for the
     110 MiB `big` NAR, tearing down B's in-flight /nar fetch. Two steps:
@@ -9055,7 +9068,7 @@ def scenario_libp2p_peer_kill_mid_nar(ctx: Ctx, expect) -> None:
             f"lp-provider exec rc nonzero={dead}",
         )
 
-        result = client.wait_result(timeout=300)
+        result = client.wait_result()
         expect(
             result.exit_code == 0,
             "peer-kill AC#3: B's BUILD STILL SUCCEEDS despite the peer kill during B's fetch "

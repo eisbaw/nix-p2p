@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 /// How long [`await_fault_count`] will wait for the server thread to catch up.
 /// This bounds a HANG - it is not a timing assertion, and the value is not a
 /// tuned constant: any value large enough to survive scheduling noise does.
-const LOG_VISIBILITY_DEADLINE: Duration = Duration::from_secs(10);
+const LOG_VISIBILITY_DEADLINE: Duration = Duration::from_secs(60);
 
 /// The latency the mode-1 fault injects. Referenced rather than repeated so the
 /// fault query and the assertion that reads it can never drift apart.

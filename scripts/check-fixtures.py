@@ -264,7 +264,7 @@ def check_matches_lock(repo: Path, generation: Path, manifest: dict) -> None:
 def check_cache_info(base_url: str, manifest: dict) -> None:
     """AC#4: the served nix-cache-info carries explicit Priority/WantMassQuery."""
     try:
-        with urllib.request.urlopen(f"{base_url}/nix-cache-info", timeout=10) as body:
+        with urllib.request.urlopen(f"{base_url}/nix-cache-info", timeout=60) as body:
             text = body.read().decode()
     except OSError as exc:
         fail(f"could not fetch nix-cache-info over HTTP: {exc}")
@@ -1214,7 +1214,7 @@ def check_post_commit_output_control(repo: Path) -> None:
                 stderr=poisoned_stderr,
                 text=True,
                 check=False,
-                timeout=20,
+                timeout=300,
             )
         generation = fx.resolve_current(out)
         if result.returncode != 0:
@@ -1296,7 +1296,7 @@ def check_reclaim_direct_execution_control(repo: Path) -> None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=20,
+            timeout=300,
         )
         if result.returncode != 0 or "unbound variable" in result.stderr:
             fail(

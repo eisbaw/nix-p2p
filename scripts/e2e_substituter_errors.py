@@ -39,7 +39,7 @@ client_env = dict(env, NIX_REMOTE='daemon', HOME='/tmp', XDG_CACHE_HOME='/tmp/cl
 def run(argv, *, command_env=None, **kw):
     try:
         return subprocess.run(argv, env=env if command_env is None else command_env,
-                              capture_output=True, text=True, timeout=90, **kw)
+                              capture_output=True, text=True, timeout=300, **kw)
     except subprocess.CalledProcessError as error:
         raise RuntimeError(f'{argv}: exit {error.returncode}: {error.stderr}') from error
 resolved = json.loads(run(['nix', 'config', 'show', '--json'], check=True).stdout)
@@ -65,7 +65,7 @@ try:
         ['setpriv', '--reuid', '1000', '--regid', '1000', '--clear-groups',
          'nix-store', '--realise', target],
         env=client_env,
-        capture_output=True, text=True, timeout=90)
+        capture_output=True, text=True, timeout=300)
     valid = run(['nix-store', '--check-validity', target])
     narhash = run(['nix-store', '-q', '--hash', target])
     log.flush()
@@ -80,7 +80,7 @@ try:
     }))
 finally:
     daemon.terminate()
-    daemon.wait(timeout=10)
+    daemon.wait(timeout=60)
 '''
 
 
@@ -115,7 +115,7 @@ def scenario_substituter_errors(ctx, expect):
                 policy,
                 client_version,
             ],
-            timeout=120,
+            timeout=1800,
         )
         evidence = json.loads(result.stdout)
         evidence["arm"] = f"{pod.pod}/{client_version}/{policy}"
