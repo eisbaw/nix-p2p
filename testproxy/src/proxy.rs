@@ -46,6 +46,17 @@ pub struct State {
     /// for the SAME NAR path into ONE upstream fetch (task-23). Distinct from
     /// `in_flight` above, which is a request COUNTER, not a coalescer.
     single_flight: Arc<SingleFlight>,
+    /// Mode 9 bookkeeping, reset whenever the faults are replaced.
+    hold: Mutex<Hold>,
+}
+
+/// Which stream took the armed NAR hold, and where it stopped.
+#[derive(Debug, Default)]
+struct Hold {
+    /// A stream has taken this arming; later streams pass through.
+    claimed: bool,
+    /// Client bytes sent when the holding stream stopped.
+    held_at: Option<u64>,
 }
 
 impl State {
@@ -65,6 +76,7 @@ impl State {
             gaps: Mutex::new(HashMap::new()),
             in_flight: AtomicU64::new(0),
             single_flight: Arc::new(SingleFlight::default()),
+            hold: Mutex::new(Hold::default()),
         }))
     }
 
@@ -72,7 +84,40 @@ impl State {
     pub fn in_flight(&self) -> u64 {
         self.in_flight.load(Ordering::SeqCst)
     }
+
+    /// Client bytes at which the armed NAR hold stopped a stream, if one has.
+    pub fn held_at(&self) -> Option<u64> {
+        self.hold.lock().unwrap().held_at
+    }
+
+    /// Replace the active faults; a new arming of the hold starts unclaimed.
+    fn set_faults(&self, faults: FaultConfig) {
+        *self.faults.lock().unwrap() = faults;
+        *self.hold.lock().unwrap() = Hold::default();
+    }
+
+    /// Take the armed hold for the calling stream (at most one per arming).
+    fn claim_hold(&self, sent: u64) -> bool {
+        let mut hold = self.hold.lock().unwrap();
+        if hold.claimed {
+            return false;
+        }
+        hold.claimed = true;
+        hold.held_at = Some(sent);
+        true
+    }
+
+    /// Block until the hold fault is cleared from the active faults.
+    fn wait_hold_released(&self) {
+        while self.faults.lock().unwrap().hold_nar_at_bytes.is_some() {
+            std::thread::sleep(HOLD_RELEASE_POLL);
+        }
+    }
 }
+
+/// How often a held NAR stream checks whether its hold was released. Bounds the
+/// resume latency only; nothing waits on it otherwise.
+const HOLD_RELEASE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Keeps [`State::in_flight`] correct on every exit path, including panics.
 struct InFlightGuard<'a> {
@@ -513,6 +558,7 @@ fn serve_nar(
     let mut client_sent: u64 = 0;
     let mut client_open = !request.is_head();
     let mut truncated = false;
+    let mut held = false;
     let mut cache_failed = false;
     // Bytes actually received from upstream, and whether the upstream stream
     // ended abnormally (a read error). A premature EOF is detected by comparing
@@ -573,6 +619,16 @@ fn serve_nar(
             }
         }
 
+        // Mode 9: hold the stream at a byte offset until the fault is cleared.
+        if client_open
+            && !held
+            && faults.hold_nar_at_bytes.is_some_and(|at| client_sent >= at)
+            && state.claim_hold(client_sent)
+        {
+            held = true;
+            state.wait_hold_released();
+        }
+
         // Mode 8: bandwidth throttle - pace the stream so a mid-transfer crash
         // (SIGKILL/SIGSTOP at N% of a NAR) has a WIDE, deterministic window to
         // land in. Without it a 110 MiB loopback transfer completes faster than
@@ -629,6 +685,8 @@ fn serve_nar(
         let _ = stream.flush();
         if faults.corrupt_nar {
             Some("corrupt-nar".to_string())
+        } else if held {
+            Some("held-nar".to_string())
         } else {
             None
         }
@@ -727,18 +785,25 @@ fn admin(state: &Arc<State>, request: &Request, stream: &mut TcpStream) {
             let json = format!("{{\"in_flight\":{}}}", state.in_flight());
             let _ = http::write_response(stream, 200, "application/json", json.as_bytes());
         }
+        ("GET", "/__testproxy/held") => {
+            let held_at = state
+                .held_at()
+                .map_or_else(|| "null".to_string(), |at| at.to_string());
+            let json = format!("{{\"held_at\":{held_at}}}");
+            let _ = http::write_response(stream, 200, "application/json", json.as_bytes());
+        }
         ("POST", "/__testproxy/reset") => {
             state.log.lock().unwrap().clear();
             state.gaps.lock().unwrap().clear();
             let _ = http::write_response(stream, 200, "application/json", b"{\"ok\":true}");
         }
         ("POST", "/__testproxy/faults/clear") => {
-            *state.faults.lock().unwrap() = FaultConfig::default();
+            state.set_faults(FaultConfig::default());
             let _ = http::write_response(stream, 200, "application/json", b"{\"ok\":true}");
         }
         ("POST", "/__testproxy/faults") => match parse_faults(request.query().unwrap_or("")) {
             Ok(faults) => {
-                *state.faults.lock().unwrap() = faults;
+                state.set_faults(faults);
                 let _ = http::write_response(stream, 200, "application/json", b"{\"ok\":true}");
             }
             Err(msg) => {
@@ -796,6 +861,13 @@ fn parse_faults(query: &str) -> Result<FaultConfig, String> {
                     value
                         .parse()
                         .map_err(|_| format!("bad throttle_nar_bps {value:?}"))?,
+                )
+            }
+            "hold_nar_at_bytes" => {
+                faults.hold_nar_at_bytes = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("bad hold_nar_at_bytes {value:?}"))?,
                 )
             }
             "corrupt_nar" => faults.corrupt_nar = truthy(value),
@@ -861,5 +933,12 @@ mod tests {
         let faults = parse_faults("throttle_nar_bps=8388608").unwrap();
         assert_eq!(faults.throttle_nar_bps, Some(8 * 1024 * 1024));
         assert!(parse_faults("throttle_nar_bps=notanumber").is_err());
+    }
+
+    #[test]
+    fn parse_faults_reads_hold_and_rejects_garbage() {
+        let faults = parse_faults("hold_nar_at_bytes=65536").unwrap();
+        assert_eq!(faults.hold_nar_at_bytes, Some(65536));
+        assert!(parse_faults("hold_nar_at_bytes=-1").is_err());
     }
 }

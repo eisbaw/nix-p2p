@@ -346,3 +346,96 @@ fn unreachable_fault_fails_fast_with_502() {
     );
     await_fault_count(&fx, "unreachable", 1);
 }
+
+fn admin_held_at(fx: &Fixture) -> Option<u64> {
+    let response =
+        raw_request(fx.proxy_addr, "GET", "/__testproxy/held").expect("held endpoint reachable");
+    assert_eq!(response.status, Some(200));
+    let body = response.body_string();
+    let value = body
+        .strip_prefix("{\"held_at\":")
+        .and_then(|value| value.strip_suffix('}'))
+        .unwrap_or_else(|| panic!("held endpoint returned malformed JSON: {body:?}"));
+    (value != "null").then(|| {
+        value
+            .parse()
+            .unwrap_or_else(|_| panic!("held endpoint returned a non-integer: {body:?}"))
+    })
+}
+
+/// Mode 9: the armed hold stops exactly one NAR stream mid-body, at or past the
+/// offset, until the fault is cleared; the stream then completes byte-correct.
+/// A second stream under the same arming is not held.
+#[test]
+fn hold_nar_fault_stops_one_stream_mid_body_until_cleared() {
+    let size = 2 * 1024 * 1024;
+    let hold_at: u64 = 512 * 1024;
+    let fx = Fixture::with_nar(size);
+    // Prime the cache so the held stream and the second one are independent hits
+    // (a same-path miss would otherwise wait on the held leader).
+    assert!(get(fx.proxy_addr, "/nar/testnar.nar").unwrap().complete());
+
+    fx.reset_log();
+    fx.set_faults(&format!("hold_nar_at_bytes={hold_at}"));
+    assert_eq!(
+        admin_held_at(&fx),
+        None,
+        "nothing held before a stream starts"
+    );
+
+    let proxy_addr = fx.proxy_addr;
+    let held = thread::spawn(move || {
+        common::raw_request_with_timeout(
+            proxy_addr,
+            "GET",
+            "/nar/testnar.nar",
+            Duration::from_secs(60),
+        )
+        .expect("held NAR request completes after release")
+    });
+
+    let deadline = Instant::now() + LOG_VISIBILITY_DEADLINE;
+    let mut held_at = admin_held_at(&fx);
+    while held_at.is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+        held_at = admin_held_at(&fx);
+    }
+    let held_at = held_at.expect("the armed hold stops the stream");
+    assert!(
+        held_at >= hold_at && held_at < size as u64,
+        "held mid-body at or past the offset: held_at={held_at} offset={hold_at} size={size}"
+    );
+    // Held, not finished: the stream stays in flight well past a loopback transfer.
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        !held.is_finished(),
+        "the held stream does not complete while armed"
+    );
+    assert_eq!(
+        fx.state.in_flight(),
+        1,
+        "the held stream is still in flight"
+    );
+
+    let second = get(fx.proxy_addr, "/nar/testnar.nar").unwrap();
+    assert!(
+        second.complete(),
+        "one stream per arming: a second stream is not held"
+    );
+    assert_eq!(second.body, fx.origin_nar());
+
+    fx.clear_faults();
+    let resumed = held.join().expect("request thread does not panic");
+    assert!(resumed.complete(), "the released stream completes");
+    assert_eq!(
+        resumed.body,
+        fx.origin_nar(),
+        "the released stream is byte-correct"
+    );
+    await_fault_count(&fx, "held-nar", 1);
+    assert_eq!(
+        admin_held_at(&fx),
+        None,
+        "clearing the faults resets the hold"
+    );
+}

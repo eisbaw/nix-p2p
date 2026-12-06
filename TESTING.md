@@ -350,7 +350,10 @@ a short body (Content-Length full, bytes fewer); mode 5 corrupt yields
 same-length different bytes (the daemon does **not** mask corruption —
 Nix is the arbiter, proven separately by the real-build
 `chain-corrupt-bite`); mode 6 wrong-narinfo forwards mutated metadata.
-Mode 8 (throttle) is a crash-window aid, exercised by the crash suite.
+Mode 8 (throttle) is a crash-window aid for the narinfo-phase crash case.
+Mode 9 (`hold_nar_at_bytes`) stops one NAR stream at a byte offset until the
+fault is cleared; the mid-NAR kill/freeze cases act while it is held, so the
+crash lands mid-body at a known offset however loaded the host is.
 
 **TASK-33 header-timeout ceiling** (`scenario_chain_timeout_boundary`,
 task-33 **REOPENED**): the per-hop upstream header timeout is a **fixed
@@ -359,11 +362,14 @@ upstream of latency `L` is served iff `L + (depth-1)·per_hop_overhead <
 header_timeout` at every hop. The timeout is now configurable
 (`daemon --header-timeout-ms`, was a hardcoded 1000 ms). What is
 **honestly pinned** is the `L`-vs-`T` boundary at **full chain depth**,
-shown to **move with the timeout**: at `T=500 ms`, `L=250` (<T) serves
-200 and `L=900` (>T) flips to 502; at `T=1200 ms` the same `L=900` serves
+shown to **move with the timeout**: at `T=1000 ms`, `L=100` (<T) serves
+200 and `L=2000` (>T) flips to 502; at `T=8000 ms` the same `L=2000` serves
 200 again (the bite is that *pair*, requiring the flip to depend on `T`).
+Each 200 keeps at least 900 ms of `T` for the chain's own hops: on a CI host
+shared by many e2e jobs, scheduling delay across three daemons, the proxy and
+the origin ate a 300 ms gap and turned the `T`-side 200 into a 502.
 What is **NOT** claimed: a **depth-pinned** boundary. Per-hop connect/send
-overhead is sub-millisecond on pod loopback, so the depth-composition term
+overhead is sub-millisecond on an idle pod loopback, so the depth-composition term
 is below the noise floor and depths 1–3 flip **together** at `L≈T`
 (printed as an observation, never asserted). A clean depth-separated flip
 is WAN-scale; validating it, and the budget-aware composing-timeout fix,
