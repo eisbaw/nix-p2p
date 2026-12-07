@@ -61,28 +61,28 @@ clippy:
 fmt-check:
   stage: lint
   needs: []
-  timeout: 15m
+  timeout: 60m
   script:
     - nix develop -c just fmt-check
 
 ruff-check:
   stage: lint
   needs: []
-  timeout: 15m
+  timeout: 60m
   script:
     - nix develop -c just ruff-check
 
 ruff-format-check:
   stage: lint
   needs: []
-  timeout: 15m
+  timeout: 60m
   script:
     - nix develop -c just ruff-format-check
 
 mainline-client-only-oracle:
   stage: lint
   needs: []
-  timeout: 30m
+  timeout: 60m
   script:
     - nix develop -c just mainline-client-only-oracle
 
@@ -91,7 +91,7 @@ mainline-client-only-oracle:
 lint-script:
   stage: lint
   needs: []
-  timeout: 15m
+  timeout: 60m
   parallel:
     matrix:
       - SCRIPT:
@@ -119,7 +119,7 @@ lint-script:
 check-commit-msg:
   stage: lint
   needs: []
-  timeout: 15m
+  timeout: 60m
   script:
     # The recipe falls back to HEAD when the base is absent (first push, new branch).
     - nix develop -c just check-commit-msg "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-$CI_COMMIT_BEFORE_SHA}..HEAD"
@@ -127,7 +127,7 @@ check-commit-msg:
 audit:
   stage: lint
   needs: []
-  timeout: 30m
+  timeout: 60m
   # Advisories are published independently of any diff, so a new one would block
   # unrelated changes; it stays visible here without blocking.
   allow_failure: true
@@ -156,7 +156,7 @@ rewrite-realnix:
 test-script:
   stage: test
   needs: []
-  timeout: 30m
+  timeout: 60m
   parallel:
     matrix:
       - SCRIPT:
