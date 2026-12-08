@@ -46,15 +46,43 @@ use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
 use super::*;
 
-/// Per-read idle bound for the fetch loop under fuzz: small, so a stall case
-/// costs ~this much wall time, but far above an in-memory read.
-const IDLE: Duration = Duration::from_millis(40);
-/// Absolute harness bound per case: a case exceeding this is a HANG (a bug). Far
-/// above a legitimate case (largest: a ~64 KiB multi-leaf debug-build decode, or
-/// one IDLE stall), small enough that shrinking a hang stays affordable.
-const HANG: Duration = Duration::from_secs(2);
-/// The serve deadline under fuzz (the gate's `max_serve_duration`).
-const SERVE_DEADLINE: Duration = Duration::from_millis(300);
+/// The wall-clock bounds one case runs under.
+#[derive(Clone, Copy, Debug)]
+struct Timing {
+    /// Per-read idle bound for the fetch loop: a stall case costs about this much.
+    idle: Duration,
+    /// Absolute harness bound per case: a case exceeding it is a HANG (a bug).
+    hang: Duration,
+    /// The serve deadline (the gate's `max_serve_duration`).
+    serve_deadline: Duration,
+}
+
+/// Every case runs under TIGHT bounds first: small, so stall cases stay cheap and
+/// shrinking a hang stays affordable, but far above an in-memory exchange (the
+/// largest legitimate case is a ~64 KiB multi-leaf debug-build decode).
+const TIGHT: Timing = Timing {
+    idle: Duration::from_millis(40),
+    hang: Duration::from_secs(2),
+    serve_deadline: Duration::from_millis(300),
+};
+
+/// A case that fails under TIGHT is re-checked under RELAXED before it counts. A
+/// loaded CI runner (many jobs fanned out on one host) can delay a correct case
+/// past a 40 ms idle bound, but not past these; a real hang still exceeds
+/// `RELAXED.hang`, and an invariant violation repeats under any timing.
+const RELAXED: Timing = Timing {
+    idle: Duration::from_secs(2),
+    hang: Duration::from_secs(30),
+    serve_deadline: Duration::from_secs(5),
+};
+
+/// Run `check` under TIGHT, and only if that fails, again under RELAXED: the case
+/// fails only when it fails under both.
+fn under_both_timings(check: impl Fn(Timing) -> Result<(), String>) -> Result<(), String> {
+    check(TIGHT).or_else(|tight| {
+        check(RELAXED).map_err(|relaxed| format!("{relaxed} (and under tight timing: {tight})"))
+    })
+}
 
 /// Fixed seed by default, FREE seed under `PROPTEST_FREE_SEED` (see
 /// `crate::fuzz::fuzz_runner` / daemon-core `prop_support` for the rationale).
@@ -290,7 +318,11 @@ fn fetch_case() -> impl Strategy<Value = FetchCase> {
         )
 }
 
-fn check_fetch(rt: &tokio::runtime::Runtime, case: &FetchCase) -> Result<(), String> {
+fn check_fetch(
+    rt: &tokio::runtime::Runtime,
+    case: &FetchCase,
+    timing: Timing,
+) -> Result<(), String> {
     let codec = if case.zstd {
         WireCodec::Zstd
     } else {
@@ -310,11 +342,11 @@ fn check_fetch(rt: &tokio::runtime::Runtime, case: &FetchCase) -> Result<(), Str
 
     let outcome = rt.block_on(async {
         tokio::time::timeout(
-            HANG,
+            timing.hang,
             read_response_streamed_since(
                 &mut reader,
                 expected_size,
-                IDLE,
+                timing.idle,
                 &content,
                 std::time::Instant::now(),
                 case.accept,
@@ -324,7 +356,7 @@ fn check_fetch(rt: &tokio::runtime::Runtime, case: &FetchCase) -> Result<(), Str
     });
     let result = match outcome {
         Ok(result) => result,
-        Err(_) => return Err(format!("fetch framing loop HUNG past {HANG:?}")),
+        Err(_) => return Err(format!("fetch framing loop HUNG past {:?}", timing.hang)),
     };
 
     // INTEGRITY: Ok only with exactly the source.
@@ -399,13 +431,15 @@ fn fuzz_nar_response_framing() {
                     schedule,
                     stall: None,
                 };
-                check_fetch(&rt, &case).unwrap_or_else(|msg| panic!("seed size {size}: {msg}"));
+                under_both_timings(|timing| check_fetch(&rt, &case, timing))
+                    .unwrap_or_else(|msg| panic!("seed size {size}: {msg}"));
             }
         }
     }
     fuzz_runner(256)
         .run(&fetch_case(), |case| {
-            check_fetch(&rt, &case).map_err(TestCaseError::fail)
+            under_both_timings(|timing| check_fetch(&rt, &case, timing))
+                .map_err(TestCaseError::fail)
         })
         .unwrap();
 }
@@ -488,11 +522,27 @@ fn serve_case() -> impl Strategy<Value = ServeCase> {
         })
 }
 
+/// A Memory-serving gate holding `held`, whose serve deadline is `timing`'s.
+fn serve_gate(held: &[u8], timing: Timing) -> Arc<ServeGate> {
+    let supplier = Arc::new(MemoryNarSupplier::new([held.to_vec()]));
+    let budget = ServeBudget {
+        max_nar_bytes_uncompressed_nar: 1 << 20,
+        max_inflight_bytes_uncompressed_nar: 1 << 30,
+        max_serve_duration: timing.serve_deadline,
+    };
+    Arc::new(ServeGate::new(
+        budget,
+        supplier,
+        TaskSupervisorHandle::disconnected(),
+    ))
+}
+
 fn check_serve(
     rt: &tokio::runtime::Runtime,
     gate: &Arc<ServeGate>,
     held: &[u8],
     case: &ServeCase,
+    timing: Timing,
 ) -> Result<(), String> {
     let held_id = Blake3Digest::from_raw_nar(held);
     let digest = match &case.digest {
@@ -515,7 +565,7 @@ fn check_serve(
 
     let finished = rt.block_on(async {
         tokio::time::timeout(
-            SERVE_DEADLINE + Duration::from_secs(5),
+            timing.serve_deadline + timing.hang,
             serve_stream(socket, Some(Arc::clone(gate)), peer),
         )
         .await
@@ -587,7 +637,7 @@ fn check_serve(
             let decoded = rt.block_on(read_response_streamed_since(
                 &mut reader,
                 Some(held.len() as u64),
-                IDLE,
+                timing.idle,
                 &held_id,
                 std::time::Instant::now(),
                 case.accept,
@@ -611,20 +661,20 @@ fn check_serve(
 fn fuzz_nar_serve_request_framing() {
     let rt = runtime();
     let held: Vec<u8> = b"a held NAR served to fuzzed requests ".repeat(120);
-    let supplier = Arc::new(MemoryNarSupplier::new([held.clone()]));
-    let budget = ServeBudget {
-        max_nar_bytes_uncompressed_nar: 1 << 20,
-        max_inflight_bytes_uncompressed_nar: 1 << 30,
-        max_serve_duration: SERVE_DEADLINE,
-    };
-    let gate = Arc::new(ServeGate::new(
-        budget,
-        supplier,
-        TaskSupervisorHandle::disconnected(),
-    ));
+    // One gate per timing, so a RELAXED re-check also gets the relaxed deadline.
+    let tight = serve_gate(&held, TIGHT);
+    let relaxed = serve_gate(&held, RELAXED);
     fuzz_runner(128)
         .run(&serve_case(), |case| {
-            check_serve(&rt, &gate, &held, &case).map_err(TestCaseError::fail)
+            under_both_timings(|timing| {
+                let gate = if timing.serve_deadline == TIGHT.serve_deadline {
+                    &tight
+                } else {
+                    &relaxed
+                };
+                check_serve(&rt, gate, &held, &case, timing)
+            })
+            .map_err(TestCaseError::fail)
         })
         .unwrap();
 }

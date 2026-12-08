@@ -13,11 +13,18 @@ This work **folds and supersedes TASK-113** (coverage-guided fuzzing): see
 
 | Tier | Recipe | Engine | Toolchain | Targets |
 |---|---|---|---|---|
-| structured, bounded | `just fuzz-smoke` | proptest (generation + shrinking) | pinned stable (`rust-toolchain.toml`) | `src/fuzz.rs` + `fabric-libp2p/src/nar_framing_fuzz.rs`, `#[ignore]`d tests |
+| structured, bounded | `just fuzz-smoke` (one: `just fuzz-proptest <name>`) | proptest (generation + shrinking) | pinned stable (`rust-toolchain.toml`) | `src/fuzz.rs` + `fabric-libp2p/src/nar_framing_fuzz.rs`, `#[ignore]`d tests |
 | coverage-guided | `just fuzz` | cargo-fuzz / libFuzzer + AddressSanitizer | locked NIGHTLY, only in `nix develop .#fuzz` | `fuzz/fuzz_targets/*.rs` |
 
-Both are BROAD/SLOW: neither is a `just test` / `just lint` / `nix flake check`
-dependency.
+Both are BROAD/SLOW: neither is part of `just cargo-test` or `nix flake check`.
+GitLab CI runs both, plus `just prop`, as ONE JOB PER TARGET (stage `fuzz`: jobs
+`fuzz-proptest`, `fuzz-libfuzzer`, `prop`, each a parallel matrix with `needs: []`),
+so the targets spread over the runners instead of queueing in one job. Every
+pipeline explores at a fresh seed; a failing job keeps its reproducer as an
+artifact (`<crate>/proptest-regressions/`, `fuzz/artifacts/<target>/`).
+`scripts/check-ci-fuzz.py` (a `lint-script` job) fails when a target registered in
+`scripts/fuzz_proptest.sh` or `fuzz/Cargo.toml`, or a crate in `just prop-crates`,
+has no CI job or has two.
 
 ### Structured tier: proptest on stable
 
@@ -85,17 +92,22 @@ tier; the whole HTTP server path is not a fuzz target in either tier.
 
 ## Cadence: BROAD only — never the fast loop
 
-Every proptest target is a `#[test]` marked **`#[ignore]`**, so `just test` /
+Every proptest target is a `#[test]` marked **`#[ignore]`**, so `just cargo-test` /
 `cargo test` (the fast loop) **never** runs it. They run **only** via:
 
 ```
-just fuzz-smoke
+just fuzz-smoke                  # every target in scripts/fuzz_proptest.sh
+just fuzz-proptest <name>        # one target (what each CI job runs)
 ```
 
-which is a **BROAD/SLOW tier** recipe (TESTING.md fast/slow split). It runs each
-target under a **bounded** `PROPTEST_CASES` with a `PROPTEST_FREE_SEED` (fresh
-entropy for exploration) and a wall-clock `timeout` guard, and **fails on any
-crash**. It is deliberately **not** wired into any CI gate.
+a **BROAD/SLOW tier** (TESTING.md fast/slow split). Each target runs under a
+**bounded** `PROPTEST_CASES` with a `PROPTEST_FREE_SEED` (fresh entropy for
+exploration) and a wall-clock `timeout` guard, and **fails on any crash**. The
+test binary runs directly, not through `cargo test`, so concurrent CI jobs on one
+runner share cargo's target-dir lock only while building. The two framing targets
+re-check a failing case under relaxed timing (2 s idle, 30 s hang bound) and fail
+only if it fails again, so a loaded runner cannot fail a correct case while a real
+hang or invariant violation still fails.
 
 ## proptest targets and invariants (beyond "doesn't panic")
 
@@ -142,7 +154,7 @@ fuzz/artifacts/<target>/<crash>` minimises it, and `cargo fuzz run --fuzz-dir fu
 5. **Pin a regression.** Add a **non-`#[ignore]`** `#[test]` (a named
    `regression_*` case) that replays the minimal input through the production path,
    so `just cargo-test` (the fast loop) guards it forever. This is what satisfies
-   TASK-113 AC#4 ("every crash → a regression replayed by `just test`").
+   TASK-113 AC#4 ("every crash → a regression replayed by `just cargo-test`").
 
 TASK-282 found **no crash**. TASK-296's coverage-guided tier found **two real
 defects in `BoundedZstdDecoder`, each within a 60 s run**. First, `zstd_bounded_decode` reached a LEGACY zstd v0.5
@@ -152,7 +164,7 @@ accepted when pushed whole but rejected when pushed byte by byte, so acceptance 
 an untrusted body depended on TCP segmentation. Fixed at the root (peer-fabric's
 zstd dependency is `default-features = false`, legacy decoders compiled out),
 pinned by `codec::tests::regression_legacy_v05_frame_is_rejected_under_every_chunking`
-in `just test`, and its input is kept as
+in `just cargo-test`, and its input is kept as
 `corpus/zstd_bounded_decode/regression-legacy-v05-frame.bin`. Second, a standard
 frame whose header DECLARES a Frame_Content_Size its blocks do not produce: libzstd
 checks the declared size only on a single-call decode, so pushed whole the frame

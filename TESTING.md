@@ -418,7 +418,8 @@ byte-identity across a daemon restart, still unit level.)
 **Structured wire/parse fuzzing — BROAD tier, `just fuzz-smoke`** (TASK-282
 AC#4; folds TASK-113). The seeded loops above run in the `cargo-test`
 gate and stay there. SEPARATELY, `just fuzz-smoke` is a **SLOW/BROAD**
-recipe — **never** a CI gate — that runs
+tier — **never** part of `cargo-test`, run in CI as one `fuzz-proptest` job per
+target — that runs
 `proptest`-driven fuzz targets over the untrusted decoders: the **multiaddr
 LAN-provenance classifier**, the **`/nar/4` bao leaf+proof decoder**, the
 **signed provider-record decode+verify**, and the **narinfo parser**. The
@@ -449,10 +450,13 @@ is confined to `nix develop .#fuzz` (latest nightly in the LOCKED rust-overlay)
 and its own workspace + lockfile + target dir, so the default shell, crane and
 `nix flake check` stay on the stable pin. Time-boxed per target
 (`FUZZ_SECONDS`); a crash, a per-input timeout or an RSS-cap breach fails it.
-Never a `just test`/`just lint` dependency. Details: `fuzz/README.md`.
+Never part of `cargo-test`; CI runs it as one `fuzz-libfuzzer` job per target
+(FUZZ_SECONDS 120), and `scripts/check-ci-fuzz.py` keeps every registered target,
+proptest and libFuzzer, at exactly one CI job. Details: `fuzz/README.md`.
 
 **Fast-loop property tests** (TASK-112, extended by TASK-296). `prop_*` tests
-run at a FIXED seed in `just test` and at a FREE seed in `just prop`: claim
+run at a FIXED seed in `just cargo-test` and at a FREE seed in `just prop` (CI: one
+`prop` job per crate): claim
 wire, narinfo cache keys, Nix base-32 (round-trip at every digest width; decode
 accepts only canonical strings), lowercase hex (canonical decode), and the
 bounded zstd stream codec (decode independent of wire chunking, every strict

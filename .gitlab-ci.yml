@@ -39,6 +39,7 @@ variables:
 stages:
   - lint
   - test
+  - fuzz
   - e2e
   - vm
 
@@ -112,6 +113,8 @@ lint-script:
           - check-nixos-os-limits
           - check-ci-scenarios --self-test
           - check-ci-scenarios
+          - check-ci-fuzz --self-test
+          - check-ci-fuzz
   script:
     # Unquoted on purpose: an entry is a script name plus its arguments.
     - nix develop -c just script $SCRIPT
@@ -175,6 +178,73 @@ test-script:
   script:
     - nix develop -c just fixtures
     - nix develop -c just script $SCRIPT
+
+# ---- fuzz: one job per target, one per property-test crate ----
+#
+# The BROAD testing tier (fuzz/README.md), split so every unit is its own job and the
+# runners take them in parallel. Each runs at a FREE seed, so every pipeline explores
+# new inputs; a failure is a found defect, not noise (the framing targets re-check a
+# failing case under relaxed timing before failing, so runner load cannot fail them).
+# A failure keeps its reproducer as a job artifact: the shrunk proptest seed under
+# <crate>/proptest-regressions/, the libFuzzer input under fuzz/artifacts/<target>/.
+# Triage: fuzz/README.md. scripts/check-ci-fuzz.py fails when a registered target or
+# crate has no job here, or has two.
+
+.fuzz:
+  stage: fuzz
+  needs: []
+  timeout: 60m
+  artifacts:
+    when: on_failure
+    expire_in: 30 days
+    paths:
+      - "*/proptest-regressions/"
+      - fuzz/artifacts/
+
+# Structured proptest fuzz targets (stable toolchain), registry: scripts/fuzz_proptest.sh.
+fuzz-proptest:
+  extends: .fuzz
+  parallel:
+    matrix:
+      - FUZZ_PROPTEST:
+          - multiaddr_lan_provenance
+          - nar_v4_decode_verified
+          - decode_provider_assertion
+          - narinfo_to_raw
+          - nar_response_framing
+          - nar_serve_request_framing
+  script:
+    - nix develop -c just fuzz-proptest "$FUZZ_PROPTEST"
+
+# Coverage-guided cargo-fuzz targets (libFuzzer + ASan on the isolated nightly of
+# `nix develop .#fuzz`, which `just fuzz` enters), registry: fuzz/Cargo.toml [[bin]].
+# Each target fuzzes for FUZZ_SECONDS after its build.
+fuzz-libfuzzer:
+  extends: .fuzz
+  variables:
+    FUZZ_SECONDS: "120"
+  parallel:
+    matrix:
+      - FUZZ_TARGET:
+          - narinfo_to_raw
+          - claim_decode
+          - provider_record_decode
+          - zstd_bounded_decode
+          - multiaddr_lan_provenance
+  script:
+    - nix develop -c just fuzz "$FUZZ_TARGET"
+
+# Rust `prop_*` properties at a free seed and 1024 cases (cargo-test runs the same
+# properties at a fixed seed); list: `just prop-crates`.
+prop:
+  extends: .fuzz
+  parallel:
+    matrix:
+      - PROP_CRATE:
+          - daemon-core
+          - peer-fabric
+  script:
+    - nix develop -c just prop "$PROP_CRATE"
 
 # ---- e2e: one job per scenario ----
 

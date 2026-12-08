@@ -196,60 +196,53 @@ rewrite-realnix: build _python fixtures
 # prop_support::runner (PROPTEST_FREE_SEED); override the count with
 # PROPTEST_CASES. The Python counterpart is `just script prop_tests --explore`.
 # Explore the Rust property tests at a free seed.
-prop: _toolchain
-    PROPTEST_FREE_SEED=1 PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --locked -p daemon-core prop_
-    PROPTEST_FREE_SEED=1 PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --locked --lib -p peer-fabric prop_
+# `just prop` explores every crate's properties; `just prop <crate>` one (CI runs one
+# job per crate, the PROP_CRATE matrix; scripts/check-ci-fuzz.py keeps the list and CI
+# in step).
+prop *crates: _toolchain
+    #!/usr/bin/env bash
+    set -euo pipefail
+    crates="{{ crates }}"
+    for crate in ${crates:-$(just prop-crates)}; do
+        PROPTEST_FREE_SEED=1 PROPTEST_CASES="${PROPTEST_CASES:-1024}" \
+            cargo test --locked --lib -p "${crate}" prop_
+    done
 
-# BROAD/SLOW fuzz tier (TASK-282 AC#4; folds TASK-113): structured proptest fuzzers
-# over the untrusted wire/parse surfaces - the multiaddr LAN-provenance classifier,
-# the /nar/4 bao leaf+proof decoder, the signed provider-record decode+verify, and
-# the narinfo parser, and (TASK-296) the async /nar/4 fetch + serve FRAMING loops
-# over a scripted socket (chunking, truncation, lying size prefix, stalls). DELIBERATELY NOT a `just test`/`just lint` dependency: fuzzing
-# stays out of the fast loop (TESTING.md fast/slow split). Targets are `#[ignore]`d
-# so `cargo test` never runs them; here they run BOUNDED (PROPTEST_CASES cases, a
-# FREE seed for exploration) under a per-target wall-clock cap, and ANY crash fails
-# the recipe. cargo-fuzz is NOT used: it needs a nightly toolchain + `-Zsanitizer`,
-# and the reproducibility pin (rust-toolchain.toml, TASK-113 AC#9) forbids nightly;
-# proptest gives generation + SHRINKING (crash minimisation) on the pinned stable
-# toolchain. On a crash, follow fuzz/README.md's triage runbook (commit the shrunk
-# proptest-regressions repro + a non-ignored regression test). Raise PROPTEST_CASES
-# for a deeper run - and raise FUZZ_TIMEOUT with it so a longer run is not mis-read
-# as a hang. Runs each target; non-masking (reports every failure, exits 1 if any).
-# Run the wire/parse fuzz targets bounded (BROAD tier, never the fast loop).
+# The crates with Rust `prop_*` property tests, one per line.
+prop-crates:
+    @printf '%s\n' daemon-core peer-fabric
+
+# BROAD/SLOW fuzz tier (TASK-282 AC#4, TASK-296): structured proptest fuzzers over
+# the untrusted wire/parse surfaces - the multiaddr LAN-provenance classifier, the
+# /nar/4 bao leaf+proof decoder, the signed provider-record decode+verify, the
+# narinfo parser, and the async /nar/4 fetch + serve FRAMING loops over a scripted
+# socket. Targets are `#[ignore]`d so `cargo-test` never runs them; each runs
+# BOUNDED at a FREE seed under a wall-clock cap, and ANY failure fails the recipe.
+# Stable toolchain; the coverage-guided nightly tier is `just fuzz`. CI runs each
+# target as its own job (`fuzz-proptest`), not this recipe. On a failure follow
+# fuzz/README.md's triage runbook. Non-masking: runs every target, exits 1 if any.
+# Run every structured fuzz target bounded (BROAD tier, never the fast loop).
 fuzz-smoke: _toolchain
     #!/usr/bin/env bash
     set -uo pipefail
-    cases="${PROPTEST_CASES:-20000}"
-    timeout_s="${FUZZ_TIMEOUT:-90}"
-    # Build all fuzz test binaries FIRST so a cold compile is never charged to a
-    # per-target timeout (which would masquerade as a fuzz hang).
-    cargo test --locked --lib -p fabric-libp2p -p peer-fabric -p daemon-core --no-run || exit 1
     rc=0
-    run() {
-        local crate="$1" test="$2" c="$3"
-        echo "== fuzz ${test} (crate ${crate}, ${c} cases, ${timeout_s}s cap) =="
-        if ! PROPTEST_FREE_SEED=1 PROPTEST_CASES="${c}" timeout "${timeout_s}" \
-            cargo test --locked --lib -p "${crate}" "${test}" -- --ignored --exact --nocapture; then
-            echo "FUZZ FAIL: ${crate} ${test} (crash, or timeout - see above)" >&2
-            rc=1
-        fi
-    }
-    # The bao decoder does real hashing + zstd per case, so it gets a smaller budget.
-    run fabric-libp2p fuzz::fuzz_multiaddr_lan_provenance "${cases}"
-    run fabric-libp2p fuzz::fuzz_nar_v4_decode_verified "$(( cases / 10 ))"
-    run peer-fabric   fuzz::fuzz_decode_provider_assertion "${cases}"
-    run daemon-core   fuzz::fuzz_narinfo_to_raw "${cases}"
-    # The async framing targets run real tokio loops; stall cases cost one idle
-    # bound (fetch) or the serve deadline (serve) of wall time each.
-    run fabric-libp2p nar::framing_fuzz::fuzz_nar_response_framing "$(( cases / 10 ))"
-    run fabric-libp2p nar::framing_fuzz::fuzz_nar_serve_request_framing "$(( cases / 40 ))"
+    for target in $(bash scripts/fuzz_proptest.sh --list); do
+        bash scripts/fuzz_proptest.sh "${target}" || rc=1
+    done
     if [ "${rc}" -eq 0 ]; then echo "fuzz-smoke: all targets OK (bounded run)"; else echo "fuzz-smoke: FAILURES above" >&2; fi
     exit "${rc}"
+
+# One structured fuzz target (the registry and its knobs: scripts/fuzz_proptest.sh).
+# CI runs one job per target (FUZZ_PROPTEST matrix).
+# Run one bounded proptest fuzz target at a free seed.
+fuzz-proptest target: _toolchain
+    bash scripts/fuzz_proptest.sh {{ target }}
 
 # COVERAGE-GUIDED fuzz tier (TASK-296 AC#1, TASK-113): cargo-fuzz / libFuzzer +
 # AddressSanitizer over the PUBLIC untrusted decoders (fuzz/fuzz_targets/). Needs
 # NIGHTLY, so it runs inside `nix develop .#fuzz` (its own locked nightly, its own
-# target dir) and is never a `just test`/`just lint`/`nix flake check` dependency.
+# target dir) and is never part of `cargo-test` or `nix flake check`. CI runs each
+# target as its own job (`fuzz-libfuzzer`).
 # Each target is time-boxed (FUZZ_SECONDS, default 60); new coverage-increasing
 # inputs go to the git-ignored fuzz/corpus-gen/<target>/, the committed
 # fuzz/corpus/<target>/ seeds are read-only inputs. A crash leaves its input in
