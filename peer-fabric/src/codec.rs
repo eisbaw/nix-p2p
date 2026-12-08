@@ -377,6 +377,10 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// zstd's maximum frame-header size (`ZSTD_FRAMEHEADERSIZE_MAX`): the stream prefix that
+/// [`BoundedZstdDecoder`] retains so `finish` can read the frame's DECLARED content size.
+const ZSTD_FRAME_HEADER_MAX: usize = 18;
+
 /// One decompression block: the scratch buffer a single decode step drains into. zstd's own
 /// max block is 128 KiB, so this is the "one decode block" term in the memory bound.
 const DECODE_BLOCK: usize = 128 * 1024;
@@ -434,6 +438,13 @@ pub struct BoundedZstdDecoder {
     /// returned `remaining == 0`). `finish` requires this; `push` treats further input while
     /// it holds as trailing garbage.
     frame_complete: bool,
+    /// The first [`ZSTD_FRAME_HEADER_MAX`] compressed bytes (`header_len` of them valid),
+    /// so `finish` can check the frame's DECLARED Frame_Content_Size against the decoded
+    /// length itself. libzstd's streaming decoder enforces that only when a whole frame
+    /// arrives in one call, so without this check acceptance depended on wire chunking
+    /// (TASK-296 fuzz find, `regression_declared_content_size_mismatch_*`).
+    header: [u8; ZSTD_FRAME_HEADER_MAX],
+    header_len: usize,
 }
 
 /// zstd's worst-case compressed size for `src_len` uncompressed bytes (the `ZSTD_COMPRESSBOUND`
@@ -475,6 +486,8 @@ impl BoundedZstdDecoder {
             consumed: 0,
             started: false,
             frame_complete: false,
+            header: [0u8; ZSTD_FRAME_HEADER_MAX],
+            header_len: 0,
         })
     }
 
@@ -511,6 +524,10 @@ impl BoundedZstdDecoder {
                 consumed: self.consumed,
             });
         }
+        // Retain the frame-header prefix for `finish`'s declared-content-size check.
+        let keep = (ZSTD_FRAME_HEADER_MAX - self.header_len).min(compressed.len());
+        self.header[self.header_len..self.header_len + keep].copy_from_slice(&compressed[..keep]);
+        self.header_len += keep;
         // Take the decoder out so `run` (on the local) and the disjoint `self.scratch` /
         // `self.buf` borrows do not conflict. On any error path it is dropped, leaving
         // `self.decoder == None` (terminal); on success it is put back.
@@ -588,6 +605,18 @@ impl BoundedZstdDecoder {
             // (which carries no decompressed payload). A real NAR is never empty, so reject
             // rather than hand up an empty NAR.
             return Err(DecodeError::EmptyNar);
+        }
+        // A frame that DECLARES its content size must decode to exactly that many bytes
+        // (`Ok(None)`: the size is not declared, nothing to check). libzstd checks this only
+        // on a single-call decode, so it is enforced here for every chunking.
+        if let Ok(Some(declared)) =
+            zstd::zstd_safe::get_frame_content_size(&self.header[..self.header_len])
+            && declared != self.buf.len() as u64
+        {
+            return Err(DecodeError::Zstd(format!(
+                "zstd frame declares content size {declared} but decoded {} bytes",
+                self.buf.len()
+            )));
         }
         Ok(self.buf)
     }
@@ -921,6 +950,59 @@ mod tests {
             matches!(err, DecodeError::EmptyNar),
             "expected EmptyNar for a skippable frame, got {err}"
         );
+    }
+
+    /// REGRESSION (TASK-296, found by the coverage-guided `zstd_bounded_decode` libFuzzer
+    /// target; input `fuzz/corpus/zstd_bounded_decode/regression-legacy-v05-frame.bin`): a
+    /// 13-byte LEGACY zstd v0.5 frame (magic `25 b5 2f fd`, not the v1 `28 b5 2f fd`). With
+    /// the zstd crate's default `legacy` feature the C library carried the v0.1-v0.7 legacy
+    /// decoders, so an untrusted peer could reach that old code, and the frame was ACCEPTED
+    /// when pushed whole (decoding to `b5 2f`) but REJECTED when pushed byte by byte: the
+    /// acceptance of a peer body depended on TCP segmentation. `/nar/4` only ever produces
+    /// standard v1 frames, so legacy support is compiled out (`default-features = false` in
+    /// peer-fabric/Cargo.toml) and a legacy frame is rejected under EVERY chunking.
+    /// BITE: re-enable zstd's default features and the whole-push decode returns `Ok`.
+    #[test]
+    fn regression_legacy_v05_frame_is_rejected_under_every_chunking() {
+        let legacy = [
+            0x25u8, 0xb5, 0x2f, 0xfd, 0x04, 0x58, 0x00, 0x02, 0xb5, 0x2f, 0xfd, 0x04, 0x4b,
+        ];
+        for chunk in [1usize, 2, 4, 7, legacy.len()] {
+            assert!(
+                decode_all(&legacy, 529, chunk).is_err(),
+                "a legacy zstd v0.5 frame decoded under chunk size {chunk}"
+            );
+        }
+    }
+
+    /// REGRESSION (TASK-296, second `zstd_bounded_decode` libFuzzer find; input
+    /// `fuzz/corpus/zstd_bounded_decode/regression-content-size-mismatch.bin`): a standard v1
+    /// frame whose header DECLARES a 256-byte Frame_Content_Size but whose blocks decode to 3
+    /// bytes. libzstd's streaming decoder checks the declared size only when the whole frame
+    /// arrives in one `push` ("Data corruption detected"); pushed in pieces it returned
+    /// `Ok` with 3 bytes, so acceptance depended on wire chunking. `finish` now checks the
+    /// declared content size itself, so the frame is rejected under EVERY chunking.
+    /// BITE: drop the declared-size check in `finish` and the chunked decodes return `Ok`.
+    #[test]
+    fn regression_declared_content_size_mismatch_is_rejected_under_every_chunking() {
+        let lying = [
+            0x28u8, 0xb5, 0x2f, 0xfd, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1a, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        ];
+        for chunk in [1usize, 2, 4, 5, 8, lying.len()] {
+            assert!(
+                decode_all(&lying, 4001, chunk).is_err(),
+                "a frame whose declared content size disagrees decoded under chunk size {chunk}"
+            );
+        }
+        // Positive control: a frame whose declared size is right (zstd's bulk compressor
+        // always writes it) still decodes under every chunking.
+        let raw = b"declared content size matches".repeat(9);
+        let good = compress_zstd(&raw, DEFAULT_ZSTD_LEVEL).unwrap();
+        for chunk in [1usize, 3, good.len()] {
+            assert_eq!(decode_all(&good, raw.len() as u64, chunk).unwrap(), raw);
+        }
     }
 
     /// A well-formed zstd frame whose PAYLOAD is empty (compress of `&[]`) also decodes to zero

@@ -40,7 +40,13 @@ serde = { version = "1", features = ["derive"] }
 # is NOT a p2p stack (AC#8 intact) and NOT an HTTP-stack crate; it is unreachable from the
 # std-only `testproxy`, so `scripts/check-independence.py` needs no allowlist/denylist
 # change (daemon may reach it transitively, testproxy never does - no shared convergence).
-zstd = "0.13"
+# `default-features = false` (TASK-296): the default `legacy` feature compiles zstd's
+# v0.1-v0.7 LEGACY frame decoders into the C library, reachable by any peer body. /nar/4
+# only produces standard v1 frames, so legacy support is attack surface with no user;
+# the coverage-guided fuzzer showed a legacy frame's acceptance depended on wire
+# chunking (codec.rs `regression_legacy_v05_frame_is_rejected_under_every_chunking`).
+# The other defaults (`arrays`, `zdict_builder`) are unused. Only crate enabling zstd.
+zstd = { version = "0.13", default-features = false }
 # TASK-126: the frozen ProviderRecord opaque value is an ed25519-SIGNED byte blob,
 # and its fail-closed decode VERIFIES the signature in-crate (the provider NodeId IS
 # the verifying key), so the "bad-signature fails closed" freeze rule is real and
