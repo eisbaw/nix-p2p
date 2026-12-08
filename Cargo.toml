@@ -21,7 +21,9 @@ members = ["daemon-core", "daemon-libp2p", "fabric-libp2p", "mainline-rendezvous
 # `[patch.crates-io]` below still swaps every `mainline` dep for our client-only
 # vendored copy. Its own client-only oracle runs against its own manifest
 # (`cargo test --manifest-path vendor/mainline/Cargo.toml no_adaptive`).
-exclude = ["vendor/mainline"]
+# fuzz/ (TASK-296): the nightly-only cargo-fuzz crate is its OWN workspace (own
+# Cargo.lock), built only by `just fuzz` inside `nix develop .#fuzz`.
+exclude = ["vendor/mainline", "fuzz"]
 
 # TASK-219: crates.io libp2p-stream 0.4.0-alpha chooses a random connection for a peer and exposes
 # no exact-ConnectionId stream-open API. The tiny upstream crate is vendored verbatim (MIT,

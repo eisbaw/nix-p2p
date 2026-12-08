@@ -198,11 +198,13 @@ rewrite-realnix: build _python fixtures
 # Explore the Rust property tests at a free seed.
 prop: _toolchain
     PROPTEST_FREE_SEED=1 PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --locked -p daemon-core prop_
+    PROPTEST_FREE_SEED=1 PROPTEST_CASES="${PROPTEST_CASES:-1024}" cargo test --locked --lib -p peer-fabric prop_
 
 # BROAD/SLOW fuzz tier (TASK-282 AC#4; folds TASK-113): structured proptest fuzzers
 # over the untrusted wire/parse surfaces - the multiaddr LAN-provenance classifier,
 # the /nar/4 bao leaf+proof decoder, the signed provider-record decode+verify, and
-# the narinfo parser. DELIBERATELY NOT a CI gate: fuzzing
+# the narinfo parser, and (TASK-296) the async /nar/4 fetch + serve FRAMING loops
+# over a scripted socket (chunking, truncation, lying size prefix, stalls). DELIBERATELY NOT a `just test`/`just lint` dependency: fuzzing
 # stays out of the fast loop (TESTING.md fast/slow split). Targets are `#[ignore]`d
 # so `cargo test` never runs them; here they run BOUNDED (PROPTEST_CASES cases, a
 # FREE seed for exploration) under a per-target wall-clock cap, and ANY crash fails
@@ -237,8 +239,25 @@ fuzz-smoke: _toolchain
     run fabric-libp2p fuzz::fuzz_nar_v4_decode_verified "$(( cases / 10 ))"
     run peer-fabric   fuzz::fuzz_decode_provider_assertion "${cases}"
     run daemon-core   fuzz::fuzz_narinfo_to_raw "${cases}"
+    # The async framing targets run real tokio loops; stall cases cost one idle
+    # bound (fetch) or the serve deadline (serve) of wall time each.
+    run fabric-libp2p nar::framing_fuzz::fuzz_nar_response_framing "$(( cases / 10 ))"
+    run fabric-libp2p nar::framing_fuzz::fuzz_nar_serve_request_framing "$(( cases / 40 ))"
     if [ "${rc}" -eq 0 ]; then echo "fuzz-smoke: all targets OK (bounded run)"; else echo "fuzz-smoke: FAILURES above" >&2; fi
     exit "${rc}"
+
+# COVERAGE-GUIDED fuzz tier (TASK-296 AC#1, TASK-113): cargo-fuzz / libFuzzer +
+# AddressSanitizer over the PUBLIC untrusted decoders (fuzz/fuzz_targets/). Needs
+# NIGHTLY, so it runs inside `nix develop .#fuzz` (its own locked nightly, its own
+# target dir) and is never a `just test`/`just lint`/`nix flake check` dependency.
+# Each target is time-boxed (FUZZ_SECONDS, default 60); new coverage-increasing
+# inputs go to the git-ignored fuzz/corpus-gen/<target>/, the committed
+# fuzz/corpus/<target>/ seeds are read-only inputs. A crash leaves its input in
+# fuzz/artifacts/<target>/ and fails the recipe; triage per fuzz/README.md.
+# Usage: `just fuzz` (all targets) or `just fuzz claim_decode` (one).
+# Run the coverage-guided cargo-fuzz targets time-boxed (nightly, BROAD tier).
+fuzz *targets:
+    nix develop .#fuzz -c bash scripts/fuzz.sh {{targets}}
 
 # Regenerate the signed fixture cache - fast tier (none/xz/zstd, <1 MiB).
 fixtures: _python

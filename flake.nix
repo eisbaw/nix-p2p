@@ -586,80 +586,109 @@
         });
       };
 
-      devShells.${system}.default = craneLib.devShell {
-        # Pulls the checks' build inputs into the shell, so `nix develop` and
-        # `nix flake check` cannot drift apart on toolchain or native deps.
-        checks = self.checks.${system};
-        # cargo-deny is the supply-chain advisory/license/ban/source gate driven
-        # by `just audit` (deny.toml at the repo root). It is a standalone binary
-        # from nixpkgs, not part of the pinned rust toolchain: it reads Cargo.lock
-        # directly and does not invoke rustc, so it is independent of the
-        # `_toolchain` pin. At runtime it fetches the RustSec advisory-db from
-        # GitHub (fine for local `just audit` and Determinate-Nix CI).
-        # TASK-253 profiling/benchmark toolchain (instrumentation on the PRIMARY libp2p
-        # path). hyperfine: whole-process wall-clock A/B (`just bench`). cargo-flamegraph:
-        # CPU flamegraph via perf (`just profile-cpu`); linuxPackages.perf supplies the
-        # `perf` it drives. valgrind: the privilege-independent CPU-attribution fallback
-        # (callgrind) when perf_event_paranoid forbids sampling. criterion + dhat are cargo
-        # deps, not here. All are cached binaries (no source build), so they add fetch —
-        # not compile — cost to the dev shell.
-        packages = [
-          pkgs.just
-          pythonEnv
-          pkgs.ruff
-          pkgs.cargo-deny
-          pkgs.hyperfine
-          pkgs.cargo-flamegraph
-          pkgs.perf
-          pkgs.valgrind
-          # cargo-sweep: `just reclaim` prunes STALE cargo artifacts (old dep versions from
-          # dependency churn) while KEEPING the current dep cache - so a reclaim no longer forces
-          # a cold rebuild of every dependency from source (the prior `rm -rf target` did).
-          pkgs.cargo-sweep
-        ];
-        # Exact toolchain derivation, so the Justfile's `_toolchain` guard can
-        # prove the tools come from THIS one rather than from any /nix/store
-        # path that happens to be on PATH.
-        NIX_P2P_TOOLCHAIN = "${rustToolchain}";
-        # The fixture generator must compress with a PINNED nix: `nix copy`
-        # does the xz/zstd itself, so using whatever `nix` is on PATH would
-        # make the fixture bytes a function of the developer's host and break
-        # the byte-stability the frozen workload depends on.
-        NIX_P2P_NIX = "${pkgs.nix}";
-        # Named explicitly rather than trusting PATH: the checks pulled in
-        # above contribute their own plain python3, and which of the two wins
-        # `command -v` is an ordering accident that would surface as a missing
-        # `cryptography` module.
-        NIX_P2P_PYTHON = "${pythonEnv}";
-        # The gate scripts import a shared module; without this they would
-        # leave a scripts/__pycache__ behind on every run.
-        PYTHONDONTWRITEBYTECODE = "1";
-        # TASK-54 root-cause fix: one SHARED cargo target dir for the main repo AND
-        # every /tmp review/implementer worktree. Without this, each agent copy of
-        # the tree builds into its OWN target dir - six concurrent reviewers = six
-        # full builds of the same tree, which took the box to 0 MB (a single review
-        # worktree measured 44 GB). Pointing them all here collapses N target dirs
-        # to ONE (~44 GB -> ~3 GB) and SERIALISES concurrent builds on cargo's target
-        # lock - which is CORRECT here: TASK-109 established that concurrent builds
-        # are what make the gate non-deterministic. Under $HOME/.cache so it is
-        # OUTSIDE any /tmp worktree and shared by every copy. This affects only
-        # `nix develop` (interactive/agent builds); `nix build` / `nix flake check`
-        # use crane's own sandboxed target, so frozen artifacts are unaffected.
-        #
-        # TASK-238 portability fix: this MUST be set in the shellHook, not as an env
-        # ATTR. A Nix string literal in the env attrs is baked at eval time and does
-        # NOT expand $HOME, so a literal froze the author's home path into the shell
-        # and every cargo invocation on any other machine/user (e.g. the CI runner,
-        # home /home/runner) failed with `failed to create directory
-        # '/home/mpedersen/.cache', Permission denied`. Setting it in the shellHook
-        # (bash, where $HOME expands) makes it portable while keeping the persistent,
-        # out-of-tree, shared target intent. The `:-` keeps a caller-provided
-        # CARGO_TARGET_DIR authoritative. This is an `export`, not an `echo`, so it
-        # respects the owner's no-spammy-shellHook rule. `just reclaim` reads the
-        # same var and clears it.
-        shellHook = ''
-          export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$HOME/.cache/nix-p2p-target}"
-        '';
+      devShells.${system} = {
+        default = craneLib.devShell {
+          # Pulls the checks' build inputs into the shell, so `nix develop` and
+          # `nix flake check` cannot drift apart on toolchain or native deps.
+          checks = self.checks.${system};
+          # cargo-deny is the supply-chain advisory/license/ban/source gate driven
+          # by `just audit` (deny.toml at the repo root). It is a standalone binary
+          # from nixpkgs, not part of the pinned rust toolchain: it reads Cargo.lock
+          # directly and does not invoke rustc, so it is independent of the
+          # `_toolchain` pin. At runtime it fetches the RustSec advisory-db from
+          # GitHub (fine for local `just audit` and Determinate-Nix CI).
+          # TASK-253 profiling/benchmark toolchain (instrumentation on the PRIMARY libp2p
+          # path). hyperfine: whole-process wall-clock A/B (`just bench`). cargo-flamegraph:
+          # CPU flamegraph via perf (`just profile-cpu`); linuxPackages.perf supplies the
+          # `perf` it drives. valgrind: the privilege-independent CPU-attribution fallback
+          # (callgrind) when perf_event_paranoid forbids sampling. criterion + dhat are cargo
+          # deps, not here. All are cached binaries (no source build), so they add fetch —
+          # not compile — cost to the dev shell.
+          packages = [
+            pkgs.just
+            pythonEnv
+            pkgs.ruff
+            pkgs.cargo-deny
+            pkgs.hyperfine
+            pkgs.cargo-flamegraph
+            pkgs.perf
+            pkgs.valgrind
+            # cargo-sweep: `just reclaim` prunes STALE cargo artifacts (old dep versions from
+            # dependency churn) while KEEPING the current dep cache - so a reclaim no longer forces
+            # a cold rebuild of every dependency from source (the prior `rm -rf target` did).
+            pkgs.cargo-sweep
+          ];
+          # Exact toolchain derivation, so the Justfile's `_toolchain` guard can
+          # prove the tools come from THIS one rather than from any /nix/store
+          # path that happens to be on PATH.
+          NIX_P2P_TOOLCHAIN = "${rustToolchain}";
+          # The fixture generator must compress with a PINNED nix: `nix copy`
+          # does the xz/zstd itself, so using whatever `nix` is on PATH would
+          # make the fixture bytes a function of the developer's host and break
+          # the byte-stability the frozen workload depends on.
+          NIX_P2P_NIX = "${pkgs.nix}";
+          # Named explicitly rather than trusting PATH: the checks pulled in
+          # above contribute their own plain python3, and which of the two wins
+          # `command -v` is an ordering accident that would surface as a missing
+          # `cryptography` module.
+          NIX_P2P_PYTHON = "${pythonEnv}";
+          # The gate scripts import a shared module; without this they would
+          # leave a scripts/__pycache__ behind on every run.
+          PYTHONDONTWRITEBYTECODE = "1";
+          # TASK-54 root-cause fix: one SHARED cargo target dir for the main repo AND
+          # every /tmp review/implementer worktree. Without this, each agent copy of
+          # the tree builds into its OWN target dir - six concurrent reviewers = six
+          # full builds of the same tree, which took the box to 0 MB (a single review
+          # worktree measured 44 GB). Pointing them all here collapses N target dirs
+          # to ONE (~44 GB -> ~3 GB) and SERIALISES concurrent builds on cargo's target
+          # lock - which is CORRECT here: TASK-109 established that concurrent builds
+          # are what make the gate non-deterministic. Under $HOME/.cache so it is
+          # OUTSIDE any /tmp worktree and shared by every copy. This affects only
+          # `nix develop` (interactive/agent builds); `nix build` / `nix flake check`
+          # use crane's own sandboxed target, so frozen artifacts are unaffected.
+          #
+          # TASK-238 portability fix: this MUST be set in the shellHook, not as an env
+          # ATTR. A Nix string literal in the env attrs is baked at eval time and does
+          # NOT expand $HOME, so a literal froze the author's home path into the shell
+          # and every cargo invocation on any other machine/user (e.g. the CI runner,
+          # home /home/runner) failed with `failed to create directory
+          # '/home/mpedersen/.cache', Permission denied`. Setting it in the shellHook
+          # (bash, where $HOME expands) makes it portable while keeping the persistent,
+          # out-of-tree, shared target intent. The `:-` keeps a caller-provided
+          # CARGO_TARGET_DIR authoritative. This is an `export`, not an `echo`, so it
+          # respects the owner's no-spammy-shellHook rule. `just reclaim` reads the
+          # same var and clears it.
+          shellHook = ''
+            export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$HOME/.cache/nix-p2p-target}"
+          '';
+        };
+
+        # TASK-296 AC#1 (TASK-113 AC#9): the COVERAGE-GUIDED fuzz tier's shell. A
+        # NIGHTLY toolchain is required by cargo-fuzz (libFuzzer + `-Zsanitizer=address`)
+        # and is confined HERE: the default shell, `nix build` and `nix flake check` keep
+        # the stable rust-toolchain.toml pin. The nightly is the latest one in the LOCKED
+        # rust-overlay input, so it moves only with a deliberate `nix flake update
+        # rust-overlay`. Its own target dir keeps sanitizer builds from evicting (or
+        # being confused with) the stable dev artifacts. Used only by `just fuzz`.
+        fuzz =
+          let
+            fuzzToolchain = pkgs.rust-bin.selectLatestNightlyWith (
+              toolchain: toolchain.minimal.override { extensions = [ "rust-src" ]; }
+            );
+          in
+          pkgs.mkShell {
+            packages = [
+              fuzzToolchain
+              pkgs.cargo-fuzz
+              pkgs.just
+              pkgs.pkg-config
+              pkgs.openssl
+            ];
+            NIX_P2P_FUZZ_TOOLCHAIN = "${fuzzToolchain}";
+            shellHook = ''
+              export CARGO_TARGET_DIR="''${NIX_P2P_FUZZ_TARGET_DIR:-$HOME/.cache/nix-p2p-fuzz-target}"
+            '';
+          };
       };
     };
 }

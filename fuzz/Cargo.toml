@@ -1,0 +1,72 @@
+# TASK-296 AC#1: the COVERAGE-GUIDED fuzz tier (cargo-fuzz / libFuzzer + ASan).
+#
+# A STANDALONE workspace on purpose: it needs a NIGHTLY toolchain (`-Zsanitizer`),
+# which TASK-113 AC#9 keeps out of the default devshell and the crane build. The
+# root workspace `exclude`s this directory, it has its OWN Cargo.lock, and it is
+# built only inside `nix develop .#fuzz` by `just fuzz` - never by `just test`,
+# `just lint`, `nix build` or `nix flake check`. Targets call only the crates'
+# PUBLIC decode entry points, so no production API is widened for fuzzing.
+[package]
+name = "nix-p2p-fuzz"
+version = "0.0.0"
+publish = false
+# 2021, not the workspace's 2024: libfuzzer-sys's `fuzz_target!` expands to a
+# bare `#[no_mangle]`, which edition 2024 rejects.
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+daemon-core = { path = "../daemon-core" }
+peer-fabric = { path = "../peer-fabric" }
+fabric-libp2p = { path = "../fabric-libp2p" }
+libp2p = { version = "0.57", default-features = false }
+
+# Its own workspace root: keeps this nightly-only crate out of the stable workspace.
+[workspace]
+
+# The root workspace's vendored patches do not apply across workspaces; repeat them
+# so the fuzzed code is the SAME code the daemon ships (see the root Cargo.toml).
+# (`mainline` is only linked by daemon-libp2p, which no target depends on.)
+[patch.crates-io]
+libp2p-stream = { path = "../vendor/libp2p-stream" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "narinfo_to_raw"
+path = "fuzz_targets/narinfo_to_raw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "claim_decode"
+path = "fuzz_targets/claim_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "provider_record_decode"
+path = "fuzz_targets/provider_record_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zstd_bounded_decode"
+path = "fuzz_targets/zstd_bounded_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multiaddr_lan_provenance"
+path = "fuzz_targets/multiaddr_lan_provenance.rs"
+test = false
+doc = false
+bench = false

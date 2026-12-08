@@ -428,14 +428,36 @@ crate's `src/fuzz.rs`; the corpora and the crash-triage runbook live in
 **ACCEPTED** multiaddr can carry no routable IP / DNS / relay hop
 (independent oracle → the compound-address bypass bites), and a decoder
 **never** returns `Ok` on bytes that fail signature/bao integrity.
-**Engine honesty:** this is bounded random structured fuzzing on the pinned
-**stable** toolchain, **not** coverage-guided — `cargo-fuzz`/libFuzzer needs
-nightly + `-Zsanitizer`, which the reproducibility pin forbids
-(rust-toolchain.toml); a nightly `cargo-fuzz` tier is a deferred follow-up.
+Since TASK-296 it also drives the async **`/nar/4` fetch and serve FRAMING
+loops** (`fabric-libp2p/src/nar_framing_fuzz.rs`) over a scripted socket:
+arbitrary chunking, truncation, a lying size prefix, rewritten status/codec
+bytes and mid-stream stalls. Every case must terminate; `Ok` only with the exact
+source in an offered codec; a pristine response succeeds under every chunking.
+**Engine honesty:** this tier is bounded random structured fuzzing on the
+pinned **stable** toolchain, **not** coverage-guided.
 On a crash: proptest shrinks + persists the minimal repro, which is committed
 to the corpus and pinned as a **non-ignored** regression replayed by
 `just cargo-test` (that path is what closes the loop from fuzz find → fast-loop
 guard).
+
+**Coverage-guided fuzzing — BROAD tier, `just fuzz`** (TASK-296 AC#1,
+TASK-113). cargo-fuzz / libFuzzer + AddressSanitizer over the PUBLIC untrusted
+decoders: narinfo rewrite, the claim / hold-query / hold-response wire
+decoders, provider-record decode+verify, the bounded zstd decoder, and the
+binary-multiaddr LAN classifier (`fuzz/fuzz_targets/`). The nightly it needs
+is confined to `nix develop .#fuzz` (latest nightly in the LOCKED rust-overlay)
+and its own workspace + lockfile + target dir, so the default shell, crane and
+`nix flake check` stay on the stable pin. Time-boxed per target
+(`FUZZ_SECONDS`); a crash, a per-input timeout or an RSS-cap breach fails it.
+Never a `just test`/`just lint` dependency. Details: `fuzz/README.md`.
+
+**Fast-loop property tests** (TASK-112, extended by TASK-296). `prop_*` tests
+run at a FIXED seed in `just test` and at a FREE seed in `just prop`: claim
+wire, narinfo cache keys, Nix base-32 (round-trip at every digest width; decode
+accepts only canonical strings), lowercase hex (canonical decode), and the
+bounded zstd stream codec (decode independent of wire chunking, every strict
+prefix and any trailing byte fail closed, an exact output cap, streamed frames
+decode exactly).
 
 **Write-failure fail-closed — the precise two-layer statement** (the two
 caches degrade *differently*, both safely): the **daemon narinfo cache**
