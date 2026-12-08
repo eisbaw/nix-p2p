@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 420" width="1000" height="420" role="img" aria-labelledby="t d">
+  <title id="t">How one store path is substituted through nix-p2p</title>
+  <desc id="d">Nix asks the localhost daemon for a narinfo; the daemon fetches it from cache.nixos.org, keeps every signed field and for a peer-served NAR rewrites only the transport fields to describe the raw NAR. For the NAR, the daemon finds providers on the libp2p-kad DHT, fetches from a peer and verifies every leaf with BLAKE3/Bao against the requested identity; on a miss or failure it falls back to cache.nixos.org. Nix then checks the ed25519 signature and the NarHash itself, so peers are never trusted.</desc>
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; fill: #e6edf3; }
+    .h { font-size: 19px; font-weight: 700; }
+    .t { font-size: 14px; fill: #c9d4e0; }
+    .s { font-size: 13px; fill: #a9b8c9; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .node { fill: #16243a; stroke: #4a6a94; stroke-width: 2; }
+    .edge { stroke: #8b9bb0; stroke-width: 2; fill: none; }
+    .dash { stroke-dasharray: 6 4; }
+    .lab { font-size: 13px; fill: #c9d4e0; font-style: italic; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8b9bb0"/>
+    </marker>
+  </defs>
+
+  <rect x="2" y="2" width="996" height="416" rx="20" fill="#0f1a2b" stroke="#2b3b55" stroke-width="2"/>
+
+  <!-- Nix client -->
+  <rect class="node" x="30" y="150" width="190" height="120" rx="12"/>
+  <text class="h mono" x="125" y="184" text-anchor="middle">nix</text>
+  <text class="t" x="125" y="212" text-anchor="middle">unmodified client</text>
+  <text class="s" x="125" y="236" text-anchor="middle">checks ed25519 Sig</text>
+  <text class="s" x="125" y="254" text-anchor="middle">and NarHash itself</text>
+
+  <!-- daemon -->
+  <rect class="node" x="350" y="120" width="250" height="180" rx="12"/>
+  <text class="h" x="475" y="152" text-anchor="middle">nix-p2p daemon</text>
+  <text class="s mono" x="475" y="174" text-anchor="middle">127.0.0.1 · Priority 30</text>
+  <text class="t" x="370" y="208">narinfo: signed fields kept;</text>
+  <text class="t" x="370" y="226">for a peer-served NAR, URL ·</text>
+  <text class="t" x="370" y="244">Compression · File* say raw</text>
+  <text class="t" x="370" y="274">NAR: from a peer, or upstream</text>
+
+  <!-- nix <-> daemon -->
+  <path class="edge" d="M220,195 L344,195" marker-end="url(#a)"/>
+  <text class="lab" x="282" y="185" text-anchor="middle">GET narinfo, NAR</text>
+  <path class="edge" d="M344,235 L226,235" marker-end="url(#a)"/>
+  <text class="lab" x="282" y="256" text-anchor="middle">narinfo + NAR</text>
+
+  <!-- upstream -->
+  <rect x="730" y="30" width="240" height="100" rx="12" fill="#15301f" stroke="#57ab5a" stroke-width="2"/>
+  <text class="h" x="850" y="64" text-anchor="middle" style="fill:#a8e0a9">cache.nixos.org</text>
+  <text class="t" x="850" y="90" text-anchor="middle">signs the narinfo</text>
+  <text class="s" x="850" y="112" text-anchor="middle">(trust stays here)</text>
+
+  <path class="edge" d="M728,80 C670,80 660,150 606,150" marker-end="url(#a)"/>
+  <text class="lab" x="650" y="102" text-anchor="middle">narinfo</text>
+  <path class="edge dash" d="M770,134 C700,150 690,225 606,225" marker-end="url(#a)"/>
+  <text class="lab" x="716" y="196" text-anchor="start">NAR on a miss</text>
+  <text class="lab" x="716" y="212" text-anchor="start">or peer failure</text>
+
+  <!-- peers -->
+  <rect x="730" y="290" width="240" height="110" rx="12" fill="#1f1a3a" stroke="#8a7bd6" stroke-width="2"/>
+  <text class="h" x="850" y="322" text-anchor="middle" style="fill:#d6cefa">peers</text>
+  <text class="t" x="850" y="346" text-anchor="middle">found on the libp2p-kad DHT</text>
+  <text class="s" x="850" y="366" text-anchor="middle">(mDNS bootstrap on a LAN)</text>
+  <text class="s" x="850" y="386" text-anchor="middle">serve from /nix/store, no copy</text>
+
+  <path class="edge" d="M728,340 C670,340 660,285 606,285" marker-end="url(#a)"/>
+  <text class="lab" x="636" y="340" text-anchor="middle">raw NAR,</text>
+  <text class="lab" x="636" y="356" text-anchor="middle">BLAKE3/Bao</text>
+  <text class="lab" x="636" y="372" text-anchor="middle">per leaf</text>
+</svg>

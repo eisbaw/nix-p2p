@@ -6,6 +6,42 @@ a one-screen summary; this is the long form, moved here so the README stays a pi
 Verify claims here against the gates in `TESTING.md` — where this document and the
 code disagree, the code wins and this document is the defect.
 
+## Summary
+
+The decentralized path works end to end across containers and VMs: kad discovery, address
+resolution with nothing injected, Bao-authenticated transfer, byte-identical delivery to a
+real `nix build`, multi-provider fail-over, and a clean upstream fallback on a miss.
+
+**Works today**
+
+- **Decentralized discovery** — libp2p-kad `get_providers`; nothing injected; no holdings enumeration on the DHT, by construction.
+- **Hash-verified peer transfer** — raw `RawNarV1` NAR, BLAKE3/bao-checked on arrival, then Nix's own signature + NarHash check.
+- **Streaming serve** — the shipped libp2p `/nar` path streams peer bytes straight to Nix with no whole-NAR RAM collector; each chunk is Bao-verified before it leaves the node, and a mid-transfer peer failure still yields a correct build via Nix's fallback to another substituter (proven against a real Nix client).
+- **Transparent substituter** — additive, with the configured client fallback policy and cache.nixos.org as a second cache; serves by regenerating NARs from `/nix/store` on demand, nothing held at rest.
+- **Zero-config org/LAN same-pin sharing** — mDNS bootstrap, cross-host serving, and a LAN↔public isolation guarantee.
+- **LAN pool decisions without a round trip** — `lan-share` peers push each other what they hold (`/lan-holdings/2`), measure each other's bandwidth, and pick peer or upstream per NAR; a frozen peer stops being a candidate within about a second of missed pings.
+- **Sharing profiles** — the `upstream-only` default gives nothing away; `consume-only` / `lan-share` / `public-share` / `router` opt in; a profile that contradicts a flag fails closed at startup.
+- **Durable seeding** — a node advertising a path stays discoverable across the record TTL (periodic re-sign), not just for the first hour.
+- **Opt-in internet bootstrap** — a Mainline (BitTorrent DHT) rendezvous, strictly client, membership-only, refused under `lan-share`.
+- **Robustness** — multi-provider fail-over; replay/rollback-rejecting signed provider records; restart-durable identity + anti-rollback sequence floor; a supply-integrity floor that re-verifies a path's NarHash before advertising it.
+- **Packaging** — a NixOS module and NixOS VM tests.
+
+**In progress**
+
+- **Streaming measurement oracles** — the shipped `/nar` path already streams (see *Works today*); what remains is the biting client-TTFB and backpressure / RSS-slope proofs. The functionality landed; this tightens its test coverage.
+- **Real public network** — NAT hole-punching / relay for residential peers, proven only on containerized NAT so far.
+- **Operator-contract hardening** — the last resource-control acceptance criteria.
+
+**Not yet / out of scope**
+
+- **A public internet swarm at scale** — real residential uplinks and a real-cache deployment are unproven.
+- **Proactive whole-store publication** — there is no inventory broadcast beyond a `lan-share` pool's holdings list. Opt-in custom sharing resolves a named local path on demand, including outputs built after daemon startup; static provisions and announce-after-fetch remain available.
+- **Authenticated private pools** — LAN custom signing adds an explicit metadata authority, not pool membership or a confidentiality boundary against other LAN peers.
+- **A compressed-NAR cache** (compress once, serve many) — the lever that would push peer transport bytes below on-the-fly zstd-3, toward the CDN's ratio; measured-but-deferred.
+- **A settled speed thesis** — the transport-**bytes** half is measured (peers supplement at near-parity; see [Does this help?](overview.md#does-this-help)); the **speed** half needs nix's *parallel* CDN throughput, not a single-stream sample, and stays caveated.
+
+The full inventory follows.
+
 ## What works
 
 **Decentralized content discovery.** A node announces a signed provider record under a
