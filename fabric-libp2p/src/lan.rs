@@ -140,12 +140,12 @@ pub fn multiaddr_lan_provenance(addr: &Multiaddr) -> bool {
 /// # Why the veto lives in `handle_established_outbound_connection`, not (only) the pending hook
 ///
 /// The brief's stated mechanism — veto in `handle_pending_outbound_connection` — is INSUFFICIENT
-/// for kad-internal dials, and this was verified against the shipped libp2p 0.56 sources rather than
-/// assumed:
-///   * `libp2p-kad` 0.48 dials a discovered peer with `DialOpts::peer_id(peer).build()` — NO
+/// for kad-internal dials, and this was verified against the shipped libp2p sources rather than
+/// assumed (0.56; re-checked for 0.57 / kad 0.49 / swarm-derive 0.36 in TASK-265):
+///   * `libp2p-kad` 0.48/0.49 dials a discovered peer with `DialOpts::peer_id(peer).build()` — NO
 ///     addresses in the `DialOpts`. It supplies the peer's addresses from its k-buckets AND its
 ///     in-flight query responses through its OWN `handle_pending_outbound_connection` RETURN value.
-///   * The `#[derive(NetworkBehaviour)]` macro (libp2p-swarm-derive 0.35) passes every field the
+///   * The `#[derive(NetworkBehaviour)]` macro (libp2p-swarm-derive 0.35/0.36) passes every field the
 ///     SAME original `addresses` slice (empty for a by-`PeerId` dial) and merely CONCATENATES their
 ///     returns; it never re-feeds one field's supplied addresses to another. So a sibling guard's
 ///     `handle_pending_outbound_connection` sees an EMPTY slice for a kad dial and cannot veto by
@@ -162,7 +162,7 @@ pub fn multiaddr_lan_provenance(addr: &Multiaddr) -> bool {
 /// peer-id). No kad/identify/nar application substream ever opens on it (the handler is never built),
 /// so no record, membership, or content byte crosses; the leak is the connection metadata of one
 /// dropped session. A pre-connect (pre-Noise) filter would need a transport-level dial predicate,
-/// which the pinned libp2p 0.56 phased `SwarmBuilder` (`.with_tcp/.with_quic/.with_relay_client`)
+/// which the pinned libp2p 0.57 phased `SwarmBuilder` (`.with_tcp/.with_quic/.with_relay_client`)
 /// exposes no hook for; the guard is ordered FIRST in the `Behaviour` derive so it denies before any
 /// sibling can act on the connection. The pending hook below ALSO vetoes when the swarm already holds
 /// explicit non-LAN candidate addresses, denying those pre-transport (defense in depth for direct

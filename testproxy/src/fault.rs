@@ -13,6 +13,7 @@
 //!   6. wrong/stale narinfo
 //!   7. upstream unreachable (fast gateway failure, no upstream contacted)
 //!   8. NAR bandwidth throttle (a wide, deterministic mid-transfer crash window)
+//!   9. NAR hold at a byte offset (an exact mid-transfer crash point)
 //!
 //! Design rule that makes the modes safe to run against a live cache: modes
 //! 4-6 mutate only the *client-facing egress*, never the disk cache, so the
@@ -64,6 +65,13 @@ pub struct FaultConfig {
     /// large NAR) has a wide, deterministic window to land in, instead of the
     /// transfer completing before an out-of-process observer can act (task-7).
     pub throttle_nar_bps: Option<u64>,
+    /// Mode 9: once this many NAR body bytes have reached the client, stop the
+    /// stream (egress and cache fill) until the fault is cleared. One stream per
+    /// arming holds; the admin `held` endpoint reports where it stopped. A crash
+    /// harness acts on a transfer that is provably mid-body at a known offset,
+    /// however slowly the host schedules it - unlike the throttle, no race between
+    /// an observer and the transfer's end.
+    pub hold_nar_at_bytes: Option<u64>,
 }
 
 impl FaultConfig {

@@ -3266,8 +3266,7 @@ impl Worker {
                 Err(e) => {
                     if let Some(Pending::GetRecord { reply }) = self.pending.remove(&id) {
                         let _ = reply.send(match e {
-                            kad::GetRecordError::NotFound { .. }
-                            | kad::GetRecordError::QuorumFailed { .. } => Ok(None),
+                            kad::GetRecordError::NotFound { .. } => Ok(None),
                             kad::GetRecordError::Timeout { .. } => Err(QueryFail::Timeout),
                         });
                     }

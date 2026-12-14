@@ -620,7 +620,7 @@ oracle that is not peak RSS.
       address — but NO kad/identify/nar application substream ever opens on it
       (the connection handler is never built), so no record, membership, or
       content byte crosses. A pre-Noise (transport-level) filter would need a
-      dial predicate the pinned libp2p 0.56 phased `SwarmBuilder`
+      dial predicate the pinned libp2p 0.57 phased `SwarmBuilder`
       (`.with_tcp/.with_quic/.with_relay_client`) exposes no hook for; the leak
       is the connection metadata of one dropped session (disclosed residual).
     - **serve PROVENANCE (per CONNECTION)** — a lan-share node serves `/nar`

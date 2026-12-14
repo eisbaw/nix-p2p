@@ -43,3 +43,11 @@ __pycache__/
 # TASK-329 lan-overhead run outputs (report.json, summary.txt, daemon logs). Regenerable
 # via `just lan-overhead`; the first run's numbers are recorded in docs/profiling.md.
 /artifacts/lan-overhead/
+
+# Coverage-guided fuzzing (TASK-296, `just fuzz`): the growing libFuzzer corpus,
+# crash artifacts and cargo-fuzz's coverage output are local. A crash is committed
+# by copying its minimised input into fuzz/corpus/<target>/ (fuzz/README.md).
+/fuzz/corpus-gen/
+/fuzz/artifacts/
+/fuzz/coverage/
+/fuzz/target/

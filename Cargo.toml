@@ -7,11 +7,11 @@ resolver = "3"
 #               injection. Never depended on by the daemon, and vice versa.
 # There is deliberately no shared crate: per PRD round 5/6 sharing is limited
 # to low-level pure-data crates, and only once a second consumer actually
-# exists. `just lint` asserts that independence mechanically.
+# exists. `just script check-independence` asserts that mechanically.
 # peer-fabric (TASK-140) is a daemon-SIDE seam crate: the intention-level P2P
 # abstraction daemon-core and the fabric-libp2p backend build on (TASK-141). It
 # carries ZERO p2p deps. It is shared only AMONG the daemon's own components;
-# testproxy shares nothing with it, so `just independence` stays green.
+# testproxy shares nothing with it, so `just script check-independence` stays green.
 # mainline-rendezvous: the BitTorrent Mainline DHT peer-address rendezvous, an
 # opt-in public bootstrap linked by daemon-libp2p (TASK-284).
 members = ["daemon-core", "daemon-libp2p", "fabric-libp2p", "mainline-rendezvous", "peer-fabric", "proc-supervisor", "testproxy", "vendor/libp2p-stream"]
@@ -21,7 +21,9 @@ members = ["daemon-core", "daemon-libp2p", "fabric-libp2p", "mainline-rendezvous
 # `[patch.crates-io]` below still swaps every `mainline` dep for our client-only
 # vendored copy. Its own client-only oracle runs against its own manifest
 # (`cargo test --manifest-path vendor/mainline/Cargo.toml no_adaptive`).
-exclude = ["vendor/mainline"]
+# fuzz/ (TASK-296): the nightly-only cargo-fuzz crate is its OWN workspace (own
+# Cargo.lock), built only by `just fuzz` inside `nix develop .#fuzz`.
+exclude = ["vendor/mainline", "fuzz"]
 
 # TASK-219: crates.io libp2p-stream 0.4.0-alpha chooses a random connection for a peer and exposes
 # no exact-ConnectionId stream-open API. The tiny upstream crate is vendored verbatim (MIT,

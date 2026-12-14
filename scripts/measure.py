@@ -970,7 +970,7 @@ def _rec(kind, path, bytes_sent, gap_ms=None):
 
 def run_self_test() -> int:
     """Pure unit tests of the v2 validator (the codex re-gate's wave-2 shapes) and
-    the provenance fail-closed fix. No containers, no nix - safe under `just test`.
+    the provenance fail-closed fix. No containers, no nix - safe under the CI test gate.
     Each check prints PASS/FAIL; returns 0 iff all pass."""
     import tempfile
 
@@ -1141,7 +1141,7 @@ def main() -> int:
         "--self-test",
         action="store_true",
         help="run the pure validator + provenance unit tests (no containers, no "
-        "nix) and exit. Wired into `just test`.",
+        "nix) and exit. Wired into the CI test gate.",
     )
     args = parser.parse_args()
 

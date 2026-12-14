@@ -99,7 +99,7 @@ regime where the bite is proven.
 
 `--self-test` runs all the pure logic (unit gate, report assembly, the S9
 recovery study, disk walking, arm scoring) with NO containers and is wired into
-the FAST `just test` tier.
+the fast CI test tier.
 """
 
 from __future__ import annotations
@@ -3296,7 +3296,7 @@ _GOOD_SHAPING_EVIDENCE = {
 def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads better here
     """Pure tests of this instrument's logic: the unit gate, the S9 class-recovery
     bite, disk walking, arm scoring, report assembly and the honesty wiring. No
-    containers, no nix - runs in the FAST `just test` tier.
+    containers, no nix - runs in the fast CI test tier.
 
     Every rule is proven by MUTATION: break it, watch the gate go red.
     """
@@ -4663,7 +4663,7 @@ def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads better h
         is False,
     )
 
-    # task-65's pure logic lives in its own module; run it here so `just test`
+    # task-65's pure logic lives in its own module; run it here so the CI test gate
     # keeps ONE entry point for this instrument's honesty machinery.
     print()
     ok = sz.run_self_test() == 0 and ok
@@ -4938,7 +4938,7 @@ def main() -> int:
     image = e2e.load_image()
     # TASK-58: this sweeps EVERY pod carrying the project label, not just ours,
     # because there is one shared label across all container instruments. Running
-    # this concurrently with `just e2e`/`measure`/`scale-sweep` makes each tear
+    # this concurrently with `just e2e-scenario`/`measure`/`scale-sweep` makes each tear
     # down the other's pods mid-measurement. The ~20-minute runtime here makes
     # that overlap far likelier than it was for the short instruments.
     e2e.cleanup_pods()

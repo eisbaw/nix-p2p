@@ -50,6 +50,8 @@ mod fuzz;
 mod hexfmt;
 mod ids;
 mod outcome;
+#[cfg(test)]
+mod props;
 mod record_codec;
 mod record_store;
 mod require;

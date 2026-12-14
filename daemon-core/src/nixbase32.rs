@@ -146,6 +146,92 @@ mod tests {
         ));
     }
 
+    // ---- properties (TASK-112 policy: fixed seed in `just test`, free in `just prop`) ----
+
+    use proptest::prelude::*;
+
+    /// Encode -> decode is the identity for every width the claim/narinfo surface
+    /// uses (sha1 20, sha256 32, sha512 64), and the encoding is exactly
+    /// `encoded_len` characters of Nix's own alphabet.
+    #[test]
+    fn prop_round_trips_every_digest_width() {
+        fn check<const N: usize>(bytes: &[u8; N]) -> Result<(), TestCaseError> {
+            let s = encode(bytes);
+            prop_assert_eq!(s.len(), encoded_len(N));
+            prop_assert!(s.bytes().all(|c| ALPHABET.contains(&c)));
+            prop_assert_eq!(&decode_fixed::<N>(&s).unwrap(), bytes);
+            Ok(())
+        }
+        crate::prop_support::runner()
+            .run(
+                &(
+                    any::<[u8; 20]>(),
+                    any::<[u8; 32]>(),
+                    prop::collection::vec(any::<u8>(), 64),
+                ),
+                |(a, b, c)| {
+                    check(&a)?;
+                    check(&b)?;
+                    check::<64>(&c.try_into().unwrap())
+                },
+            )
+            .unwrap();
+    }
+
+    /// Strings of the right length over Nix's alphabet plus near-misses
+    /// (the omitted `e o u t`, uppercase).
+    fn b32ish(len: usize) -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop::sample::select(b"0123456789abcdfghijklmnpqrsvwxyzeoutAZ".to_vec()),
+            len,
+        )
+        .prop_map(|chars| chars.into_iter().map(char::from).collect())
+    }
+
+    /// CANONICALITY (the frozen interop-key rule): whatever decode ACCEPTS is
+    /// exactly the encoding of its value, so one digest has one string. A decoder
+    /// that silently dropped the high bits of a non-canonical tail, or folded
+    /// case, fails here. Rejections are classified correctly.
+    #[test]
+    fn prop_decode_accepts_only_canonical_strings() {
+        crate::prop_support::runner()
+            .run(&b32ish(encoded_len(32)), |s| {
+                match decode_fixed::<32>(&s) {
+                    Ok(bytes) => prop_assert_eq!(encode(&bytes), s),
+                    Err(Base32Error::BadChar { index }) => {
+                        prop_assert!(!ALPHABET.contains(&s.as_bytes()[index]));
+                    }
+                    Err(Base32Error::NonCanonicalTail) => {
+                        prop_assert!(s.bytes().all(|c| ALPHABET.contains(&c)));
+                        // The tail is the FIRST char (the high digit, emitted first).
+                        let high = ALPHABET.iter().position(|&a| a == s.as_bytes()[0]).unwrap();
+                        prop_assert!(high >= 2, "52*5-256 = 4 spare bits: digits 0,1 fit");
+                    }
+                    Err(other) => prop_assert!(false, "unexpected {other:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Any length other than `encoded_len(N)` is a clean `WrongLength`.
+    #[test]
+    fn prop_wrong_length_is_rejected_first() {
+        crate::prop_support::runner()
+            .run(&(0usize..120).prop_filter("not 52", |n| *n != 52), |n| {
+                let s = "0".repeat(n);
+                prop_assert_eq!(
+                    decode_fixed::<32>(&s),
+                    Err(Base32Error::WrongLength {
+                        expected: 52,
+                        found: n
+                    })
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[test]
     fn rejects_uppercase_and_off_alphabet() {
         // 'E' is uppercase; 'e' is not even in Nix's alphabet - both must fail.

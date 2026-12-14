@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" role="img" aria-labelledby="t d">
+  <title id="t">nix-p2p: a decentralized Nix binary cache</title>
+  <desc id="d">Nix asks a localhost nix-p2p daemon. The daemon passes the signed narinfo through from cache.nixos.org and fetches the NAR bytes from peers; Nix verifies the signature and NarHash as always.</desc>
+  <!-- Motif only; the accurate figure is fetch.svg. -->
+  <style>
+    text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .name { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 96px; font-weight: 700; fill: #e6edf3; }
+    .tag { font-size: 30px; font-weight: 600; fill: #9ecbff; }
+    .sub { font-size: 18px; fill: #8b9bb0; }
+    .node { fill: #16243a; stroke: #4a6a94; stroke-width: 2; }
+    .nlabel { font-size: 20px; font-weight: 600; fill: #e6edf3; text-anchor: middle; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 18px; }
+    .edge { stroke: #8b9bb0; stroke-width: 2; fill: none; }
+    .elabel { font-size: 14px; fill: #a9b8c9; text-anchor: middle; font-style: italic; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8b9bb0"/>
+    </marker>
+  </defs>
+
+  <rect x="2" y="2" width="1196" height="296" rx="24" fill="#0f1a2b" stroke="#2b3b55" stroke-width="2"/>
+
+  <!-- Name and tagline -->
+  <text class="name" x="56" y="140">nix-p2p</text>
+  <text class="tag" x="60" y="192">A decentralized Nix binary cache</text>
+  <text class="sub" x="60" y="228">Signed metadata from cache.nixos.org, NAR bytes from peers,</text>
+  <text class="sub" x="60" y="252">every byte checked against the signed NarHash.</text>
+
+  <!-- Motif: nix -> nix-p2p -> { cache.nixos.org: signed narinfo | peers: NAR bytes } -->
+  <rect class="node" x="640" y="121" width="90" height="58" rx="12"/>
+  <text class="nlabel mono" x="685" y="156">nix</text>
+
+  <path class="edge" d="M730,150 L792,150" marker-end="url(#arrow)"/>
+
+  <rect class="node" x="798" y="121" width="130" height="58" rx="12"/>
+  <text class="nlabel" x="863" y="156">nix-p2p</text>
+
+  <path class="edge" d="M928,138 C950,138 950,84 980,84" marker-end="url(#arrow)"/>
+  <text class="elabel" x="1076" y="50">signed narinfo</text>
+  <path class="edge" d="M928,162 C950,162 950,216 980,216" marker-end="url(#arrow)"/>
+  <text class="elabel" x="1076" y="262">NAR bytes</text>
+
+  <rect x="986" y="60" width="180" height="48" rx="12" fill="#15301f" stroke="#57ab5a" stroke-width="2"/>
+  <text class="nlabel" x="1076" y="91" style="fill:#a8e0a9;font-size:18px">cache.nixos.org</text>
+
+  <!-- three peers -->
+  <rect x="986" y="192" width="180" height="48" rx="12" fill="#1f1a3a" stroke="#8a7bd6" stroke-width="2"/>
+  <circle cx="1018" cy="216" r="7" fill="#b9adf0"/>
+  <circle cx="1040" cy="216" r="7" fill="#b9adf0"/>
+  <circle cx="1062" cy="216" r="7" fill="#b9adf0"/>
+  <text class="nlabel" x="1112" y="223" style="fill:#d6cefa;font-size:18px">peers</text>
+</svg>

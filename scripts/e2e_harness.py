@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""E2E container harness: the canonical `just e2e` (task-5).
+"""E2E container harness: the canonical `just e2e-scenario` (task-5).
 
 Drives the real chain under test - client(real nix) -> daemon -> testproxy ->
 mock-origin - inside a rootless podman POD (host-verified: no Docker daemon;
@@ -44,6 +44,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import fcntl
 import json
 import lzma
 import os
@@ -67,10 +68,25 @@ from e2e_substituter_errors import scenario_substituter_errors
 
 # ---- constants -------------------------------------------------------------
 
-# A label stamped on every pod/container we create, so `e2e-clean` can find and
-# remove exactly our objects and nothing else on the host.
-PROJECT_LABEL = "nix-p2p-e2e=1"
-POD_PREFIX = "nix-p2p-e2e"
+# A label stamped on every pod/container/network we create, so cleanup can find and
+# remove exactly our objects and nothing else on the host. The key marks the project
+# (a blanket `--clean` filters on the key alone); the value names the RUN, so
+# concurrent runs on one host (parallel CI jobs) never tear each other down.
+# NIX_P2P_E2E_RUN_ID names the run and suffixes every pod/container/network name;
+# unset is the single default run (label value "1", names without a suffix).
+# Concurrent runs also need distinct NIX_P2P_E2E_HOST_PORT_BASE values (below).
+LABEL_KEY = "nix-p2p-e2e"
+RUN_ID = os.environ.get("NIX_P2P_E2E_RUN_ID", "")
+if RUN_ID and (RUN_ID == "1" or not re.fullmatch(r"[A-Za-z0-9_.-]{1,24}", RUN_ID)):
+    raise SystemExit(
+        f"e2e: NIX_P2P_E2E_RUN_ID={RUN_ID!r} must be 1-24 of [A-Za-z0-9_.-] "
+        "and not '1', the unset run's label value "
+        "(it becomes part of podman object names and a label value)"
+    )
+PROJECT_LABEL = f"{LABEL_KEY}={RUN_ID or '1'}"
+POD_PREFIX = f"{LABEL_KEY}-{RUN_ID}" if RUN_ID else LABEL_KEY
+# The image is content-addressed (tagged by its store hash), so every run shares it.
+IMAGE_REPO = "localhost/nix-p2p-e2e"
 
 # In-pod ports (binary defaults, so the chain needs no reconfiguration).
 ORIGIN_PORT = 8080
@@ -78,10 +94,14 @@ PROXY_PORT = 8081
 DAEMON_PORT = 8082
 # Host-published ports for host-side oracles (proxy admin, daemon cache-info).
 # NIX_P2P_E2E_HOST_PORT_BASE moves all three (default 18080), e.g. on a host whose own
-# deployed nix-p2p daemon already listens on 127.0.0.1:18082.
+# deployed nix-p2p daemon already listens on 127.0.0.1:18082. A run uses
+# base .. base + 1 + MAX_DAEMON_CHAIN, so concurrent runs need bases that far apart.
+# Every port-publishing pod also carries PORTS_LABEL: the base is owned by one run at
+# a time, so pods still carrying it at run start are a dead run's and hold our ports.
 HOST_ORIGIN = int(os.environ.get("NIX_P2P_E2E_HOST_PORT_BASE", "18080"))
 HOST_PROXY = HOST_ORIGIN + 1
 HOST_DAEMON = HOST_ORIGIN + 2
+PORTS_LABEL = f"{LABEL_KEY}.ports={HOST_ORIGIN}"
 # Ceiling on `daemon_chain=N` (task-11): daemon i takes in-pod port DAEMON_PORT+i
 # and host port HOST_DAEMON+i, so an unbounded N would eventually collide with
 # other host services. Depth-3 is the standing test; 32 is a generous band
@@ -97,7 +117,7 @@ DAEMON_STATE_MOUNT = "/srv/state"
 
 # The DoD honesty marker (Justfile `stub_marker`). A real harness with zero
 # scenarios registered is a stub pretending to pass; we print this and fail
-# closed if that ever happens, and `just e2e` succeeding proves it absent.
+# closed if that ever happens, and `just e2e-scenario` succeeding proves it absent.
 STUB_MARKER = "0 scenarios registered - NOT a pass"
 
 # The four fixture payloads (task-3 workload v1); the closure `app -> lib`
@@ -110,7 +130,16 @@ ALL_ATTRS = ("lib", "app", "zstd", "big")
 # so the closure still exercises a dependency edge, not just leaf paths.
 NARINFO_ATTRS = ("lib", "app", "zstd")
 
-READY_TIMEOUT_S = 45.0
+READY_TIMEOUT_S = 180.0
+# Hang guards: how long the harness waits before calling something hung. They
+# only turn a real hang into a RED; nothing asserts on them, so they are sized
+# for a host running many e2e jobs at once, not for a quiet one.
+# One admin/oracle HTTP exchange, or one raw socket read.
+HTTP_HANG_GUARD_S = 60.0
+# One readiness-poll attempt inside a loop bounded by READY_TIMEOUT_S.
+PROBE_ATTEMPT_S = 10.0
+# One client container run (a nix realise through the topology).
+CLIENT_HANG_GUARD_S = 900.0
 
 # --- libp2p (S7, TASK-161) ----------------------------------------------------
 # The kad/identify network scope every libp2p node in an S7 pod shares (mismatched
@@ -158,7 +187,7 @@ LIBP2P_CONVERGE_S = 12.0
 # instant; the per-client timeout bounds a hang into a RED (exit 124), never an unbounded wait.
 SOAK_N = 6
 SOAK_BARRIER_NS = 3_000_000_000
-SOAK_CLIENT_TIMEOUT_S = 240.0
+SOAK_CLIENT_TIMEOUT_S = 900.0
 # The separate-netns S7 (TASK-179) adds a routed inter-network hop (C on net-c ->
 # podman host routing -> BOOT/P on net-p, SNAT'd), so give the DHT a slightly larger
 # bounded settle than the shared-pod path. Still bounded (not a retry loop).
@@ -187,7 +216,7 @@ class HarnessError(RuntimeError):
     """A raisable Pod-seam failure - replaces die()'s process-exit control flow.
 
     die() used to sys.exit(code). That is correct for the top-level scenario
-    runner (`just e2e`) but wrong for the sweep INSTRUMENTS (profile_p2p,
+    runner (`just e2e-scenario`) but wrong for the sweep INSTRUMENTS (profile_p2p,
     scale_sweep, sizeaxis): those must invalidate a single sweep POINT and record
     WHY, not abandon a multi-hour run. The old workaround caught SystemExit and
     sniffed `code == 2`, which LOST the message (only a stderr scrollback pointer)
@@ -209,7 +238,7 @@ def die(message: str, code: int = 2) -> None:
 
     Deliberately does NOT print: printing is deferred to the boundaries. The
     top-level scenario/journey/measure runners translate HarnessError back to a
-    single `e2e: FATAL` line + `sys.exit(code)` (so `just e2e` is unchanged); the
+    single `e2e: FATAL` line + `sys.exit(code)` (so `just e2e-scenario` is unchanged); the
     sweep instruments catch it and record `str(err)` as the point's reason. A die
     that is caught-and-recorded therefore does not also spam stderr, and the
     message is never lost to a scrollback."""
@@ -230,11 +259,28 @@ def podman() -> str:
     return found
 
 
+# Rootless podman refuses, rather than waits, when another podman process holds
+# its state database: "database is locked". Many concurrent e2e runs on one
+# podman hit that; the refused command did nothing, so it is retried.
+PODMAN_DB_LOCKED = "database is locked"
+PODMAN_LOCK_RETRIES = 10
+
+
 def run(argv: list[str], *, check: bool = True, timeout: float | None = None):
     """Run a command, capturing output. Fails loudly with the stderr."""
-    result = subprocess.run(
-        argv, capture_output=True, text=True, timeout=timeout, check=False
-    )
+    for attempt in range(PODMAN_LOCK_RETRIES + 1):
+        result = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout, check=False
+        )
+        if result.returncode == 0 or PODMAN_DB_LOCKED not in result.stderr:
+            break
+        if attempt < PODMAN_LOCK_RETRIES:
+            print(
+                f"e2e: podman database locked, retrying: {' '.join(argv[1:4])}",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(0.2 * (attempt + 1))
     if check and result.returncode != 0:
         die(
             f"command failed ({result.returncode}): {' '.join(argv)}\n"
@@ -243,7 +289,111 @@ def run(argv: list[str], *, check: bool = True, timeout: float | None = None):
     return result
 
 
-def http_get(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
+def _address_plan_lock_path() -> Path:
+    # Scoped like the conflict itself: one rootless podman instance per user, whose
+    # runtime dir is XDG_RUNTIME_DIR (podman's own fallback without it is /tmp).
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    return Path(runtime) / f"nix-p2p-e2e-{os.getuid()}-address-plan.lock"
+
+
+@contextlib.contextmanager
+def address_plan_lock(pm: str, subnets: tuple[str, ...]):
+    """Hold the host-wide lock on the e2e's FIXED podman subnets (the 10.211.x and
+    203.0.113.0/24 address plans the multi-network topologies and their oracles are
+    written against). Podman refuses a second network on a subnet already in use, so
+    two concurrent runs of such a topology would collide; per-run names cannot help.
+
+    The lock is an flock, so the kernel releases it when its holder dies. Every network
+    on these subnets is created and removed under it, hence any key-labelled network
+    still on one of `subnets` once we hold the lock belongs to a run that died without
+    tearing down: it is reclaimed (`network rm -f` also removes its containers)."""
+    path = _address_plan_lock_path()
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(
+                f"e2e: another e2e run holds the podman address plan ({path}); waiting",
+                flush=True,
+            )
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        listing = run(
+            [
+                pm,
+                "network",
+                "ls",
+                "--filter",
+                f"label={LABEL_KEY}",
+                "--format",
+                "{{.Name}} {{range .Subnets}}{{.Subnet}} {{end}}",
+            ]
+        ).stdout
+        for line in listing.splitlines():
+            name, *in_use = line.split()
+            if set(in_use) & set(subnets):
+                print(f"e2e: reclaiming stale network {name} on {in_use}", flush=True)
+                run([pm, "network", "rm", "-f", name])
+        yield
+
+
+def busy_host_ports(ports: list[int]) -> list[int]:
+    """The ports in `ports` that a listener on 127.0.0.1 still holds. SO_REUSEADDR
+    as pasta binds them, so a TIME_WAIT leftover does not count as busy."""
+    busy = []
+    for port in ports:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                busy.append(port)
+    return busy
+
+
+def await_host_ports_free(ports: list[int], deadline_s: float = 120.0) -> None:
+    """Wait until this run's host ports are free before publishing them again.
+
+    A pod still holding them (its removal failed, or is still finishing) would
+    make pasta fail with "Failed to bind port ... Address already in use" and a
+    generic libpod error. A port still busy at the deadline is held by something
+    else: die naming the pods labelled with this base, so the holder is visible."""
+    deadline = time.monotonic() + deadline_s
+    busy = busy_host_ports(ports)
+    while busy and time.monotonic() < deadline:
+        time.sleep(0.1)
+        busy = busy_host_ports(ports)
+    if busy:
+        holders = run(
+            [
+                podman(),
+                "pod",
+                "ps",
+                "--filter",
+                f"label={PORTS_LABEL}",
+                "--format",
+                "{{.Name}} {{.Status}}",
+            ],
+            check=False,
+        ).stdout.strip()
+        die(
+            f"host ports {busy} (base {HOST_ORIGIN}) still in use after {deadline_s:.0f}s; "
+            f"pods labelled with this base: {holders or 'none'}. Another process holds "
+            "them: pick a different NIX_P2P_E2E_HOST_PORT_BASE or stop that process."
+        )
+
+
+def create_on_address_plan(topology) -> contextlib.ExitStack:
+    """Run `topology._create()` holding the address-plan lock on `topology.SUBNETS`.
+    Returns the stack whose close() runs `topology.stop()` and then unlocks, so the
+    subnets stay locked until the networks are gone; on a raise it runs here."""
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(address_plan_lock(topology._pm, topology.SUBNETS))
+        stack.callback(topology.stop)
+        topology._create()
+        return stack.pop_all()
+
+
+def http_get(url: str, timeout: float = HTTP_HANG_GUARD_S) -> tuple[int, bytes]:
     """GET a URL, returning (status, body). A non-2xx is returned, not raised,
     because several oracles assert on the status itself (e.g. 404-fidelity)."""
     try:
@@ -253,7 +403,7 @@ def http_get(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
         return error.code, error.read()
 
 
-def http_post(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
+def http_post(url: str, timeout: float = HTTP_HANG_GUARD_S) -> tuple[int, bytes]:
     request = urllib.request.Request(url, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -262,7 +412,7 @@ def http_post(url: str, timeout: float = 10.0) -> tuple[int, bytes]:
         return error.code, error.read()
 
 
-def daemon_reachable(timeout: float = 1.0) -> bool:
+def daemon_reachable(timeout: float = HTTP_HANG_GUARD_S) -> bool:
     """True iff the daemon answers /nix-cache-info on its published host port.
 
     A killed (or never-started) daemon's forwarded port yields connection-
@@ -918,6 +1068,10 @@ class Pod:
         ]
         for i, _role in enumerate(self._daemon_roles()):
             publish += ["-p", f"127.0.0.1:{HOST_DAEMON + i}:{DAEMON_PORT + i}"]
+        await_host_ports_free(
+            [HOST_ORIGIN, HOST_PROXY]
+            + [HOST_DAEMON + i for i in range(len(self._daemon_roles()))]
+        )
         run(
             [
                 self._pm,
@@ -927,6 +1081,8 @@ class Pod:
                 self.pod,
                 "--label",
                 PROJECT_LABEL,
+                "--label",
+                PORTS_LABEL,
                 *publish,
             ]
         )
@@ -1422,7 +1578,7 @@ class Pod:
         deadline = time.time() + READY_TIMEOUT_S
         while True:
             try:
-                status, _ = http_get(url, timeout=2.0)
+                status, _ = http_get(url, timeout=PROBE_ATTEMPT_S)
                 if status == 200:
                     return
             except OSError:
@@ -1464,7 +1620,7 @@ class Pod:
         for url, role in targets:
             while True:
                 try:
-                    status, _ = http_get(url, timeout=2.0)
+                    status, _ = http_get(url, timeout=PROBE_ATTEMPT_S)
                     if status == 200:
                         break
                 except OSError:
@@ -1482,7 +1638,17 @@ class Pod:
                 print(result.stdout, result.stderr, file=sys.stderr)
 
     def stop(self) -> None:
-        run([self._pm, "pod", "rm", "-f", "--ignore", self.pod], check=False)
+        result = run([self._pm, "pod", "rm", "-f", "--ignore", self.pod], check=False)
+        if result.returncode != 0:
+            # Not raised: stop() runs on exit paths where a raise would mask the
+            # scenario's own error. The next pod's port wait fails loudly if this
+            # pod still holds the ports.
+            print(
+                f"e2e: WARNING pod rm {self.pod} failed ({result.returncode}): "
+                f"{result.stderr.strip()}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def kill(self, role: str) -> None:
         """Kill one role's container (task-7 crash-injection entry point).
@@ -1583,7 +1749,7 @@ class Pod:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(result)
 
@@ -1618,7 +1784,7 @@ class Pod:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(result)
 
@@ -1749,36 +1915,19 @@ class Pod:
     def unpause(self, role: str) -> None:
         run([self._pm, "unpause", self._c(role)], check=False)
 
-    def nar_tmp_bytes(self) -> int:
-        """Bytes the proxy has streamed into its in-progress NAR cache tmp file.
-
-        The proxy streams a NAR miss origin->cache->client in one loop, so the
-        tmp file size tracks how far the transfer has progressed. Because that
-        loop is flow-controlled by the proxy->daemon egress (one hop upstream of
-        nix), this is a faithful gauge of 'bytes the proxy has pushed toward the
-        daemon' - close enough to mid-transfer progress for the BYTES-OBSERVED
-        kill trigger (AC#1(b)), and necessary because the request record itself
-        is only logged on COMPLETION, so the log cannot report in-flight bytes.
-
-        Sums ALL `.tmp/*` files, which is unambiguous ONLY because the crash
-        client pins `max-substitution-jobs=1` + `http-connections=1` (exactly one
-        NAR in flight). Returns 0 when no NAR is in flight (glob empty).
-
-        FAIL-CLOSED: a failed `podman exec` (proxy dead/gone) must NOT read as
-        '0 bytes in flight' - that would spin the kill loop to its deadline and
-        then fail with a misleading observed=0. A nonzero exec is fatal."""
-        result = self.exec("proxy", ["bash", "-c", _TMP_SIZE_SNIPPET])
-        if result.returncode != 0:
-            die(
-                "proxy tmp-byte probe failed "
-                f"(rc={result.returncode}): {result.stderr.strip()!r}. "
-                "The proxy container is unreachable; the kill trigger cannot observe bytes."
-            )
-        try:
-            return int((result.stdout or "0").strip() or "0")
-        except ValueError:
-            die(f"proxy tmp-byte probe returned non-integer: {result.stdout!r}")
-            raise AssertionError  # unreachable; satisfies type checkers
+    def proxy_held_at(self) -> int | None:
+        """Client bytes at which the armed `hold_nar_at_bytes` fault stopped a NAR
+        stream, or None while nothing is held. Read over the proxy's host-published
+        admin port, so it costs one loopback GET however loaded the host is."""
+        status, body = http_get(f"http://127.0.0.1:{HOST_PROXY}/__testproxy/held")
+        if status != 200:
+            die(f"proxy held returned {status}")
+        value = json.loads(body).get("held_at")
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            die(f"proxy held returned invalid offset: {body!r}")
+        return value
 
 
 class Libp2pNetnsTopology:
@@ -1813,11 +1962,11 @@ class Libp2pNetnsTopology:
 
     NET_C = f"{POD_PREFIX}-netns-c"
     NET_P = f"{POD_PREFIX}-netns-p"
-    # Fixed /24s + IPs. The e2e runner is serialised (the Justfile warns against
-    # running e2e/measure concurrently), so fixed names + a rm-first are
-    # collision-safe; a stale network from a crashed run is torn down in `_create`.
+    # Fixed /24s + IPs: `address_plan_lock` serialises them across concurrent runs
+    # and reclaims a crashed run's network; the names are per run (POD_PREFIX).
     SUBNET_C = "10.211.31.0/24"
     SUBNET_P = "10.211.32.0/24"
+    SUBNETS = (SUBNET_C, SUBNET_P)
     IP_CONSUMER = "10.211.31.10"
     IP_BOOT = "10.211.32.10"
     IP_PROVIDER = "10.211.32.11"
@@ -1860,11 +2009,11 @@ class Libp2pNetnsTopology:
         )
         if leaked:
             raise RuntimeError(f"AC#5 abort (netns): secret key(s) {leaked} present")
-        self._create()
+        self._held = create_on_address_plan(self)
         return self
 
     def __exit__(self, *_exc) -> None:
-        self.stop()
+        self._held.close()
 
     def _c(self, role: str) -> str:
         return f"{self.prefix}-{role}"
@@ -2089,7 +2238,7 @@ class Libp2pNetnsTopology:
         )
         self._await_http_ready("lp-consumer", self.IP_CONSUMER, network=self.NET_C)
 
-    def _exec_get(self, container: str, url: str, timeout: float = 5.0):
+    def _exec_get(self, container: str, url: str, timeout: float = HTTP_HANG_GUARD_S):
         """HTTP GET `url` from INSIDE `container`'s netns via python3 (the image has
         no curl). Returns (status:int|None, body:str). status None = the request
         never completed (connection refused / timeout / unreachable)."""
@@ -2109,7 +2258,7 @@ class Libp2pNetnsTopology:
         except ValueError:
             return None, out
 
-    def _post(self, container: str, url: str, timeout: float = 5.0):
+    def _post(self, container: str, url: str, timeout: float = HTTP_HANG_GUARD_S):
         py = (
             "import sys,urllib.request\n"
             f"req=urllib.request.Request('{url}',method='POST',data=b'')\n"
@@ -2142,7 +2291,7 @@ class Libp2pNetnsTopology:
                     self.ctx.image,
                     "python3",
                     "-c",
-                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout=2).status)",
+                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout={PROBE_ATTEMPT_S:.0f}).status)",
                 ],
                 check=False,
             )
@@ -2254,7 +2403,7 @@ class Libp2pNetnsTopology:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(res)
 
@@ -2281,19 +2430,23 @@ class Libp2pMdnsTopology:
     oracle (no bootstrap, no provider-addr) AND by the mutation the caller runs (different
     `--libp2p-scope` => the scoped kad protocol refuses the join => upstream fallback).
 
-    Consumers are launched with `--libp2p-leech` (honest consume-only). KNOWN OPEN: daemon-libp2p
-    runs consume-only as a kad CLIENT, so a leech consumer does not store the provider's
-    put-record; whether a two-node P+C topology still reaches the lone provider's put-quorum with
-    no dedicated router is unverified on this binary (the retired composite ran leeches as kad
-    servers, which is what this topology was designed around).
+    Consumers are launched with `--libp2p-leech` (honest consume-only). daemon-libp2p runs
+    consume-only as a kad CLIENT, so a leech cannot store the provider's put-record: with only
+    leeches beside it, a lone provider fails its put-quorum and exits (TASK-331; the retired
+    composite ran leeches as kad servers). `quorum_router=True` adds a content-less
+    `--libp2p-router` (a kad SERVER that serves and announces nothing) in the provider's scope,
+    itself found only via mDNS, so the topology stays zero-bootstrap and no node can serve the
+    target except the provider.
     """
 
     SUBNET = "10.211.33.0/24"
+    SUBNETS = (SUBNET,)
     IP_ORIGIN = "10.211.33.13"
     IP_PROXY = "10.211.33.12"
     IP_PROVIDER = "10.211.33.11"
     # Consumer-like roles get their own IPs; the provider always discovers them via mDNS.
     ROLE_IPS = {"lp-consumer": "10.211.33.10", "lp-helper": "10.211.33.14"}
+    IP_ROUTER = "10.211.33.15"
 
     def __init__(
         self,
@@ -2324,8 +2477,13 @@ class Libp2pMdnsTopology:
         # `DISCOVERY-LATENCY-*` markers surface in `podman logs`. Empty by default so every OTHER
         # scenario sharing this topology stays byte-for-byte unchanged (no subscriber installed).
         daemon_env: dict[str, str] | None = None,
+        # TASK-331: start a content-less kad-server router in the provider's scope (mDNS-only,
+        # no bootstrap) as the lone provider's put-quorum peer. Needed whenever every other
+        # same-scope node is a consume-only leech (a kad client).
+        quorum_router: bool = False,
     ):
         self.ctx = ctx
+        self.quorum_router = quorum_router
         self._pm = ctx.podman
         self.daemon_env = dict(daemon_env or {})
         self.prefix = f"{POD_PREFIX}-{name}"
@@ -2349,11 +2507,11 @@ class Libp2pMdnsTopology:
         )
         if leaked:
             raise RuntimeError(f"AC#5 abort (mdns): secret key(s) {leaked} present")
-        self._create()
+        self._held = create_on_address_plan(self)
         return self
 
     def __exit__(self, *_exc) -> None:
-        self.stop()
+        self._held.close()
 
     def _c(self, role: str) -> str:
         return f"{self.prefix}-{role}"
@@ -2367,7 +2525,14 @@ class Libp2pMdnsTopology:
         return args
 
     def roles(self) -> list[str]:
-        return ["origin", "proxy", "lp-provider", *[r for r, _ in self.consumers]]
+        router = ["lp-router"] if self.quorum_router else []
+        return [
+            "origin",
+            "proxy",
+            *router,
+            "lp-provider",
+            *[r for r, _ in self.consumers],
+        ]
 
     def _create(self) -> None:
         pm = self._pm
@@ -2526,6 +2691,39 @@ class Libp2pMdnsTopology:
                 )
                 self._await_http_ready(role, ip)
 
+        if self.quorum_router:
+            # The provider's put-quorum peer: a kad SERVER holding no content (TASK-331), on the
+            # provider's scope, mDNS-live before the provider announces. NO bootstrap.
+            run(
+                [
+                    pm,
+                    "run",
+                    "-d",
+                    "--label",
+                    PROJECT_LABEL,
+                    "--name",
+                    self._c("lp-router"),
+                    "--network",
+                    self.NET,
+                    "--ip",
+                    self.IP_ROUTER,
+                    *self._env_args(),
+                    self.ctx.image,
+                    "/bin/daemon-libp2p",
+                    "--listen",
+                    f"0.0.0.0:{DAEMON_PORT}",
+                    "--upstream",
+                    proxy_url,
+                    "--libp2p-router",
+                    "--libp2p-mdns",
+                    "--libp2p-listen",
+                    f"/ip4/{self.IP_ROUTER}/tcp/{LIBP2P_BASE_PORT}",
+                    "--libp2p-scope",
+                    self.provider_scope,
+                ]
+            )
+            self._await_http_ready("lp-router", self.IP_ROUTER)
+
         # PROVIDER LAST: same-scope, seeds the target, proves each seed public through the
         # trusted-key allowlist door, announces over the mDNS-formed DHT. NO bootstrap. A DURABLE
         # --libp2p-state-dir pins its identity across restarts, which is what makes the put-quorum
@@ -2622,7 +2820,7 @@ class Libp2pMdnsTopology:
                     self.ctx.image,
                     "python3",
                     "-c",
-                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout=2).status)",
+                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout={PROBE_ATTEMPT_S:.0f}).status)",
                 ],
                 check=False,
             )
@@ -2695,7 +2893,7 @@ class Libp2pMdnsTopology:
         liveness."""
         py = (
             "import sys,urllib.request\n"
-            f"try:\n    r=urllib.request.urlopen('http://{self.IP_PROVIDER}:{DAEMON_PORT}/nix-cache-info',timeout=3)\n"
+            f"try:\n    r=urllib.request.urlopen('http://{self.IP_PROVIDER}:{DAEMON_PORT}/nix-cache-info',timeout={PROBE_ATTEMPT_S:.0f})\n"
             "    sys.stdout.write(str(r.status))\n"
             "except Exception as e:\n    sys.stdout.write('ERR '+type(e).__name__)\n"
         )
@@ -2717,7 +2915,7 @@ class Libp2pMdnsTopology:
         py = (
             "import sys,urllib.request\n"
             f"req=urllib.request.Request('{url}',method='POST',data=b'')\n"
-            "sys.stdout.write(str(urllib.request.urlopen(req,timeout=5).status))\n"
+            f"sys.stdout.write(str(urllib.request.urlopen(req,timeout={HTTP_HANG_GUARD_S:.0f}).status))\n"
         )
         res = run([self._pm, "exec", container, "python3", "-c", py], check=False)
         try:
@@ -2728,7 +2926,7 @@ class Libp2pMdnsTopology:
     def proxy_stats(self) -> dict:
         py = (
             "import sys,urllib.request\n"
-            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout=5).read().decode())\n"
+            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout={HTTP_HANG_GUARD_S:.0f}).read().decode())\n"
         )
         res = run(
             [self._pm, "exec", self._c("proxy"), "python3", "-c", py], check=False
@@ -2763,7 +2961,7 @@ class Libp2pMdnsTopology:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(res)
 
@@ -2792,6 +2990,7 @@ class Libp2pLanShareServeTopology:
     """
 
     SUBNET = "10.211.34.0/24"
+    SUBNETS = (SUBNET,)
     IP_ORIGIN = "10.211.34.13"
     IP_PROXY = "10.211.34.12"
     IP_A = "10.211.34.11"  # server: bare lan-share, seeds, AC#2 auto-resolves this IP
@@ -2819,11 +3018,11 @@ class Libp2pLanShareServeTopology:
             raise RuntimeError(
                 f"AC#5 abort (lan-serve): secret key(s) {leaked} present"
             )
-        self._create()
+        self._held = create_on_address_plan(self)
         return self
 
     def __exit__(self, *_exc):
-        self.stop()
+        self._held.close()
 
     def _c(self, role):
         return f"{self.prefix}-{role}"
@@ -3000,7 +3199,7 @@ class Libp2pLanShareServeTopology:
                     self.ctx.image,
                     "python3",
                     "-c",
-                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout=2).status)",
+                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout={PROBE_ATTEMPT_S:.0f}).status)",
                 ],
                 check=False,
             )
@@ -3055,7 +3254,7 @@ class Libp2pLanShareServeTopology:
         py = (
             "import sys,urllib.request\n"
             f"req=urllib.request.Request('{url}',method='POST',data=b'')\n"
-            "sys.stdout.write(str(urllib.request.urlopen(req,timeout=5).status))\n"
+            f"sys.stdout.write(str(urllib.request.urlopen(req,timeout={HTTP_HANG_GUARD_S:.0f}).status))\n"
         )
         res = run([self._pm, "exec", container, "python3", "-c", py], check=False)
         try:
@@ -3066,7 +3265,7 @@ class Libp2pLanShareServeTopology:
     def proxy_stats(self):
         py = (
             "import sys,urllib.request\n"
-            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout=5).read().decode())\n"
+            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout={HTTP_HANG_GUARD_S:.0f}).read().decode())\n"
         )
         res = run(
             [self._pm, "exec", self._c("proxy"), "python3", "-c", py], check=False
@@ -3100,7 +3299,7 @@ class Libp2pLanShareServeTopology:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(res)
 
@@ -3135,7 +3334,7 @@ class Libp2pLanShareServeTopology:
                 listen,
             ],
             check=False,
-            timeout=60,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return res.returncode, (res.stdout or "") + (res.stderr or "")
 
@@ -3222,11 +3421,12 @@ class Libp2pIsolationBridgeTopology:
     the exact codex leak — restored -> GREEN. The DIAL/identify legs are UNIT-mutation-proven at their
     production functions; their system-level single-mitigation RED is entangled by the layered
     defenses (needs a multi-mitigation revert + image rebuild), so they are corroboration/unit, not
-    faked system bites. Registered in E2E_FAST.
+    faked system bites. A CI gate (its own e2e job).
     """
 
     LAN_SUBNET = "10.211.34.0/24"
     PUB_SUBNET = "203.0.113.0/24"
+    SUBNETS = (LAN_SUBNET, PUB_SUBNET)
     # LAN net
     IP_LAN_ORIGIN = "10.211.34.13"
     IP_LAN_PROXY = "10.211.34.12"
@@ -3268,11 +3468,11 @@ class Libp2pIsolationBridgeTopology:
             raise RuntimeError(
                 f"AC#4 abort (isolation-bridge): secret key(s) {leaked} present"
             )
-        self._create()
+        self._held = create_on_address_plan(self)
         return self
 
     def __exit__(self, *_exc):
-        self.stop()
+        self._held.close()
 
     def _c(self, role):
         return f"{self.prefix}-{role}"
@@ -3293,10 +3493,8 @@ class Libp2pIsolationBridgeTopology:
         pm = self._pm
         for role in self.roles():
             run([pm, "rm", "-f", "--ignore", self._c(role)], check=False)
-        # TODO(TASK-280 validate): two networks with DISTINCT subnets so podman never rejects a
-        # duplicate-subnet coexistence (10.211.34.0/24 is also used by the cross-host-serve
-        # topology, but that scenario tears its net down first; if a run ever overlaps, bump the
-        # third octet here). Both are needed: the LAN net is RFC1918 (classifies LAN), the PUBLIC
+        # Two networks with DISTINCT subnets (10.211.34.0/24 is shared with the cross-host-serve
+        # topology; `address_plan_lock` keeps the two from coexisting across concurrent runs). Both are needed: the LAN net is RFC1918 (classifies LAN), the PUBLIC
         # net is TEST-NET-3 (classifies NON-LAN) — the whole exploit hinges on that split.
         run([pm, "network", "rm", "-f", self.LAN_NET], check=False)
         run([pm, "network", "rm", "-f", self.PUB_NET], check=False)
@@ -3592,7 +3790,7 @@ class Libp2pIsolationBridgeTopology:
                     self.ctx.image,
                     "python3",
                     "-c",
-                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout=2).status)",
+                    f"import urllib.request;print(urllib.request.urlopen('{url}',timeout={PROBE_ATTEMPT_S:.0f}).status)",
                 ],
                 check=False,
             )
@@ -3656,7 +3854,7 @@ class Libp2pIsolationBridgeTopology:
         py = (
             "import sys,urllib.request\n"
             f"req=urllib.request.Request('{url}',method='POST',data=b'')\n"
-            "sys.stdout.write(str(urllib.request.urlopen(req,timeout=5).status))\n"
+            f"sys.stdout.write(str(urllib.request.urlopen(req,timeout={HTTP_HANG_GUARD_S:.0f}).status))\n"
         )
         res = run([self._pm, "exec", container, "python3", "-c", py], check=False)
         try:
@@ -3676,7 +3874,7 @@ class Libp2pIsolationBridgeTopology:
     def proxy_stats(self, which):
         py = (
             "import sys,urllib.request\n"
-            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout=5).read().decode())\n"
+            f"sys.stdout.write(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/stats',timeout={HTTP_HANG_GUARD_S:.0f}).read().decode())\n"
         )
         res = run(
             [self._pm, "exec", self._proxy_container(which), "python3", "-c", py],
@@ -3711,7 +3909,7 @@ class Libp2pIsolationBridgeTopology:
         for which in ("lan", "pub"):
             py = (
                 "import urllib.request\n"
-                f"print(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/log',timeout=5).read().decode())\n"
+                f"print(urllib.request.urlopen('http://127.0.0.1:{PROXY_PORT}/__testproxy/log',timeout={HTTP_HANG_GUARD_S:.0f}).read().decode())\n"
             )
             records = run(
                 [self._pm, "exec", self._proxy_container(which), "python3", "-c", py],
@@ -3754,7 +3952,7 @@ class Libp2pIsolationBridgeTopology:
                 script,
             ],
             check=False,
-            timeout=300,
+            timeout=CLIENT_HANG_GUARD_S,
         )
         return _parse_client(res)
 
@@ -3968,101 +4166,9 @@ def _parse_client(result) -> ClientResult:
 
 # ---- crash-suite driver additions (task-7) ---------------------------------
 #
-# A background client (so the daemon can be killed/frozen mid-build), a
-# proxy-tmp byte gauge for the BYTES-OBSERVED kill trigger, and the crash
+# A background client (so the daemon can be killed/frozen mid-build) and the crash
 # client script (base realise + optional post-crash integrity/orphan/verify
 # trailer). The scenarios themselves live in the SCENARIOS block below.
-
-# Sum every regular in-progress cache file without a shell test/stat race.
-# ENOENT between directory enumeration and stat is benign (the proxy completed
-# or discarded that file); every other metadata error is fatal and contextual.
-_TMP_SIZE_SNIPPET = r"""python3 - <<'PY'
-import os
-import stat
-import sys
-
-root = os.environ.get("NIX_P2P_TMP_PROBE_ROOT", "/tmp/proxy-cache/.tmp")
-test_mode = os.environ.get("NIX_P2P_TMP_PROBE_TEST", "")
-try:
-    entries = list(os.scandir(root))
-except FileNotFoundError:
-    entries = []
-except OSError as error:
-    print(f"tmp-byte probe cannot scan {root!r}: {error}", file=sys.stderr)
-    raise SystemExit(2)
-
-total = 0
-for entry in entries:
-    try:
-        if test_mode == "disappear":
-            os.unlink(entry.path)
-        elif test_mode == "permission":
-            raise PermissionError("injected metadata denial")
-        metadata = entry.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        continue
-    except OSError as error:
-        print(f"tmp-byte probe cannot stat {entry.path!r}: {error}", file=sys.stderr)
-        raise SystemExit(2)
-    if stat.S_ISREG(metadata.st_mode):
-        total += metadata.st_size
-print(total)
-PY
-"""
-
-
-def _self_test_tmp_size_snippet() -> None:
-    """Exercise the exact production snippet's normal, ENOENT and hard-error paths."""
-    root = Path(os.environ.get("TMPDIR", "/tmp")) / (
-        f"nix-p2p-tmp-probe-selftest-{os.getpid()}"
-    )
-    with contextlib.suppress(FileNotFoundError):
-        shutil.rmtree(root)
-    root.mkdir(parents=True)
-
-    def probe(mode: str = "") -> subprocess.CompletedProcess[str]:
-        environment = os.environ.copy()
-        environment["NIX_P2P_TMP_PROBE_ROOT"] = str(root)
-        if mode:
-            environment["NIX_P2P_TMP_PROBE_TEST"] = mode
-        else:
-            environment.pop("NIX_P2P_TMP_PROBE_TEST", None)
-        return subprocess.run(
-            ["bash", "-c", _TMP_SIZE_SNIPPET],
-            text=True,
-            capture_output=True,
-            check=False,
-            env=environment,
-        )
-
-    try:
-        (root / "normal.tmp").write_bytes(b"abc")
-        normal = probe()
-        if normal.returncode != 0 or normal.stdout.strip() != "3":
-            die(
-                "tmp-byte probe self-test normal path failed: "
-                f"rc={normal.returncode} stdout={normal.stdout!r} stderr={normal.stderr!r}"
-            )
-
-        disappearing = probe("disappear")
-        if disappearing.returncode != 0 or disappearing.stdout.strip() != "0":
-            die(
-                "tmp-byte probe self-test ENOENT path failed: "
-                f"rc={disappearing.returncode} stdout={disappearing.stdout!r} "
-                f"stderr={disappearing.stderr!r}"
-            )
-
-        (root / "denied.tmp").write_bytes(b"x")
-        denied = probe("permission")
-        if denied.returncode == 0 or "injected metadata denial" not in denied.stderr:
-            die(
-                "tmp-byte probe self-test hard-error path did not fail closed: "
-                f"rc={denied.returncode} stdout={denied.stdout!r} stderr={denied.stderr!r}"
-            )
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            shutil.rmtree(root)
-
 
 # The crash client: same knobs as `_CLIENT_SCRIPT` plus a per-scenario
 # `{extra_opts}` slot (e.g. a pinned `stalled-download-timeout`), and an ORPHANS
@@ -4163,7 +4269,7 @@ class BackgroundClient:
     def running(self) -> bool:
         return self._popen.poll() is None
 
-    def wait_result(self, timeout: float = 300.0) -> ClientResult:
+    def wait_result(self, timeout: float = CLIENT_HANG_GUARD_S) -> ClientResult:
         try:
             stdout, stderr = self._popen.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -4189,34 +4295,60 @@ def _host_nar_size(fixtures: Fixtures, attr: str) -> int:
     return (fixtures.cache / fixtures.entry(attr)["url"]).stat().st_size
 
 
+# Upper bound on waiting for the held NAR. The client cannot finish the NAR
+# without reaching the hold, so the wait normally ends at the hold or when the
+# client exits; this only bounds a wedged client, below the CI job timeout.
+HELD_NAR_DEADLINE_S = 900.0
+
+
 def _daemon_action_at_bytes(
     pod: Pod,
+    client: BackgroundClient,
     threshold: int,
     action: str,
     *,
     role: str = "daemon",
-    deadline_s: float = 180.0,
 ) -> int:
-    """Poll the proxy's in-flight NAR byte gauge and fire `action` ("kill" or
-    "pause") on daemon `role` the instant the transfer crosses `threshold`
-    bytes. `role` is "daemon" for the single-daemon crash suite (task-7) and
-    "daemon-2" (etc.) for a middle-of-chain kill (task-11). Returns the observed
-    byte count at the moment of action (or the last reading if the deadline
-    passed without crossing - the caller asserts the crossing, so a miss fails
-    loudly, and `nar_tmp_bytes` dies on a broken probe)."""
+    """Fire `action` ("kill" or "pause") on daemon `role` while the proxy holds the
+    NAR stream at `threshold` bytes, and return the held offset (0 if the client
+    exited first or nothing was held by the deadline - the caller asserts the
+    offset, so a miss fails loudly).
+
+    The caller arms `hold_nar_at_bytes=<threshold>` BEFORE starting the client and
+    clears the faults after this returns, which releases the stream. While held,
+    the transfer cannot finish, so the action lands mid-body at a known offset no
+    matter how slowly the host schedules the client or this poll. There is no
+    short deadline: on a loaded host the client can take minutes to reach the
+    NAR. `role` is "daemon" for the single-daemon crash suite (task-7) and
+    "daemon-2" (etc.) for a middle-of-chain kill (task-11)."""
     fire = {"kill": pod.kill, "pause": pod.pause}[action]
-    deadline = time.time() + deadline_s
-    observed = 0
-    while time.time() < deadline:
-        observed = pod.nar_tmp_bytes()
-        if observed >= threshold:
+    deadline = time.monotonic() + HELD_NAR_DEADLINE_S
+    while time.monotonic() < deadline:
+        held_at = pod.proxy_held_at()
+        if held_at is not None:
+            if held_at < threshold:
+                die(f"proxy held the NAR at {held_at}, before the armed {threshold}")
             fire(role)
-            return observed
-        time.sleep(0.02)
-    return observed
+            return held_at
+        if not client.running():
+            print("  client exited before the proxy held any NAR stream", flush=True)
+            return 0
+        time.sleep(0.05)
+    return 0
 
 
-def _daemon_reachable_at(index: int, timeout: float = 1.0) -> bool:
+def _kill_daemon_at_bytes(pod: Pod, client: BackgroundClient, threshold: int) -> int:
+    """SIGKILL the daemon while the proxy holds the NAR at `threshold` bytes."""
+    return _daemon_action_at_bytes(pod, client, threshold, "kill")
+
+
+def _stall_daemon_at_bytes(pod: Pod, client: BackgroundClient, threshold: int) -> int:
+    """FREEZE (pause) the daemon while the NAR is held at `threshold` - the
+    SIGSTOP stall (no RST/FIN)."""
+    return _daemon_action_at_bytes(pod, client, threshold, "pause")
+
+
+def _daemon_reachable_at(index: int, timeout: float = HTTP_HANG_GUARD_S) -> bool:
     """True iff daemon #index (1-based) answers /nix-cache-info on its host
     port - the chain counterpart of `daemon_reachable`, used to confirm a
     middle daemon really died after a kill."""
@@ -4228,18 +4360,7 @@ def _daemon_reachable_at(index: int, timeout: float = 1.0) -> bool:
     return status == 200
 
 
-def _kill_daemon_at_bytes(pod: Pod, threshold: int, deadline_s: float = 180.0) -> int:
-    """SIGKILL the daemon once the NAR transfer crosses `threshold` bytes."""
-    return _daemon_action_at_bytes(pod, threshold, "kill", deadline_s=deadline_s)
-
-
-def _stall_daemon_at_bytes(pod: Pod, threshold: int, deadline_s: float = 180.0) -> int:
-    """FREEZE (pause) the daemon once the NAR crosses `threshold` - the SIGSTOP
-    stall (no RST/FIN)."""
-    return _daemon_action_at_bytes(pod, threshold, "pause", deadline_s=deadline_s)
-
-
-def _wait_proxy_activity(pod: Pod, deadline_s: float = 20.0) -> bool:
+def _wait_proxy_activity(pod: Pod, deadline_s: float = 120.0) -> bool:
     """Block until the proxy has logged at least one request - the observable
     signal that the client has begun contacting substituters (it queries the
     testproxy's /nix-cache-info at startup). Lets the narinfo-phase kill trigger
@@ -4253,7 +4374,7 @@ def _wait_proxy_activity(pod: Pod, deadline_s: float = 20.0) -> bool:
 
 
 def _wait_for_proxy_record(
-    pod: Pod, kind: str, needle: str, deadline_s: float = 45.0
+    pod: Pod, kind: str, needle: str, deadline_s: float = 180.0
 ) -> bool:
     """Block until a proxy log record of `kind` whose path contains `needle`
     appears (logged on completion). This is the observable trigger for the
@@ -4275,7 +4396,7 @@ def _expect_exact_proxy_fault_count(
     expect,
     assertion: str,
     *,
-    deadline_s: float = 3.0,
+    deadline_s: float = 60.0,
 ) -> None:
     """Wait for completed proxy handlers, then require one exact fault count.
 
@@ -4336,7 +4457,7 @@ def _looks_like_http_response(data: bytes) -> bool:
 
 
 def _raw_read_response(
-    sock: socket.socket, timeout: float = 8.0
+    sock: socket.socket, timeout: float = HTTP_HANG_GUARD_S
 ) -> tuple[bytes, bytes, bool]:
     """Read one HTTP/1.1 response from a raw socket. Returns
     (head_bytes, body_bytes, closed). Handles a SHORT body (fewer bytes than
@@ -4731,10 +4852,9 @@ def scenario_absent_404(ctx: Ctx, expect) -> None:
 
 BIG_ATTR = "big"
 
-# NAR throttle for the mid-transfer crash cases (proxy fault `throttle_nar_bps`).
-# 8 MiB/s turns the 110 MiB `big` transfer into a ~14 s window - wide enough for
-# an out-of-process observer to catch 50% and kill/freeze, short enough to keep
-# the scenario in the SLOW tier's budget.
+# NAR throttle for the narinfo-phase crash case (proxy fault `throttle_nar_bps`):
+# 8 MiB/s makes any NAR that starts before the kill far too slow to finish. The
+# mid-NAR cases hold the stream instead (`hold_nar_at_bytes`).
 THROTTLE_BPS = 8 * 1024 * 1024
 
 
@@ -4761,7 +4881,7 @@ def _assert_fallback_served_big(
 
 
 def _wait_for_short_nar(
-    pod: Pod, nar_url: str, file_size: int, deadline_s: float = 30.0
+    pod: Pod, nar_url: str, file_size: int, deadline_s: float = 180.0
 ) -> tuple[list[dict], list[dict]]:
     """Poll the proxy log until a truncated NAR record (0 < bytes_sent <
     file_size) for `nar_url` appears, or the deadline passes. Returns
@@ -4824,26 +4944,27 @@ def scenario_crash_kill_mid_nar(ctx: Ctx, expect) -> None:
         ctx, "crash-midnar", fixtures.cache, with_daemon=True, expect=expect
     ) as pod:
         pod.proxy_reset()
-        # Throttle the NAR so the transfer window is WIDE and deterministic: a
-        # 110 MiB pod-loopback transfer otherwise completes before an
-        # out-of-process kill can land mid-stream (measured: both records full).
-        pod.proxy_faults(f"throttle_nar_bps={THROTTLE_BPS}")
+        # Hold the NAR at half its bytes until the kill has landed: a 110 MiB
+        # pod-loopback transfer otherwise completes before an out-of-process
+        # kill can land mid-stream, and a throttle only narrows that race (on a
+        # loaded CI host the byte poll missed a whole throttled transfer).
+        pod.proxy_faults(f"hold_nar_at_bytes={big_size // 2}")
         client = pod.client_run_async(
             [big],
             ctx.substituter_daemon_and_fallback(),
             fixtures.public_key,
             integrity=True,
         )
-        observed = _kill_daemon_at_bytes(pod, big_size // 2)
+        observed = _kill_daemon_at_bytes(pod, client, big_size // 2)
         pct = (100 * observed // big_size) if big_size else 0
-        pod.proxy_faults("")  # unthrottle so the fallback path serves at full speed
+        pod.proxy_faults("")  # release the held stream; the fallback is not held
         expect(
             observed >= big_size // 2,
             "crash(b): kill fired at >=50% of the NAR by BYTES OBSERVED at the proxy",
             f"observed={observed}/{big_size} ({pct}%)",
         )
         expect(not daemon_reachable(), "crash(b): daemon is gone after the kill", "")
-        result = client.wait_result(timeout=300)
+        result = client.wait_result()
         expect(
             result.exit_code == 0,
             "crash(b): build succeeds via fallback despite the mid-NAR kill",
@@ -4945,7 +5066,7 @@ def scenario_crash_kill_during_narinfo(ctx: Ctx, expect) -> None:
             "crash(c): the daemon served NO NAR before dying (kill was pre-NAR)",
             f"daemon log tail: {daemon_log[-300:]!r}",
         )
-        result = client.wait_result(timeout=300)
+        result = client.wait_result()
         expect(
             result.exit_code == 0,
             "crash(c): build succeeds via fallback despite the narinfo-phase kill",
@@ -4992,7 +5113,7 @@ def scenario_crash_kill_between_narinfo_and_nar(ctx: Ctx, expect) -> None:
             "crash(d): daemon killed after narinfo, before NAR",
             "",
         )
-        result = client.wait_result(timeout=300)
+        result = client.wait_result()
         expect(
             result.exit_code == 0,
             "crash(d): build recovers via fallback after losing the daemon post-narinfo",
@@ -5048,11 +5169,11 @@ def scenario_crash_sigstop_stall(ctx: Ctx, expect) -> None:
         proxy_write_idle_ms=2000,
     ) as pod:
         pod.proxy_reset()
-        # Throttle the NAR so the freeze reliably lands mid-body (same rationale
-        # as crash(b)). The frozen daemon holds the leader's fault snapshot.
-        # Its bounded downstream write must detach that egress and finish the
-        # single shared cache fill, so the fallback can serve the committed NAR.
-        pod.proxy_faults(f"throttle_nar_bps={THROTTLE_BPS}")
+        # Hold the NAR so the freeze lands mid-body (same rationale as crash(b)).
+        # Once released, the proxy writes on toward the frozen daemon; its bounded
+        # downstream write must detach that egress and finish the single shared
+        # cache fill, so the fallback can serve the committed NAR.
+        pod.proxy_faults(f"hold_nar_at_bytes={big_size // 4}")
         # `download-attempts 1` is load-bearing (review finding #2): with nix's
         # default of 5, nix would RETRY the frozen daemon several times before
         # failing over, so `elapsed` would be several x the timeout and the bound
@@ -5069,8 +5190,8 @@ def scenario_crash_sigstop_stall(ctx: Ctx, expect) -> None:
             fixtures.public_key,
             extra_options=extra,
         )
-        observed = _stall_daemon_at_bytes(pod, big_size // 4)
-        pod.proxy_faults("")  # unthrottle so the fallback serves promptly
+        observed = _stall_daemon_at_bytes(pod, client, big_size // 4)
+        pod.proxy_faults("")  # release the held stream; the fallback is not held
         expect(
             observed >= big_size // 4,
             "sigstop: daemon frozen mid-NAR by BYTES OBSERVED (no RST/FIN)",
@@ -5078,7 +5199,7 @@ def scenario_crash_sigstop_stall(ctx: Ctx, expect) -> None:
         )
         frozen_at = time.time()
         try:
-            result = client.wait_result(timeout=300)
+            result = client.wait_result()
         finally:
             pod.unpause("daemon")  # let teardown proceed cleanly
         elapsed = time.time() - frozen_at
@@ -5132,7 +5253,9 @@ def scenario_crash_keepalive_desync(ctx: Ctx, expect) -> None:
         pod.proxy_reset()
 
         # (1) Keep-alive reuse really works: two cache-info GETs on one socket.
-        with contextlib.closing(socket.create_connection(addr, timeout=8)) as sock:
+        with contextlib.closing(
+            socket.create_connection(addr, timeout=HTTP_HANG_GUARD_S)
+        ) as sock:
             sock.sendall(
                 b"GET /nix-cache-info HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                 b"Connection: keep-alive\r\n\r\n"
@@ -5160,7 +5283,9 @@ def scenario_crash_keepalive_desync(ctx: Ctx, expect) -> None:
         pod.proxy_faults("truncate_pct=50")
         resp2_head = b""
         first_body_len = 0
-        with contextlib.closing(socket.create_connection(addr, timeout=8)) as sock:
+        with contextlib.closing(
+            socket.create_connection(addr, timeout=HTTP_HANG_GUARD_S)
+        ) as sock:
             sock.sendall(
                 f"GET /{lib_url} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                 "Connection: keep-alive\r\n\r\n".encode()
@@ -5570,17 +5695,17 @@ def scenario_chain_kill_middle_daemon(ctx: Ctx, expect) -> None:
         daemon_chain=CHAIN_DEPTH,
     ) as pod:
         pod.proxy_reset()
-        # Throttle the NAR so the transfer window is wide and the mid-stream kill
-        # lands deterministically (same rationale as task-7 crash(b)).
-        pod.proxy_faults(f"throttle_nar_bps={THROTTLE_BPS}")
+        # Hold the NAR so the mid-stream kill lands deterministically (same
+        # rationale as task-7 crash(b)).
+        pod.proxy_faults(f"hold_nar_at_bytes={big_size // 2}")
         client = pod.client_run_async(
             [big], ctx.substituter_daemon_and_fallback(), fixtures.public_key
         )
         observed = _daemon_action_at_bytes(
-            pod, big_size // 2, "kill", role=f"daemon-{middle}"
+            pod, client, big_size // 2, "kill", role=f"daemon-{middle}"
         )
         pct = (100 * observed // big_size) if big_size else 0
-        pod.proxy_faults("")  # unthrottle so the fallback serves at full speed
+        pod.proxy_faults("")  # release the held stream; the fallback is not held
         expect(
             observed >= big_size // 2,
             f"chain AC#3: killed daemon-{middle} (middle) at >=50% of the NAR by "
@@ -5597,7 +5722,7 @@ def scenario_chain_kill_middle_daemon(ctx: Ctx, expect) -> None:
             "chain AC#3: the chain head (daemon-1) survived - only the middle died",
             "",
         )
-        result = client.wait_result(timeout=300)
+        result = client.wait_result()
         expect(
             result.exit_code == 0,
             "chain AC#3: build succeeds via fallback despite the middle-daemon kill",
@@ -5641,7 +5766,7 @@ def scenario_chain_kill_middle_daemon(ctx: Ctx, expect) -> None:
         )
 
 
-def _raw_get(port: int, path: str, timeout: float = 30.0) -> dict:
+def _raw_get(port: int, path: str, timeout: float = HTTP_HANG_GUARD_S) -> dict:
     """Raw HTTP/1.1 GET against a host-published port, returning a dict with
     `status`, `content_length`, `body` (bytes) and `complete` (body length ==
     advertised Content-Length). Raw (not urllib) so a TRUNCATED transfer - the
@@ -5901,6 +6026,17 @@ def scenario_fault_depth_matrix(ctx: Ctx, expect) -> None:
         )
 
 
+# chain-timeout-boundary: two header budgets T and two upstream latencies L with
+# TIGHT < LATE < WIDE. Each 200 leaves at least 900 ms of T for the chain's own
+# hops, which host load eats into (see the scenario's MARGINS note). Under 16
+# concurrent copies plus a CPU/IO hog on 14 threads the hops took up to 250 ms
+# at L=100 and 1750 ms at L=2000.
+TIMEOUT_BOUNDARY_TIGHT_MS = 1000
+TIMEOUT_BOUNDARY_WIDE_MS = 8000
+TIMEOUT_BOUNDARY_EARLY_MS = 100
+TIMEOUT_BOUNDARY_LATE_MS = 2000
+
+
 def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
     """TASK-33: pin the upstream-latency (L) vs end-to-end header BUDGET (T)
     boundary that flips a narinfo GET 200 -> 502 at FULL chain depth, and PROVE it
@@ -5923,20 +6059,33 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
     validation is deferred to TASK-35 / TASK-111 (loopback cannot do WAN RTT).
 
     FALSIFIABILITY (qa N1): the bite is the PAIR, not either assertion alone -
-    'L=900 -> 502 at T=500' AND 'L=900 -> 200 at T=1200' TOGETHER require the flip
-    to depend on T (T=500 < 900 < T=1200). Either alone could pass on a broken
-    daemon (always-502 or always-200)."""
+    'L=LATE -> 502 at T=TIGHT' AND 'L=LATE -> 200 at T=WIDE' TOGETHER require the
+    flip to depend on T (TIGHT < LATE < WIDE). Either alone could pass on a broken
+    daemon (always-502 or always-200).
+
+    MARGINS: a 200 needs L plus every hop's scheduling and forwarding time (three
+    daemons, the proxy and the origin) to fit inside T, so each 200 assertion keeps
+    a wide gap below T; host load only ever ADDS time, so the 502 assertions are
+    safe by construction and need no extra slack. The claim does not depend on
+    where in the gap the true flip lies. With 250-300 ms gaps the T-side 200 went
+    502 when many e2e jobs shared the CI host. Each probe prints its wall time so a
+    failure shows how much of T the chain itself consumed."""
     fixtures = ctx.fixtures
     present_narinfo = fx.narinfo_name(fixtures.store_path("lib"))
     depths = (1, 2, 3)
     deep = CHAIN_DEPTH  # depth-3 entry (daemon-1): worst case, the full chain
+    tight_ms, wide_ms = TIMEOUT_BOUNDARY_TIGHT_MS, TIMEOUT_BOUNDARY_WIDE_MS
+    early_ms, late_ms = TIMEOUT_BOUNDARY_EARLY_MS, TIMEOUT_BOUNDARY_LATE_MS
 
     def status_at_depth(pod: Pod, depth: int, latency_ms: int) -> int:
         pod.proxy_reset()
         pod.proxy_faults(f"latency_narinfo_ms={latency_ms}")
-        st = _raw_get(_matrix_depth_port(pod, depth), present_narinfo, timeout=15.0)[
-            "status"
-        ]
+        started = time.monotonic()
+        st = _raw_get(
+            _matrix_depth_port(pod, depth), present_narinfo, timeout=HTTP_HANG_GUARD_S
+        )["status"]
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        print(f"  TASK-33 probe L={latency_ms}ms depth-{depth}: {st} in {elapsed_ms}ms")
         pod.proxy_faults("")
         _expect_exact_proxy_fault_count(
             pod,
@@ -5951,9 +6100,9 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
         pod.proxy_reset()
         pod.proxy_faults(f"latency_narinfo_ms={latency_ms}")
         out = {
-            d: _raw_get(_matrix_depth_port(pod, d), present_narinfo, timeout=15.0)[
-                "status"
-            ]
+            d: _raw_get(
+                _matrix_depth_port(pod, d), present_narinfo, timeout=HTTP_HANG_GUARD_S
+            )["status"]
             for d in depths
         }
         pod.proxy_faults("")
@@ -5966,7 +6115,7 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
         )
         return out
 
-    # Pod A: tight per-hop timeout T=500ms. Assert the L-vs-T flip at FULL depth.
+    # Pod A: tight budget. Assert the L-vs-T flip at FULL depth.
     with Pod(
         ctx,
         "timeout-boundary-a",
@@ -5974,29 +6123,29 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
         with_daemon=False,
         expect=expect,
         daemon_chain=CHAIN_DEPTH,
-        daemon_extra_args=("--no-narinfo-cache", "--header-timeout-ms", "500"),
+        daemon_extra_args=("--no-narinfo-cache", "--header-timeout-ms", str(tight_ms)),
     ) as pod:
-        below = status_at_depth(pod, deep, 250)  # L < T -> served
-        above = status_at_depth(pod, deep, 900)  # L > T -> timed out
+        below = status_at_depth(pod, deep, early_ms)  # L < T -> served
+        above = status_at_depth(pod, deep, late_ms)  # L > T -> timed out
         expect(
             below == 200,
-            "timeout boundary T=500 (full depth-3): L=250ms (<T) serves 200",
+            f"timeout boundary T={tight_ms} (full depth-3): L={early_ms}ms (<T) serves 200",
             f"status={below}",
         )
         expect(
             above == 502,
-            "timeout boundary T=500 (full depth-3): L=900ms (>T) flips to 502",
+            f"timeout boundary T={tight_ms} (full depth-3): L={late_ms}ms (>T) flips to 502",
             f"status={above}",
         )
         print(
-            f"  TASK-33 L-vs-T at T=500ms: L=250->{observe_all(pod, 250)}; "
-            f"L=900->{observe_all(pod, 900)} (all-depths OBSERVATION, loopback: "
+            f"  TASK-33 L-vs-T at T={tight_ms}ms: L={early_ms}->{observe_all(pod, early_ms)}; "
+            f"L={late_ms}->{observe_all(pod, late_ms)} (all-depths OBSERVATION, loopback: "
             "no depth separation - the honest limit)"
         )
 
-    # Pod B: wider per-hop timeout T=1200ms. The SAME L=900ms that 502'd at T=500
-    # now serves 200 at full depth - the boundary MOVED with the timeout (the
-    # bite; falsifiability is this paired with the T=500 L=900->502 above).
+    # Pod B: wide budget. The SAME L that 502'd at the tight budget now serves 200
+    # at full depth - the boundary MOVED with the timeout (the bite; falsifiability
+    # is this paired with the tight-budget 502 above).
     with Pod(
         ctx,
         "timeout-boundary-b",
@@ -6004,18 +6153,18 @@ def scenario_chain_timeout_boundary(ctx: Ctx, expect) -> None:
         with_daemon=False,
         expect=expect,
         daemon_chain=CHAIN_DEPTH,
-        daemon_extra_args=("--no-narinfo-cache", "--header-timeout-ms", "1200"),
+        daemon_extra_args=("--no-narinfo-cache", "--header-timeout-ms", str(wide_ms)),
     ) as pod:
-        moved = status_at_depth(pod, deep, 900)  # L < new T -> served again
+        moved = status_at_depth(pod, deep, late_ms)  # L < new T -> served again
         expect(
             moved == 200,
-            "TASK-33 BITE (full depth-3): L=900ms that flipped 502 at T=500 now "
-            "serves 200 at T=1200 - the 200->502 boundary MOVES with the timeout",
+            f"TASK-33 BITE (full depth-3): L={late_ms}ms that flipped 502 at T={tight_ms} "
+            f"now serves 200 at T={wide_ms} - the 200->502 boundary MOVES with the timeout",
             f"status={moved}",
         )
         print(
-            f"  TASK-33 boundary MOVED: L=900 at T=1200 (full depth) -> {moved} "
-            "(was 502 at T=500)"
+            f"  TASK-33 boundary MOVED: L={late_ms} at T={wide_ms} (full depth) -> {moved} "
+            f"(was 502 at T={tight_ms})"
         )
 
 
@@ -7576,9 +7725,10 @@ def scenario_narinfo_default_cache_offload(ctx: Ctx, expect) -> None:
 
 
 def scenario_libp2p_mdns_bootstrap(ctx: Ctx, expect) -> None:
-    """TASK-257: two daemons on ONE LAN segment, NEITHER given `--libp2p-bootstrap`, discover
-    each other purely via `--libp2p-mdns` and the consumer fetches a byte-identical NAR from the
-    provider with 0 upstream NAR egress. This is the zero-config LAN/org-pool proof: mDNS
+    """TASK-257: daemons on ONE LAN segment, NONE given `--libp2p-bootstrap`, discover each
+    other purely via `--libp2p-mdns` and the consumer fetches a byte-identical NAR from the
+    provider with 0 upstream NAR egress. A content-less router (TASK-331) is the provider's
+    put-quorum peer; it holds nothing, so the bytes can only come from the provider. This is the zero-config LAN/org-pool proof: mDNS
     supplies the peer ADDRESS (fed to kad's bootstrap path), kad supplies WHO-holds-content, and
     NO address was injected (the consumer argv carries no bootstrap and no provider-addr).
     """
@@ -7594,6 +7744,7 @@ def scenario_libp2p_mdns_bootstrap(ctx: Ctx, expect) -> None:
         provider_scope=LIBP2P_SCOPE,
         consumers=(("lp-consumer", LIBP2P_SCOPE),),
         libp2p_trusted_key=fixtures.public_key,
+        quorum_router=True,
     ) as topo:
         prov_id = topo.provider_identity[0] if topo.provider_identity else ""
         argv = topo.consumer_argv("lp-consumer")
@@ -7699,6 +7850,7 @@ def scenario_measure_discovery_latency(ctx: Ctx, expect) -> None:
         provider_scope=LIBP2P_SCOPE,
         consumers=(("lp-consumer", LIBP2P_SCOPE),),
         libp2p_trusted_key=fixtures.public_key,
+        quorum_router=True,
         daemon_env={"RUST_LOG": "info"},
     ) as topo:
         # Drive a REAL discovery: converge mDNS, then fetch the target so the consumer daemon
@@ -7774,8 +7926,8 @@ def scenario_measure_discovery_latency(ctx: Ctx, expect) -> None:
 
 def scenario_libp2p_mdns_scope_isolation(ctx: Ctx, expect) -> None:
     """TASK-257 negative control (bite #2): mDNS multicasts across the WHOLE LAN, but the scoped
-    `/nix-p2p/<scope>/kad` protocol still isolates. Provider P and a same-scope helper H (scope
-    A) form a DHT and H fetches the target (0 egress - proving mDNS discovery is live on this
+    `/nix-p2p/<scope>/kad` protocol still isolates. Provider P and a content-less router (scope A)
+    form a DHT, a same-scope leech H joins it and fetches the target (0 egress - proving mDNS discovery is live on this
     bridge); a consumer C on a DIFFERENT scope (B), on the SAME bridge with mDNS ON, CANNOT join
     P's DHT and falls back to upstream (>=1 egress). The H-resolves / C-does-not contrast, same
     LAN + same mDNS + same key, attributes the isolation to the SCOPE alone.
@@ -7792,9 +7944,11 @@ def scenario_libp2p_mdns_scope_isolation(ctx: Ctx, expect) -> None:
         prov_seeds,
         expect,
         provider_scope=scope_a,
-        # H shares the provider's scope (its quorum peer + positive control); C is cross-scope.
+        # H shares the provider's scope (positive control); C is cross-scope. The router (also
+        # scope A) is the provider's put-quorum peer, since H is a consume-only kad client.
         consumers=(("lp-helper", scope_a), ("lp-consumer", scope_b)),
         libp2p_trusted_key=fixtures.public_key,
+        quorum_router=True,
     ) as topo:
         time.sleep(LIBP2P_MDNS_CONVERGE_S)
 
@@ -7888,9 +8042,12 @@ def scenario_libp2p_lan_share_zeroconfig(ctx: Ctx, expect) -> None:
         and derives the FROZEN `lan-share.v1` scope, so A (and C) JOIN B's pool by passing
         `--libp2p-scope lan-share.v1` EXPLICITLY (TASK-280: the pool agrees on the lan-share scope;
         B cannot be given --libp2p-scope without breaking the discovery-only teeth).
-      * C (lp-helper): a same-scope mDNS leech. It is A's INDEPENDENT put-quorum peer AND a POSITIVE
-        CONTROL — C fetches the target with 0 upstream, proving A announced and the DHT works WITHOUT
-        B. So B's own 0-upstream result is attributable to B's profile-default discovery, not luck.
+      * R (lp-router): a content-less `--libp2p-router` (kad server) on the pool scope, found via
+        mDNS. It is A's put-quorum peer INDEPENDENT of B (TASK-331: C is a leech, a kad client,
+        and cannot hold A's record).
+      * C (lp-helper): a same-scope mDNS leech and a POSITIVE CONTROL — C fetches the target with
+        0 upstream, proving A announced and the DHT works WITHOUT B. So B's own 0-upstream result
+        is attributable to B's profile-default discovery, not luck.
       * B (lp-consumer): the discovery-only lan-share node on /bin/daemon-libp2p.
 
     MUTATION (run separately by the implementer, not in CI) — two honest facets:
@@ -7900,9 +8057,9 @@ def scenario_libp2p_lan_share_zeroconfig(ctx: Ctx, expect) -> None:
           B cannot even run without it), NOT via upstream fallback.
       (ii) `source_config.mdns_enabled -> false` (daemon-libp2p): B still STARTS (guard sees
           mdns_active=true) but its swarm opens no mDNS socket, so B alone cannot discover A. A still
-          announces (quorum via C) and C still peer-fetches, so ONLY B falls back to upstream
-          (upstream.nar>=1) — the peer-served oracle below reddens, attributable to B. The 3rd node C
-          is what isolates this to B (without it, disabling B's mDNS also starves A's quorum).
+          announces (quorum via R) and C still peer-fetches, so ONLY B falls back to upstream
+          (upstream.nar>=1) — the peer-served oracle below reddens, attributable to B. R and C are
+          what isolate this to B (without R, disabling B's mDNS also starves A's quorum).
     """
     fixtures = ctx.fixtures
     seed_dir, prov_seeds, target_sp = _s7_seeds(ctx, "lanshare", S7_TARGET)
@@ -7923,10 +8080,12 @@ def scenario_libp2p_lan_share_zeroconfig(ctx: Ctx, expect) -> None:
         prov_seeds,
         expect,
         provider_scope=pool_scope,
-        # C (lp-helper) FIRST so it is mDNS-live as A's independent quorum + positive control; then B.
+        # C (lp-helper, positive control) FIRST, then B. The router is A's quorum peer
+        # independent of B.
         consumers=(("lp-helper", pool_scope), ("lp-consumer", pool_scope)),
         libp2p_trusted_key=fixtures.public_key,
         zeroconfig_roles=("lp-consumer",),
+        quorum_router=True,
     ) as topo:
         prov_id = topo.provider_identity[0] if topo.provider_identity else ""
         argv = topo.consumer_argv("lp-consumer")
@@ -8235,7 +8394,7 @@ def scenario_libp2p_lan_share_isolation_bridge(ctx: Ctx, expect) -> None:
     dial paths emit no address-bearing log; coarse RUST_LOG maps non-exact-debug to INFO) — BOTH
     removed. Load-bearing SYSTEM bites: KEY + END-TO-END + the positive control + (c)'s presence
     disclosure. Remaining hard system bites (DIAL, cross-scope identify) tracked in TASK-295.
-    Registered in E2E_FAST.
+    A CI gate (its own e2e job).
     """
     fixtures = ctx.fixtures
     seed_dir, prov_seeds, target_sp = _s7_seeds(ctx, "isobridge", S7_TARGET)
@@ -8701,7 +8860,7 @@ def _kill_provider_after_engage(
     big_size: int,
     baseline_discoveries: int,
     role: str = "lp-provider",
-    deadline_s: float = 180.0,
+    deadline_s: float = 600.0,
 ) -> bool:
     """SIGKILL the libp2p PROVIDER A a short grace after consumer B has engaged it for the
     110 MiB `big` NAR, tearing down B's in-flight /nar fetch. Two steps:
@@ -8909,7 +9068,7 @@ def scenario_libp2p_peer_kill_mid_nar(ctx: Ctx, expect) -> None:
             f"lp-provider exec rc nonzero={dead}",
         )
 
-        result = client.wait_result(timeout=300)
+        result = client.wait_result()
         expect(
             result.exit_code == 0,
             "peer-kill AC#3: B's BUILD STILL SUCCEEDS despite the peer kill during B's fetch "
@@ -9184,8 +9343,8 @@ SCENARIOS = [
     # lan-share` with NO --libp2p-mdns/--libp2p-bootstrap/--libp2p-scope flag (mDNS auto-enabled by
     # the profile is the teeth) but WITH an explicit supply+listen (--libp2p-provider/--libp2p-listen/
     # --libp2p-announce-after-fetch; the AC#5 defaults were reverted to TASK-278). It discovers a
-    # same-pin peer and is served a real build with 0 upstream egress; a 3rd same-scope node (C) is
-    # A's independent quorum + positive control. Bites by mutating B's mDNS SOCKET
+    # same-pin peer and is served a real build with 0 upstream egress; a content-less router is A's
+    # quorum peer independent of B and a same-scope leech (C) is the positive control. Bites by mutating B's mDNS SOCKET
     # (mdns_enabled->false): only B loses discovery -> B falls back to upstream (upstream.nar>=1)
     # while C stays green (attributable to B). Mutating default_lan_mdns->false instead trips the
     # discoverability guard before startup (unit-covered), so it cannot exercise this oracle.
@@ -9203,7 +9362,7 @@ SCENARIOS = [
     # a dual-homed standard `v1` bridge P meets over mDNS, P_pub is a PUBLIC `v1` leech bootstrapped
     # to X. SYSTEM bites: KEY leg (scope split -> get_providers(K) empty), END-TO-END (P_pub gets K
     # from public upstream, never from P), and (c) SERVE (P's deterministic LAN-CONFINED serve-gate
-    # disclosure). VALIDATED + registered in the Justfile E2E_FAST gate: reverting ONLY the scope split
+    # disclosure). VALIDATED + a CI gate (its own e2e job): reverting ONLY the scope split
     # positively logs the Kad provider-discovery leak and yields pub upstream.nar=0 (RED-at-HEAD ->
     # GREEN, codex-verified).
     # HONEST CAVEAT — the scope-split KEY+END-TO-END legs (+ (c)'s presence disclosure) are the
@@ -9217,7 +9376,7 @@ SCENARIOS = [
     # are tracked in TASK-295. Heavy tier (two-network dual-homed topology).
     ("libp2p-lan-share-isolation-bridge", scenario_libp2p_lan_share_isolation_bridge),
     # TASK-282 AC#5: adversarial/pathological/soak negative-control breadth (FIRST slice).
-    # BROAD/heavy tier (own recipe `just e2e-adversarial`), NOT the fast pre-commit loop.
+    # Heavy multi-container topologies; each runs as its own CI e2e job.
     # (1) a BOUNDED concurrency soak of the libp2p peer-serve path (coordinate TASK-14/247):
     #     SOAK_N overlapping clients served byte-identically with 0 upstream egress; the
     #     kill-P control (0 -> >=1 upstream) is the deterministic peer-serve-load-bearing bite.
@@ -9233,8 +9392,8 @@ SCENARIOS = [
     # (survives via the invisible S2 fallback). DIRECT evidence: this kill lands PRE-HEAD (a
     # fresh failure before B has a COMPLETE /nar/4 header, so B commits no HTTP 200); it proves
     # peer-path build-survival, NOT the committed-head mid-body Nix-retry (that is
-    # nix-midbody-abort-retry's job). Heavy tier (110 MiB store-realise + two peer serves); NOT
-    # in the fast loop - run via `--only libp2p-peer-kill-mid-nar` or the full `just e2e-full`.
+    # nix-midbody-abort-retry's job). Heavy tier (110 MiB store-realise + two peer serves); a CI
+    # gate as its own e2e job: `just e2e-scenario libp2p-peer-kill-mid-nar`.
     ("libp2p-peer-kill-mid-nar", scenario_libp2p_peer_kill_mid_nar),
 ]
 
@@ -9247,7 +9406,7 @@ def preflight_gate(out_root: Path | None = None) -> None:
     gate finding: never serve an unverified tree). --skip-determinism because
     the blob/sig/bite verification is what "unverified tree" means here;
     regeneration determinism is separately gated by `just fixtures-large`, which
-    `just e2e` depends on.
+    `just e2e-scenario` depends on.
 
     `out_root` MUST be the SAME publication root the caller then MEASURES/SERVES:
     a report that verifies the default tree but measures a custom `--out` tree is
@@ -9278,33 +9437,31 @@ def load_image() -> str:
         die("nix build .#e2e-image produced no output path")
     tarball = built[-1]
     tag = Path(tarball).name.split("-", 1)[0]
-    ref = f"localhost/{POD_PREFIX}:{tag}"
+    ref = f"{IMAGE_REPO}:{tag}"
     pm = podman()
     if run([pm, "image", "exists", ref], check=False).returncode == 0:
         return ref
     loaded = run([pm, "load", "-i", tarball])
-    # Parse "Loaded image: <name>" to find what to retag.
-    name = None
-    for line in (loaded.stdout + loaded.stderr).splitlines():
-        if ":" in line and "Loaded image" in line:
-            name = line.split(":", 1)[1].strip()
-            if name.startswith(" "):
-                name = name.strip()
-            name = line.split("image", 1)[1].lstrip(" (s):").strip()
-    if not name:
-        name = f"{POD_PREFIX}:latest"
+    # The flake leaves the image tag unset, so nixpkgs derives it from the content
+    # and the loaded name is unique to this image: a concurrent run loading a
+    # different build cannot retarget it before we tag (a fixed `:latest` could).
+    names = re.findall(r"Loaded image(?:\(s\))?: *(\S+)", loaded.stdout + loaded.stderr)
+    if not names:
+        die(f"podman load printed no image name: {loaded.stdout} {loaded.stderr}")
+    name = names[-1]
     run([pm, "tag", name, ref])
     return ref
 
 
-def cleanup_pods(reason: str = "") -> int:
-    """Remove every pod/container this harness created (the Ctrl-C leak trap and
-    `e2e-clean`). Targets ONLY our label - never the fixture tree, which the
-    generator owns."""
+def cleanup_pods(reason: str = "", label: str = PROJECT_LABEL) -> int:
+    """Remove every pod/container/network carrying `label` (the Ctrl-C leak trap and
+    `e2e-clean`). The default is THIS run's label, so a concurrent run's objects
+    are never touched; LABEL_KEY alone matches every run. Never touches the fixture
+    tree, which the generator owns."""
     pm = podman()
     removed = 0
     listing = run(
-        [pm, "pod", "ps", "--filter", f"label={PROJECT_LABEL}", "-q"], check=False
+        [pm, "pod", "ps", "--filter", f"label={label}", "-q"], check=False
     ).stdout.split()
     for pod_id in listing:
         run([pm, "pod", "rm", "-f", pod_id], check=False)
@@ -9312,7 +9469,7 @@ def cleanup_pods(reason: str = "") -> int:
     # Any stray labelled containers not in a pod (the S7 separate-netns topology
     # runs its daemons as standalone --network containers, not pod members).
     stray = run(
-        [pm, "ps", "-a", "--filter", f"label={PROJECT_LABEL}", "-q"], check=False
+        [pm, "ps", "-a", "--filter", f"label={label}", "-q"], check=False
     ).stdout.split()
     for cid in stray:
         run([pm, "rm", "-f", cid], check=False)
@@ -9320,7 +9477,7 @@ def cleanup_pods(reason: str = "") -> int:
     # networks per arm). Removed AFTER the containers that attach to them, so the
     # rm cannot fail on an in-use network. Label-scoped like everything else here.
     nets = run(
-        [pm, "network", "ls", "--filter", f"label={PROJECT_LABEL}", "-q"], check=False
+        [pm, "network", "ls", "--filter", f"label={label}", "-q"], check=False
     ).stdout.split()
     for net in nets:
         run([pm, "network", "rm", "-f", net], check=False)
@@ -9336,7 +9493,7 @@ def prune_images_and_volumes() -> None:
     BETWEEN scenarios, where pruning would delete the very image the next scenario
     needs). `image prune` (no `-a`) removes only DANGLING images - untagged layers
     orphaned by a rebuilt e2e image - so a still-referenced image is never touched;
-    a fresh `just e2e` reloads its image regardless. Rootless podman scopes both to
+    a fresh `just e2e-scenario` reloads its image regardless. Rootless podman scopes both to
     THIS user's objects. Podman prints the bytes it reclaimed."""
     pm = podman()
     print("e2e-clean: pruning dangling images")
@@ -9363,7 +9520,7 @@ def run_scenarios(ctx: Ctx, selected) -> int:
             # it sys.exit'd: propagate to the top-level translation, which
             # reproduces the historical exit code. MUST precede `except Exception`
             # (HarnessError is a RuntimeError) or a die would be demoted to a
-            # per-scenario check failure and `just e2e` would not exit 2.
+            # per-scenario check failure and `just e2e-scenario` would not exit 2.
             raise
         except SystemExit:
             raise
@@ -9372,9 +9529,8 @@ def run_scenarios(ctx: Ctx, selected) -> int:
         finally:
             cleanup_pods()  # never leak a pod between scenarios
         # Measured INSIDE the cleanup, so a scenario is charged for the pods it
-        # leaves behind. `just e2e` selects a subset of these by name, and that
-        # selection has to be defensible from timings rather than from a guess
-        # about which scenario "feels" slow.
+        # leaves behind, so the seconds that size each CI job's timeout come from
+        # timings rather than from a guess about which scenario "feels" slow.
         elapsed = time.monotonic() - started
         passed = bool(checks) and all(c.ok for c in checks)
         results.append((name, passed, checks, elapsed))
@@ -9423,27 +9579,29 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.self_test:
-        # Bounded, container-free: the tmp-byte probe bite AND the no-injection bite.
-        _self_test_tmp_size_snippet()
-        print("e2e: tmp-byte probe self-test passed", file=sys.stderr)
+        # Bounded, container-free: the no-injection bite.
         return no_injection_self_test()
-
-    _self_test_tmp_size_snippet()
-    print("e2e: tmp-byte probe self-test passed", file=sys.stderr)
 
     if args.list:
         for name, _ in SCENARIOS:
             print(name)
         return 0
     if args.clean:
-        cleanup_pods("(--clean)")
-        prune_images_and_volumes()
+        # A named run (CI's after_script) removes only its own objects; without
+        # NIX_P2P_E2E_RUN_ID this is the manual sweep of every run, plus the prune
+        # (which would also hit other users of this podman, so never per run).
+        if RUN_ID:
+            cleanup_pods(f"(--clean, run {RUN_ID})")
+        else:
+            cleanup_pods("(--clean, all runs)", label=LABEL_KEY)
+            prune_images_and_volumes()
         return 0
 
     preflight_gate()
     fixtures = resolve_fixtures(args.out.resolve())
     image = load_image()
-    cleanup_pods()  # clear any stale pods from a crashed prior run
+    cleanup_pods()  # clear stale pods from a crashed prior run with this run id
+    cleanup_pods(label=PORTS_LABEL)  # and a dead run's pods still holding our ports
 
     scratch = Path(os.environ.get("TMPDIR", "/tmp")) / f"nix-p2p-e2e-{os.getpid()}"
     scratch.mkdir(parents=True, exist_ok=True)
@@ -9472,7 +9630,7 @@ if __name__ == "__main__":
         # die() no longer exits the process; translate it back here so the
         # scenario runner keeps its historical contract (e.g. an unknown --only
         # scenario -> the single `e2e: FATAL` line + exit 2). This is the one
-        # place `just e2e` turns a Pod-seam failure into a process exit.
+        # place `just e2e-scenario` turns a Pod-seam failure into a process exit.
         print(f"e2e: FATAL - {err}", file=sys.stderr)
         sys.exit(err.code)
     except KeyboardInterrupt:

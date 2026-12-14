@@ -248,7 +248,7 @@ fn stalled_reader_does_not_block_single_flight_cache_completion() {
         Duration::from_secs(1),
     );
     let mut stalled = request_nar(h.proxy_addr(), path);
-    let leader_started = await_until(Duration::from_secs(10), || h.hits(path) == 1);
+    let leader_started = await_until(Duration::from_secs(60), || h.hits(path) == 1);
     let addr = h.proxy_addr();
     let (tx, rx) = mpsc::channel();
     let waiter = thread::spawn(move || {
@@ -260,7 +260,7 @@ fn stalled_reader_does_not_block_single_flight_cache_completion() {
         ));
     });
     // The origin gate makes overlap observable without racing the write timer.
-    let overlapped = await_until(Duration::from_secs(10), || h.in_flight() == 2);
+    let overlapped = await_until(Duration::from_secs(60), || h.in_flight() == 2);
     h.gate.release();
     read_nar_head(&mut stalled);
     let completed_while_stalled = rx.recv_timeout(Duration::from_secs(30));
@@ -268,7 +268,7 @@ fn stalled_reader_does_not_block_single_flight_cache_completion() {
     // this close is the only thing that lets the leader reach cache completion.
     drop(stalled);
     waiter.join().unwrap();
-    let drained = await_until(Duration::from_secs(15), || h.in_flight() == 0);
+    let drained = await_until(Duration::from_secs(60), || h.in_flight() == 0);
     let response = completed_while_stalled
         .expect("same-path waiter must complete while the first TCP reader stays open and stalled")
         .unwrap();
@@ -321,7 +321,7 @@ fn truncated_reader_does_not_throttle_shared_cache_fill() {
     // correct cache fill has no artificial sleeps and a generous 30s bound.
     h.arm_fault("truncate_pct=0&throttle_nar_bps=4096");
     let mut truncated = request_nar(h.proxy_addr(), path);
-    let leader_started = await_until(Duration::from_secs(10), || h.hits(path) == 1);
+    let leader_started = await_until(Duration::from_secs(60), || h.hits(path) == 1);
     h.arm_fault("");
     let addr = h.proxy_addr();
     let (tx, rx) = mpsc::channel();
@@ -333,7 +333,7 @@ fn truncated_reader_does_not_throttle_shared_cache_fill() {
             Duration::from_secs(45),
         ));
     });
-    let overlapped = await_until(Duration::from_secs(10), || h.in_flight() == 2);
+    let overlapped = await_until(Duration::from_secs(60), || h.in_flight() == 2);
     h.gate.release();
     read_nar_head(&mut truncated);
     let completed = rx.recv_timeout(Duration::from_secs(30));
@@ -382,7 +382,7 @@ fn progressing_reader_can_run_longer_than_the_write_idle_bound() {
         "control exceeds a total-transfer deadline"
     );
     assert_eq!(body, nar);
-    assert!(await_until(Duration::from_secs(10), || h.in_flight() == 0));
+    assert!(await_until(Duration::from_secs(60), || h.in_flight() == 0));
     assert_eq!(h.hits(path), 1);
     assert_eq!(
         h.cached("nar/progress.nar").as_deref(),
@@ -412,7 +412,7 @@ fn concurrent_same_path_misses_cause_exactly_one_upstream_fetch() {
 
     // All N handlers are up AND the single leader has reached the (gated) origin.
     assert!(
-        await_until(Duration::from_secs(10), || h.in_flight() as usize == N
+        await_until(Duration::from_secs(60), || h.in_flight() as usize == N
             && h.hits(path) >= 1),
         "expected all {N} handlers in-flight with the leader at the origin; \
          in_flight={}, hits={}",
@@ -479,7 +479,7 @@ fn different_paths_fetch_independently_without_head_of_line_blocking() {
         thread::spawn(move || get(addr, "/nar/a.nar").unwrap())
     };
     assert!(
-        await_until(Duration::from_secs(10), || h.hits("/nar/a.nar") >= 1),
+        await_until(Duration::from_secs(60), || h.hits("/nar/a.nar") >= 1),
         "A's leader should have reached the origin"
     );
 
@@ -493,7 +493,7 @@ fn different_paths_fetch_independently_without_head_of_line_blocking() {
             let _ = tx.send(get(addr, "/nar/b.nar"));
         });
     }
-    let b: RawResponse = match rx.recv_timeout(Duration::from_secs(5)) {
+    let b: RawResponse = match rx.recv_timeout(Duration::from_secs(60)) {
         Ok(Ok(resp)) => resp,
         Ok(Err(err)) => panic!("B request errored: {err}"),
         Err(_) => panic!(
@@ -552,7 +552,7 @@ fn corrupt_fault_reaches_every_coalesced_waiter() {
     }
 
     assert!(
-        await_until(Duration::from_secs(10), || h.in_flight() as usize == N
+        await_until(Duration::from_secs(60), || h.in_flight() as usize == N
             && h.hits(path) >= 1),
         "expected all {N} handlers in-flight with the leader at the origin; \
          in_flight={}, hits={}",

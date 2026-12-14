@@ -10,7 +10,7 @@ path = "src/lib.rs"
 
 # THE WHOLE POINT of this crate (AC#8): the seam names WHAT the daemon wants of a
 # peer substrate, never HOW a stack does it, so it carries NO p2p stack. A p2p stack
-# lives only in a `fabric-*` backend crate (today `fabric-libp2p`), never here. `just independence`'s HTTP-stack denylist is unaffected
+# lives only in a `fabric-*` backend crate (today `fabric-libp2p`), never here. `just script check-independence`'s HTTP-stack denylist is unaffected
 # (this is neither an HTTP-stack crate nor reachable from testproxy).
 [dependencies]
 # The traits are async and object-safe (`Arc<dyn ProviderDirectory>`), exactly like
@@ -40,7 +40,13 @@ serde = { version = "1", features = ["derive"] }
 # is NOT a p2p stack (AC#8 intact) and NOT an HTTP-stack crate; it is unreachable from the
 # std-only `testproxy`, so `scripts/check-independence.py` needs no allowlist/denylist
 # change (daemon may reach it transitively, testproxy never does - no shared convergence).
-zstd = "0.13"
+# `default-features = false` (TASK-296): the default `legacy` feature compiles zstd's
+# v0.1-v0.7 LEGACY frame decoders into the C library, reachable by any peer body. /nar/4
+# only produces standard v1 frames, so legacy support is attack surface with no user;
+# the coverage-guided fuzzer showed a legacy frame's acceptance depended on wire
+# chunking (codec.rs `regression_legacy_v05_frame_is_rejected_under_every_chunking`).
+# The other defaults (`arrays`, `zdict_builder`) are unused. Only crate enabling zstd.
+zstd = { version = "0.13", default-features = false }
 # TASK-126: the frozen ProviderRecord opaque value is an ed25519-SIGNED byte blob,
 # and its fail-closed decode VERIFIES the signature in-crate (the provider NodeId IS
 # the verifying key), so the "bad-signature fails closed" freeze rule is real and
@@ -53,7 +59,7 @@ ed25519-dalek = "3"
 # than hanging the Nix build path - the whole point of the PROBE_TIMEOUT/TASK-40/106
 # latency-on-build-path invariant). That needs a timer, so tokio's `time` feature is a
 # real dep here. This is NOT a P2P stack (the AC#8 no-iroh/libp2p invariant is intact)
-# and NOT the HTTP stack `just independence` forbids (that denylist targets
+# and NOT the HTTP stack `just script check-independence` forbids (that denylist targets
 # {rustls,tokio-rustls}); plain tokio is already in the workspace lock via the daemon.
 tokio = { version = "1", default-features = false, features = ["time"] }
 # TASK-62: the streaming store-and-forward NAR contract ([`stream::NarStream`]) yields

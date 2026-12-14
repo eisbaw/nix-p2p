@@ -17,7 +17,7 @@
 //!
 //! # Cadence: BROAD only, never the fast loop
 //!
-//! Every target is `#[ignore]`, so `cargo test` / `just test` never runs it.
+//! Every target is `#[ignore]`, so `cargo test` / `just cargo-test` never runs it.
 //! `just fuzz-smoke` runs them BOUNDED via
 //! `PROPTEST_FREE_SEED=1 PROPTEST_CASES=<n> cargo test -- --ignored fuzz_`.
 //!

@@ -192,11 +192,11 @@ URL correlation across daemon restarts, as with the existing cache behavior.
 
 ## Regression
 
-The `libp2p-lan-custom-build` Podman scenario belongs to `just e2e` and therefore
-the existing CI e2e job. Select it on a suitable runner with:
+The `libp2p-lan-custom-build` Podman scenario is its own CI e2e job. Run it on a
+suitable host with:
 
 ```sh
-nix develop -c just e2e '--only libp2p-lan-custom-build'
+nix develop -c just e2e-scenario libp2p-lan-custom-build
 ```
 
 It builds a runtime nonce derivation after producer startup, uses separate
@@ -207,7 +207,7 @@ Additional arms exercise signer trust, tampering, disabling, expiry and restart.
 
 `libp2p-lan-custom-private-bootstrap` repeats the custom-build checks with mDNS
 disabled on every process and a content-free private bootstrap router. It is
-also in `just e2e`. Its separate containers share an internal bridge: this proves
+also a CI e2e job. Its separate containers share an internal bridge: this proves
 explicit discovery without multicast, not WireGuard routing itself. Deployment
 verification must separately demonstrate the actual tunnel path.
 

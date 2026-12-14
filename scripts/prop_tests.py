@@ -10,7 +10,7 @@ TWO MODES, ONE SET OF PROPERTIES (the whole reason this is its own recipe, per
 TASK-109's determinism constraint):
 
     --check    FIXED seed (derandomize) + a bounded example count. Deterministic
-               and fast, wired into `just test` alongside the other --self-test
+               and fast, wired into the CI test gate alongside the other --self-test
                gates - it does NOT reintroduce the non-determinism TASK-109
                removed. Also the default with no flag.
     --explore  FREE seed + many examples. The exploration mode: `just prop`, run
@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixturelib  # noqa: E402  (path set above so the sibling import resolves)
 import flake_rate  # noqa: E402
 
-# FIXED-seed profile: deterministic (derandomize) so `just test` runs the exact
+# FIXED-seed profile: deterministic (derandomize) so the CI test gate runs the exact
 # same examples every time; no deadline so a busy shared host cannot turn a green
 # property into a timing flake (the TASK-109 hazard); database=None so no
 # `.hypothesis/` example DB is written or replayed (a stale replayed failure would

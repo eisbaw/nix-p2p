@@ -8,7 +8,7 @@
 //! reintroduce exactly what TASK-109 removed. So determinism is OUR concern, set
 //! here explicitly, with two modes selected by environment:
 //!
-//!   * default (`just test`, and the sandboxed `nix flake check` where no env is
+//!   * default (`just cargo-test`, and the sandboxed `nix flake check` where no env is
 //!     set): a FIXED deterministic seed + a small, env-tunable case count. The
 //!     exact cases run every time, so the OUTCOME is reproducible (a green is
 //!     repeatable, a red replays the same inputs).
@@ -30,7 +30,7 @@
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
 /// The fixed-seed case count when `PROPTEST_CASES` is unset. Small so the property
-/// tests stay inside the fast `just test` budget while still sampling enough of
+/// tests stay inside the fast `just cargo-test` budget while still sampling enough of
 /// the space to bite; `just prop` overrides it upward for exploration.
 const DEFAULT_CASES: u32 = 64;
 

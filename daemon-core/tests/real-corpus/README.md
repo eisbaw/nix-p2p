@@ -7,7 +7,7 @@ sequential GETs. They exist so the SHIPPED narinfo parse + rewrite path
 conformance-tested against the cache's ACTUAL behaviour - COMPRESSED archives -
 rather than only the mock suite's near-universal `Compression: none` fixtures.
 
-Exercised by `daemon-core/tests/real_corpus_narinfo.rs` (runs under `just test` via
+Exercised by `daemon-core/tests/real_corpus_narinfo.rs` (runs under `just cargo-test` via
 the default workspace test set; embedded with `include_str!`, so the bytes are
 frozen at compile time and the test bites on any corpus change).
 

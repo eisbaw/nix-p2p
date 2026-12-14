@@ -79,7 +79,7 @@ This is the SOURCE half of AC#9 (the runtime half is s7-libp2p's no-injection
 oracle: the consumer's REAL container argv carries no `--libp2p-provider-addr`
 and no bootstrap to the provider, so no out-of-band address is injected). It is
 modelled on `check-source-guard.py`: a dependency-free substring scan over the
-first-party discovery source, run in `just lint` and as evidence for TASK-103.
+first-party discovery source, run in the CI lint gate and as evidence for TASK-103.
 
 THE BITE (AC#9's "a mutation enabling a content-discovery substitute makes the
 proof fail"): `--self-test` proves BOTH directions of the mDNS boundary - a

@@ -6338,3 +6338,8 @@ mod tests {
         );
     }
 }
+
+// TASK-296 AC#2: async /nar/4 request/response framing fuzz targets (BROAD tier).
+#[cfg(test)]
+#[path = "nar_framing_fuzz.rs"]
+mod framing_fuzz;

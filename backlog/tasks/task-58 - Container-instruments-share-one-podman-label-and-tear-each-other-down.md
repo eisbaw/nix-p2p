@@ -3,7 +3,8 @@ id: TASK-58
 title: Container instruments share one podman label and tear each other down
 status: To Do
 assignee: []
-created_date: '2026-08-09 12:21'
+created_date: 2026-08-09 12:21
+updated_date: '2026-12-05T15:58:00Z'
 labels:
   - harness
   - footgun
@@ -26,3 +27,9 @@ Fix direction: give each instrument RUN its own label suffix (e.g. nix-p2p-e2e=1
 - [ ] #2 e2e-clean retains a way to remove EVERY nix-p2p pod (the manual escape hatch)
 - [ ] #3 starting a second container instrument while one is running either works cleanly or refuses with a clear message - never silently tears down the other
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Partly addressed by the CI-parallelism change (TASK-26): each instrument run can now be isolated by giving it its own NIX_P2P_E2E_RUN_ID (label value + names; cleanup_pods defaults to that run) and NIX_P2P_E2E_HOST_PORT_BASE. Still open: the DEFAULT (env unset) keeps one shared label, so two instruments started without those variables still tear each other down.
+<!-- SECTION:NOTES:END -->

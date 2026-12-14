@@ -13,7 +13,7 @@ about which of three different claims each check earns:
 
   * EXPORT repeatability - re-serialising, recompressing and re-signing
     already-realised store paths gives identical portable fixture identity.
-    `just test` proves this for the canonical family; `just fixtures-wide`
+    `just script check-fixtures` proves this for the canonical family; `just fixtures-wide`
     proves it for the independent wide family while treating only local
     allocated-byte observations as filesystem-specific.
   * BUILD determinism - the derivations themselves produce the same output
@@ -582,7 +582,7 @@ def reusable(
 ) -> bool:
     """True when the PUBLISHED generation already IS the requested workload.
 
-    Without this, `just test` (which depends on the fast tier) would republish
+    Without this, `just fixtures` (the fast tier the CI checks use) would republish
     over a 110 MiB full-tier tree that a container or measurement run had just
     spent minutes building. Reuse is safe only because the decision is made
     against the committed lock rather than against a timestamp: anything stale,
@@ -609,7 +609,7 @@ def reusable(
         return False
     # EVERY class of tree defect the gate can reject, checked here too - blob
     # hashes included. The old rationale for skipping them ("re-hashing 110 MiB
-    # on every `just test` would cost more than it protects") was simply wrong:
+    # on every test run would cost more than it protects") was simply wrong:
     # measured, all four blobs total 116 MB and hash in 0.12 s, which is far
     # below the cost of the `nix build` calls this shortcut skips. It was also
     # the last thing keeping reuse weaker than the gate, and a reuse check
@@ -1103,7 +1103,7 @@ def generate(
             }
             current = fx.resolve_current(out_dir)
             # Collect here too. collect_generations used to run only from
-            # publish(), so on a warm tree - the common case, since `just test`
+            # publish(), so on a warm tree - the common case, since every CI check runs `just fixtures`
             # reuses - a generation stranded by a failed flip and a .building.*
             # left by a SIGKILL accumulated forever at 110 MiB each, silently,
             # because the warning lives in publish() as well.
@@ -2050,7 +2050,7 @@ def main() -> int:
         "--large",
         action="store_true",
         help="also build the 110 MiB uncompressed payload (slow; kept out of "
-        "`just test` and out of `nix flake check`)",
+        "the fast tier and out of `nix flake check`)",
     )
     parser.add_argument(
         "--wide",

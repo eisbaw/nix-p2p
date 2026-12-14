@@ -1,0 +1,1 @@
+{"schema_version":1,"offers":[{"transport":"iroh","node":"37b5fc3d09f299d06301e9b8e0a38a5b78d2fa07864be2b6e41101d5923d5d2d"}],"answers":[{"answer":"have","blake3":"blake3:8c15c4760290f3aa09e9cac07db792c1d743e0e954018b387611a72eda24ec94","offer_indices":[0]},{"answer":"absent"}]}

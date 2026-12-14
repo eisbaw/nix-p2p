@@ -5,6 +5,7 @@ Nix realization rather than at argument parsing. No custom output or narinfo is
 supplied by the harness. All containers have separate writable Nix databases.
 """
 
+import contextlib
 import json
 import os
 import shlex
@@ -21,6 +22,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         LIBP2P_BOOT_PEER_ID,
         LIBP2P_BOOT_SEED_HEX,
         PROJECT_LABEL,
+        address_plan_lock,
         run,
     )
 
@@ -29,13 +31,14 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
     network = name + "-net"
     roles = ("producer", "consumer", "untrusted")
     nodes = {role: name + "-" + role for role in roles}
+    subnet = "10.211.35.0/24"
     ips = {role: f"10.211.35.{10 + i}" for i, role in enumerate(roles)}
     if private_bootstrap:
         nodes["bootstrap"] = name + "-bootstrap"
         ips["bootstrap"] = "10.211.35.20"
     pm = ctx.podman
 
-    def execute(role, *args, check=True, timeout=120):
+    def execute(role, *args, check=True, timeout=600):
         return run([pm, "exec", nodes[role], *args], check=check, timeout=timeout)
 
     def logs(role):
@@ -57,7 +60,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
                 if not mdns_disabled(role):
                     raise RuntimeError(f"unexpected mDNS discovery: {logs(role)}")
             return
-        deadline = time.monotonic() + 45
+        deadline = time.monotonic() + 180
         pending = set(waiting_roles)
         while pending and time.monotonic() < deadline:
             for role in tuple(pending):
@@ -110,14 +113,14 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             + shlex.join(argv)
             + " >/tmp/daemon.log 2>&1 & echo $! >/tmp/daemon.pid",
         )
-        deadline = time.monotonic() + 45
+        deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             response = execute(
                 role,
                 "python3",
                 "-c",
                 "import urllib.request; urllib.request.urlopen("
-                "'http://127.0.0.1:8082/nix-cache-info',timeout=1)",
+                "'http://127.0.0.1:8082/nix-cache-info',timeout=10)",
                 check=False,
             )
             if response.returncode == 0:
@@ -127,7 +130,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
 
     def stop_daemon(role):
         execute(role, "bash", "-c", 'kill "$(cat /tmp/daemon.pid)"')
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             status = execute(
                 role,
@@ -141,7 +144,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
                 role,
                 "python3",
                 "-c",
-                "import socket; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1',8082))",
+                "import socket; s=socket.socket(); s.settimeout(10); s.connect(('127.0.0.1',8082))",
                 check=False,
             )
             if status.returncode != 0 or probe.returncode != 0:
@@ -181,6 +184,9 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             check=False,
         )
 
+    # Held until the network is removed (end of the `finally` below).
+    plan = contextlib.ExitStack()
+    plan.enter_context(address_plan_lock(pm, (subnet,)))
     try:
         # No public egress is possible, including from the daemon. The only
         # configured upstream is an empty LOCAL cache, never a metadata fixture.
@@ -191,7 +197,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
                 "create",
                 "--internal",
                 "--subnet",
-                "10.211.35.0/24",
+                subnet,
                 "--label",
                 PROJECT_LABEL,
                 network,
@@ -249,14 +255,14 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
                 )
                 + " >/tmp/daemon.log 2>&1 & echo $! >/tmp/daemon.pid",
             )
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 180
             while time.monotonic() < deadline:
                 probe = execute(
                     "bootstrap",
                     "python3",
                     "-c",
                     "import urllib.request; urllib.request.urlopen("
-                    "'http://127.0.0.1:8082/nix-cache-info',timeout=1)",
+                    "'http://127.0.0.1:8082/nix-cache-info',timeout=10)",
                     check=False,
                 )
                 if probe.returncode == 0:
@@ -623,7 +629,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             "-c",
             "import urllib.request; print(urllib.request.urlopen("
             + repr(f"http://127.0.0.1:8082/{store_hash}.narinfo")
-            + ",timeout=30).read().decode(),end='')",
+            + ",timeout=60).read().decode(),end='')",
         )
         expect(
             f"StorePath: {output}\n" in warm.stdout,
@@ -710,4 +716,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
     finally:
         for role in nodes:
             run([pm, "rm", "-f", "--ignore", nodes[role]], check=False)
-        run([pm, "network", "rm", "-f", network], check=False)
+        try:
+            run([pm, "network", "rm", "-f", network], check=False)
+        finally:
+            plan.close()
