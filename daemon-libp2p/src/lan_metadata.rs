@@ -790,6 +790,7 @@ impl LocalLanMetadata {
             .await
             .ok_or("LAN publication failed")?;
         tracing::info!(
+            path = %path_text,
             size,
             verified_ms,
             announced_ms = started.elapsed().as_millis() as u64,
@@ -855,7 +856,11 @@ impl LocalLanMetadata {
             let started = std::time::Instant::now();
             match source.rescan_if_changed().await {
                 Ok(_) => {
-                    source.sign_persisted_aliases().await;
+                    // A persisted alias is advertised (holdings, LAN narinfo) only once its
+                    // provider record is published again: a consumer that sees it listed
+                    // fetches the NAR at once (TASK-353).
+                    let published = source.refresh().await;
+                    source.sign_persisted_aliases(&published).await;
                     tracing::info!(
                         paths = source.store_len(),
                         servable = source.servable_len(),
@@ -995,14 +1000,16 @@ impl LocalLanMetadata {
         Ok(added.into_iter().map(|(_, name)| name).collect())
     }
 
-    /// Pre-sign the persisted (already verified) aliases so they are servable at once.
-    async fn sign_persisted_aliases(&self) {
+    /// Pre-sign the persisted (already verified) aliases whose provider record is in
+    /// `published`, so they are servable without a first lookup.
+    async fn sign_persisted_aliases(&self, published: &HashSet<NarHashKey>) {
         let paths: Vec<PathBuf> = self
             .aliases
             .paths
             .lock()
             .expect("LAN aliases poisoned")
             .values()
+            .filter(|alias| published.contains(&alias.key))
             .map(|alias| alias.path.as_path().to_path_buf())
             .filter(|path| path.exists())
             .collect();
@@ -1158,7 +1165,9 @@ impl LocalLanMetadata {
 
     // Renewal is maintenance of admitted registrations, not a new metadata query.
     // The index reuses verified bindings; no fake dump work is charged to peers.
-    async fn refresh(&self) {
+    /// Returns the keys whose provider records it published.
+    async fn refresh(&self) -> HashSet<NarHashKey> {
+        let mut published = HashSet::new();
         for key in self.aliases.keys() {
             // One publication lifecycle per content identity, even when several
             // admitted output paths have identical NAR bytes.
@@ -1171,7 +1180,7 @@ impl LocalLanMetadata {
             );
             let permit = match self.work.clone().acquire_owned().await {
                 Ok(permit) => permit,
-                Err(_) => return,
+                Err(_) => return published,
             };
             let deadline = std::time::Instant::now() + LAN_METADATA_TIMEOUT;
             let refreshed = tokio::task::spawn_blocking(move || {
@@ -1187,8 +1196,12 @@ impl LocalLanMetadata {
             .await;
             match refreshed {
                 Ok(Ok(Some(provisions))) => {
-                    let _ = tokio::time::timeout(LAN_METADATA_TIMEOUT, self.announce(&provisions))
-                        .await;
+                    if let Ok(Some(())) =
+                        tokio::time::timeout(LAN_METADATA_TIMEOUT, self.announce(&provisions))
+                            .await
+                    {
+                        published.insert(key);
+                    }
                 }
                 Ok(Ok(None)) => {
                     let Some(announcer) = self.fabric.announcer() else {
@@ -1217,13 +1230,17 @@ impl LocalLanMetadata {
                 _ => tracing::warn!("LAN supply renewal verification failed"),
             }
         }
+        published
     }
 
     pub fn start_refresh(self: &Arc<Self>) -> fabric_libp2p::metadata::LanMetadataServer {
         let source = self.clone();
         fabric_libp2p::metadata::LanMetadataServer::new(tokio::spawn(async move {
             let period = Duration::from_secs((source.ttl_secs / 3).clamp(1, 300));
-            let mut interval = tokio::time::interval(period);
+            // The first renewal runs in the store index task, before persisted aliases are
+            // advertised (start_store_index).
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;

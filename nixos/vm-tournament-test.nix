@@ -141,7 +141,7 @@ let
     # narinfo_race=debug: which source won each narinfo race (NARINFO-RACE);
     # request_timing=debug: per-phase timings of every request (upstream connect/reuse);
     # serve_decline=debug: which serve bound declined a peer's NAR request.
-    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info,narinfo_race=debug,request_timing=debug,serve_decline=debug";
+    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info,narinfo_race=debug,request_timing=debug,serve_decline=debug,fabric_libp2p::metadata=debug";
     services.nix-p2p = {
       enable = true;
       package = daemonLibp2p;
@@ -227,6 +227,7 @@ pkgs.testers.runNixOSTest {
     import json
     import os
     import pathlib
+    import re
     import time
 
     P = json.loads(r"""${paramsPy}""")
@@ -247,6 +248,13 @@ pkgs.testers.runNixOSTest {
             "p2p_miss_fallback": "daemon: p2p miss (",
             "nar_unreachable": "NAR fetch UNREACHABLE",
             "substitution_aborted": "daemon: substitution-aborted",
+            "raw_from_upstream": "served from upstream nar/",
+            "raw_upstream_404": "the upstream cannot back it",
+            "raw_peer_no_headers": "peer sent no NAR headers within",
+            "raw_peer_body_continued": "continuing from the upstream",
+            "miss_no_live_holder": "no live LAN peer holds",
+            "peer_marked_suspect": "slower than its RTT timeout; suspect",
+            "nar_404": "status=404 correlated",
         },
         "peer": {
             "lan_metadata_published": "LAN custom metadata published",
@@ -497,41 +505,47 @@ pkgs.testers.runNixOSTest {
         ordered = sorted(values)
         return ordered[(len(ordered) - 1) // 2]
 
-    def published_count():
-        return int(peer.succeed(
-            "journalctl -u nix-p2p-daemon -o cat --no-pager | grep -c 'LAN custom metadata published' || true"
-        ).strip() or 0)
+    def published_paths():
+        out = peer.succeed(
+            "journalctl -u nix-p2p-daemon -o cat --no-pager | grep 'LAN custom metadata published' || true"
+        )
+        return set(re.findall(r"path=(/nix/store/[^ ]+)", out))
+
+    def invalid_on_peer(paths):
+        out = peer.succeed(
+            "nix-store --check-validity --print-invalid " + " ".join(paths) + " 2>/dev/null || true"
+        )
+        return set(out.split())
 
     def peer_holds(paths):
-        """Give the peer `paths`; return ms until its daemon stops publishing (settled).
+        """Give the peer `paths`; return ms until its daemon has published every new path.
 
         A real holder has had its paths for a while; this lets the peer's daemon finish
-        whatever it does on new store paths (TASK-335: index, verify, announce) before the
-        arm is measured, and records how long that took. A daemon that does nothing on its
-        own settles at once.
+        what it does on new store paths (TASK-335: index, verify, announce) before the arm
+        is measured, and records how long that took. Done when every closure path the peer
+        did not have before is logged as published (TASK-353: a quiet gap alone ended inside
+        a slow admission under load), or 60 s pass without a new publication (a path that
+        failed to publish), or 600 s in all.
         """
         if not paths:
             return 0
-        before = published_count()
+        new = invalid_on_peer(order)
         peer.succeed("nix-store --realise " + " ".join(paths) + " >/dev/null 2>&1")
+        new -= invalid_on_peer(order)
         start = time.monotonic_ns()
-        last, stable_since = before, time.monotonic_ns()
-        # The daemon waits for a quiet store (2 s) before admitting, then publishes one line
-        # per admitted path. Done when every path was published and 6 s passed without a new
-        # one; under host load admission is slow (94 s for 118 paths at load 30-40), so a
-        # quiet gap alone ends too early. 30 s without one ends it regardless (a path that
-        # failed to publish).
-        def settled():
-            quiet = time.monotonic_ns() - stable_since
-            return quiet >= 30_000_000_000 or (last - before >= len(paths) and quiet >= 6_000_000_000)
-        while not settled():
+        last_change = start
+        seen = published_paths() & new
+        while seen != new:
+            if time.monotonic_ns() - last_change > 60_000_000_000:
+                print(f"peer_holds: {len(new - seen)} of {len(new)} paths never published")
+                break
             if time.monotonic_ns() - start > 600_000_000_000:
                 break
             peer.sleep(1)
-            now = published_count()
-            if now != last:
-                last, stable_since = now, time.monotonic_ns()
-        return (stable_since - start) // 1_000_000
+            now = published_paths() & new
+            if now != seen:
+                seen, last_change = now, time.monotonic_ns()
+        return (time.monotonic_ns() - start) // 1_000_000
 
     results = {}
     settle_ms = {}
