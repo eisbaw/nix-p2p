@@ -137,13 +137,11 @@ impl SwarmHandle {
         // TASK-335: past the peer's RTT timeout an unanswered request marks it suspect (not
         // a candidate, not worth a raw rewrite) while the request keeps running; any answer
         // clears it. A peer frozen a moment ago is caught here, long before ping liveness.
-        // TASK-353: under load a healthy peer answers metadata slower than 4 x its ping RTT,
-        // so the timeout also follows its recent metadata answer times.
-        let rtt_timeout = crate::liveness::suspect_after(
-            self.lan_rtt_timeout(&peer)
-                .unwrap_or(LAN_SUSPECT_AFTER_UNMEASURED),
-            self.liveness().metadata_srtt(&peer),
-        );
+        // A busy healthy peer may be marked suspect too: that costs a peer win, never a
+        // penalty (the path goes upstream, as without nix-p2p).
+        let rtt_timeout = self
+            .lan_rtt_timeout(&peer)
+            .unwrap_or(LAN_SUSPECT_AFTER_UNMEASURED);
         let started = std::time::Instant::now();
         let exchange = async {
             tokio::pin!(exchange);
