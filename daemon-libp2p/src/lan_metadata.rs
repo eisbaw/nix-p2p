@@ -1197,8 +1197,7 @@ impl LocalLanMetadata {
             match refreshed {
                 Ok(Ok(Some(provisions))) => {
                     if let Ok(Some(())) =
-                        tokio::time::timeout(LAN_METADATA_TIMEOUT, self.announce(&provisions))
-                            .await
+                        tokio::time::timeout(LAN_METADATA_TIMEOUT, self.announce(&provisions)).await
                     {
                         published.insert(key);
                     }

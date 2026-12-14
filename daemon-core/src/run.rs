@@ -107,8 +107,7 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
     let catalog = Arc::new(NarCatalog::new());
     // A raw URL the daemon handed out is backed by the upstream's file when the peer fails or
     // is over its bound (TASK-353); the peer is bounded only when that fallback exists.
-    let (primary, secondary): (Arc<dyn NarSource>, Arc<dyn NarSource>) = match cfg.upstream_files
-    {
+    let (primary, secondary): (Arc<dyn NarSource>, Arc<dyn NarSource>) = match cfg.upstream_files {
         Some(files) => {
             let raw = Arc::new(crate::raw_fallback::UpstreamRawNar::new(
                 files.narinfo,

@@ -933,7 +933,10 @@ mod tests {
                 file: b"compressed".to_vec(),
             }),
         );
-        let response = upstream.resolve(&key, Some(raw.len() as u64)).await.unwrap();
+        let response = upstream
+            .resolve(&key, Some(raw.len() as u64))
+            .await
+            .unwrap();
         assert_eq!(body_of(response).await.unwrap(), b"compressed");
         assert!(narinfo.asked.lock().unwrap().is_empty());
     }

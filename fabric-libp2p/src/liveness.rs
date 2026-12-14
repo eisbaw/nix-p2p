@@ -463,7 +463,10 @@ mod tests {
         let p = PeerId::random();
         live.ping_ok(p, Duration::from_millis(1));
         let rtt = rtt_timeout(live.srtt(&p).unwrap());
-        assert_eq!(suspect_after(rtt, live.metadata_srtt(&p)), RTT_TIMEOUT_FLOOR);
+        assert_eq!(
+            suspect_after(rtt, live.metadata_srtt(&p)),
+            RTT_TIMEOUT_FLOOR
+        );
         for _ in 0..20 {
             live.metadata_answered(p, Duration::from_millis(60));
         }
