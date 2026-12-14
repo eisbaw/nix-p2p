@@ -5,8 +5,8 @@ title: >-
   References line
 status: To Do
 assignee: []
-created_date: '2026-10-07 05:32'
-updated_date: '2026-10-07 05:43'
+created_date: 2026-10-07 05:32
+updated_date: '2026-12-14T23:41:00Z'
 labels:
   - bug
   - performance
@@ -38,3 +38,9 @@ Nix treats a missing References as the empty set. The signature fingerprint Nix 
 - [ ] #2 `public_allowlist::prove_public` accepts an absent References line as the empty set, verifying the signature over the fingerprint with empty references. The pinned test `guard_missing_field_bites_absent_references` is deliberately inverted, and other missing required fields (StorePath, NarHash, NarSize, Sig) are still rejected.
 - [ ] #3 `just live-overhead narinfo` on texlive paths shows a second request for the same leaf path served from the disk cache (latency at the control level, no `not cacheable` journal line).
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-14 multi-model review re-confirmed this at a48e003 (Astra 6.2 #13): daemon-core/tests/real-corpus/coreutils.narinfo omits References and is rejected by both prove_public and the disk validator; the real-corpus test does not exercise these gates. Use that fixture through proof, cache install and cache hit.
+<!-- SECTION:NOTES:END -->

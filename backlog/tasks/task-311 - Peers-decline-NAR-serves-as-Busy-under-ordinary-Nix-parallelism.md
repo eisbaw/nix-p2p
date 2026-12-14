@@ -3,8 +3,8 @@ id: TASK-311
 title: Peers decline NAR serves as Busy under ordinary Nix parallelism
 status: To Do
 assignee: []
-created_date: '2026-10-07 05:17'
-updated_date: '2026-10-07 05:32'
+created_date: 2026-10-07 05:17
+updated_date: '2026-12-14T23:41:00Z'
 labels:
   - performance
   - lan
@@ -34,4 +34,6 @@ Observed 2026-10-07 on the deployed lan-share swarm (two peers on a 10.200.200.x
 
 <!-- SECTION:NOTES:BEGIN -->
 Coordinate before starting: the master checkout has uncommitted edits (2026-10-07) to daemon-core/src/profile_budget.rs, daemon-core/src/upload_ledger.rs and fabric-libp2p/src/nar.rs, which overlap these budget gates and possibly TASK-308.7. `just live-overhead realise` reports declined_busy per run.
+
+Candidate root cause filed as TASK-374 (InflightMeter charges not released on dropped streams, Kimi 3.1 review 2026-12-14).
 <!-- SECTION:NOTES:END -->

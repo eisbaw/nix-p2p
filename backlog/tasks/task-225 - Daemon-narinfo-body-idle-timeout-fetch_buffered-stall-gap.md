@@ -3,12 +3,13 @@ id: TASK-225
 title: Daemon narinfo-body idle timeout (fetch_buffered stall gap)
 status: To Do
 assignee: []
-created_date: '2026-08-15 21:23'
+created_date: 2026-08-15 21:23
+updated_date: '2026-12-14T23:41:00Z'
 labels:
-  - daemon
-  - hardening
-  - wave1-followup
+  - performance
+  - review-2026-12
 dependencies: []
+priority: high
 ---
 
 ## Description
@@ -21,3 +22,9 @@ TASK-25 added a per-read body-idle timeout to UpstreamHttp::fetch_streaming (the
 <!-- AC:BEGIN -->
 - [ ] #1 A mock upstream that sends narinfo headers then stalls the body yields a bounded error (not a hang), proven by a biting test
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-14 multi-model review re-confirmed this at a48e003 (Kimi 3.1 P1, DeepSeek V4 Pro). Raised to high: an upstream stalling after narinfo headers hangs the request forever; plain Nix would hit its own stalled-download timeout, so this is a case where nix-p2p is slower than not using it. Wrap collect() in an absolute deadline from the request budget; tests: headers-then-silence and slow drip.
+<!-- SECTION:NOTES:END -->
