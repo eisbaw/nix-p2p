@@ -4,6 +4,7 @@ title: Bound prefetch admission before spawning; single-flight without a disk ca
 status: To Do
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
+updated_date: '2026-12-14T23:45:00Z'
 labels:
   - performance
   - hardening
@@ -24,3 +25,9 @@ Found by the 2026-12-14 multi-model review at a48e003 (Kimi 3.1 P1, Astra 6.2 #1
 - [ ] #2 A foreground request waiting on a prefetch gets its result, not a second fetch; the wait is charged to its own deadline
 - [ ] #3 Prefetch is off when no cache can be warmed
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Overlaps TASK-336 AC#2 (prefetch bounded, never delays its trigger); TASK-336 is In Progress, land this as its bound.
+<!-- SECTION:NOTES:END -->

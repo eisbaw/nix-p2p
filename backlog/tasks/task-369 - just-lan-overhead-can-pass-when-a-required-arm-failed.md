@@ -4,6 +4,7 @@ title: just lan-overhead can pass when a required arm failed
 status: To Do
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
+updated_date: '2026-12-14T23:45:00Z'
 labels:
   - performance
   - measurement
@@ -24,3 +25,9 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #9). scripts/la
 - [ ] #2 Noise is estimated from repeated direct/direct runs under matched load
 - [ ] #3 Mutation: break the LAN path -> gate RED
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Prerequisite for trusting TASK-352 AC#4 / TASK-341 AC#4 / TASK-309 AC#5: those cite just lan-overhead passing.
+<!-- SECTION:NOTES:END -->

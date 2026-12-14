@@ -4,10 +4,16 @@ title: No penalty over cache.nixos.org under host load
 status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-05T18:20:00Z'
+updated_date: '2026-12-14T23:45:00Z'
 labels:
   - performance
-dependencies: []
+dependencies:
+  - TASK-353
+  - TASK-225
+  - TASK-361
+  - TASK-362
+  - TASK-369
+  - TASK-370
 priority: high
 ---
 

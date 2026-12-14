@@ -4,6 +4,7 @@ title: The narinfo disk index is rewritten in full on every cold install
 status: To Do
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
+updated_date: '2026-12-14T23:45:00Z'
 labels:
   - performance
   - lan-share
@@ -24,3 +25,9 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #12). daemon-co
 - [ ] #2 Benchmark: cold closure against an already-large cache dir (>=50k entries) shows narinfo latency within noise of an empty cache
 - [ ] #3 Restart after a crash between install and index checkpoint still reconciles (no lost or phantom entries)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Same cold-narinfo budget as TASK-309 (AC#2: LAN stage <=10 ms p50); TASK-309 did not look at the disk-cache index write.
+<!-- SECTION:NOTES:END -->

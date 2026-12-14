@@ -4,7 +4,7 @@ title: Release InflightMeter charges when a NAR stream is dropped
 status: To Do
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
-updated_date: '2026-12-14T23:41:00Z'
+updated_date: '2026-12-14T23:45:00Z'
 labels:
   - lan-share
   - hardening
@@ -24,3 +24,9 @@ Found by the 2026-12-14 multi-model review at a48e003 (Kimi 3.1). peer-fabric/sr
 - [ ] #1 Drop guard releases outstanding charges
 - [ ] #2 Tests: HEAD, downstream disconnect, peer abort -> current()==0
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Overlaps TASK-62 AC#7 (teardown releases every accounting permit); do it here, then tick TASK-62 AC#7.
+<!-- SECTION:NOTES:END -->
