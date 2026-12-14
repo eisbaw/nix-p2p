@@ -1,5 +1,5 @@
 ---
-id: TASK-279
+id: TASK-359
 title: >-
   Zero-config lan-share SUPPLY + REACHABILITY auto-defaults
   (announce-after-fetch + loopback listen)

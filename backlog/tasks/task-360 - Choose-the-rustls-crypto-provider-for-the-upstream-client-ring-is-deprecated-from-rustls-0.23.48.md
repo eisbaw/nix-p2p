@@ -1,5 +1,5 @@
 ---
-id: TASK-353
+id: TASK-360
 title: >-
   Choose the rustls crypto provider for the upstream client (ring is deprecated
   from rustls 0.23.48)
