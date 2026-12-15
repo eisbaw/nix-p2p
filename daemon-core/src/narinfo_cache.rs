@@ -69,12 +69,15 @@
 //! a wrong serve: an evicted entry is simply a cache MISS that re-fetches upstream
 //! (which Nix re-verifies sig+NarHash regardless), never a stale/wrong narinfo.
 //!
-//! Restart warm-up (TASK-27 AC#2). Steady-state startup reads a single compact
-//! sidecar index file (`<root>/index`), one line per live entry
-//! (`store_hash \t fetched_at \t token`), and populates the in-memory bookkeeping
-//! from that ONE file read - it does NOT open, frame-decode and re-validate every
-//! `.nic` as the old `rebuild_index` did. The sidecar is rewritten atomically on
-//! every mutation. It is a DERIVED CACHE, never authoritative: serving reads
+//! Restart warm-up (TASK-27 AC#2). Steady-state startup reads a single sidecar
+//! index file (`<root>/index`), an append-only log of install records
+//! (`+ \t store_hash \t fetched_at \t token`) and removal records
+//! (`- \t store_hash`), and replays it into the in-memory bookkeeping from that ONE
+//! file read - it does NOT open, frame-decode and re-validate every `.nic` as the
+//! old `rebuild_index` did. Each mutation appends O(1) lines; the log is rewritten
+//! compactly (atomic tmp + rename) at startup and whenever it grows past twice the
+//! live set, so its size stays O(live entries). A torn final line (a crash
+//! mid-append) is ignored. It is a DERIVED CACHE, never authoritative: serving reads
 //! `<hash>.nic` directly by hash (never via the index) and re-validates, and
 //! correlation re-parses the actual `.nic`, so a stale/absent/corrupt sidecar can
 //! never produce a wrong serve - at worst it costs an extra refetch. A cache dir
@@ -84,7 +87,7 @@
 //! Cap honesty (be explicit): the count cap holds exactly in steady state, but it
 //! is reconciled against the actual `.nic` files ONLY when the sidecar is absent or
 //! corrupt (the rescan path). A crash between the `.nic` rename and the sidecar
-//! rewrite - or a sidecar-write failure - can leave orphan `.nic` files that
+//! append - or a sidecar-write failure - can leave orphan `.nic` files that
 //! `book` never counts and eviction never reaps, so across repeated crashes the
 //! on-disk count can drift ABOVE `max_entries`. This never causes a wrong serve
 //! (an orphan is a valid entry; a phantom is a miss); it only weakens the bound
@@ -93,16 +96,17 @@
 //! with `book`), deliberately not added here.
 //!
 //! I/O note: reads and writes run on `spawn_blocking` threads. The MISS-path sidecar
-//! rewrite (one atomic tmp write + rename, no fsync) still runs while holding the
-//! EXCLUSIVE bookkeeping lock, so it serialises other installs; it is small but grows
-//! with the entry count.
+//! append (one small write, no fsync) runs after the bookkeeping lock is released,
+//! under a separate log lock taken before that release so the log order is the
+//! memory order. The occasional compaction is O(live entries), amortised over at
+//! least as many installs.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -141,7 +145,11 @@ const INDEX_FILE: &str = "index";
 
 /// Magic first line of the sidecar index; a version bump invalidates an old
 /// sidecar (it fails to parse -> a one-time full rescan rebuilds and rewrites it).
-const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t1";
+const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t2";
+
+/// Records the sidecar log may carry beyond twice the live set before it is
+/// compacted, so a small cache does not rewrite its log every few installs.
+const INDEX_COMPACT_SLACK: usize = 64;
 
 /// Injected time source, so TTL expiry is deterministic under test.
 ///
@@ -474,6 +482,14 @@ impl Bookkeeping {
     }
 }
 
+/// The open sidecar log and how many records it holds. `file` is `None` once a
+/// write failed: appends stop and the next start rescans the `.nic` files.
+#[derive(Default)]
+struct IndexLog {
+    file: Option<std::fs::File>,
+    records: usize,
+}
+
 /// Disk + bookkeeping state, split out of [`NarinfoDiskCache`] so the blocking
 /// `std::fs` work - ESPECIALLY the install/sidecar path - can
 /// be handed to [`tokio::task::spawn_blocking`] and never runs on a Tokio worker
@@ -495,6 +511,11 @@ struct Shared {
     /// The single in-memory source of truth for liveness, LRU order and
     /// correlation. A derived view of the `.nic` files, mirrored to the sidecar.
     book: RwLock<Bookkeeping>,
+    /// The sidecar log. Lock order: `book` before `index_log`, never the reverse.
+    index_log: Mutex<IndexLog>,
+    /// Bytes written to the sidecar, for the per-install cost oracle.
+    #[cfg(test)]
+    index_bytes_written: AtomicU64,
 }
 
 /// Persistent narinfo cache over an inner source. The async facade: it fronts the
@@ -569,6 +590,9 @@ impl NarinfoDiskCache {
             max_entries,
             tmp_seq: AtomicU64::new(0),
             book: RwLock::new(Bookkeeping::default()),
+            index_log: Mutex::new(IndexLog::default()),
+            #[cfg(test)]
+            index_bytes_written: AtomicU64::new(0),
         });
         shared.load_index();
         Ok(NarinfoDiskCache { shared, inner })
@@ -581,74 +605,33 @@ impl Shared {
         self.root.join(INDEX_FILE)
     }
 
-    /// Warm bookkeeping at startup. Prefer the compact sidecar (ONE file read +
-    /// line-parse, no per-entry `.nic` decode); if it is missing or corrupt,
-    /// rebuild from a full scan and persist a fresh sidecar so the NEXT restart is
-    /// cheap. This is the AC#2 restart path.
+    /// Warm bookkeeping at startup. Prefer the sidecar log (ONE file read +
+    /// replay, no per-entry `.nic` decode); if it is missing or corrupt, rebuild
+    /// from a full scan. Either way the log is then rewritten compactly, which
+    /// drops superseded records and a torn tail and opens the append handle.
+    /// This is the AC#2 restart path.
     fn load_index(&self) {
-        let rescanned = match self.read_sidecar() {
-            Some(records) => {
-                let mut book = self.book.write().expect("book poisoned");
-                for (store_hash, fetched_at, token) in records {
-                    book.insert(&store_hash, fetched_at, token);
-                }
-                false
-            }
-            None => {
-                self.rebuild_from_scan();
-                true
-            }
-        };
-        // Honour the current cap even if a previous run used a larger one or a
-        // legacy dir was over-cap; (re)write the sidecar only when the loaded state
-        // actually changed, so a normal in-cap restart stays write-free.
-        let trimmed = self.trim_to_cap();
-        if rescanned || trimmed {
-            self.persist_sidecar();
+        match self.read_sidecar() {
+            Some(book) => *self.book.write().expect("book poisoned") = book,
+            None => self.rebuild_from_scan(),
         }
+        // Honour the current cap even if a previous run used a larger one or a
+        // legacy dir was over-cap.
+        self.trim_to_cap();
+        self.compact_index(true);
     }
 
-    /// Read + parse the sidecar index. Returns `None` (fall back to a full scan)
+    /// Read + replay the sidecar log. Returns `None` (fall back to a full scan)
     /// for ANY problem: absent file, bad magic, or a malformed line. A `None` here
     /// is never a wrong serve - it only forces the one-time rescan path.
-    fn read_sidecar(&self) -> Option<Vec<(String, u64, Option<String>)>> {
+    fn read_sidecar(&self) -> Option<Bookkeeping> {
         let raw = std::fs::read(self.index_path()).ok()?;
-        let text = std::str::from_utf8(&raw).ok()?;
-        let mut lines = text.lines();
-        if lines.next()? != INDEX_MAGIC {
-            return None;
-        }
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for line in lines {
-            if line.is_empty() {
-                continue;
-            }
-            // `store_hash \t fetched_at \t token` (token may be empty).
-            let mut cols = line.split('\t');
-            let store_hash = cols.next()?;
-            let fetched_at = cols.next()?.parse::<u64>().ok()?;
-            let token = cols.next()?;
-            // A store hash that is not a safe key is corruption - reject the whole
-            // sidecar rather than trust a partially-valid one.
-            safe_key(store_hash)?;
-            // A duplicate hash would desync `lru` from `records` on load (a dangling
-            // BTreeSet tuple), so reject the whole sidecar - same stance as a bad key.
-            if !seen.insert(store_hash.to_string()) {
-                return None;
-            }
-            let token = if token.is_empty() {
-                None
-            } else {
-                Some(token.to_string())
-            };
-            out.push((store_hash.to_string(), fetched_at, token));
-        }
-        Some(out)
+        replay_index(&raw)
     }
 
-    /// Serialise the current bookkeeping to sidecar bytes, oldest-first (the LRU
-    /// order), so the file is deterministic and greppable.
+    /// Serialise the current bookkeeping as a compact log: the magic line, then one
+    /// install record per live entry, oldest-first (the LRU order), so the file is
+    /// deterministic and greppable.
     fn serialize_sidecar(book: &Bookkeeping) -> Vec<u8> {
         let mut out = String::from(INDEX_MAGIC);
         out.push('\n');
@@ -656,47 +639,86 @@ impl Shared {
             let token = book
                 .records
                 .get(store_hash)
-                .and_then(|r| r.token.as_deref())
-                .unwrap_or("");
-            out.push_str(store_hash);
-            out.push('\t');
-            out.push_str(&fetched_at.to_string());
-            out.push('\t');
-            out.push_str(token);
-            out.push('\n');
+                .and_then(|r| r.token.as_deref());
+            push_install_record(&mut out, store_hash, *fetched_at, token);
         }
         out.into_bytes()
     }
 
-    /// Atomically write the sidecar from the current bookkeeping. Best-effort: a
-    /// failure is logged, not fatal - the sidecar is only an accelerator and a
-    /// missing one is recovered by the next-restart rescan.
-    fn persist_sidecar(&self) {
-        let bytes = {
-            let book = self.book.read().expect("book poisoned");
-            Self::serialize_sidecar(&book)
-        };
-        self.write_sidecar_bytes(&bytes);
-    }
-
-    /// Atomically install sidecar `bytes` via tmp + rename (no fsync; see the module doc).
-    fn write_sidecar_bytes(&self, bytes: &[u8]) {
+    /// Rewrite the sidecar log from the current bookkeeping (tmp + rename, no fsync;
+    /// see the module doc) and point later appends at the new file. Unless `force`,
+    /// only when the log is open and [`index_is_bloated`].
+    fn compact_index(&self, force: bool) {
+        let book = self.book.read().expect("book poisoned");
+        let mut log = self.index_log.lock().expect("index log poisoned");
+        let bloated = log.file.is_some() && index_is_bloated(log.records, book.records.len());
+        if !force && !bloated {
+            return;
+        }
+        let bytes = Self::serialize_sidecar(&book);
+        let records = book.records.len();
+        // Still holding `index_log`: a mutation after this snapshot appends to the
+        // new file, never to the one being replaced.
+        drop(book);
         let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .root
             .join(".tmp")
             .join(format!("index.{}.{}.tmp", std::process::id(), seq));
-        if let Err(err) = write_file(&tmp, bytes) {
-            eprintln!("narinfo-cache: write sidecar tmp {tmp:?}: {err}");
-            let _ = std::fs::remove_file(&tmp);
-            return;
+        let written = std::fs::OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(&bytes)?;
+                std::fs::rename(&tmp, self.index_path())?;
+                Ok(file)
+            });
+        match written {
+            Ok(file) => {
+                *log = IndexLog {
+                    file: Some(file),
+                    records,
+                };
+                #[cfg(test)]
+                self.index_bytes_written
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                self.drop_index(&mut log, &err);
+            }
         }
-        if let Err(err) = std::fs::rename(&tmp, self.index_path()) {
-            eprintln!(
-                "narinfo-cache: rename sidecar into {:?}: {err}",
-                self.index_path()
-            );
-            let _ = std::fs::remove_file(&tmp);
+    }
+
+    /// Append `lines`, holding `count` records, to the open sidecar log.
+    fn append_index(&self, log: &mut IndexLog, lines: &str, count: usize) {
+        let Some(file) = log.file.as_mut() else {
+            return;
+        };
+        match file.write_all(lines.as_bytes()) {
+            Ok(()) => {
+                log.records += count;
+                #[cfg(test)]
+                self.index_bytes_written
+                    .fetch_add(lines.len() as u64, Ordering::Relaxed);
+            }
+            Err(err) => self.drop_index(log, &err),
+        }
+    }
+
+    /// A sidecar write failed: stop appending and remove the index, so the next
+    /// start rescans the `.nic` files rather than trusting a log that missed
+    /// records. Best-effort like every sidecar write - the sidecar is only an
+    /// accelerator.
+    fn drop_index(&self, log: &mut IndexLog, err: &std::io::Error) {
+        let path = self.index_path();
+        eprintln!("narinfo-cache: write sidecar {path:?}: {err}; it is rebuilt at next start");
+        log.file = None;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => eprintln!("narinfo-cache: remove sidecar {path:?}: {err}"),
         }
     }
 
@@ -782,7 +804,7 @@ impl Shared {
             return;
         }
         // Record the freshly-installed entry, evict the oldest over-cap entries,
-        // and mirror the result to the sidecar. Serving never consults this
+        // and log the change to the sidecar. Serving never consults this
         // bookkeeping, so an eviction can only turn a later request into a MISS
         // (refetch), never a wrong serve.
         let token = if entry.kind == EntryKind::Positive {
@@ -794,41 +816,48 @@ impl Shared {
     }
 
     /// Insert `store_hash` into bookkeeping, evict the oldest (coldest by
-    /// `fetched_at`) entries while the live count exceeds `max_entries`, rewrite
-    /// the sidecar, then delete the evicted `.nic` files. The just-installed hash
+    /// `fetched_at`) entries while the live count exceeds `max_entries`, append the
+    /// change to the sidecar log, then delete the evicted `.nic` files. The just-installed hash
     /// is never itself an eviction victim, so the cap is enforced by dropping COLD
     /// entries (AC#3). An evicted entry becomes a plain cache MISS on its next
     /// request and is re-fetched (never served stale).
     fn record_and_evict(&self, store_hash: &str, fetched_at: u64, token: Option<String>) {
-        let victims = {
+        let mut lines = String::new();
+        push_install_record(&mut lines, store_hash, fetched_at, token.as_deref());
+        let (victims, live, mut log) = {
             let mut book = self.book.write().expect("book poisoned");
             book.remove(store_hash);
             book.insert(store_hash, fetched_at, token);
             // Spare the just-installed hash so the cap is met by dropping COLD
             // entries (AC#3) - the newest always survives.
             let victims = evict_over_cap(&mut book, self.max_entries.get(), Some(store_hash));
-            // Mirror the post-eviction state while still holding the lock, so the
-            // sidecar matches memory exactly at steady state.
-            let bytes = Self::serialize_sidecar(&book);
-            self.write_sidecar_bytes(&bytes);
-            victims
+            // Taken before `book` is released, so appends land in mutation order and
+            // a replay reproduces memory exactly.
+            let log = self.index_log.lock().expect("index log poisoned");
+            (victims, book.records.len(), log)
         };
+        for victim in &victims {
+            push_removal_record(&mut lines, victim);
+        }
+        self.append_index(&mut log, &lines, 1 + victims.len());
+        let compact = log.file.is_some() && index_is_bloated(log.records, live);
+        drop(log);
+        if compact {
+            self.compact_index(false);
+        }
         self.delete_entry_files(victims);
     }
 
     /// Evict the oldest entries until the live count is at or below `max_entries`,
     /// deleting their `.nic` files. Used at startup to honour a lowered cap or trim
-    /// a legacy over-cap dir. Returns whether anything was evicted (so the caller
-    /// can decide to rewrite the sidecar). Unlike [`record_and_evict`] there is no
+    /// a legacy over-cap dir. Unlike [`record_and_evict`] there is no
     /// just-installed entry to spare - it trims the plain oldest.
-    fn trim_to_cap(&self) -> bool {
+    fn trim_to_cap(&self) {
         let victims = {
             let mut book = self.book.write().expect("book poisoned");
             evict_over_cap(&mut book, self.max_entries.get(), None)
         };
-        let evicted = !victims.is_empty();
         self.delete_entry_files(victims);
-        evicted
     }
 
     /// Delete the `.nic` files for a set of evicted store hashes. Called after the
@@ -1023,8 +1052,8 @@ impl NarinfoSource for NarinfoDiskCache {
             && !crate::source::connection_header_is_malformed(&headers)
             && !crate::source::has_ambiguous_framing(&headers);
         if cacheable {
-            // The install (tmp write + rename + the sidecar rewrite under the
-            // book lock) is disk I/O: run it OFF the worker (TASK-28). The exact same ordered
+            // The install (tmp write + rename + the sidecar append) is disk I/O:
+            // run it OFF the worker (TASK-28). The exact same ordered
             // sequence executes inside the closure - only the THREAD changes.
             let entry = Entry {
                 kind: EntryKind::Positive,
@@ -1166,6 +1195,65 @@ fn evict_over_cap(book: &mut Bookkeeping, cap: usize, spare: Option<&str>) -> Ve
         victims.push(victim.1);
     }
     victims
+}
+
+/// Whether a sidecar log of `records` records for `live` entries is due for
+/// compaction: past twice the live set plus slack, so the log stays O(live).
+fn index_is_bloated(records: usize, live: usize) -> bool {
+    records > 2 * live + INDEX_COMPACT_SLACK
+}
+
+/// Append the sidecar install record for `store_hash` to `out`. The token is the
+/// last column, so a token containing a tab still round-trips.
+fn push_install_record(out: &mut String, store_hash: &str, fetched_at: u64, token: Option<&str>) {
+    out.push_str("+\t");
+    out.push_str(store_hash);
+    out.push('\t');
+    out.push_str(&fetched_at.to_string());
+    out.push('\t');
+    out.push_str(token.unwrap_or(""));
+    out.push('\n');
+}
+
+/// Append the sidecar removal record for `store_hash` to `out`.
+fn push_removal_record(out: &mut String, store_hash: &str) {
+    out.push_str("-\t");
+    out.push_str(store_hash);
+    out.push('\n');
+}
+
+/// Replay a sidecar log into bookkeeping. A final line without its newline is a
+/// torn append and is ignored; bad magic or any other malformed line rejects the
+/// whole log (`None`, forcing the rescan) rather than trusting part of it. A
+/// repeated install record replaces the earlier one, as the live install did.
+fn replay_index(raw: &[u8]) -> Option<Bookkeeping> {
+    let complete = raw
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(&raw[..0], |end| &raw[..=end]);
+    let text = std::str::from_utf8(complete).ok()?;
+    let mut lines = text.split_terminator('\n');
+    if lines.next()? != INDEX_MAGIC {
+        return None;
+    }
+    let mut book = Bookkeeping::default();
+    for line in lines {
+        let (op, rest) = line.split_once('\t')?;
+        match op {
+            "+" => {
+                let mut cols = rest.splitn(3, '\t');
+                let store_hash = safe_key(cols.next()?)?;
+                let fetched_at = cols.next()?.parse::<u64>().ok()?;
+                let token = cols.next()?;
+                let token = (!token.is_empty()).then(|| token.to_string());
+                book.remove(&store_hash);
+                book.insert(&store_hash, fetched_at, token);
+            }
+            "-" => book.remove(&safe_key(rest)?),
+            _ => return None,
+        }
+    }
+    Some(book)
 }
 
 /// First index of `needle` in `haystack`, or `None`.
@@ -1640,6 +1728,8 @@ NarSize: 40";
             max_entries: NonZeroUsize::new(DEFAULT_MAX_ENTRIES).unwrap(),
             tmp_seq: AtomicU64::new(0),
             book: RwLock::new(Bookkeeping::default()),
+            index_log: Mutex::new(IndexLog::default()),
+            index_bytes_written: AtomicU64::new(0),
         };
         let mut rng = Rng(0x1234_5678_9abc_def0);
         let mut accepted = 0usize;
@@ -1806,7 +1896,7 @@ NarSize: 40";
         // NO `.nic` files at all.
         let key_a = VALID_KEY;
         let key_b = "1a0lslqb6gbqnj6xqjlaljjqg6kgb3wz"; // distinct, still valid base32
-        let sidecar = format!("{INDEX_MAGIC}\n{key_a}\t100\ttok-a.nar.xz\n{key_b}\t200\t\n");
+        let sidecar = format!("{INDEX_MAGIC}\n+\t{key_a}\t100\ttok-a.nar.xz\n+\t{key_b}\t200\t\n");
         std::fs::write(root.join(INDEX_FILE), sidecar).unwrap();
 
         let cache = NarinfoDiskCache::with_max_entries(
@@ -1839,11 +1929,11 @@ NarSize: 40";
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// The sidecar-reject stance: a duplicate `store_hash` line is corruption and
-    /// rejects the WHOLE sidecar (forcing the safe rescan), rather than desyncing
-    /// `lru` from `records`. RED if `read_sidecar` accepts duplicates.
+    /// A repeated install record for one `store_hash` (a re-install after expiry)
+    /// replays as a replace, exactly like the live install: the later record wins
+    /// and `lru` stays in step with `records` (no dangling BTreeSet tuple).
     #[test]
-    fn read_sidecar_rejects_a_duplicate_hash_line() {
+    fn read_sidecar_replays_a_repeated_install_as_a_replace() {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "nixp2p-nic-dup-{}-{}",
@@ -1861,11 +1951,181 @@ NarSize: 40";
             NonZeroUsize::new(10).unwrap(),
         )
         .unwrap();
-        let dup = format!("{INDEX_MAGIC}\n{VALID_KEY}\t100\t\n{VALID_KEY}\t200\t\n");
+        let dup = format!("{INDEX_MAGIC}\n+\t{VALID_KEY}\t100\ttok-old\n+\t{VALID_KEY}\t200\t\n");
         std::fs::write(root.join(INDEX_FILE), dup).unwrap();
+        let book = cache
+            .shared
+            .read_sidecar()
+            .expect("a repeated install is valid");
+        assert_eq!(book.records.len(), 1);
+        assert_eq!(book.lru.len(), 1, "lru mirrors records exactly");
+        assert_eq!(
+            book.records[VALID_KEY].fetched_at, 200,
+            "the later record wins"
+        );
         assert!(
-            cache.shared.read_sidecar().is_none(),
-            "a duplicate-hash sidecar must be rejected wholesale"
+            book.token_index.is_empty(),
+            "the replaced token is unlinked"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // ---- the sidecar is an append-only log: O(1) per install, bounded, torn-tail safe -
+
+    /// A distinct valid store hash per `i` (never equal to [`VALID_KEY`]).
+    fn key_n(i: usize) -> String {
+        let mut key = vec![b'z'; STORE_HASH_LEN];
+        let mut v = i;
+        for slot in key.iter_mut().take(8) {
+            *slot = NIX_BASE32[v % 32];
+            v /= 32;
+        }
+        String::from_utf8(key).unwrap()
+    }
+
+    fn cache_with_cap(root: &Path, cap: usize) -> NarinfoDiskCache {
+        NarinfoDiskCache::with_max_entries(
+            root,
+            std::sync::Arc::new(NoopSource),
+            std::sync::Arc::new(SystemClock),
+            NonZeroUsize::new(cap).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn positive(fetched_at: u64) -> Entry {
+        Entry {
+            kind: EntryKind::Positive,
+            fetched_at,
+            body: GOOD.to_vec(),
+        }
+    }
+
+    /// Warm `cache` with `n` live entries (no `.nic` bodies) and compact the log, as
+    /// a restart over a large cache dir would leave it.
+    fn prefill(cache: &NarinfoDiskCache, n: usize) {
+        {
+            let mut book = cache.shared.book.write().unwrap();
+            for i in 0..n {
+                book.insert(&key_n(i), 1_000 + i as u64, Some(format!("tok-{i}.nar.xz")));
+            }
+        }
+        cache.shared.compact_index(true);
+    }
+
+    fn index_records(root: &Path) -> usize {
+        std::fs::read_to_string(root.join(INDEX_FILE))
+            .unwrap()
+            .lines()
+            .count()
+            - 1
+    }
+
+    /// THE COST BITE: one more install into a cache already holding 20 000 entries
+    /// writes O(1) bytes to the sidecar. RED on a full-index rewrite per install,
+    /// which writes every live line (~1.5 MiB here).
+    #[test]
+    fn one_install_into_a_large_cache_writes_o1_index_bytes() {
+        let root = unique_tmp("index-cost");
+        let cache = cache_with_cap(&root, DEFAULT_MAX_ENTRIES);
+        prefill(&cache, 20_000);
+        let before = cache.shared.index_bytes_written.load(Ordering::Relaxed);
+        cache.shared.install(VALID_KEY, &positive(50_000));
+        let written = cache.shared.index_bytes_written.load(Ordering::Relaxed) - before;
+        assert!(
+            written > 0 && written < 1024,
+            "one install must append O(1) index bytes, wrote {written}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Install + eviction churn at a small cap keeps the log within twice the cap
+    /// plus slack (compaction runs), and the log still replays to the live set.
+    /// RED without compaction: the log grows by two records per install.
+    #[test]
+    fn index_log_stays_bounded_under_install_and_eviction_churn() {
+        let root = unique_tmp("index-bound");
+        let cap = 4;
+        let cache = cache_with_cap(&root, cap);
+        for i in 0..1_000 {
+            cache.shared.install(&key_n(i), &positive(1_000 + i as u64));
+            let records = index_records(&root);
+            assert!(
+                records <= 2 * cap + INDEX_COMPACT_SLACK,
+                "after install {i} the log holds {records} records"
+            );
+        }
+        let replayed = cache.shared.read_sidecar().expect("the log replays");
+        let book = cache.shared.book.read().unwrap();
+        assert_eq!(replayed.lru, book.lru, "the log replays to the live set");
+        assert_eq!(replayed.token_index, book.token_index);
+        drop(book);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A crash mid-append leaves a final line without its newline: it is ignored and
+    /// everything before it (installs AND removals) loads; the restart compaction
+    /// then drops the torn tail so later appends start on a clean line.
+    #[test]
+    fn load_ignores_a_torn_final_record() {
+        let root = unique_tmp("index-torn");
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, b, c) = (key_n(1), key_n(2), key_n(3));
+        let log =
+            format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok-a\n+\t{b}\t200\ttok-b\n-\t{a}\n+\t{c}\t30");
+        std::fs::write(root.join(INDEX_FILE), log).unwrap();
+        let cache = cache_with_cap(&root, 10);
+        {
+            let book = cache.shared.book.read().unwrap();
+            let live: Vec<&str> = book.lru.iter().map(|(_, h)| h.as_str()).collect();
+            assert_eq!(live, [b.as_str()], "a removed, c torn, b loaded");
+            assert_eq!(book.token_index.get("tok-b"), Some(&b));
+        }
+        let compacted = std::fs::read_to_string(root.join(INDEX_FILE)).unwrap();
+        assert_eq!(compacted, format!("{INDEX_MAGIC}\n+\t{b}\t200\ttok-b\n"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Any malformed COMPLETE line, or the old one-line-per-entry format, rejects
+    /// the whole log, so the load falls back to the `.nic` rescan.
+    #[test]
+    fn replay_rejects_a_malformed_line_and_the_v1_format() {
+        let a = key_n(1);
+        for bad in [
+            format!("{INDEX_MAGIC}\n+\t{a}\tnot-a-number\t\n"),
+            format!("{INDEX_MAGIC}\n+\t{a}\t100\n"),
+            format!("{INDEX_MAGIC}\n-\t../etc\n"),
+            format!("{INDEX_MAGIC}\n*\t{a}\n"),
+            format!("{INDEX_MAGIC}\n\n"),
+            format!("NIXP2P-NARINFO-INDEX\t1\n{a}\t100\t\n"),
+        ] {
+            assert!(
+                replay_index(bad.as_bytes()).is_none(),
+                "must reject {bad:?}"
+            );
+        }
+        let good = format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\twith-tab\n");
+        let book = replay_index(good.as_bytes()).expect("a tab inside the token is fine");
+        assert_eq!(book.records[&a].token.as_deref(), Some("tok\twith-tab"));
+    }
+
+    /// Before/after number for the per-install index cost. Run with
+    /// `cargo test -p daemon-core --release --lib bench_1000_installs -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark, run by hand"]
+    fn bench_1000_installs_into_a_50k_entry_cache() {
+        let root = unique_tmp("index-bench");
+        let cache = cache_with_cap(&root, DEFAULT_MAX_ENTRIES);
+        prefill(&cache, 50_000);
+        let started = std::time::Instant::now();
+        for i in 0..1_000 {
+            cache
+                .shared
+                .install(&key_n(50_000 + i), &positive(100_000 + i as u64));
+        }
+        eprintln!(
+            "1000 installs into a 50000-entry cache: {} ms",
+            started.elapsed().as_millis()
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

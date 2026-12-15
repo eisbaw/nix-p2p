@@ -1002,6 +1002,22 @@ fn hash_n(i: usize) -> String {
     String::from_utf8(s).unwrap()
 }
 
+/// The sidecar log's magic line (pinned here: a format change must bump it).
+const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t2";
+
+/// Restart a cache over `dir` (which compacts the sidecar log to one install
+/// record per live entry) and return the sidecar text.
+fn restart_and_read_index(dir: &TempDir, clock: &ManualClock, cap: NonZeroUsize) -> String {
+    let _cache = NarinfoDiskCache::with_max_entries(
+        dir.path(),
+        FakeUpstream::new(Behavior::Missing),
+        Arc::new(clock.clone()),
+        cap,
+    )
+    .unwrap();
+    std::fs::read_to_string(dir.path().join("index")).unwrap()
+}
+
 /// Count the `.nic` entry files under `dir` (the sidecar `index` is not a `.nic`).
 fn count_nic(dir: &TempDir) -> usize {
     std::fs::read_dir(dir.path())
@@ -1141,10 +1157,10 @@ async fn ac2_restart_warms_live_set_from_sidecar_not_a_nic_rescan() {
     // shutdown while keeping the sidecar: a full-`.nic`-rescan would then find ZERO
     // entries, but the sidecar still lists them. On restart the warmed count must
     // still be honoured - installing one more entry over the cap evicts a
-    // (now-phantom) sidecar entry, so the rewritten sidecar keeps exactly `cap`
-    // lines. RED under a mutation that ignores the sidecar and always rescans: the
+    // (now-phantom) sidecar entry, so the sidecar keeps exactly `cap` live
+    // records. RED under a mutation that ignores the sidecar and always rescans: the
     // warmed count would be 0, the new install would NOT evict, and the sidecar
-    // would end with a single line.
+    // would end with a single record.
     let dir = TempDir::new("ac2-sidecar");
     let clock = ManualClock::new(1_000);
     let body = narinfo(
@@ -1169,10 +1185,10 @@ async fn ac2_restart_warms_live_set_from_sidecar_not_a_nic_rescan() {
         }
     }
 
-    // Sidecar is compact: a magic line + one line per live entry.
+    // Sidecar is compact: a magic line + one install record per live entry.
     let sidecar = std::fs::read_to_string(dir.path().join("index")).unwrap();
     let lines: Vec<&str> = sidecar.lines().collect();
-    assert_eq!(lines[0], "NIXP2P-NARINFO-INDEX\t1", "sidecar magic header");
+    assert_eq!(lines[0], INDEX_MAGIC, "sidecar magic header");
     assert_eq!(
         lines.len(),
         1 + 4,
@@ -1203,10 +1219,11 @@ async fn ac2_restart_warms_live_set_from_sidecar_not_a_nic_rescan() {
     let r = cache2.fetch(&StoreHash::new(hash_n(4))).await.unwrap();
     assert_eq!(r.status, 200);
 
-    // The rewritten sidecar keeps exactly `cap` (=4) lines: 3 warmed phantoms + the
-    // new entry. A rescan-only restart would have started empty, not evicted, and
-    // left magic + 1.
-    let sidecar = std::fs::read_to_string(dir.path().join("index")).unwrap();
+    // The sidecar keeps exactly `cap` (=4) live records: 3 warmed phantoms + the new
+    // entry; the next restart compacts it to one line each. A rescan-only restart
+    // would have started empty, not evicted, and left magic + 1.
+    drop(cache2);
+    let sidecar = restart_and_read_index(&dir, &clock, cap);
     assert_eq!(
         sidecar.lines().count(),
         1 + 4,
@@ -1272,4 +1289,95 @@ async fn ac2_lowered_cap_on_restart_trims_the_oldest() {
     for i in 4..6 {
         assert!(entry_file(&dir, &hash_n(i)).exists(), "newest {i} kept");
     }
+}
+
+#[tokio::test]
+async fn ac2_restart_recovers_live_set_and_tokens_from_the_log_alone() {
+    // Every install appends to the sidecar log; a restart replays it. With every
+    // `.nic` deleted a rescan would find nothing, so the exact live set AND each
+    // entry's correlation token surviving the restart proves the log carried them.
+    let dir = TempDir::new("log-restart");
+    let clock = ManualClock::new(1_000);
+    let cap = NonZeroUsize::new(10).unwrap();
+    let upstream = FakeUpstream::new(Behavior::Missing);
+    {
+        let cache = NarinfoDiskCache::with_max_entries(
+            dir.path(),
+            upstream.clone(),
+            Arc::new(clock.clone()),
+            cap,
+        )
+        .unwrap();
+        for i in 0..6 {
+            upstream.set(Behavior::Body(narinfo(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x",
+                &format!("tok-{i}.nar.xz"),
+                "sha256:deadbeef",
+                4096,
+            )));
+            clock.advance(10);
+            let _ = cache.fetch(&StoreHash::new(hash_n(i))).await.unwrap();
+        }
+    }
+    for i in 0..6 {
+        std::fs::remove_file(entry_file(&dir, &hash_n(i))).unwrap();
+    }
+
+    let sidecar = restart_and_read_index(&dir, &clock, cap);
+    let mut expected = format!("{INDEX_MAGIC}\n");
+    for i in 0..6 {
+        let fetched_at = 1_000 + 10 * (i as u64 + 1);
+        expected.push_str(&format!("+\t{}\t{fetched_at}\ttok-{i}.nar.xz\n", hash_n(i)));
+    }
+    assert_eq!(
+        sidecar, expected,
+        "the restart recovered every entry and token from the log, oldest first"
+    );
+}
+
+#[tokio::test]
+async fn eviction_then_restart_does_not_resurrect_evicted_entries() {
+    // Eviction appends a removal record per victim. Restart with a LARGER cap so
+    // the startup trim cannot hide a resurrection: only the 3 survivors may load.
+    let dir = TempDir::new("log-evict");
+    let clock = ManualClock::new(1_000);
+    let body = narinfo(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x",
+        "1abc.nar.xz",
+        "sha256:deadbeef",
+        4096,
+    );
+    {
+        let cache = NarinfoDiskCache::with_max_entries(
+            dir.path(),
+            FakeUpstream::new(Behavior::Body(body)),
+            Arc::new(clock.clone()),
+            NonZeroUsize::new(3).unwrap(),
+        )
+        .unwrap();
+        for i in 0..5 {
+            clock.advance(10);
+            let _ = cache.fetch(&StoreHash::new(hash_n(i))).await.unwrap();
+        }
+    }
+    let log = std::fs::read_to_string(dir.path().join("index")).unwrap();
+    for i in 0..2 {
+        assert!(
+            log.contains(&format!("-\t{}\n", hash_n(i))),
+            "eviction of {i} is logged as a removal record"
+        );
+    }
+
+    let sidecar = restart_and_read_index(&dir, &clock, NonZeroUsize::new(10).unwrap());
+    let live: Vec<&str> = sidecar
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').nth(1).unwrap())
+        .collect();
+    let survivors: Vec<String> = (2..5).map(hash_n).collect();
+    assert_eq!(
+        live, survivors,
+        "evicted entries stay evicted across a restart"
+    );
+    assert_eq!(count_nic(&dir), 3);
 }
