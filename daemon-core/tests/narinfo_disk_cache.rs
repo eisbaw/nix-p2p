@@ -695,6 +695,7 @@ async fn warm_on_disk_daemon_dispatches_signed_nar_hash_after_in_memory_cold_res
             cache_info: CacheInfo::default(),
             catalog: Arc::new(NarCatalog::new()),
             upstream_label: "test-upstream".to_string(),
+            nar_url_base: None,
             correlation: cache.clone(),
             raw_serve: Arc::new(daemon_core::NoRawServe),
             public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),
@@ -727,6 +728,7 @@ async fn warm_on_disk_daemon_dispatches_signed_nar_hash_after_in_memory_cold_res
         cache_info: CacheInfo::default(),
         catalog: Arc::new(NarCatalog::new()), // COLD in memory
         upstream_label: "test-upstream".to_string(),
+        nar_url_base: None,
         correlation: cache2.clone(),
         raw_serve: Arc::new(daemon_core::NoRawServe),
         public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),
@@ -808,6 +810,7 @@ async fn without_persisted_correlation_the_same_request_falls_back_to_upstream_p
         cache_info: CacheInfo::default(),
         catalog: Arc::new(NarCatalog::new()),
         upstream_label: "test-upstream".to_string(),
+        nar_url_base: None,
         correlation: Arc::new(NullCorrelation),
         raw_serve: Arc::new(daemon_core::NoRawServe),
         public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),

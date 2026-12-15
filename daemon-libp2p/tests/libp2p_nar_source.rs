@@ -389,6 +389,7 @@ async fn daemon_discovers_via_libp2p_kad_and_serves_byte_identical_nar_with_clea
         cache_info: CacheInfo::default(),
         catalog: Arc::new(NarCatalog::new()),
         upstream_label: "task160-upstream".to_string(),
+        nar_url_base: None,
         correlation: Arc::new(NullCorrelation),
         raw_serve: Arc::new(daemon_core::NoRawServe),
         public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),

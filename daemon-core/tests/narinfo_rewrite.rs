@@ -61,11 +61,29 @@ impl RawServeDecision for AlwaysRaw {
     }
 }
 
+/// A `RawServeDecision` that always says "no" (no peer holds it).
+struct NeverRaw;
+#[async_trait]
+impl RawServeDecision for NeverRaw {
+    async fn will_serve_raw(&self, _nar_hash: &str) -> bool {
+        false
+    }
+}
+
 /// A raw NAR source keyed on the signed NarHash. `Some(bytes)` serves them;
 /// `None` models a peer that fails mid-transfer.
 struct FakeRawNar {
     by_hash: HashMap<String, Option<Vec<u8>>>,
     seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Default for FakeRawNar {
+    fn default() -> Self {
+        Self {
+            by_hash: HashMap::new(),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 }
 
 #[async_trait]
@@ -130,6 +148,14 @@ impl RawUpstream for Dead {
 }
 
 fn build_app(raw_serve: Arc<dyn RawServeDecision>, nar: Arc<dyn NarSource>) -> Arc<App> {
+    build_app_with_url_base(raw_serve, nar, None)
+}
+
+fn build_app_with_url_base(
+    raw_serve: Arc<dyn RawServeDecision>,
+    nar: Arc<dyn NarSource>,
+    nar_url_base: Option<&str>,
+) -> Arc<App> {
     Arc::new(App {
         narinfo: Arc::new(FixedNarinfo(upstream_narinfo())),
         nar,
@@ -137,6 +163,7 @@ fn build_app(raw_serve: Arc<dyn RawServeDecision>, nar: Arc<dyn NarSource>) -> A
         cache_info: CacheInfo::default(),
         catalog: Arc::new(NarCatalog::new()),
         upstream_label: "test-upstream".to_string(),
+        nar_url_base: nar_url_base.map(str::to_string),
         correlation: Arc::new(daemon_core::NullCorrelation),
         raw_serve,
         public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),
@@ -212,6 +239,36 @@ async fn rewritten_narinfo_is_raw_signed_fields_preserved_and_raw_nar_served() {
         *seen.lock().unwrap(),
         vec![NARHASH.to_string()],
         "the rewritten token dispatched SignedNarHash{{hash=NarHash}}, not UpstreamPath"
+    );
+}
+
+#[tokio::test]
+async fn an_upstream_narinfo_gets_an_absolute_url_but_a_raw_one_does_not() {
+    // No peer serves raw, so the narinfo goes out as the upstream's own: with a base
+    // configured, Nix is pointed straight at the upstream file.
+    let app = build_app_with_url_base(
+        Arc::new(NeverRaw),
+        Arc::new(FakeRawNar::default()),
+        Some("http://127.0.0.1:9"),
+    );
+    let (addr, _daemon) = common::spawn_app(app).await;
+    let narinfo = common::get(addr, "/l30jg5xg904s62jvw5znmr682xpr993c.narinfo").await;
+    assert_eq!(narinfo.status, Some(200));
+    assert_eq!(
+        field(&narinfo.body, "URL").as_deref(),
+        Some("http://127.0.0.1:9/nar/15m2z8ar1r1jm5x7fqblq4s7438ghdmam396l5kwvc25jq8rzxb7.nar.xz"),
+        "the upstream's own narinfo points Nix at the upstream file"
+    );
+    // A narinfo rewritten to raw keeps its RELATIVE url: the daemon, not the upstream,
+    // serves those bytes.
+    let app = build_app(Arc::new(AlwaysRaw), Arc::new(FakeRawNar::default()));
+    let (addr, _daemon) = common::spawn_app(app).await;
+    let narinfo = common::get(addr, "/l30jg5xg904s62jvw5znmr682xpr993c.narinfo").await;
+    assert_eq!(narinfo.status, Some(200));
+    assert_eq!(
+        field(&narinfo.body, "URL").as_deref(),
+        Some(format!("nar/{RAW_TOKEN}").as_str()),
+        "a raw (peer-served) narinfo keeps its relative URL"
     );
 }
 

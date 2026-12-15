@@ -195,6 +195,7 @@ async fn start_daemon(
             want_mass_query: true,
         },
         upstream_label: "http://drill-upstream".to_string(),
+        nar_url_base: None,
         discovery_budget: peer_fabric::DiscoveryBudget::default(),
         envelope: peer_fabric::SafetyEnvelope::default(),
         required_axes: Vec::new(),

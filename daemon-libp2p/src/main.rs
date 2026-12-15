@@ -2521,6 +2521,14 @@ async fn main() -> ExitCode {
         }
     };
 
+    // The same gate as the NAR redirect (Nix can reach the upstream directly); when it
+    // holds, upstream-served narinfos also point Nix straight at the upstream's files.
+    let nar_url_base = nar_redirect_allowed(cfg.profile, cfg.listen, cfg.no_nar_redirect)
+        .ok()
+        .map(|_| upstream.base_url());
+    if let Some(base) = &nar_url_base {
+        println!("daemon-libp2p: narinfo NAR URLs point Nix at {base}");
+    }
     let nar_upstream: Arc<dyn NarSource> =
         if let Err(why) = nar_redirect_allowed(cfg.profile, cfg.listen, cfg.no_nar_redirect) {
             println!("daemon-libp2p: NARs sent upstream are proxied ({why})");
@@ -2559,6 +2567,7 @@ async fn main() -> ExitCode {
             want_mass_query: cfg.want_mass_query,
         },
         upstream_label: cfg.upstream.clone(),
+        nar_url_base,
         // TASK-120 AC#3 (discovery SSOT): derived from `ResourceCaps` (parity-checked against the
         // frozen artifact + advertised by preflight), not an independent `DiscoveryBudget::default()`.
         discovery_budget: ResourceCaps::default().discovery_budget(),

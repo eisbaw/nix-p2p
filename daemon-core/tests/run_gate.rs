@@ -45,6 +45,7 @@ async fn run_config(required_axes: Vec<Axis>) -> RunConfig {
         correlation: Arc::new(NullCorrelation),
         cache_info: cache_info(),
         upstream_label: "http://127.0.0.1:9".to_string(),
+        nar_url_base: None,
         discovery_budget: DiscoveryBudget::default(),
         envelope: SafetyEnvelope::default(),
         required_axes,
