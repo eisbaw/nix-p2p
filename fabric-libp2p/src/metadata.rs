@@ -137,12 +137,9 @@ impl SwarmHandle {
         // TASK-335: past the peer's RTT timeout an unanswered request marks it suspect (not
         // a candidate, not worth a raw rewrite) while the request keeps running; any answer
         // clears it. A peer frozen a moment ago is caught here, long before ping liveness.
-        // A busy healthy peer may be marked suspect too: that costs a peer win, never a
-        // penalty (the path goes upstream, as without nix-p2p).
         let rtt_timeout = self
             .lan_rtt_timeout(&peer)
             .unwrap_or(LAN_SUSPECT_AFTER_UNMEASURED);
-        let started = std::time::Instant::now();
         let exchange = async {
             tokio::pin!(exchange);
             tokio::select! {
@@ -157,7 +154,7 @@ impl SwarmHandle {
         match tokio::time::timeout(LAN_METADATA_TIMEOUT, exchange).await {
             Ok(Ok(answer)) => {
                 self.clear_metadata_backoff(peer);
-                self.liveness().metadata_answered(peer, started.elapsed());
+                self.liveness().answered(peer);
                 answer
             }
             Ok(Err(())) | Err(_) => {

@@ -43,9 +43,6 @@ struct State {
     /// A LAN metadata request to it went unanswered past its RTT timeout; cleared by the
     /// next answer of any kind (metadata or ping).
     suspect: bool,
-    /// Smoothed time its LAN metadata answers took (each sample capped at
-    /// [`METADATA_SAMPLE_CAP`]): how slow a busy but healthy peer answers right now.
-    metadata_srtt: Option<Duration>,
 }
 
 impl State {
@@ -73,22 +70,6 @@ pub const RTT_TIMEOUT_FLOOR: Duration = Duration::from_millis(20);
 /// max([`RTT_TIMEOUT_FLOOR`], 4 x smoothed RTT): a 100 ms WireGuard peer gets 400 ms.
 pub fn rtt_timeout(srtt: Duration) -> Duration {
     (srtt * 4).max(RTT_TIMEOUT_FLOOR)
-}
-
-/// A metadata answer slower than this counts as this slow: one answer that waited for an
-/// on-demand admission (seconds) must not stretch the suspect timeout for long.
-pub const METADATA_SAMPLE_CAP: Duration = Duration::from_millis(250);
-/// The suspect timeout never exceeds this: past one ping interval, `overdue` and the pings
-/// catch a frozen peer anyway.
-pub const SUSPECT_AFTER_MAX: Duration = PING_INTERVAL;
-
-/// When an unanswered metadata request makes a peer suspect: its RTT timeout, or 4 x how
-/// long its metadata answers take lately when that is longer (a busy peer answers in tens
-/// of milliseconds where its pings say 1 ms), at most [`SUSPECT_AFTER_MAX`].
-pub fn suspect_after(rtt_timeout: Duration, metadata_srtt: Option<Duration>) -> Duration {
-    metadata_srtt
-        .map_or(rtt_timeout, |answers| rtt_timeout.max(answers * 4))
-        .min(SUSPECT_AFTER_MAX)
 }
 
 fn smooth(previous: Option<Duration>, sample: Duration) -> Duration {
@@ -203,21 +184,6 @@ impl PeerLiveness {
         if let Some(s) = peers.get_mut(&peer) {
             s.suspect = false;
         }
-    }
-
-    /// `peer` answered a LAN metadata request after `took`: no longer suspect, and the
-    /// answer time feeds its suspect timeout.
-    pub fn metadata_answered(&self, peer: PeerId, took: Duration) {
-        self.with(peer, |s| {
-            s.suspect = false;
-            s.metadata_srtt = Some(smooth(s.metadata_srtt, took.min(METADATA_SAMPLE_CAP)));
-        });
-    }
-
-    /// Smoothed metadata answer time, if any metadata request was answered.
-    pub fn metadata_srtt(&self, peer: &PeerId) -> Option<Duration> {
-        let peers = self.peers.lock().expect("peer liveness poisoned");
-        peers.get(peer).and_then(|s| s.metadata_srtt)
     }
 
     pub fn is_suspect(&self, peer: &PeerId) -> bool {
@@ -452,40 +418,6 @@ mod tests {
             "NAR bytes do not show its metadata service answers"
         );
         live.answered(p);
-        assert!(!live.is_suspect(&p));
-    }
-
-    /// A 1 ms LAN peer that answers metadata in ~60 ms under load is not made suspect at
-    /// 20 ms; the timeout stays bounded, and a ping does not undo what answers measured.
-    #[test]
-    fn the_suspect_timeout_follows_slow_metadata_answers() {
-        let live = PeerLiveness::default();
-        let p = PeerId::random();
-        live.ping_ok(p, Duration::from_millis(1));
-        let rtt = rtt_timeout(live.srtt(&p).unwrap());
-        assert_eq!(
-            suspect_after(rtt, live.metadata_srtt(&p)),
-            RTT_TIMEOUT_FLOOR
-        );
-        for _ in 0..20 {
-            live.metadata_answered(p, Duration::from_millis(60));
-        }
-        let busy = suspect_after(rtt, live.metadata_srtt(&p));
-        assert!(busy >= Duration::from_millis(200), "{busy:?}");
-        live.ping_ok(p, Duration::from_millis(1));
-        assert_eq!(suspect_after(rtt, live.metadata_srtt(&p)), busy);
-        // One answer that waited out an on-demand admission counts as METADATA_SAMPLE_CAP.
-        live.metadata_answered(p, Duration::from_secs(20));
-        assert!(suspect_after(rtt, live.metadata_srtt(&p)) <= SUSPECT_AFTER_MAX);
-        assert_eq!(
-            suspect_after(Duration::from_secs(3), None),
-            SUSPECT_AFTER_MAX
-        );
-        // A metadata answer clears suspect; NAR data still does not.
-        live.mark_suspect(p);
-        live.data_received(p);
-        assert!(live.is_suspect(&p));
-        live.metadata_answered(p, Duration::from_millis(5));
         assert!(!live.is_suspect(&p));
     }
 
