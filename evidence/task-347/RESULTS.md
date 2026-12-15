@@ -79,3 +79,14 @@ Phases (cold, 4cb1bb9, 1 ms): Nix's narinfo phase ends later through the daemon 
 end) is SHORTER through the daemon's 302s (none 2063-2790 ms, direct 2617-3344 ms). So the
 fresh-connection-after-302 hypothesis is not what costs: the residual cold cost is in the narinfo
 phase (~1-2 upstream RTTs), and the NAR phase gains it back.
+
+## 2026-12-15 evening: load-invalid runs (kept as a record, do not cite)
+Two attempts to measure with other host work present are INVALID and are recorded so
+nobody re-cites them: the sampling-off A/B (exp-abs a724b04) ran while a Linux kernel
+build loaded the host 2 -> 25 (mpv none rounds 102-160%, median 124%; the graphviz leg
+112/109% at load 15-33); a small-paired baseline (1c6af44) at load 27-35 gave
+none 106%, frozen 117% with rounds 96-140%. Host load, not nix-p2p, dominates these
+numbers; the mpv sampling A/B and the frozen/none baselines must be re-run quiet.
+Panel experiments still queued: upstream bandwidth sampling off (branch a724b04),
+no public head start (TASK-391, 13df355, gates green under load: 90 suites except
+one restart test fixed by settling the background write, a3dd362).
