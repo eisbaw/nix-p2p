@@ -4,7 +4,7 @@ title: A raw-rewritten NAR URL is lost on daemon restart
 status: To Do
 assignee: []
 created_date: '2026-12-04T10:15:00Z'
-updated_date: '2026-12-14T23:41:00Z'
+updated_date: '2026-12-15T00:26:00Z'
 labels:
   - reliability
   - lan-share
@@ -30,4 +30,6 @@ Found in the TASK-338 review (review-gpt, review-opus; review-argon noted it). W
 
 <!-- SECTION:NOTES:BEGIN -->
 2026-12-14 multi-model review re-confirmed this at a48e003 (Astra 6.2 #8): server.rs:220-238,449-473 records rw.url_token only in the in-memory catalog; the disk cache indexes the original compressed token; daemon-core/tests/narinfo_disk_cache.rs:556-618 uses NoRawServe both sides so misses it. Test rewrite -> restart -> NAR-only request.
+
+Cross-model review of task-353 (#7): after a restart raw_fallback's in-memory catalog misses the store path and UpstreamRawNar delegates the synthetic raw URL to the plain upstream -> 404 again. Fix here: fill the catalog from persisted correlation, or carry the store path in the correlation.
 <!-- SECTION:NOTES:END -->
