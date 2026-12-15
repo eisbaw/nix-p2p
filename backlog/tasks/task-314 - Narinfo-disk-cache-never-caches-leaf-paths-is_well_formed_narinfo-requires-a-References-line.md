@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: 2026-10-07 05:32
-updated_date: '2026-12-14T23:41:00Z'
+updated_date: '2026-12-15T00:41:00Z'
 labels:
   - bug
   - performance
@@ -34,8 +34,8 @@ Nix treats a missing References as the empty set. The signature fingerprint Nix 
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A narinfo with an absent or empty References line is cached and served from the disk cache; unit tests use both real body shapes.
-- [ ] #2 `public_allowlist::prove_public` accepts an absent References line as the empty set, verifying the signature over the fingerprint with empty references. The pinned test `guard_missing_field_bites_absent_references` is deliberately inverted, and other missing required fields (StorePath, NarHash, NarSize, Sig) are still rejected.
+- [x] #1 A narinfo with an absent or empty References line is cached and served from the disk cache; unit tests use both real body shapes.
+- [x] #2 `public_allowlist::prove_public` accepts an absent References line as the empty set, verifying the signature over the fingerprint with empty references. The pinned test `guard_missing_field_bites_absent_references` is deliberately inverted, and other missing required fields (StorePath, NarHash, NarSize, Sig) are still rejected.
 - [ ] #3 `just live-overhead narinfo` on texlive paths shows a second request for the same leaf path served from the disk cache (latency at the control level, no `not cacheable` journal line).
 <!-- AC:END -->
 
@@ -43,4 +43,6 @@ Nix treats a missing References as the empty set. The signature fingerprint Nix 
 
 <!-- SECTION:NOTES:BEGIN -->
 2026-12-14 multi-model review re-confirmed this at a48e003 (Astra 6.2 #13): daemon-core/tests/real-corpus/coreutils.narinfo omits References and is rejected by both prove_public and the disk validator; the real-corpus test does not exercise these gates. Use that fixture through proof, cache install and cache hit.
+
+Merged ef6407c (commit c182c91). AC#1/#2: real signed coreutils narinfo (absent References) proves, is cacheable, repeat served from disk (upstream hits 1); with the old rule the repeat test gets 2 hits and the proof test panics. guard_missing_field_bites_absent_references replaced by an_absent_references_line_is_the_empty_set (a forged reference still BadSignature). Gates: just fmt-check, clippy, cargo-test 90 suites 1231 passed 0 failed. AC#3 open: needs just live-overhead narinfo on the deployed host (owner).
 <!-- SECTION:NOTES:END -->
