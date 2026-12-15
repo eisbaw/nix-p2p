@@ -81,9 +81,8 @@ dhat = { version = "0.3", optional = true }
 tracing = "0.1"
 # Raw-NAR fallback (TASK-353, daemon-core/src/raw_fallback.rs): a raw narinfo the daemon
 # handed out is backed by the upstream's compressed file, decompressed here. zstd (the
-# cache.nixos.org default) is already in the tree via peer-fabric; lzma-rs is pure Rust (xz).
+# cache.nixos.org default) is already in the tree via peer-fabric.
 zstd = "0.13"
-lzma-rs = "0.3"
 
 [features]
 # Opt-in heap profiling for the `claim_wire_load` example (TASK-253 `just profile-ram`).

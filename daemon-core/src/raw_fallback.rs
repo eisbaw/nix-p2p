@@ -8,12 +8,16 @@
 //! * [`BoundedRawPeer`] bounds the peer: headers within [`RAW_PEER_HEADERS_WITHIN`], then no
 //!   body gap longer than [`RAW_PEER_BODY_IDLE`]. A peer over either bound is left for the
 //!   upstream; a body that stalls after bytes went to Nix is continued from the upstream at
-//!   the same offset (the bytes are the same NAR, Nix checks NarHash over all of them).
+//!   the same offset.
 //! * [`UpstreamRawNar`] produces the promised raw bytes from the upstream: it fetches the
 //!   upstream's narinfo for the same store path, requires the same NarHash and NarSize,
-//!   streams the compressed file it names, decompresses it and checks NarSize and NarHash
-//!   before the body ends (a mismatch ends the body with an error, never a clean EOF).
-//!   The upstream answering 404 (a custom path) is passed on as 404, which Nix falls back on.
+//!   streams the file it names (uncompressed or zstd) and decompresses it, never past
+//!   NarSize. The upstream answering 404 (a custom path) is passed on as 404, which Nix
+//!   falls back on at once; so is an upstream file in any other compression (xz decoders
+//!   buffer the whole NAR).
+//! * Every raw response goes out through [`VerifiedRawBody`]: the bytes Nix receives (peer
+//!   prefix and upstream continuation alike) must be exactly NarSize bytes hashing to
+//!   NarHash, else the body ends with an error, never a clean EOF.
 //!
 //! Privacy: the upstream is asked for the store path only after the LAN could not serve it
 //! (the peer failed, was over its bound, or no live peer lists it), the same rule as the
@@ -22,7 +26,7 @@
 use std::io::{self, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -61,7 +65,6 @@ pub struct UpstreamFile {
 pub enum Codec {
     None,
     Zstd,
-    Xz,
 }
 
 /// Why the upstream cannot back a raw NAR.
@@ -94,7 +97,6 @@ pub fn upstream_file(
     let codec = match compression.as_str() {
         "none" => Codec::None,
         "zstd" => Codec::Zstd,
-        "xz" => Codec::Xz,
         other => return Err(NoUpstreamFile::Unsupported(other.to_owned())),
     };
     Ok(UpstreamFile {
@@ -174,17 +176,17 @@ impl Read for ChannelReader {
     }
 }
 
-/// Blocking `Write` of the decoded NAR: hashes and counts every byte, drops the first
-/// `skip` (already sent by a peer), forwards the rest.
-struct VerifyingSink {
+/// Blocking `Write` of the decoded NAR: fails once it exceeds `limit` (NarSize: the
+/// decompression bound), drops the first `skip` bytes (already sent by a peer), forwards
+/// the rest.
+struct SkippingSink {
     tx: tokio::sync::mpsc::Sender<Chunk>,
-    hasher: Sha256,
     written: u64,
     limit: u64,
     skip: u64,
 }
 
-impl Write for VerifyingSink {
+impl Write for SkippingSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.written += buf.len() as u64;
         if self.written > self.limit {
@@ -193,7 +195,6 @@ impl Write for VerifyingSink {
                 "upstream NAR is longer than its NarSize",
             ));
         }
-        self.hasher.update(buf);
         let skipped = (self.skip.min(buf.len() as u64)) as usize;
         self.skip -= skipped as u64;
         if skipped < buf.len() {
@@ -209,39 +210,121 @@ impl Write for VerifyingSink {
     }
 }
 
-/// Decode `input` with `codec` into `sink`; then check NarSize and NarHash.
-fn decode_and_verify(
-    codec: Codec,
-    input: ChannelReader,
-    mut sink: VerifyingSink,
-    want: NarHashKey,
-) -> io::Result<()> {
+/// Decode `input` with `codec` into `sink`.
+fn decode(codec: Codec, input: ChannelReader, mut sink: SkippingSink) -> io::Result<()> {
     let mut input = io::BufReader::new(input);
     match codec {
         Codec::None => {
             io::copy(&mut input, &mut sink)?;
         }
         Codec::Zstd => zstd::stream::copy_decode(&mut input, &mut sink)?,
-        Codec::Xz => lzma_rs::xz_decompress(&mut input, &mut sink)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("xz: {e}")))?,
-    }
-    if sink.written != sink.limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "upstream NAR has {} bytes, NarSize is {}",
-                sink.written, sink.limit
-            ),
-        ));
-    }
-    let got = NarHashKey::from_sha256_bytes(sink.hasher.finalize().into());
-    if got != want {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("upstream NAR hashes to {got}, narinfo promised {want}"),
-        ));
     }
     Ok(())
+}
+
+/// The body Nix receives for a raw NAR. Its Content-Length is NarSize, so hyper stops
+/// polling after the last byte and an error after it would never reach Nix; hence the
+/// last chunk is held back until EOF and released only if the whole body is NarSize bytes
+/// hashing to NarHash. A byte past NarSize fails the body before it is forwarded.
+struct VerifiedRawBody {
+    inner: NarBody,
+    want: NarHashKey,
+    nar_size: u64,
+    hasher: Sha256,
+    sent: u64,
+    held: Option<Bytes>,
+    done: bool,
+}
+
+impl VerifiedRawBody {
+    /// End the body with `why`; the held chunk is never released.
+    fn fail(&mut self, why: String) -> io::Error {
+        eprintln!("daemon: raw NAR {}: {why}", self.want);
+        self.done = true;
+        self.held = None;
+        io::Error::new(io::ErrorKind::InvalidData, why)
+    }
+}
+
+impl Body for VerifiedRawBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        let this = self.get_mut();
+        while !this.done {
+            let data = match ready!(Pin::new(&mut this.inner).poll_frame(cx)) {
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(data) if !data.is_empty() => data,
+                    _ => continue,
+                },
+                Some(Err(error)) => {
+                    this.done = true;
+                    this.held = None;
+                    return Poll::Ready(Some(Err(error)));
+                }
+                None => {
+                    this.done = true;
+                    if this.sent != this.nar_size {
+                        let why =
+                            format!("body has {} bytes, NarSize is {}", this.sent, this.nar_size);
+                        return Poll::Ready(Some(Err(this.fail(why))));
+                    }
+                    let got = NarHashKey::from_sha256_bytes(
+                        std::mem::take(&mut this.hasher).finalize().into(),
+                    );
+                    if got != this.want {
+                        let why = format!("body hashes to {got}, narinfo promised {}", this.want);
+                        return Poll::Ready(Some(Err(this.fail(why))));
+                    }
+                    return Poll::Ready(this.held.take().map(|last| Ok(Frame::data(last))));
+                }
+            };
+            this.sent += data.len() as u64;
+            if this.sent > this.nar_size {
+                let why = format!("body is longer than its NarSize {}", this.nar_size);
+                return Poll::Ready(Some(Err(this.fail(why))));
+            }
+            this.hasher.update(&data);
+            if let Some(previous) = this.held.replace(data) {
+                return Poll::Ready(Some(Ok(Frame::data(previous))));
+            }
+        }
+        Poll::Ready(None)
+    }
+}
+
+/// A raw NAR response as Nix receives it: Content-Length NarSize, body checked by
+/// [`VerifiedRawBody`]. A non-200 passes unchanged.
+fn verified(response: UpstreamResponse, want: NarHashKey, nar_size: u64) -> UpstreamResponse {
+    if response.status != 200 {
+        return response;
+    }
+    let mut headers = response.headers;
+    headers.insert(http::header::CONTENT_LENGTH, nar_size.into());
+    UpstreamResponse {
+        status: 200,
+        headers,
+        body: VerifiedRawBody {
+            inner: response.body,
+            want,
+            nar_size,
+            hasher: Sha256::new(),
+            sent: 0,
+            held: None,
+            done: false,
+        }
+        .boxed(),
+    }
+}
+
+/// The NarHash a raw key promises, in the form the bytes are checked against.
+fn promised_hash(hash: &crate::source::NarHash) -> Result<NarHashKey, SourceError> {
+    NarHashKey::try_from(hash)
+        .map_err(|e| SourceError::Upstream(format!("raw NAR key {}: {e}", hash.as_str())))
 }
 
 /// The upstream's own narinfo and file endpoints, as [`UpstreamRawNar`] needs them.
@@ -279,12 +362,14 @@ impl UpstreamRawNar {
         }
     }
 
-    /// The raw NAR `key` names, from the upstream, without its first `skip` bytes. `Ok(404)`
+    /// The raw NAR `key` names (NarHash `want`), from the upstream, without its first `skip`
+    /// bytes and unverified (the caller wraps the whole response in [`verified`]). `Ok(404)`
     /// when the upstream does not hold that NAR. `None` when the daemon does not know the
     /// store path behind the raw token (the caller keeps its old path).
     async fn open(
         &self,
         key: &NarKey,
+        want: NarHashKey,
         nar_size: u64,
         skip: u64,
         budget: Option<Duration>,
@@ -296,7 +381,7 @@ impl UpstreamRawNar {
             .and_then(|meta| meta.store_path)
             .and_then(|path| store_hash_of(&path))?;
         Some(
-            self.open_store_hash(hash, &store_hash, nar_size, skip, budget)
+            self.open_store_hash(hash, want, &store_hash, nar_size, skip, budget)
                 .await,
         )
     }
@@ -304,13 +389,12 @@ impl UpstreamRawNar {
     async fn open_store_hash(
         &self,
         hash: &crate::source::NarHash,
+        want: NarHashKey,
         store_hash: &StoreHash,
         nar_size: u64,
         skip: u64,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
-        let want = NarHashKey::try_from(hash)
-            .map_err(|e| SourceError::Upstream(format!("raw NAR key {}: {e}", hash.as_str())))?;
         let narinfo = self.narinfo.fetch_within(store_hash, budget).await?;
         if narinfo.status != 200 {
             eprintln!(
@@ -391,9 +475,8 @@ impl UpstreamRawNar {
             }
         });
         tokio::task::spawn_blocking(move || {
-            let sink = VerifyingSink {
+            let sink = SkippingSink {
                 tx: out_tx.clone(),
-                hasher: Sha256::new(),
                 written: 0,
                 limit: nar_size,
                 skip,
@@ -402,18 +485,16 @@ impl UpstreamRawNar {
                 rx: in_rx,
                 buf: Bytes::new(),
             };
-            if let Err(error) = decode_and_verify(codec, reader, sink, want) {
+            if let Err(error) = decode(codec, reader, sink) {
                 if error.kind() != io::ErrorKind::BrokenPipe {
                     eprintln!("daemon: raw NAR {want} from upstream failed: {error}");
                 }
                 let _ = out_tx.blocking_send(Err(error));
             }
         });
-        let mut headers = http::HeaderMap::new();
-        headers.insert(http::header::CONTENT_LENGTH, (nar_size - skip).into());
         UpstreamResponse {
             status: 200,
-            headers,
+            headers: http::HeaderMap::new(),
             body: channel_body(out_rx),
         }
     }
@@ -435,10 +516,11 @@ impl NarSource for UpstreamRawNar {
         expected_size: Option<u64>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
-        if let Some(nar_size) = expected_size
-            && let Some(result) = self.open(key, nar_size, 0, budget).await
-        {
-            return result;
+        if let (Some((hash, _)), Some(nar_size)) = (raw_key(key), expected_size) {
+            let want = promised_hash(hash)?;
+            if let Some(result) = self.open(key, want, nar_size, 0, budget).await {
+                return result.map(|response| verified(response, want, nar_size));
+            }
         }
         self.other.resolve_within(key, expected_size, budget).await
     }
@@ -463,7 +545,13 @@ impl BoundedRawPeer {
     }
 
     /// Forward the peer's body; when it stalls or fails, continue from the upstream.
-    fn continued(&self, peer: UpstreamResponse, key: NarKey, nar_size: u64) -> UpstreamResponse {
+    fn continued(
+        &self,
+        peer: UpstreamResponse,
+        key: NarKey,
+        want: NarHashKey,
+        nar_size: u64,
+    ) -> UpstreamResponse {
         let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(CHANNEL_DEPTH);
         let upstream = self.upstream.clone();
         let idle = self.body_idle;
@@ -480,7 +568,8 @@ impl BoundedRawPeer {
                     Ok(Some(Ok(frame))) => {
                         if let Ok(data) = frame.into_data() {
                             sent += data.len() as u64;
-                            if tx.send(Ok(data)).await.is_err() {
+                            // Past NarSize the verified body has already failed.
+                            if tx.send(Ok(data)).await.is_err() || sent > nar_size {
                                 return;
                             }
                         }
@@ -494,7 +583,7 @@ impl BoundedRawPeer {
                 "daemon: peer NAR body stopped after {sent} of {nar_size} bytes ({why}); \
                  continuing from the upstream"
             );
-            let opened = upstream.open(&key, nar_size, sent, None).await;
+            let opened = upstream.open(&key, want, nar_size, sent, None).await;
             match opened {
                 Some(Ok(mut rest)) if rest.status == 200 => {
                     while let Some(frame) = rest.body.frame().await {
@@ -525,11 +614,12 @@ impl BoundedRawPeer {
                 }
             }
         });
-        UpstreamResponse {
+        let response = UpstreamResponse {
             status,
             headers,
             body: channel_body(rx),
-        }
+        };
+        verified(response, want, nar_size)
     }
 }
 
@@ -549,9 +639,10 @@ impl NarSource for BoundedRawPeer {
         expected_size: Option<u64>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
-        let (Some(_), Some(nar_size)) = (raw_key(key), expected_size) else {
+        let (Some((hash, _)), Some(nar_size)) = (raw_key(key), expected_size) else {
             return self.peer.resolve_within(key, expected_size, budget).await;
         };
+        let want = promised_hash(hash)?;
         let started = Instant::now();
         let headers = tokio::time::timeout(
             self.headers_within,
@@ -569,7 +660,7 @@ impl NarSource for BoundedRawPeer {
                     headers_ms = started.elapsed().as_millis() as u64,
                     "RAW-PEER-HEADERS"
                 );
-                Ok(self.continued(response, key.clone(), nar_size))
+                Ok(self.continued(response, key.clone(), want, nar_size))
             }
             Ok(other) => other,
         }
@@ -678,11 +769,12 @@ mod tests {
         }
     }
 
-    /// A p2p source that fails, hangs, or sends `prefix` and then stalls.
+    /// A p2p source that fails, hangs, sends chunks and ends, or sends chunks and stalls.
     enum Peer {
         Fails,
         Hangs,
-        StallsAfter(Vec<u8>),
+        Sends(Vec<Vec<u8>>),
+        StallsAfter(Vec<Vec<u8>>),
     }
 
     #[async_trait]
@@ -695,12 +787,17 @@ mod tests {
             match self {
                 Peer::Fails => Err(SourceError::Unreachable("peer declined".into())),
                 Peer::Hangs => std::future::pending().await,
-                Peer::StallsAfter(prefix) => {
+                Peer::Sends(chunks) | Peer::StallsAfter(chunks) => {
                     let (tx, rx) = tokio::sync::mpsc::channel(1);
-                    let prefix = Bytes::from(prefix.clone());
+                    let chunks: Vec<Bytes> = chunks.iter().cloned().map(Bytes::from).collect();
+                    let stalls = matches!(self, Peer::StallsAfter(_));
                     tokio::spawn(async move {
-                        tx.send(Ok(prefix)).await.ok();
-                        std::future::pending::<()>().await;
+                        for chunk in chunks {
+                            tx.send(Ok(chunk)).await.ok();
+                        }
+                        if stalls {
+                            std::future::pending::<()>().await;
+                        }
                         drop(tx);
                     });
                     Ok(UpstreamResponse {
@@ -734,6 +831,45 @@ mod tests {
         Ok(response.body.collect().await?.to_bytes().to_vec())
     }
 
+    /// The bytes a body delivers before it ends, and how it ends.
+    async fn delivered(response: UpstreamResponse) -> (Vec<u8>, Result<(), io::Error>) {
+        let mut body = response.body;
+        let mut out = Vec::new();
+        while let Some(frame) = body.frame().await {
+            match frame {
+                Ok(frame) => out.extend_from_slice(&frame.into_data().unwrap_or_default()),
+                Err(error) => return (out, Err(error)),
+            }
+        }
+        (out, Ok(()))
+    }
+
+    /// `peer` under the raw-NAR bounds (a short body gap), continued from an upstream that
+    /// holds `raw` as zstd.
+    fn bounded(peer: Peer, raw: &[u8]) -> BoundedRawPeer {
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo,
+            Arc::new(files),
+            catalog_for(raw),
+            Arc::new(Peer::Fails),
+        ));
+        let mut bounded = BoundedRawPeer::new(Arc::new(peer), upstream);
+        bounded.body_idle = Duration::from_millis(50);
+        bounded
+    }
+
+    fn chunks_of(bytes: &[u8]) -> Vec<Vec<u8>> {
+        bytes.chunks(50_000).map(<[u8]>::to_vec).collect()
+    }
+
     fn zstd_of(raw: &[u8]) -> Vec<u8> {
         zstd::encode_all(raw, 3).unwrap()
     }
@@ -758,11 +894,13 @@ mod tests {
             upstream_file(&narinfo, &nar_hash(b"other"), raw.len() as u64),
             Err(NoUpstreamFile::OtherNar)
         );
-        let bz = upstream_narinfo(&raw, "nar/f.nar.bz2", "bzip2");
-        assert_eq!(
-            upstream_file(&bz, &want, raw.len() as u64),
-            Err(NoUpstreamFile::Unsupported("bzip2".into()))
-        );
+        for compression in ["bzip2", "xz"] {
+            let other = upstream_narinfo(&raw, "nar/f.nar.other", compression);
+            assert_eq!(
+                upstream_file(&other, &want, raw.len() as u64),
+                Err(NoUpstreamFile::Unsupported(compression.into()))
+            );
+        }
         assert_eq!(store_hash_of(STORE_PATH).unwrap().as_str().len(), 32);
         assert!(store_hash_of("/nix/store/short-x").is_none());
     }
@@ -794,28 +932,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xz_and_uncompressed_upstream_files_back_a_raw_url_too() {
+    async fn an_uncompressed_upstream_file_backs_a_raw_url_too() {
         let raw = nar();
-        let mut xz = Vec::new();
-        lzma_rs::xz_compress(&mut io::Cursor::new(&raw), &mut xz).unwrap();
-        for (url, compression, file) in [
-            ("nar/f.nar.xz", "xz", xz),
-            ("nar/f.nar", "none", raw.clone()),
-        ] {
-            let narinfo = Arc::new(Narinfos {
-                body: Some(upstream_narinfo(&raw, url, compression)),
-                asked: Mutex::new(Vec::new()),
-            });
-            let files = Files {
-                token: url.trim_start_matches("nar/").into(),
-                file,
-            };
-            let response = chain(Peer::Fails, narinfo, files, &raw)
-                .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
-                .await
-                .expect("served");
-            assert_eq!(body_of(response).await.unwrap(), raw, "{compression}");
-        }
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar", "none")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar".into(),
+            file: raw.clone(),
+        };
+        let response = chain(Peer::Fails, narinfo, files, &raw)
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("served");
+        assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    /// An xz upstream file is not decoded (the decoder would buffer the whole NAR): Nix
+    /// gets the 404 it falls back on at once.
+    #[tokio::test]
+    async fn an_xz_upstream_file_is_a_404() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.xz", "xz")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.xz".into(),
+            file: b"xz bytes".to_vec(),
+        };
+        let response = chain(Peer::Fails, narinfo, files, &raw)
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("answered");
+        assert_eq!(response.status, 404);
     }
 
     /// A custom path: the upstream has no narinfo, so Nix gets a 404 it falls back on.
@@ -899,7 +1050,7 @@ mod tests {
             Arc::new(Peer::Fails),
         ));
         let mut bounded = BoundedRawPeer::new(
-            Arc::new(Peer::StallsAfter(raw[..70_001].to_vec())),
+            Arc::new(Peer::StallsAfter(vec![raw[..70_001].to_vec()])),
             upstream,
         );
         bounded.body_idle = Duration::from_millis(50);
@@ -908,6 +1059,73 @@ mod tests {
             .await
             .expect("headers");
         assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn a_whole_peer_nar_is_released_once_it_verifies() {
+        let raw = nar();
+        let response = bounded(Peer::Sends(chunks_of(&raw)), &raw)
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("headers");
+        assert_eq!(
+            response.headers[http::header::CONTENT_LENGTH],
+            raw.len().to_string().as_str()
+        );
+        assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    /// A peer that sends exactly NarSize bytes with the wrong hash: the body ends with an
+    /// error and its last chunk is held back (hyper stops polling once Content-Length bytes
+    /// went out, so an error after them would never reach Nix).
+    #[tokio::test]
+    async fn a_peer_nar_with_other_bytes_ends_in_an_error_before_its_last_chunk() {
+        let raw = nar();
+        let mut wrong = raw.clone();
+        wrong[1000] ^= 1;
+        let response = bounded(Peer::Sends(chunks_of(&wrong)), &raw)
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("headers");
+        let (got, end) = delivered(response).await;
+        let error = end.expect_err("hash mismatch");
+        assert!(error.to_string().contains("narinfo promised"), "{error}");
+        assert!(got.len() < raw.len(), "{} bytes delivered", got.len());
+    }
+
+    /// The check covers what Nix receives: a corrupted peer prefix followed by the
+    /// upstream's correct suffix is an error, not a clean EOF.
+    #[tokio::test]
+    async fn a_corrupted_peer_prefix_continued_from_the_upstream_ends_in_an_error() {
+        let raw = nar();
+        let mut wrong = raw[..70_001].to_vec();
+        wrong[1000] ^= 1;
+        let response = bounded(Peer::StallsAfter(vec![wrong]), &raw)
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("headers");
+        let (got, end) = delivered(response).await;
+        let error = end.expect_err("hash mismatch");
+        assert!(error.to_string().contains("narinfo promised"), "{error}");
+        assert!(got.len() < raw.len(), "{} bytes delivered", got.len());
+    }
+
+    #[tokio::test]
+    async fn a_peer_sending_more_than_nar_size_ends_in_an_error() {
+        let raw = nar();
+        let mut chunks = chunks_of(&raw);
+        chunks.push(b"one byte too many".to_vec());
+        let response = bounded(Peer::StallsAfter(chunks), &raw)
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("headers");
+        let (got, end) = delivered(response).await;
+        let error = end.expect_err("too long");
+        assert!(
+            error.to_string().contains("longer than its NarSize"),
+            "{error}"
+        );
+        assert!(got.len() <= raw.len(), "{} bytes delivered", got.len());
     }
 
     #[tokio::test]

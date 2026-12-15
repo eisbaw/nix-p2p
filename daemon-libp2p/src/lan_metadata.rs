@@ -1001,8 +1001,16 @@ impl LocalLanMetadata {
     }
 
     /// Pre-sign the persisted (already verified) aliases whose provider record is in
-    /// `published`, so they are servable without a first lookup.
+    /// `published` and that are not answered yet, so they are servable without a first
+    /// lookup.
     async fn sign_persisted_aliases(&self, published: &HashSet<NarHashKey>) {
+        let answered: HashSet<String> = self
+            .answers
+            .lock()
+            .expect("LAN answer cache poisoned")
+            .keys()
+            .cloned()
+            .collect();
         let paths: Vec<PathBuf> = self
             .aliases
             .paths
@@ -1010,6 +1018,15 @@ impl LocalLanMetadata {
             .expect("LAN aliases poisoned")
             .values()
             .filter(|alias| published.contains(&alias.key))
+            .filter(|alias| {
+                alias
+                    .path
+                    .as_path()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(indexable_name)
+                    .is_none_or(|hash| !answered.contains(hash))
+            })
             .map(|alias| alias.path.as_path().to_path_buf())
             .filter(|path| path.exists())
             .collect();
@@ -1237,13 +1254,15 @@ impl LocalLanMetadata {
         fabric_libp2p::metadata::LanMetadataServer::new(tokio::spawn(async move {
             let period = Duration::from_secs((source.ttl_secs / 3).clamp(1, 300));
             // The first renewal runs in the store index task, before persisted aliases are
-            // advertised (start_store_index).
+            // advertised (start_store_index). A later one advertises the aliases whose
+            // publication succeeds only now.
             let mut interval =
                 tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
-                source.refresh().await;
+                let published = source.refresh().await;
+                source.sign_persisted_aliases(&published).await;
             }
         }))
     }
