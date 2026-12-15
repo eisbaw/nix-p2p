@@ -46,8 +46,8 @@
 # `arms` restricts the arm list; `probeLinks` adds a link probe after the arms
 # (iperf3 LAN and upstream, 1 and 8 streams; the daemon's peer NAR path for the largest
 # NAR alone and the 8 largest in parallel), recorded under "link_probe".
-# `pairedCold` runs a direct cold realise right before each cold realise of every other
-# arm and reports the median of the per-round ratios ("paired_cold_pct"): host load that
+# `pairedCold` runs a direct cold realise beside each cold realise of every other arm
+# (before it in even rounds, after it in odd ones) and reports the median of the per-round ratios ("paired_cold_pct"): host load that
 # drifts during a run then hits both sides of each pair, not one arm.
 # `loadNote` records the host load the runner applies (e.g. a stress-ng command line);
 # it also makes the loaded variant a distinct derivation, so Nix does not reuse an
@@ -591,14 +591,21 @@ pkgs.testers.runNixOSTest {
             settle_ms[arm] = peer_holds([p for p in order if p not in set(half)])
         with subtest(f"arm {arm}"):
             cold, warm, paired = [], [], []
-            for _ in range(RUNS):
-                if P["paired_cold"] and arm != "direct":
-                    fresh_nix_narinfo_cache()
-                    paired.append(realise_once("direct"))
+            def direct_cold():
+                fresh_nix_narinfo_cache()
+                paired.append(realise_once("direct"))
+            for i in range(RUNS):
+                # Alternate the pair order so the leg that runs second (after the other
+                # leg's store churn and writeback) is not always nix-p2p.
+                pair = P["paired_cold"] and arm != "direct"
+                if pair and i % 2 == 0:
+                    direct_cold()
                 fresh_nix_narinfo_cache()
                 if arm != "direct":
                     fresh_p2p_narinfo_cache()
                 cold.append(realise_once(arm))
+                if pair and i % 2 == 1:
+                    direct_cold()
             consumer.succeed("test -n \"$(find /root/.cache/nix -name 'binary-cache-v*.sqlite')\"")
             for _ in range(RUNS):
                 warm.append(realise_once(arm))
