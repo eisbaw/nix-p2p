@@ -431,6 +431,22 @@
           runs = 1;
           arms = [ "direct" "none" ];
         };
+        # No usable peer (holds nothing, or frozen) vs direct, more repeats: the arms where
+        # nix-p2p can only cost, never win.
+        vm-tournament-small-nowin = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          runs = 5;
+          arms = [ "direct" "none" "frozen" ];
+        };
+        vm-tournament-small-wg-nowin = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          lanRttMs = 20;
+          arms = [ "direct" "none" "frozen" ];
+        };
         vm-tournament-small-none = import ./nixos/vm-tournament-test.nix {
           inherit pkgs daemonLibp2p;
           closureFile = ./nixos/vm-tournament/closure-graphviz.json;
