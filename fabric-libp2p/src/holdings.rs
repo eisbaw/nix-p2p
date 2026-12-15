@@ -685,9 +685,11 @@ impl HoldingsPublisher {
 // ---- IO: the push protocol over libp2p streams ----------------------------------------
 
 /// Implemented by the composition root: what this node can serve right now. Called once
-/// per [`PUSH_TICK`]; must be cheap (an in-memory snapshot).
+/// per [`PUSH_TICK`]; must be cheap (an in-memory snapshot). `None` while the node does
+/// not know its holdings yet (startup): nothing is pushed, so peers ask the directory
+/// instead of trusting an exact set that is still missing paths.
 pub trait HoldingsSource: Send + Sync {
-    fn holdings(&self) -> LocalHoldings;
+    fn holdings(&self) -> Option<LocalHoldings>;
 }
 
 /// How often the local snapshot is diffed and out-of-step peers are pushed to.
@@ -849,7 +851,9 @@ impl SwarmHandle {
                         let (Some(publisher), Some((_, source))) = (publisher.as_mut(), source.as_ref()) else {
                             continue;
                         };
-                        let snapshot = source.holdings();
+                        let Some(snapshot) = source.holdings() else {
+                            continue;
+                        };
                         if publisher.update(snapshot) {
                             tracing::debug!(
                                 generation = publisher.generation(),
@@ -1089,8 +1093,21 @@ mod tests {
 
     struct FixedSource(Mutex<LocalHoldings>);
     impl HoldingsSource for FixedSource {
-        fn holdings(&self) -> LocalHoldings {
-            self.0.lock().unwrap().clone()
+        fn holdings(&self) -> Option<LocalHoldings> {
+            Some(self.0.lock().unwrap().clone())
+        }
+    }
+
+    /// A source that does not know its holdings until `ready` is set.
+    struct StartingSource {
+        ready: std::sync::atomic::AtomicBool,
+        held: LocalHoldings,
+    }
+    impl HoldingsSource for StartingSource {
+        fn holdings(&self) -> Option<LocalHoldings> {
+            self.ready
+                .load(std::sync::atomic::Ordering::Acquire)
+                .then(|| self.held.clone())
         }
     }
 
@@ -1181,6 +1198,43 @@ mod tests {
             let nar = blake3::hash(LATER.as_bytes());
             assert_eq!(holdings.may_hold_nar(&peer, nar.as_bytes()), Some(true));
         }
+    }
+
+    /// A node still starting publishes nothing: its peer answers "unknown" (`None`, ask the
+    /// directory), never "does not hold" from a set that is not complete yet.
+    #[tokio::test]
+    async fn a_starting_node_pushes_no_holdings_until_it_knows_them() {
+        let publisher = node(144, true);
+        let consumer = node(145, true);
+        publisher
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = publisher.handle.listen_addrs().await.remove(0);
+        let source = Arc::new(StartingSource {
+            ready: std::sync::atomic::AtomicBool::new(false),
+            held: local(&[HELD]),
+        });
+        let _push = publisher
+            .handle
+            .run_lan_holdings(Some((
+                HoldingsEncoding::Exact,
+                source.clone() as Arc<dyn HoldingsSource>,
+            )))
+            .unwrap();
+        let _accept = consumer.handle.run_lan_holdings(None).unwrap();
+        consumer.handle.dial(address).await.unwrap();
+        let peer = publisher.peer_id;
+        let holdings = consumer.handle.lan_holdings().clone();
+        wait_until(|| !consumer.handle.lan_connected_peers().is_empty()).await;
+        // Several push ticks pass with the source not ready: nothing is claimed.
+        tokio::time::sleep(PUSH_TICK * 5).await;
+        assert_eq!(holdings.may_hold_store(&peer, HELD), None);
+        source
+            .ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        wait_until(|| holdings.may_hold_store(&peer, HELD) == Some(true)).await;
     }
 
     /// Public-share keeps the no-enumeration rule: a node without LAN confinement can neither

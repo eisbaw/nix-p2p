@@ -413,6 +413,9 @@ pub struct LocalLanMetadata {
     /// holdings exchange advertises. Entries leave when the store index loses the path or
     /// an alias is retired.
     answers: Mutex<HashMap<String, Signed>>,
+    /// Set once the first store index and the persisted aliases are in `answers`: before
+    /// that the holdings exchange publishes nothing (an exact set would omit them).
+    holdings_ready: std::sync::atomic::AtomicBool,
     /// Store hash -> file name of every entry in the store directory, maintained by
     /// [`LocalLanMetadata::start_store_index`] (rescanned only when the directory changes).
     /// `None` until the first scan finished.
@@ -636,6 +639,7 @@ impl LocalLanMetadata {
             upstream_keys,
             work: Arc::new(tokio::sync::Semaphore::new(2)),
             answers: Mutex::new(HashMap::new()),
+            holdings_ready: std::sync::atomic::AtomicBool::new(false),
             store_names: Mutex::new(None),
             store_scan: tokio::sync::Mutex::new(StoreScan::default()),
             pending_admission: Mutex::new(Vec::new()),
@@ -866,6 +870,9 @@ impl LocalLanMetadata {
                 }
                 Err(error) => tracing::warn!(%error, "LAN store index build failed"),
             }
+            source
+                .holdings_ready
+                .store(true, std::sync::atomic::Ordering::Release);
             let mut queued = 0;
             let mut last_change = std::time::Instant::now();
             loop {
@@ -1237,7 +1244,13 @@ impl LocalLanMetadata {
 /// What this node advertises in the LAN holdings exchange: exactly the pre-signed,
 /// servable paths (derived from the answer map, never stored twice).
 impl fabric_libp2p::holdings::HoldingsSource for LocalLanMetadata {
-    fn holdings(&self) -> fabric_libp2p::holdings::LocalHoldings {
+    fn holdings(&self) -> Option<fabric_libp2p::holdings::LocalHoldings> {
+        if !self
+            .holdings_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
         let answers = self.answers.lock().expect("LAN answer cache poisoned");
         let mut holdings = fabric_libp2p::holdings::LocalHoldings::default();
         for signed in answers.values() {
@@ -1247,7 +1260,7 @@ impl fabric_libp2p::holdings::HoldingsSource for LocalLanMetadata {
                 holdings.custom.insert(signed.store_fingerprint);
             }
         }
-        holdings
+        Some(holdings)
     }
 }
 

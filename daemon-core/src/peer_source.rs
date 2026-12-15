@@ -97,9 +97,9 @@ impl PeerFabricNarSource {
     ) -> Option<T> {
         const RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
         let alive = || {
-            self.fabric
-                .known_holders(nar_hash)
-                .is_none_or(|holders| holders.iter().any(|h| self.fabric.peer_usable(h)))
+            self.fabric.known_holders(nar_hash).is_none_or(|holders| {
+                no_listed_holder_is_down(&holders, |h| self.fabric.peer_usable(h))
+            })
         };
         tokio::pin!(work);
         loop {
@@ -290,13 +290,17 @@ impl NarSource for PeerFabricNarSource {
         })?;
         let content_key = ContentKey::derive_from_signed_nar_hash(canonical.as_bytes());
 
-        // lan-share holdings exchange (TASK-335): when no live LAN peer lists this NAR, a
-        // kad walk cannot find a serving peer either; fall back at once (a frozen peer would
-        // otherwise cost the discovery deadline).
+        // lan-share holdings exchange: when every LAN peer that lists this NAR is down (a
+        // frozen holder keeps its connection), fall back at once instead of waiting out the
+        // discovery deadline. When no peer lists it, the holdings may just not be complete
+        // yet (this node or a holder restarted, a holder not connected yet), so the
+        // directory is asked: for a custom path it is the only source.
         if self
             .fabric
             .known_holders(canonical.as_bytes())
-            .is_some_and(|holders| !holders.iter().any(|h| self.fabric.peer_usable(h)))
+            .is_some_and(|holders| {
+                !no_listed_holder_is_down(&holders, |h| self.fabric.peer_usable(h))
+            })
         {
             self.record(crate::operator::LookupOutcome::Miss, None);
             return Err(SourceError::Unreachable(format!(
@@ -571,6 +575,15 @@ impl RawServeDecision for PeerFabricRawServe {
     }
 }
 
+/// False only when peers list the NAR and every one of them is down: then no peer can
+/// serve it soon. An empty list is not proof of absence (holdings may be incomplete).
+fn no_listed_holder_is_down(
+    holders: &[peer_fabric::NodeId],
+    usable: impl Fn(&peer_fabric::NodeId) -> bool,
+) -> bool {
+    holders.is_empty() || holders.iter().any(usable)
+}
+
 #[cfg(test)]
 mod shipped_path_tests {
     //! TASK-232 AC#3 on the GENUINELY-SHIPPED decentralized path. `PeerFabricNarSource` is
@@ -790,6 +803,8 @@ mod shipped_path_tests {
         holders: Option<Vec<NodeId>>,
         /// `listed_holders` when it differs (a LAN peer that never pushed holdings).
         listed: Option<Vec<NodeId>>,
+        /// Peers liveness reports down.
+        down: Vec<NodeId>,
     }
 
     impl peer_fabric::PeerFabric for HoldingsFabric {
@@ -826,6 +841,9 @@ mod shipped_path_tests {
         fn known_holders(&self, _: &[u8; 32]) -> Option<Vec<NodeId>> {
             self.holders.clone()
         }
+        fn peer_usable(&self, provider: &NodeId) -> bool {
+            !self.down.contains(provider)
+        }
         fn listed_holders(&self, nar: &[u8; 32]) -> Option<Vec<NodeId>> {
             self.listed.clone().or_else(|| self.known_holders(nar))
         }
@@ -851,6 +869,7 @@ mod shipped_path_tests {
                     ))),
                 holders,
                 listed: None,
+                down: Vec::new(),
             })
         };
         let nar_hash = NarHashKey::from_sha256_bytes([0x11; 32]).to_string();
@@ -864,19 +883,36 @@ mod shipped_path_tests {
         let no =
             super::PeerFabricRawServe::new(fabric(Some(Vec::new())), DiscoveryBudget::default());
         assert!(!no.will_serve_raw(&nar_hash).await);
+        assert!(
+            ledger.is_empty(),
+            "the raw-serve decision consulted the directory despite known holdings"
+        );
+        // A NAR whose only listed holder is down falls back at once, without the directory.
+        let down = PeerFabricNarSource::new(
+            Arc::new(HoldingsFabric {
+                down: vec![holder],
+                ..Arc::into_inner(fabric(Some(vec![holder]))).unwrap()
+            }),
+            DiscoveryBudget::default(),
+            SafetyEnvelope::default(),
+        );
+        match down.resolve(&signed_key(), None).await {
+            Err(SourceError::Unreachable(why)) => assert!(why.contains("holdings"), "{why}"),
+            _ => panic!("a NAR whose listed holders are all down must fall back at once"),
+        }
+        assert!(
+            ledger.is_empty(),
+            "the directory was consulted for a down holder"
+        );
+        // A NAR nobody lists yet (holdings incomplete after a restart) asks the directory:
+        // for a custom path it is the only source.
         let source = PeerFabricNarSource::new(
             fabric(Some(Vec::new())),
             DiscoveryBudget::default(),
             SafetyEnvelope::default(),
         );
-        match source.resolve(&signed_key(), None).await {
-            Err(SourceError::Unreachable(why)) => assert!(why.contains("holdings"), "{why}"),
-            _ => panic!("no listed holder must fall back at once"),
-        }
-        assert!(
-            ledger.is_empty(),
-            "the directory was consulted despite known holdings"
-        );
+        let _ = source.resolve(&signed_key(), None).await;
+        assert_eq!(ledger.len(), 1, "a NAR nobody lists must ask the directory");
         // A LAN peer that never pushed holdings (the content-free bootstrap router of the
         // lan-overhead lab) makes the strict view unknown; the raw-serve decision still must
         // not walk kad: that walk waited 5 s on a just-frozen peer (lan-overhead unreachable).
@@ -886,11 +922,11 @@ mod shipped_path_tests {
         });
         let probe = super::PeerFabricRawServe::new(router_connected, DiscoveryBudget::default());
         assert!(!probe.will_serve_raw(&nar_hash).await);
-        assert!(ledger.is_empty(), "the raw-serve decision consulted kad");
+        assert_eq!(ledger.len(), 1, "the raw-serve decision consulted kad");
         // No holdings exchange at all (public-share): the directory is asked as before.
         let unknown = super::PeerFabricRawServe::new(fabric(None), DiscoveryBudget::default());
         let _ = unknown.will_serve_raw(&nar_hash).await;
-        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger.len(), 2);
     }
 
     /// The invariant itself, counted at the directory (not the metrics boundary): a key whose
