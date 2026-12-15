@@ -53,3 +53,29 @@ measurably drop (853/908 ms, at load 22), so this was not the CPU sink.
 ## Gates (874b1d1 + rustfmt)
 fmt ok; just lint 18/18; just test 1187 passed 0 failed; e2e libp2p-lan-custom-build 37/37,
 libp2p-lan-custom-private-bootstrap 38/38 (load 13.7 -> 20.3).
+
+## 2026-12-15: no-win arms on master after TASK-353/225/314/361/387/362/370
+Variants `vm-tournament-small-nowin` (direct/none/frozen, 5 repeats, 1 ms LAN) and
+`small-wg-nowin` (3 repeats, 20 ms LAN), graphviz, 46 ms / 9.3 MB/s upstream. % of direct, medians.
+The upstream's nginx log now records `$msec $request_time`; results.json carries per run
+`narinfo_first_start_ms`, `narinfo_last_end_ms`, `nar_first_start_ms`, `nar_last_end_ms`
+(ms from the run's first upstream request).
+
+| dir | rev | LAN | none c/w | frozen c/w | direct c/w ms | host load |
+|---|---|---|---|---|---|---|
+| 20261215T100223Z-...-small-nowin | c0a7909 | 1 ms | 107/94 | 110/95 | 3111/2719 | 1.5 -> 10 |
+| 20261215T101748Z-...-small-nowin | 4cb1bb9 | 1 ms | 89/85 | 96/88 | 3576/3287 | 4 -> 7 |
+| 20261215T102004Z-...-small-wg-nowin | 4cb1bb9 | 20 ms | 96/96 | 94/93 | 3341/2891 | 7 -> 6 |
+| 20261215T102346Z-...-small (all arms) | 4cb1bb9 | 1 ms | 95/90 | 101/96 | 3346/2985 | 6 -> 8 |
+(all arms run: half 86/102, full 61/61.) 20261215T100518Z small-wg-nowin is INVALID: direct cold
+6.5-9.1 s while two lanes compiled (load 10 -> 13).
+
+Pooled over both 1 ms nowin runs (10 cold each): direct median ~3405 ms, none ~3303 (97%),
+frozen ~3449 (101%): within noise of direct. Single-run medians swing +-10 % with host load;
+an interleaved direct/nix-p2p harness (TASK-352 AC#1) is what would tighten this.
+
+Phases (cold, 4cb1bb9, 1 ms): Nix's narinfo phase ends later through the daemon (none
+331-382 ms, frozen 283-403 ms, direct 251-301 ms: ~+80 ms), its NAR phase (first start -> last
+end) is SHORTER through the daemon's 302s (none 2063-2790 ms, direct 2617-3344 ms). So the
+fresh-connection-after-302 hypothesis is not what costs: the residual cold cost is in the narinfo
+phase (~1-2 upstream RTTs), and the NAR phase gains it back.
