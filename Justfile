@@ -647,7 +647,8 @@ profile-ram: _toolchain
 # is a CI gate (`just script lan_overhead --self-test`). Writes artifacts/lan-overhead/<run>/. Uses its own podman label
 # (`--clean` removes it), but do NOT run it concurrently with e2e/profile/scale-sweep: they
 # compete for the CPU the numbers depend on. Fails when an arm is slower than direct beyond
-# max(5%, 10 ms, |control - direct|).
+# max(5%, 10 ms, direct's repeat spread), or when direct or any point is missing, invalid or
+# failed a realise. `--arm` subsets are diagnostic, not a qualification pass.
 # Profile lan-share overhead and first-priority stalls in podman (TASK-329).
 lan-overhead *ARGS: _headroom _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/lan_overhead.py {{ARGS}}

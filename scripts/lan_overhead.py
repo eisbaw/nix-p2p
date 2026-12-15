@@ -2,7 +2,9 @@
 """`just lan-overhead`: what does a lan-share daemon-libp2p cost when Nix puts it FIRST?
 
 Gates vs direct (TASK-332): exits 1 when an arm is slower than direct beyond
-max(5%, 10 ms, |control - direct|). Reproduces, in rootless podman and offline, the stalls the
+max(5%, 10 ms, the spread of direct's own repeats), or when direct or any grid point is
+missing, invalid, or has a failed cold or warm realise. An `--arm` subset is diagnostic,
+never a qualification pass. Reproduces, in rootless podman and offline, the stalls the
 owner sees with lan-share as the first-priority substituter, and splits them into numbers
 that TASK-309 / 310 / 311 / 314 can be fixed against.
 
@@ -597,9 +599,10 @@ def point_problems(point: dict) -> list[str]:
     """Is this point measuring the condition its arm claims? Empty == valid."""
     problems: list[str] = []
     arm = point["arm"]
-    for c, block in point.get("realise", {}).items():
-        if block.get("rc") != 0 and not block.get("timed_out"):
-            problems.append(f"realise {c} failed rc={block.get('rc')}")
+    for phase in ("realise", "realise_warm"):
+        for c, block in point.get(phase, {}).items():
+            if block.get("rc") != 0 and not block.get("timed_out"):
+                problems.append(f"{phase} {c} failed rc={block.get('rc')}")
     if arm in PEER_ARMS and not point.get("lan_ready"):
         problems.append("consumer never resolved a peer-only canary over LAN metadata")
     if arm in ("healthy", "full"):
@@ -615,6 +618,17 @@ def point_problems(point: dict) -> list[str]:
                 "busy arm induced no Busy decline at the consumer; the load did not bind"
             )
     return problems
+
+
+def realise_failures(point: dict) -> list[str]:
+    """Cold or warm realisations that did not complete, timeouts included."""
+    return [
+        f"{phase} {c} failed rc={b.get('rc')}"
+        + (" (timed out)" if b.get("timed_out") else "")
+        for phase in ("realise", "realise_warm")
+        for c, b in point.get(phase, {}).items()
+        if b.get("rc") != 0 or b.get("timed_out")
+    ]
 
 
 def _get(points: dict, key: str, *path):
@@ -785,25 +799,39 @@ def verdict(points: list[dict], realise_c: str, small: int, large: int) -> dict:
     }
 
 
-def gate_vs_direct(points: list[dict], realise_c: str) -> dict:
-    """TASK-332: compare every valid non-direct point with direct. Pure, integers only.
+def gate_vs_direct(points: list[dict], realise_c: str, required: list[str]) -> dict:
+    """TASK-332: compare every non-direct point with direct. Pure, integers only.
+
+    Fails closed: direct@0 and every `required` point must be measured, valid (no
+    `problems`) and have completed every cold and warm realisation; anything else is listed
+    in `not_comparable` and in `failed`. Without a valid direct baseline nothing passes.
 
     A metric fails when it exceeds direct by more than max(GATE_SLACK_PCT %, GATE_SLACK_MS,
-    noise), where noise is |control - direct| for that metric in the same run: control runs
-    none of the LAN code, so its deviation from direct is this host's run-to-run floor (it
-    also absorbs the daemon hop's own cost). `faster` lists the metrics where the arm beat
-    direct outright.
+    noise). Noise is the spread (max - min) of direct's own repeats of that metric: only a
+    direct/direct difference is host noise. Control is never used: it carries the daemon
+    hop, so a slowdown shared by every daemon arm would widen its own tolerance. Metrics
+    with no direct repeats get the fixed margin alone (`fixed_margin_only`). `faster` lists
+    the metrics where the arm beat direct outright.
     """
-    by = {point_key(p): p for p in points if not p.get("problems")}
-    d = by.get("direct@0")
+    by = {point_key(p): p for p in points}
     out: dict = {
-        "direct_present": d is not None,
+        "direct_present": False,
         "arms": {},
         "failed": [],
+        "not_comparable": {},
         "noise_ms": {},
+        "fixed_margin_only": [],
     }
-    if d is None:
-        return out
+    for key in dict.fromkeys(["direct@0", *required, *by]):
+        p = by.get(key)
+        reasons = (
+            ["required point not measured"]
+            if p is None
+            else list(dict.fromkeys([*p.get("problems", []), *realise_failures(p)]))
+        )
+        if reasons:
+            out["not_comparable"][key] = reasons
+    d = by.get("direct@0") or {}
     metrics = {
         f"narinfo_{c}_p50_ms": ("narinfo", c, "p50_ms") for c in d.get("narinfo", {})
     }
@@ -811,19 +839,35 @@ def gate_vs_direct(points: list[dict], realise_c: str) -> dict:
         f"narinfo_{c}_p99_ms": ("narinfo", c, "p99_ms") for c in d.get("narinfo", {})
     }
     metrics[f"realise_{realise_c}_ms"] = ("realise", realise_c, "wall_ms")
-    if "realise_warm" in d:
-        metrics[f"realise_warm_{realise_c}_ms"] = ("realise_warm", realise_c, "wall_ms")
-    for name, path in metrics.items():
-        base, ctl = _get(by, "direct@0", *path), _get(by, "control@0", *path)
-        if base is not None and ctl is not None:
-            out["noise_ms"][name] = abs(ctl - base)
+    metrics[f"realise_warm_{realise_c}_ms"] = ("realise_warm", realise_c, "wall_ms")
+    if d and "direct@0" not in out["not_comparable"]:
+        missing = [
+            f"no {n}"
+            for n, path in metrics.items()
+            if _get(by, "direct@0", *path) is None
+        ]
+        if not d.get("narinfo"):
+            missing.append("no narinfo measurement")
+        if missing:
+            out["not_comparable"]["direct@0"] = missing
+    if "direct@0" in out["not_comparable"]:
+        out["failed"] = list(out["not_comparable"])
+        return out
+    out["direct_present"] = True
+    for name, (phase, c, _) in metrics.items():
+        repeats = _get(by, "direct@0", phase, c, "walls_ms")
+        if repeats and len(repeats) > 1:
+            out["noise_ms"][name] = max(repeats) - min(repeats)
+        else:
+            out["fixed_margin_only"].append(name)
     for key, p in by.items():
-        if p["arm"] == "direct":
+        if key == "direct@0" or key in out["not_comparable"]:
             continue
         row: dict = {"fail": [], "faster": [], "values": {}}
         for name, path in metrics.items():
             base, got = _get(by, "direct@0", *path), _get(by, key, *path)
-            if base is None or got is None:
+            if got is None:
+                row["fail"].append(f"{name} not measured")
                 continue
             row["values"][name] = [got, base]
             noise = out["noise_ms"].get(name, 0)
@@ -832,8 +876,10 @@ def gate_vs_direct(points: list[dict], realise_c: str) -> dict:
             elif got < base:
                 row["faster"].append(name)
         out["arms"][key] = row
-        if row["fail"]:
-            out["failed"].append(key)
+    out["failed"] = [
+        *out["not_comparable"],
+        *(k for k, row in out["arms"].items() if row["fail"]),
+    ]
     return out
 
 
@@ -847,6 +893,8 @@ def human_summary(report: dict) -> list[str]:
         "narinfo: p50/p90/p99/max ms, >1s count; realise: wall ms (rc, nix 404s, "
         "upstream NARs/closure)",
     ]
+    if report.get("qualification") is False:
+        lines.append("DIAGNOSTIC subset run (--arm): NOT a qualification pass")
     for p in report["points"]:
         head = f"  {point_key(p):18}"
         cells = []
@@ -879,20 +927,30 @@ def human_summary(report: dict) -> list[str]:
         for prob in p.get("problems", []):
             lines.append(f"  {'':18}INVALID: {prob}")
     g = report.get("gate")
-    if g and g["direct_present"]:
+    if g:
         lines.append(
             f"vs direct (arm / direct, fail if > max({GATE_SLACK_PCT}%, {GATE_SLACK_MS} ms, "
-            f"|control - direct|)):"
+            f"direct repeat spread)):"
         )
-        if g.get("noise_ms"):
+        if g["noise_ms"]:
             lines.append(
-                "  noise |control - direct| ms: "
+                "  noise = direct max - min over its repeats, ms: "
                 + " | ".join(f"{n} {v}" for n, v in g["noise_ms"].items())
             )
+        if g["fixed_margin_only"]:
+            lines.append(
+                "  no direct repeats, fixed margin only: "
+                + ", ".join(g["fixed_margin_only"])
+            )
+        for key, reasons in g["not_comparable"].items():
+            lines.append(f"  {key:18}FAIL       not comparable: " + "; ".join(reasons))
         for key, row in g["arms"].items():
             cells = [f"{n} {a}/{b}" for n, (a, b) in row["values"].items()]
             state = "FAIL " + ",".join(row["fail"]) if row["fail"] else "ok"
             lines.append(f"  {key:18}{state:10} " + " | ".join(cells))
+        lines.append(
+            "gate: " + ("FAIL " + ", ".join(g["failed"]) if g["failed"] else "pass")
+        )
     v = report["verdict"]
     lines.append(
         f"verdict: stall {'REPRODUCED' if v['stall_reproduced'] else 'not reproduced'}; "
@@ -1499,7 +1557,10 @@ def run_grid(args) -> int:
     report["points"] = points
     realise_key = f"j{max(grid.realise_c)}"
     report["verdict"] = verdict(points, realise_key, 0, args.large_store)
-    report["gate"] = gate_vs_direct(points, realise_key)
+    report["qualification"] = not args.arm
+    report["gate"] = gate_vs_direct(
+        points, realise_key, [f"{a}@{s}" for a, s in grid.points]
+    )
     floats = report_float_paths(report)
     if floats:
         raise e2e.HarnessError(f"float values in the report (no-floats rule): {floats}")
@@ -1510,9 +1571,12 @@ def run_grid(args) -> int:
     print(f"\nlan-overhead: report {artifacts / 'report.json'}")
     if report["gate"]["failed"]:
         print(
-            f"lan-overhead: GATE FAILED (slower than direct): {report['gate']['failed']}"
+            "lan-overhead: GATE FAILED (slower than direct, or not comparable): "
+            f"{report['gate']['failed']}"
         )
         return 1
+    if not report["qualification"]:
+        print("lan-overhead: DIAGNOSTIC --arm subset passed; NOT a qualification pass")
     return 0
 
 
@@ -1780,34 +1844,130 @@ def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads best
     check(requests_for(1) == 4 and requests_for(16) == 16, "requests per c")
 
     # TASK-332 gate: slower than direct beyond the slack fails, equal passes, faster is noted.
-    def gp(arm, p50, wall):
+    def gp(arm, p50, wall, walls=None, rc=0, warm_rc=0, timed_out=False):
+        def phase(code, to):
+            return {"rc": code, "timed_out": to, "wall_ms": wall,
+                    "walls_ms": walls or [wall]}  # fmt: skip
+
         return {"arm": arm, "store_extra": 0, "problems": [],
                 "narinfo": {"c16": {"p50_ms": p50, "p99_ms": p50}},
-                "realise": {"j16": {"wall_ms": wall}}}  # fmt: skip
+                "realise": {"j16": phase(rc, timed_out)},
+                "realise_warm": {"j16": phase(warm_rc, False)}}  # fmt: skip
 
-    g = gate_vs_direct(
+    def gate(pts_, required=()):
+        return gate_vs_direct(pts_, "j16", [*required, *(point_key(p) for p in pts_)])
+
+    all_metrics = ["narinfo_c16_p50_ms", "narinfo_c16_p99_ms", "realise_j16_ms",
+                   "realise_warm_j16_ms"]  # fmt: skip
+    g = gate(
         [gp("direct", 100, 1000), gp("full", 100, 1000), gp("healthy", 120, 1060),
-         gp("absent", 50, 400)], "j16")  # fmt: skip
+         gp("absent", 50, 400)])  # fmt: skip
+    check(g["direct_present"] and g["not_comparable"] == {}, "gate: all valid", g)
     check(g["arms"]["full@0"]["fail"] == [], "gate: equal passes", g)
-    check(
-        g["arms"]["healthy@0"]["fail"] == ["narinfo_c16_p50_ms", "narinfo_c16_p99_ms",
-                                           "realise_j16_ms"], "gate: slower fails", g)  # fmt: skip
+    check(g["arms"]["healthy@0"]["fail"] == all_metrics, "gate: slower fails", g)
     check("realise_j16_ms" in g["arms"]["absent@0"]["faster"], "gate: faster noted", g)
     check(g["failed"] == ["healthy@0"], "gate: failed list", g)
-    # The control arm's deviation from direct widens the slack (host noise floor) ...
-    g = gate_vs_direct(
-        [gp("direct", 100, 1000), gp("control", 125, 1000), gp("healthy", 120, 1060)],
-        "j16")  # fmt: skip
-    check(g["noise_ms"]["narinfo_c16_p50_ms"] == 25, "gate: noise from control", g)
-    check(g["arms"]["healthy@0"]["fail"] == ["realise_j16_ms"], "gate: noise slack", g)
-    # ... but not beyond it.
-    g = gate_vs_direct(
-        [gp("direct", 100, 1000), gp("control", 125, 1000), gp("healthy", 130, 1000)],
-        "j16")  # fmt: skip
-    check(g["failed"] == ["healthy@0"], "gate: beyond the noise fails", g)
     check(
-        gate_vs_direct([gp("full", 1, 1)], "j16")["direct_present"] is False,
-        "gate: no direct",
+        g["noise_ms"] == {} and g["fixed_margin_only"] == all_metrics,
+        "gate: single direct runs get the fixed margin alone",
+        g,
+    )
+    # Noise is the spread of direct's own repeats; it widens the realise slack ...
+    g = gate(
+        [gp("direct", 100, 1000, walls=[970, 1000, 1080]), gp("healthy", 100, 1100)]
+    )
+    check(
+        g["noise_ms"] == {"realise_j16_ms": 110, "realise_warm_j16_ms": 110},
+        "gate: noise from direct repeats",
+        g,
+    )
+    check(g["fixed_margin_only"] == all_metrics[:2], "gate: narinfo has no repeats", g)
+    check(g["failed"] == [], "gate: within the direct spread passes", g)
+    # ... but not beyond it.
+    g = gate(
+        [gp("direct", 100, 1000, walls=[970, 1000, 1080]), gp("healthy", 100, 1120)]
+    )
+    check(g["failed"] == ["healthy@0"], "gate: beyond the direct spread fails", g)
+    # (d) A slowdown common to every daemon arm (control - direct large) is not noise.
+    g = gate(
+        [gp("direct", 100, 1000, walls=[995, 1000, 1005]), gp("control", 300, 2000),
+         gp("healthy", 300, 2000)])  # fmt: skip
+    check(
+        g["arms"]["healthy@0"]["fail"] == all_metrics
+        and g["failed"] == ["control@0", "healthy@0"],
+        "gate: control's slowdown does not widen the tolerance",
+        g,
+    )
+    # (a) An invalid point is a FAIL, even with direct-equal numbers.
+    bad = gp("healthy", 100, 1000)
+    bad["problems"] = point_problems(bad)
+    g = gate([gp("direct", 100, 1000), bad])
+    check(
+        g["failed"] == ["healthy@0"]
+        and any("served no NAR" in r for r in g["not_comparable"]["healthy@0"]),
+        "gate: point with problems fails",
+        g,
+    )
+    # (b) A missing or invalid direct baseline is a FAIL, never "nothing to compare".
+    g = gate([gp("full", 1, 1)])
+    check(
+        g["failed"] == ["direct@0"] and not g["direct_present"],
+        "gate: no direct fails",
+        g,
+    )
+    no_direct = g
+    g = gate([dict(gp("direct", 100, 1000), problems=["x"]), gp("full", 100, 1000)])
+    check(g["failed"] == ["direct@0"], "gate: invalid direct fails", g)
+    g = gate([gp("direct", 100, 1000, rc=1), gp("full", 100, 1000)])
+    check(g["failed"] == ["direct@0"], "gate: direct realise failed", g)
+    g = gate([dict(gp("direct", 100, 1000), narinfo={}), gp("full", 100, 1000)])
+    check(g["failed"] == ["direct@0"], "gate: direct without narinfo fails", g)
+    g = gate([gp("direct", 100, 1000)], required=["control@0"])
+    check(
+        g["not_comparable"] == {"control@0": ["required point not measured"]}
+        and g["failed"] == ["control@0"],
+        "gate: a required point not measured fails",
+        g,
+    )
+    # (c) A failed warm (or timed-out cold) realise is a FAIL.
+    g = gate([gp("direct", 100, 1000), gp("healthy", 100, 1000, warm_rc=1)])
+    check(
+        g["not_comparable"] == {"healthy@0": ["realise_warm j16 failed rc=1"]},
+        "gate: failed warm realise fails",
+        g,
+    )
+    g = gate([gp("direct", 100, 1000), gp("healthy", 100, 1000, rc=-1, timed_out=True)])
+    check(g["failed"] == ["healthy@0"], "gate: timed-out realise fails", g)
+    check(
+        "realise_warm j16 failed rc=1"
+        in point_problems(dict(pts[0], realise_warm={"j16": dict(rl(9), rc=1)})),
+        "failed warm realise makes the point invalid",
+    )
+    partial = gp("healthy", 100, 1000)
+    del partial["realise_warm"]
+    g = gate([gp("direct", 100, 1000), partial])
+    check(
+        g["arms"]["healthy@0"]["fail"] == ["realise_warm_j16_ms not measured"],
+        "gate: an unmeasured metric fails",
+        g,
+    )
+    # The summary names the reasons and marks a diagnostic subset.
+    gate_report = dict(report, gate=no_direct, qualification=False)
+    text = "\n".join(human_summary(gate_report))
+    check(
+        "NOT a qualification pass" in text
+        and "direct@0" in text
+        and "required point not measured" in text
+        and "gate: FAIL direct@0" in text,
+        "summary: gate failure and diagnostic run are visible",
+        text,
+    )
+    passing = gate([gp("direct", 100, 1000), gp("full", 100, 1000)])
+    text = "\n".join(human_summary(dict(report, gate=passing, qualification=True)))
+    check(
+        "gate: pass" in text and "qualification" not in text,
+        "summary: qualification pass",
+        text,
     )
 
     # The driver is valid Python.
