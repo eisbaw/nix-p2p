@@ -704,6 +704,8 @@ async fn warm_on_disk_daemon_dispatches_signed_nar_hash_after_in_memory_cold_res
         let (addr, _d) = common::spawn_app(app).await;
         let r = common::get(addr, &format!("/{HASH}.narinfo")).await;
         assert_eq!(r.status, Some(200), "narinfo served and cached to disk");
+        // The disk write is in the background; the "restart" below must see it.
+        cache.settled().await;
     }
 
     // --- process 2 (RESTART): fresh in-memory catalog, same cache dir --------
