@@ -1,10 +1,10 @@
 ---
 id: TASK-225
 title: Daemon narinfo-body idle timeout (fetch_buffered stall gap)
-status: To Do
+status: Done
 assignee: []
 created_date: 2026-08-15 21:23
-updated_date: '2026-12-14T23:41:00Z'
+updated_date: '2026-12-15T00:32:00Z'
 labels:
   - performance
   - review-2026-12
@@ -20,7 +20,7 @@ TASK-25 added a per-read body-idle timeout to UpstreamHttp::fetch_streaming (the
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A mock upstream that sends narinfo headers then stalls the body yields a bounded error (not a hang), proven by a biting test
+- [x] #1 A mock upstream that sends narinfo headers then stalls the body yields a bounded error (not a hang), proven by a biting test
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -28,3 +28,9 @@ TASK-25 added a per-read body-idle timeout to UpstreamHttp::fetch_streaming (the
 <!-- SECTION:NOTES:BEGIN -->
 2026-12-14 multi-model review re-confirmed this at a48e003 (Kimi 3.1 P1, DeepSeek V4 Pro). Raised to high: an upstream stalling after narinfo headers hangs the request forever; plain Nix would hit its own stalled-download timeout, so this is a case where nix-p2p is slower than not using it. Wrap collect() in an absolute deadline from the request budget; tests: headers-then-silence and slow drip.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+fetch_buffered wraps the whole narinfo body collect() in body_idle_timeout (30 s default): a stalled or dripping narinfo body fails with 'not complete within' instead of hanging (merge b99f6d6, commit 8c40879). Tests a_narinfo_body_that_stalls_after_headers_fails_within_the_bound and a_narinfo_body_dripping_slower_than_the_bound_fails_too; both FAIL with the deadline set to 1 h (mutant run: 0 passed, 2 failed). Gates on the branch: just fmt-check, just clippy, just cargo-test 90 suites 1229 passed 0 failed.
+<!-- SECTION:FINAL_SUMMARY:END -->
