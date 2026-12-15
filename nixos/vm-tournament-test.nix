@@ -215,6 +215,14 @@ pkgs.testers.runNixOSTest {
       environment.systemPackages = [ pkgs.iproute2 ] ++ lib.optional probeLinks pkgs.iperf3;
       services.nginx = {
         enable = true;
+        # "combined" plus the request's end time and duration, so each arm's narinfo and
+        # NAR phases are timed on one clock, the direct arm's too.
+        commonHttpConfig = ''
+          log_format timed '$remote_addr - $remote_user [$time_local] "$request" '
+                           '$status $body_bytes_sent "$http_referer" "$http_user_agent" '
+                           '$msec $request_time';
+          access_log /var/log/nginx/access.log timed;
+        '';
         virtualHosts.cache = {
           default = true;
           root = upstreamCache;
@@ -429,7 +437,30 @@ pkgs.testers.runNixOSTest {
             return int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else 0
         nars = [l for l in lines if " /nar/" in l]
         by_daemon = [l for l in nars if " Nix/" not in l]
+        # Trailing "$msec $request_time" (seconds, 3 decimals) as integer ms; a request
+        # started at its end minus its duration.
+        def to_ms(v):
+            return int(v.replace(".", "")) if re.fullmatch(r"[0-9]+[.][0-9]{3}", v) else None
+        def end_start_ms(l):
+            tail = l.rsplit('"', 1)[1].split()
+            if len(tail) != 2 or to_ms(tail[0]) is None or to_ms(tail[1]) is None:
+                return None
+            end = to_ms(tail[0])
+            return end, end - to_ms(tail[1])
+        def span(subset):
+            times = [t for t in map(end_start_ms, subset) if t is not None]
+            if not times:
+                return None
+            return {"first_start": min(st for _, st in times), "last_end": max(e for e, _ in times)}
+        spans = {"narinfo": span([l for l in lines if ".narinfo " in l]), "nar": span(nars)}
+        base = min((v["first_start"] for v in spans.values() if v), default=None)
+        phases = {
+            f"{k}_{edge}_ms": v[edge] - base
+            for k, v in spans.items() if v and base is not None
+            for edge in ("first_start", "last_end")
+        }
         return {
+            **phases,
             "narinfo": sum(".narinfo " in l for l in lines),
             "nar": len(nars),
             "nar_via_daemon": len(by_daemon),
