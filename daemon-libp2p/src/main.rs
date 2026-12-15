@@ -2482,41 +2482,44 @@ async fn main() -> ExitCode {
             other => other,
         };
     }
-    let (narinfo, correlation): (Arc<dyn NarinfoSource>, Arc<dyn CorrelationStore>) =
-        match build_narinfo_layer(choice, metadata_source, Arc::new(SystemClock)) {
-            NarinfoLayer::Cached {
-                narinfo,
-                correlation,
-                dir,
-            } => {
-                println!("daemon-libp2p: narinfo disk cache at {}", dir.display());
-                (narinfo, correlation)
-            }
-            NarinfoLayer::PassThrough {
-                narinfo,
-                correlation,
-                reason,
-            } => {
-                match reason {
-                    PassThroughReason::Disabled => {
-                        println!("daemon-libp2p: narinfo disk cache disabled (--no-narinfo-cache)")
-                    }
-                    PassThroughReason::NoDefault => eprintln!(
-                        "daemon-libp2p: WARNING: no --narinfo-cache-dir and neither HOME nor \
-                         XDG_STATE_HOME is set; running WITHOUT a persistent narinfo cache"
-                    ),
-                    PassThroughReason::DefaultOpenFailed { dir, err } => eprintln!(
-                        "daemon-libp2p: WARNING: default narinfo cache dir {dir:?} is unusable \
-                         ({err}); running WITHOUT a persistent narinfo cache"
-                    ),
+    let (narinfo, correlation, narinfo_cached): (
+        Arc<dyn NarinfoSource>,
+        Arc<dyn CorrelationStore>,
+        bool,
+    ) = match build_narinfo_layer(choice, metadata_source, Arc::new(SystemClock)) {
+        NarinfoLayer::Cached {
+            narinfo,
+            correlation,
+            dir,
+        } => {
+            println!("daemon-libp2p: narinfo disk cache at {}", dir.display());
+            (narinfo, correlation, true)
+        }
+        NarinfoLayer::PassThrough {
+            narinfo,
+            correlation,
+            reason,
+        } => {
+            match reason {
+                PassThroughReason::Disabled => {
+                    println!("daemon-libp2p: narinfo disk cache disabled (--no-narinfo-cache)")
                 }
-                (narinfo, correlation)
+                PassThroughReason::NoDefault => eprintln!(
+                    "daemon-libp2p: WARNING: no --narinfo-cache-dir and neither HOME nor \
+                         XDG_STATE_HOME is set; running WITHOUT a persistent narinfo cache"
+                ),
+                PassThroughReason::DefaultOpenFailed { dir, err } => eprintln!(
+                    "daemon-libp2p: WARNING: default narinfo cache dir {dir:?} is unusable \
+                         ({err}); running WITHOUT a persistent narinfo cache"
+                ),
             }
-            NarinfoLayer::ExplicitOpenFailed { dir, err } => {
-                eprintln!("daemon-libp2p: cannot open narinfo cache dir {dir:?}: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
+            (narinfo, correlation, false)
+        }
+        NarinfoLayer::ExplicitOpenFailed { dir, err } => {
+            eprintln!("daemon-libp2p: cannot open narinfo cache dir {dir:?}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let nar_upstream: Arc<dyn NarSource> =
         if let Err(why) = nar_redirect_allowed(cfg.profile, cfg.listen, cfg.no_nar_redirect) {
@@ -2547,6 +2550,7 @@ async fn main() -> ExitCode {
         listener,
         upstream: nar_upstream,
         narinfo,
+        narinfo_cached,
         passthrough: upstream.clone() as Arc<dyn RawUpstream>,
         correlation,
         cache_info: CacheInfo {

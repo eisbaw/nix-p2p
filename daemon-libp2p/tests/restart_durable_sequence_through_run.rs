@@ -451,6 +451,7 @@ async fn restart_durable_sequence_serves_through_run() {
             &nar_hash.to_string(),
             nar.len(),
         ))),
+        narinfo_cached: false,
         passthrough: Arc::new(DeadPassthrough),
         correlation: Arc::new(NullCorrelation),
         cache_info: CacheInfo::default(),

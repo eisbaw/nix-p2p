@@ -186,6 +186,7 @@ async fn start_daemon(
         listener: cache_listener,
         upstream: Arc::new(FixedNar),
         narinfo: Arc::new(FixedNarinfo),
+        narinfo_cached: false,
         passthrough: Arc::new(DeadPassthrough),
         correlation: Arc::new(NullCorrelation),
         cache_info: CacheInfo {

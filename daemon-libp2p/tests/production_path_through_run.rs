@@ -412,6 +412,7 @@ async fn run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss() {
             hit: narinfo_body(hit_token, "xz", &hit_nar_hash, nar.len()),
             miss: narinfo_body(miss_token, "none", &miss_nar_hash, fallback_body.len()),
         }),
+        narinfo_cached: false,
         passthrough: Arc::new(DeadPassthrough),
         correlation: Arc::new(NullCorrelation),
         cache_info: CacheInfo::default(),

@@ -44,6 +44,8 @@ pub struct RunConfig {
     pub upstream: Arc<dyn NarSource>,
     /// The narinfo source (the upstream, or a disk cache layered over it).
     pub narinfo: Arc<dyn NarinfoSource>,
+    /// Whether `narinfo` is a disk cache. Closure prefetch runs only then (see [`served_narinfo`]).
+    pub narinfo_cached: bool,
     /// The `log/*`/`debuginfo/*` passthrough (the upstream).
     pub passthrough: Arc<dyn RawUpstream>,
     /// Persisted correlation (the narinfo disk cache), consulted on an in-memory catalog miss.
@@ -82,6 +84,24 @@ pub struct RunConfig {
     /// serve it (TASK-310/353, [`crate::raw_fallback`]). `None`: a peer miss on a raw URL
     /// goes to `upstream` as is.
     pub upstream_files: Option<crate::raw_fallback::UpstreamFiles>,
+}
+
+/// The narinfo source the frontend serves. Over a cache, each served narinfo's references
+/// are prefetched through the same chain, so Nix's next closure level is already cached.
+/// Without a cache a prefetched narinfo is dropped when its task ends, so prefetch would
+/// only add upstream requests: Nix asks for every path itself anyway.
+fn served_narinfo(
+    narinfo: Arc<dyn NarinfoSource>,
+    narinfo_cached: bool,
+    raw_serve: Arc<dyn RawServeDecision>,
+) -> Arc<dyn NarinfoSource> {
+    if !narinfo_cached {
+        return narinfo;
+    }
+    Arc::new(
+        crate::prefetch::PrefetchingNarinfoSource::new(narinfo, "/nix/store")
+            .with_raw_serve(raw_serve),
+    )
 }
 
 /// Serve the Nix binary-cache frontend over `fabric` until the listener errors (or the
@@ -151,12 +171,7 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
         Arc::new(crate::prefetch::MemoRawServe::new(raw_serve));
 
     let app = Arc::new(App {
-        // TASK-336: prefetch each served narinfo's references through the same chain, so
-        // Nix's next closure level is already in the disk cache.
-        narinfo: Arc::new(
-            crate::prefetch::PrefetchingNarinfoSource::new(cfg.narinfo, "/nix/store")
-                .with_raw_serve(raw_serve.clone()),
-        ),
+        narinfo: served_narinfo(cfg.narinfo, cfg.narinfo_cached, raw_serve.clone()),
         nar,
         passthrough: cfg.passthrough,
         cache_info: cfg.cache_info,
@@ -208,4 +223,43 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
     serve(cfg.listener, app, supervisor.handle())
         .await
         .map_err(|error| format!("HTTP serve loop ended with error: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::{SourceError, StoreHash, UpstreamResponse};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// Serves A (referencing B) and counts every fetch.
+    struct CountingNarinfo(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl NarinfoSource for CountingNarinfo {
+        async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let narinfo = format!(
+                "StorePath: /nix/store/{A}-pkg\nURL: nar/x.nar\nCompression: none\n\
+                 NarHash: sha256:x\nNarSize: 1\nReferences: {B}-pkg\n"
+            );
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: http::HeaderMap::new(),
+                body: crate::body::full(narinfo.into()),
+            })
+        }
+    }
+
+    /// Without a narinfo cache nothing is prefetched: a served narinfo costs one fetch.
+    #[tokio::test]
+    async fn served_narinfo_does_not_prefetch_without_a_cache() {
+        let inner = Arc::new(CountingNarinfo(AtomicUsize::new(0)));
+        let served = served_narinfo(inner.clone(), false, Arc::new(crate::rewrite::NoRawServe));
+        assert_eq!(served.fetch(&StoreHash::new(A)).await.unwrap().status, 200);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(inner.0.load(Ordering::Relaxed), 1);
+    }
 }

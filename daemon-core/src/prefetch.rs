@@ -11,14 +11,18 @@
 //!   * Paths that already exist in the local Nix store are skipped, with their whole
 //!     subtree: Nix never asks a substituter for a valid path, so prefetching them would
 //!     only add upstream load.
-//!   * At most [`PREFETCH_CONCURRENCY`] prefetches run at once and at most
-//!     [`MAX_SEEN`] hashes are remembered; past that, prefetch is skipped (never queued
-//!     without bound). A prefetch failure is silent and harmless: Nix's own request then
-//!     takes the normal path.
-//!   * Single-flight: a request for a hash whose prefetch is in flight waits for it and
-//!     then reads the cache, instead of fetching the same narinfo a second time.
+//!   * At most [`MAX_PREFETCH_TASKS`] prefetches exist at once (queued or running), of
+//!     which at most [`PREFETCH_CONCURRENCY`] fetch; a reference arriving past that
+//!     ceiling is skipped, never queued. At most [`MAX_SEEN`] hashes are remembered. A
+//!     prefetch failure is silent and harmless: Nix's own request then takes the normal
+//!     path.
+//!   * Single-flight: a request for a hash whose prefetch is in flight receives that
+//!     prefetch's response instead of fetching the same narinfo a second time. It waits
+//!     at most its own remaining budget; whatever it waited is charged to that budget.
 //!   * Prefetch tasks are detached `tokio::spawn`s; they only fill the cache and end when
 //!     their fetch ends (each fetch is bounded by the inner source's own timeouts).
+//!   * Prefetch only pays off when `inner` is a cache; the composition root wires it only
+//!     then (see [`crate::run`]).
 //!
 //! The raw-serve decision ("will a peer serve this NAR raw?") is the other per-narinfo cost:
 //! a DHT lookup on every response, cache hits included. [`MemoRawServe`] remembers each
@@ -40,6 +44,11 @@ use crate::source::{MAX_NARINFO_BYTES, NarinfoSource, SourceError, StoreHash, Up
 
 /// How many background narinfo prefetches may run at once.
 pub const PREFETCH_CONCURRENCY: usize = 16;
+/// How many background prefetch tasks may exist at once, queued or running.
+pub const MAX_PREFETCH_TASKS: usize = 256;
+/// How long a request with no budget waits for an in-flight prefetch of its hash. Only
+/// guards against a prefetch that never ends; the inner source has its own timeouts.
+pub const INFLIGHT_WAIT_WITHOUT_BUDGET: Duration = Duration::from_secs(30);
 /// How many distinct store hashes the prefetcher remembers before it stops prefetching
 /// new ones (the set is then cleared, so a long-running daemon keeps prefetching).
 pub const MAX_SEEN: usize = 65_536;
@@ -60,11 +69,23 @@ struct State {
     store_dir: PathBuf,
     /// Warmed for every prefetched narinfo, when set.
     raw_serve: Option<Arc<dyn RawServeDecision>>,
+    /// Fetch permits ([`PREFETCH_CONCURRENCY`]).
     permits: Arc<Semaphore>,
+    /// Task permits ([`MAX_PREFETCH_TASKS`]), taken before a task is spawned.
+    tasks: Arc<Semaphore>,
     /// Hashes already prefetched or being prefetched (bounded by MAX_SEEN).
     seen: Mutex<HashSet<String>>,
-    /// In-flight prefetches; the receiver errors when the prefetch task ends.
-    inflight: Mutex<HashMap<String, watch::Receiver<()>>>,
+    /// In-flight prefetches. The value becomes `Some` when a 200 or 404 is read; the
+    /// sender is dropped without a value otherwise.
+    inflight: Mutex<HashMap<String, watch::Receiver<Option<Prefetched>>>>,
+}
+
+/// A prefetched narinfo response, shared with requests that waited for it.
+#[derive(Clone)]
+struct Prefetched {
+    status: u16,
+    headers: http::HeaderMap,
+    body: Bytes,
 }
 
 impl PrefetchingNarinfoSource {
@@ -77,6 +98,7 @@ impl PrefetchingNarinfoSource {
                 store_dir: store_dir.into(),
                 raw_serve: None,
                 permits: Arc::new(Semaphore::new(PREFETCH_CONCURRENCY)),
+                tasks: Arc::new(Semaphore::new(MAX_PREFETCH_TASKS)),
                 seen: Mutex::new(HashSet::new()),
                 inflight: Mutex::new(HashMap::new()),
             }),
@@ -124,20 +146,30 @@ pub fn references(narinfo: &[u8]) -> Vec<(String, String)> {
 }
 
 impl State {
-    /// Start background prefetches for the references of `narinfo`.
+    /// Start background prefetches for the references of `narinfo`, as far as the task
+    /// ceiling allows.
     fn prefetch_references(self: &Arc<Self>, narinfo: &[u8]) {
         for (hash, name) in references(narinfo) {
-            {
+            let task = {
                 let mut seen = self.seen.lock().expect("prefetch seen poisoned");
+                if seen.contains(&hash) {
+                    continue;
+                }
+                // Past the ceiling the reference is skipped, not queued.
+                let Ok(task) = Arc::clone(&self.tasks).try_acquire_owned() else {
+                    return;
+                };
                 if seen.len() >= MAX_SEEN {
                     seen.clear();
                 }
-                if !seen.insert(hash.clone()) {
-                    continue;
-                }
-            }
+                seen.insert(hash.clone());
+                task
+            };
             let state = Arc::clone(self);
-            tokio::spawn(async move { state.prefetch_one(&hash, &name).await });
+            tokio::spawn(async move {
+                state.prefetch_one(&hash, &name).await;
+                drop(task);
+            });
         }
     }
 
@@ -155,56 +187,71 @@ impl State {
         };
         // Registered only now that the fetch really starts, so a Nix request never waits
         // behind a prefetch that is still queued for a permit.
-        let (done, waiter) = watch::channel(());
+        let (done, waiter) = watch::channel(None);
         self.inflight
             .lock()
             .expect("prefetch inflight poisoned")
             .insert(hash.to_string(), waiter);
-        let fetched = self.inner.fetch(&StoreHash::new(hash)).await;
+        let prefetched = self.fetch_prefetched(hash).await;
+        // Only a definitive answer is shared; on anything else a waiter fetches itself.
+        if let Some(p) = prefetched
+            .as_ref()
+            .filter(|p| matches!(p.status, 200 | 404))
+        {
+            done.send_replace(Some(p.clone()));
+        }
         self.inflight
             .lock()
             .expect("prefetch inflight poisoned")
             .remove(hash);
         drop(done);
-        let Ok(response) = fetched else {
-            return;
-        };
-        if response.status != 200 {
-            return;
-        }
-        let Ok(collected) = http_body_util::Limited::new(response.body, MAX_NARINFO_BYTES)
-            .collect()
-            .await
+        drop(_permit);
+        let Some(Prefetched {
+            status: 200, body, ..
+        }) = prefetched
         else {
             return;
         };
-        drop(_permit);
-        let bytes = collected.to_bytes();
-        self.prefetch_references(&bytes);
+        self.prefetch_references(&body);
         if let (Some(decision), Some(c)) =
-            (&self.raw_serve, crate::catalog::parse_correlation(&bytes))
+            (&self.raw_serve, crate::catalog::parse_correlation(&body))
         {
-            crate::stats_body::observe_upstream_narinfo(&c, &bytes);
+            crate::stats_body::observe_upstream_narinfo(&c, &body);
             decision
                 .will_serve_raw_sized(c.nar_hash.as_str(), c.nar_size)
                 .await;
         }
     }
 
-    /// If a prefetch of `hash` is in flight, wait for it (bounded) so the caller's fetch
-    /// is a cache hit instead of a second upstream request.
-    async fn wait_inflight(&self, hash: &str) {
-        let waiter = self
+    /// Fetch and read `hash`'s narinfo; `None` when the fetch or the read fails.
+    async fn fetch_prefetched(&self, hash: &str) -> Option<Prefetched> {
+        let response = self.inner.fetch(&StoreHash::new(hash)).await.ok()?;
+        let body = http_body_util::Limited::new(response.body, MAX_NARINFO_BYTES)
+            .collect()
+            .await
+            .ok()?
+            .to_bytes();
+        Some(Prefetched {
+            status: response.status,
+            headers: response.headers,
+            body,
+        })
+    }
+
+    /// If a prefetch of `hash` is in flight, wait at most `wait` for its response.
+    async fn wait_inflight(&self, hash: &str, wait: Duration) -> Option<Prefetched> {
+        let mut waiter = self
             .inflight
             .lock()
             .expect("prefetch inflight poisoned")
             .get(hash)
-            .cloned();
-        if let Some(mut waiter) = waiter {
-            // `changed` errors once the prefetch task drops its sender. The bound only
-            // guards against a prefetch that never ends; the inner source has its own timeouts.
-            let _ = tokio::time::timeout(Duration::from_secs(30), waiter.changed()).await;
-        }
+            .cloned()?;
+        // Copy the value out so no watch guard is held across an await.
+        tokio::time::timeout(wait, waiter.wait_for(Option::is_some))
+            .await
+            .ok()?
+            .ok()?
+            .clone()
     }
 }
 
@@ -219,8 +266,19 @@ impl NarinfoSource for PrefetchingNarinfoSource {
         store_hash: &StoreHash,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
-        self.state.wait_inflight(store_hash.as_str()).await;
-        let response = self.state.inner.fetch_within(store_hash, budget).await?;
+        let started = std::time::Instant::now();
+        let wait = budget.unwrap_or(INFLIGHT_WAIT_WITHOUT_BUDGET);
+        let response = match self.state.wait_inflight(store_hash.as_str(), wait).await {
+            Some(p) => UpstreamResponse {
+                status: p.status,
+                headers: p.headers,
+                body: crate::body::full(p.body),
+            },
+            None => {
+                let remaining = budget.map(|b| b.saturating_sub(started.elapsed()));
+                self.state.inner.fetch_within(store_hash, remaining).await?
+            }
+        };
         if response.status != 200 {
             return Ok(response);
         }
@@ -417,18 +475,139 @@ mod tests {
         let empty_store = tempfile_dir();
         let source = PrefetchingNarinfoSource::new(inner.clone(), &empty_store);
         assert_eq!(source.fetch(&StoreHash::new(A)).await.unwrap().status, 200);
-        // B is being prefetched now; Nix's request for it must wait, not refetch.
-        assert_eq!(source.fetch(&StoreHash::new(B)).await.unwrap().status, 200);
-        for _ in 0..50 {
-            if inner.fetches.lock().unwrap().contains_key(C) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_until(|| inner.fetches.lock().unwrap().contains_key(B)).await;
+        // B is being prefetched now; Nix's request for it receives that response.
+        let response = source.fetch(&StoreHash::new(B)).await.unwrap();
+        assert_eq!(response.status, 200);
+        let body = response.body.collect().await.unwrap().to_bytes();
+        assert_eq!(body, narinfo(B, &[C]));
+        wait_until(|| inner.fetches.lock().unwrap().contains_key(C)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
         let fetches = inner.fetches.lock().unwrap().clone();
         assert_eq!(fetches.get(C), Some(&1), "C prefetched once: {fetches:?}");
-        // B: once by the prefetch, then once by the waiting request (a cache hit in production).
-        assert_eq!(fetches.get(B), Some(&2), "{fetches:?}");
+        assert_eq!(fetches.get(B), Some(&1), "B fetched once: {fetches:?}");
+    }
+
+    /// Serves `root` with `refs`; any other hash hangs on its first fetch (a prefetch that
+    /// never ends) and is a 404 afterwards. Records every fetch with its budget.
+    struct HangingRefs {
+        root: String,
+        refs: Vec<String>,
+        calls: Mutex<Vec<(String, Option<Duration>)>>,
+    }
+
+    impl HangingRefs {
+        fn new(root: &str, refs: Vec<String>) -> Arc<Self> {
+            Arc::new(HangingRefs {
+                root: root.to_string(),
+                refs,
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self, hash: &str) -> Vec<Option<Duration>> {
+            let calls = self.calls.lock().unwrap();
+            calls
+                .iter()
+                .filter(|(h, _)| h == hash)
+                .map(|(_, b)| *b)
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl NarinfoSource for HangingRefs {
+        async fn fetch(&self, h: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+            self.fetch_within(h, None).await
+        }
+
+        async fn fetch_within(
+            &self,
+            h: &StoreHash,
+            budget: Option<Duration>,
+        ) -> Result<UpstreamResponse, SourceError> {
+            let first = {
+                let mut calls = self.calls.lock().unwrap();
+                let first = !calls.iter().any(|(c, _)| c == h.as_str());
+                calls.push((h.as_str().to_string(), budget));
+                first
+            };
+            if h.as_str() == self.root {
+                let refs: Vec<&str> = self.refs.iter().map(String::as_str).collect();
+                return Ok(UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: crate::body::full(narinfo(&self.root, &refs).into()),
+                });
+            }
+            if first {
+                std::future::pending::<()>().await;
+            }
+            Ok(UpstreamResponse {
+                status: 404,
+                headers: http::HeaderMap::new(),
+                body: crate::body::empty(),
+            })
+        }
+    }
+
+    /// A distinct valid store hash for each `i`.
+    fn store_hash(mut i: usize) -> String {
+        const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let mut hash = [b'0'; 32];
+        for digit in hash.iter_mut().rev() {
+            *digit = ALPHABET[i % 32];
+            i /= 32;
+        }
+        String::from_utf8(hash.to_vec()).unwrap()
+    }
+
+    /// A wide narinfo, served again and again, never has more than the ceiling of
+    /// prefetch tasks alive, and the fetching ones are capped at the concurrency.
+    #[tokio::test]
+    async fn wide_and_repeated_narinfos_stay_under_the_task_ceiling() {
+        let refs: Vec<String> = (1..=10_000).map(store_hash).collect();
+        let inner = HangingRefs::new(&store_hash(0), refs);
+        let source = PrefetchingNarinfoSource::new(inner.clone(), tempfile_dir());
+        for _ in 0..3 {
+            let response = source.fetch(&StoreHash::new(store_hash(0))).await.unwrap();
+            assert_eq!(response.status, 200);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let alive = tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks();
+            assert!(alive <= MAX_PREFETCH_TASKS, "{alive} prefetch tasks alive");
+        }
+        let fetching = inner.calls.lock().unwrap().len() - 3;
+        assert_eq!(fetching, PREFETCH_CONCURRENCY);
+    }
+
+    /// A request that waits on a prefetch that does not finish gives up at its own budget
+    /// and fetches with what is left of it.
+    #[tokio::test]
+    async fn waiting_on_a_prefetch_is_charged_to_the_request_budget() {
+        let inner = HangingRefs::new(A, vec![B.to_string()]);
+        let source = PrefetchingNarinfoSource::new(inner.clone(), tempfile_dir());
+        source.fetch(&StoreHash::new(A)).await.unwrap();
+        wait_until(|| !inner.calls(B).is_empty()).await;
+        let started = std::time::Instant::now();
+        let response = source
+            .fetch_within(&StoreHash::new(B), Some(Duration::from_millis(100)))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 404);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(inner.calls(B), vec![None, Some(Duration::ZERO)]);
+    }
+
+    async fn wait_until(condition: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("condition not reached");
     }
 
     /// A reference that is already a valid local path is not prefetched, nor its subtree.

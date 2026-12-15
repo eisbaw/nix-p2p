@@ -290,6 +290,7 @@ async fn seed_stays_discoverable_and_fetchable_past_ttl_with_resign() {
             &nar_hash.to_string(),
             nar.len(),
         ))),
+        narinfo_cached: false,
         passthrough: Arc::new(DeadPassthrough),
         correlation: Arc::new(NullCorrelation),
         cache_info: CacheInfo::default(),
