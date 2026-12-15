@@ -28,4 +28,6 @@ From the 2026-12-15 model panel (Kimi K3.1 Pro, Gemini Carbon, GPT 6.2 Astra) on
 
 <!-- SECTION:NOTES:BEGIN -->
 Landed with task-394 at 933bf94.
+
+Landed in 933bf94 (commit 13df355).
 <!-- SECTION:NOTES:END -->
