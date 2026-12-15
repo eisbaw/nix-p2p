@@ -175,7 +175,12 @@ async fn ac1_repeat_lookup_is_served_from_disk_not_upstream() {
     .unwrap();
 
     // First run: cold cache -> upstream consulted once, bytes cached.
-    let first = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let first = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(first.status, 200);
     assert_eq!(
         body_bytes(first).await,
@@ -189,7 +194,12 @@ async fn ac1_repeat_lookup_is_served_from_disk_not_upstream() {
     );
 
     // Second run: served from disk, upstream NOT touched again.
-    let second = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let second = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(second.status, 200);
     assert_eq!(
         body_bytes(second).await,
@@ -224,9 +234,19 @@ async fn a_leaf_narinfo_with_absent_or_empty_references_is_served_from_disk() {
         )
         .unwrap();
         let hash = StoreHash::new("5k1cggdm36x8mr0pldpqdfnk15vs7371");
-        let first = cache.fetch(&hash).await.unwrap();
+        let first = {
+            let r = cache.fetch(&hash).await;
+            cache.settled().await;
+            r
+        }
+        .unwrap();
         assert_eq!(body_bytes(first).await, body, "{shape}: first fetch");
-        let second = cache.fetch(&hash).await.unwrap();
+        let second = {
+            let r = cache.fetch(&hash).await;
+            cache.settled().await;
+            r
+        }
+        .unwrap();
         assert_eq!(body_bytes(second).await, body, "{shape}: repeat from disk");
         assert_eq!(
             upstream.hits(),
@@ -250,7 +270,12 @@ async fn ac2_negative_then_positive_caching_with_ttl_expiry() {
 
     // --- negative direction ---------------------------------------------------
     // 1. 404 fetched and negatively cached.
-    let r = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(r.status, 404);
     assert_eq!(upstream.hits(), 1);
 
@@ -266,7 +291,12 @@ async fn ac2_negative_then_positive_caching_with_ttl_expiry() {
     // ...but within the negative TTL the daemon still serves the cached 404 and
     // does NOT re-hit upstream. RED if negative caching is removed: hits->2, 200.
     clock.advance(NEGATIVE_TTL.as_secs() - 1);
-    let r = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(
         r.status, 404,
         "404 persists during the negative TTL after publication"
@@ -279,7 +309,12 @@ async fn ac2_negative_then_positive_caching_with_ttl_expiry() {
 
     // 3. Past the negative TTL the entry expires and the fetch succeeds.
     clock.advance(2); // now >= NEGATIVE_TTL since the cache time
-    let r = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(
         r.status, 200,
         "after negative-TTL expiry the published path is fetched"
@@ -292,7 +327,12 @@ async fn ac2_negative_then_positive_caching_with_ttl_expiry() {
     upstream.set(Behavior::Missing);
     // ...within the positive TTL the cached 200 is still served, no re-fetch.
     clock.advance(POSITIVE_TTL.as_secs() - 10);
-    let r = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(r.status, 200, "200 persists during the positive TTL");
     assert_eq!(body_bytes(r).await, published);
     assert_eq!(
@@ -303,7 +343,12 @@ async fn ac2_negative_then_positive_caching_with_ttl_expiry() {
 
     // 5. Past the positive TTL the entry expires and upstream is consulted again.
     clock.advance(20);
-    let r = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(
         r.status, 404,
         "after positive-TTL expiry the (now-absent) path 404s"
@@ -385,7 +430,12 @@ async fn ac3_verbatim_bytes_through_cache_and_across_restart() {
         // Pass 1: cold cache stores the upstream bytes and serves them verbatim.
         let upstream = FakeUpstream::new(Behavior::Body(body.clone()));
         let cache = NarinfoDiskCache::new(dir.path(), upstream.clone(), clock.clone()).unwrap();
-        let served = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+        let served = {
+            let r = cache.fetch(&StoreHash::new(HASH)).await;
+            cache.settled().await;
+            r
+        }
+        .unwrap();
         assert_eq!(
             body_bytes(served).await,
             body,
@@ -398,7 +448,12 @@ async fn ac3_verbatim_bytes_through_cache_and_across_restart() {
         // would 404 - so a byte-identical result can ONLY come from disk.
         let dead = FakeUpstream::new(Behavior::Missing);
         let cache2 = NarinfoDiskCache::new(dir.path(), dead.clone(), clock.clone()).unwrap();
-        let served = cache2.fetch(&StoreHash::new(HASH)).await.unwrap();
+        let served = {
+            let r = cache2.fetch(&StoreHash::new(HASH)).await;
+            cache2.settled().await;
+            r
+        }
+        .unwrap();
         assert_eq!(served.status, 200, "[{tag}] restart serves the cached 200");
         assert_eq!(
             body_bytes(served).await,
@@ -436,7 +491,12 @@ async fn ac4_truncated_narinfo_never_enters_the_cache() {
 
     // The truncated body is passed through (the client re-verifies), but the
     // validate-then-rename gate keeps it OUT of the cache.
-    let r = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(r.status, 200);
     assert_eq!(
         body_bytes(r).await,
@@ -451,7 +511,12 @@ async fn ac4_truncated_narinfo_never_enters_the_cache() {
 
     // A second request must RE-FETCH (nothing was cached). RED if validate-then-
     // rename is removed: the truncated bytes would be on disk and hits stays 1.
-    let _ = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let _ = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(
         upstream.hits(),
         2,
@@ -466,10 +531,20 @@ async fn ac4_truncated_narinfo_never_enters_the_cache() {
         20,
     );
     upstream.set(Behavior::Body(full.clone()));
-    let _ = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let _ = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert!(entry_file(&dir, HASH).exists(), "a complete narinfo caches");
     let before = upstream.hits();
-    let r = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(body_bytes(r).await, full);
     assert_eq!(upstream.hits(), before, "now served from disk");
 }
@@ -488,7 +563,12 @@ async fn ac4_corrupt_cache_entry_is_discarded_and_refetched_never_served() {
         NarinfoDiskCache::new(dir.path(), upstream.clone(), Arc::new(ManualClock::new(1))).unwrap();
 
     // Populate a valid entry.
-    let _ = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let _ = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(upstream.hits(), 1);
     assert!(entry_file(&dir, HASH).exists());
 
@@ -498,7 +578,12 @@ async fn ac4_corrupt_cache_entry_is_discarded_and_refetched_never_served() {
     // The corrupt entry is discarded and the fetch falls through to upstream; the
     // corrupt bytes are NEVER served. RED if corrupt entries were served: the
     // body would be the garbage and hits would stay 1.
-    let r = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(r.status, 200);
     assert_eq!(
         body_bytes(r).await,
@@ -687,7 +772,12 @@ async fn warm_on_disk_correlation_survives_past_positive_ttl() {
     let cache = NarinfoDiskCache::new(dir.path(), upstream, Arc::new(clock.clone())).unwrap();
 
     // Populate the entry, then jump well past the positive TTL.
-    let _ = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let _ = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     clock.advance(POSITIVE_TTL.as_secs() + 10_000);
 
     // fetch() would now MISS (TTL honoured), but correlation still resolves.
@@ -777,7 +867,12 @@ async fn narinfo_cache_write_failure_degrades_to_passthrough_never_poisons() {
     std::fs::set_permissions(&tmp, perms).unwrap();
 
     // Fetch #1: the write fails, but the upstream bytes are served VERBATIM.
-    let first = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let first = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(first.status, 200);
     assert_eq!(
         body_bytes(first).await,
@@ -801,7 +896,12 @@ async fn narinfo_cache_write_failure_degrades_to_passthrough_never_poisons() {
     let tmp_residue = std::fs::read_dir(&tmp).unwrap().flatten().count();
     assert_eq!(tmp_residue, 0, "a failed write must leave no .tmp residue");
 
-    let second = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let second = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(body_bytes(second).await, body);
     assert_eq!(
         upstream.hits(),
@@ -871,7 +971,12 @@ async fn unsupported_transfer_coding_200_is_not_cached() {
     .unwrap();
 
     // Two fetches: neither may install a positive entry.
-    let _ = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let _ = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     let nic: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .flatten()
@@ -881,7 +986,12 @@ async fn unsupported_transfer_coding_200_is_not_cached() {
         nic.is_empty(),
         "an unsupported-coding 200 must NOT be cached, found {nic:?}"
     );
-    let _ = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let _ = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(
         upstream.hits.load(Ordering::SeqCst),
         2,
@@ -902,7 +1012,11 @@ async fn cache_layer_bounds_oversized_narinfo_body() {
         Arc::new(ManualClock::new(1000)),
     )
     .unwrap();
-    let result = cache.fetch(&StoreHash::new(HASH)).await;
+    let result = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    };
     assert!(
         result.is_err(),
         "an oversized narinfo must be rejected at the cache layer, not buffered"
@@ -960,8 +1074,18 @@ async fn malformed_connection_200_is_not_cached() {
         Arc::new(ManualClock::new(1000)),
     )
     .unwrap();
-    let _ = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
-    let _ = cache.fetch(&StoreHash::new(HASH)).await.unwrap();
+    let _ = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
+    let _ = {
+        let r = cache.fetch(&StoreHash::new(HASH)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     let nic = std::fs::read_dir(dir.path())
         .unwrap()
         .flatten()
@@ -1054,7 +1178,12 @@ async fn ac3_eviction_caps_entry_count_and_drops_the_oldest() {
     let n = 5usize;
     for i in 0..n {
         clock.advance(10); // strictly-increasing fetched_at => deterministic LRU
-        let r = cache.fetch(&StoreHash::new(hash_n(i))).await.unwrap();
+        let r = {
+            let r = cache.fetch(&StoreHash::new(hash_n(i))).await;
+            cache.settled().await;
+            r
+        }
+        .unwrap();
         assert_eq!(r.status, 200, "install {i} served");
     }
 
@@ -1118,7 +1247,12 @@ async fn ac3_evicted_key_refetches_never_serves_stale() {
 
     // 1. Cache A (body_v1).
     clock.advance(10);
-    let r = cache.fetch(&StoreHash::new(&a)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(&a)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(body_bytes(r).await, body_v1);
     assert_eq!(upstream.hits(), 1);
     assert!(entry_file(&dir, &a).exists());
@@ -1126,7 +1260,12 @@ async fn ac3_evicted_key_refetches_never_serves_stale() {
     // 2. Upstream now serves body_v2. Fetch B: with cap=1 this EVICTS A.
     upstream.set(Behavior::Body(body_v2.clone()));
     clock.advance(10);
-    let r = cache.fetch(&StoreHash::new(&b)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(&b)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(body_bytes(r).await, body_v2);
     assert_eq!(upstream.hits(), 2);
     assert_eq!(count_nic(&dir), 1, "cap=1 holds");
@@ -1137,7 +1276,12 @@ async fn ac3_evicted_key_refetches_never_serves_stale() {
     // again. RED if eviction is removed: A would still be a HIT serving body_v1
     // and hits would stay 2.
     clock.advance(10);
-    let r = cache.fetch(&StoreHash::new(&a)).await.unwrap();
+    let r = {
+        let r = cache.fetch(&StoreHash::new(&a)).await;
+        cache.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(
         body_bytes(r).await,
         body_v2,
@@ -1181,7 +1325,12 @@ async fn ac2_restart_warms_live_set_from_sidecar_not_a_nic_rescan() {
         .unwrap();
         for i in 0..4 {
             clock.advance(10);
-            let _ = cache.fetch(&StoreHash::new(hash_n(i))).await.unwrap();
+            let _ = {
+                let r = cache.fetch(&StoreHash::new(hash_n(i))).await;
+                cache.settled().await;
+                r
+            }
+            .unwrap();
         }
     }
 
@@ -1216,7 +1365,12 @@ async fn ac2_restart_warms_live_set_from_sidecar_not_a_nic_rescan() {
     )
     .unwrap();
     clock.advance(10);
-    let r = cache2.fetch(&StoreHash::new(hash_n(4))).await.unwrap();
+    let r = {
+        let r = cache2.fetch(&StoreHash::new(hash_n(4))).await;
+        cache2.settled().await;
+        r
+    }
+    .unwrap();
     assert_eq!(r.status, 200);
 
     // The sidecar keeps exactly `cap` (=4) live records: 3 warmed phantoms + the new
@@ -1264,7 +1418,12 @@ async fn ac2_lowered_cap_on_restart_trims_the_oldest() {
         .unwrap();
         for i in 0..6 {
             clock.advance(10);
-            let _ = cache.fetch(&StoreHash::new(hash_n(i))).await.unwrap();
+            let _ = {
+                let r = cache.fetch(&StoreHash::new(hash_n(i))).await;
+                cache.settled().await;
+                r
+            }
+            .unwrap();
         }
         assert_eq!(count_nic(&dir), 6);
     }
@@ -1316,7 +1475,12 @@ async fn ac2_restart_recovers_live_set_and_tokens_from_the_log_alone() {
                 4096,
             )));
             clock.advance(10);
-            let _ = cache.fetch(&StoreHash::new(hash_n(i))).await.unwrap();
+            let _ = {
+                let r = cache.fetch(&StoreHash::new(hash_n(i))).await;
+                cache.settled().await;
+                r
+            }
+            .unwrap();
         }
     }
     for i in 0..6 {
@@ -1357,7 +1521,12 @@ async fn eviction_then_restart_does_not_resurrect_evicted_entries() {
         .unwrap();
         for i in 0..5 {
             clock.advance(10);
-            let _ = cache.fetch(&StoreHash::new(hash_n(i))).await.unwrap();
+            let _ = {
+                let r = cache.fetch(&StoreHash::new(hash_n(i))).await;
+                cache.settled().await;
+                r
+            }
+            .unwrap();
         }
     }
     let log = std::fs::read_to_string(dir.path().join("index")).unwrap();
