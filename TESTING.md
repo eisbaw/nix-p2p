@@ -51,7 +51,9 @@ down/overdue/suspect rules (`fabric-libp2p/src/liveness.rs`); and the
 peer-or-upstream rule, bulk-only bandwidth and the `link-memory` round trip
 (`peer-fabric/src/transfer_stats.rs`). Their system-level check is
 `just lan-overhead`, which fails when a lan-share arm is slower than direct
-beyond max(5%, 10 ms, the control arm's deviation from direct). The NixOS VM
+beyond max(5%, 10 ms, the spread of direct's own repeats), and fails closed when
+direct or any grid point is missing, invalid or failed a cold or warm realise
+(an `--arm` subset is diagnostic, not a qualification pass). The NixOS VM
 tournament (`just vm-tournament`) measures real closures and gates nothing. Both
 are described in `docs/profiling.md`.
 

@@ -339,9 +339,15 @@ profile or scale-sweep: they compete for the CPU the numbers depend on.
 
 **The gate.** The run exits 1 when any non-direct arm is slower than `direct` on a metric
 (narinfo p50 and p99 per concurrency, realise wall, warm realise wall) by more than
-max(5% of direct, 10 ms, noise). Noise is |control − direct| for that metric in the same
-run: control runs none of the LAN code, so its deviation from direct is the host's
-run-to-run floor. Faster-than-direct metrics are listed, not gated.
+max(5% of direct, 10 ms, noise). Noise is the spread (max − min) of direct's own repeated
+realise walls; control is not used, because it carries the daemon hop and a slowdown shared
+by every daemon arm must not widen its own tolerance. The narinfo percentiles have no
+direct repeats, so they get the fixed margin alone (the report lists them under
+`fixed_margin_only`). The gate fails closed: a missing or invalid `direct` baseline, or any
+grid point that is missing, invalid (`problems`), or whose cold or warm realise failed or
+timed out, is a FAIL with its reason under `not_comparable`. A run restricted with `--arm`
+is marked diagnostic (`qualification: false`) and is never a qualification pass.
+Faster-than-direct metrics are listed, not gated.
 
 ## NixOS VM tournament (`just vm-tournament`)
 
