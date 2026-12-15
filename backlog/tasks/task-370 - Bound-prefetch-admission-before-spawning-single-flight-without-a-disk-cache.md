@@ -1,10 +1,10 @@
 ---
 id: TASK-370
 title: Bound prefetch admission before spawning; single-flight without a disk cache
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
-updated_date: '2026-12-14T23:45:00Z'
+updated_date: '2026-12-15T10:11:00Z'
 labels:
   - performance
   - hardening
@@ -21,9 +21,9 @@ Found by the 2026-12-14 multi-model review at a48e003 (Kimi 3.1 P1, Astra 6.2 #1
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Queued + active prefetch work has a fixed ceiling (test with wide and repeated narinfos)
-- [ ] #2 A foreground request waiting on a prefetch gets its result, not a second fetch; the wait is charged to its own deadline
-- [ ] #3 Prefetch is off when no cache can be warmed
+- [x] #1 Queued + active prefetch work has a fixed ceiling (test with wide and repeated narinfos)
+- [x] #2 A foreground request waiting on a prefetch gets its result, not a second fetch; the wait is charged to its own deadline
+- [x] #3 Prefetch is off when no cache can be warmed
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -31,3 +31,9 @@ Found by the 2026-12-14 multi-model review at a48e003 (Kimi 3.1 P1, Astra 6.2 #1
 <!-- SECTION:NOTES:BEGIN -->
 Overlaps TASK-336 AC#2 (prefetch bounded, never delays its trigger); TASK-336 is In Progress, land this as its bound.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed ec5df53 (commit 0826b26). Prefetch takes a permit (MAX_PREFETCH_TASKS=256 queued+active, 16 fetching) BEFORE spawning; when full the reference is skipped (not marked seen). An in-flight prefetch shares its 200/404 response with a foreground request for the same hash (wait bounded by the request's own budget, else 30 s; on error/5xx the request fetches itself). Prefetch is wrapped only when a narinfo disk cache is open (RunConfig.narinfo_cached); the raw-serve memo warm-up goes with it (a discarded prefetched narinfo would cost one extra upstream request per reference). Bite tests per the lane report; gates on the merged branch: fmt-check, clippy, cargo-test 90 suites 1258 passed 0 failed.
+<!-- SECTION:FINAL_SUMMARY:END -->
