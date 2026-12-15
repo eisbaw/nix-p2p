@@ -40,6 +40,7 @@ async fn run_config(required_axes: Vec<Axis>) -> RunConfig {
         listener,
         upstream: upstream.clone() as Arc<dyn NarSource>,
         narinfo: upstream.clone() as Arc<dyn NarinfoSource>,
+        narinfo_cached: false,
         passthrough: upstream as Arc<dyn RawUpstream>,
         correlation: Arc::new(NullCorrelation),
         cache_info: cache_info(),
