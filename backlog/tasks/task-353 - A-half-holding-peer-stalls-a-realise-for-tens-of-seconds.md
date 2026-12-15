@@ -1,10 +1,10 @@
 ---
 id: TASK-353
 title: A half-holding peer stalls a realise for tens of seconds
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-05T15:06:00Z'
-updated_date: '2026-12-15T00:26:00Z'
+updated_date: '2026-12-15T09:08:00Z'
 labels:
   - performance
   - lan-share
@@ -23,8 +23,8 @@ Found by TASK-352 (evidence/task-352/RESULTS.md, 'Half-arm stall'). VM tournamen
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [ ] #1 Holdings and the LAN narinfo answer do not claim a path before its provider record (and verified supply) exists
-- [ ] #2 A raw peer NAR request is bounded (header and body) and falls back within that bound to a source that serves the raw URL (upstream file with a narinfo Nix accepts, or a clean error Nix falls back on), never an upstream 404 on /nar/<narhash>.nar
-- [ ] #3 VM tournament half arm (graphviz 1 ms and 20 ms, mpv 1 ms) has no realise over 2x direct from a peer wait; the harness waits until the peer has admitted its share (or measures the in-admission case as its own arm)
+- [x] #2 A raw peer NAR request is bounded (header and body) and falls back within that bound to a source that serves the raw URL (upstream file with a narinfo Nix accepts, or a clean error Nix falls back on), never an upstream 404 on /nar/<narhash>.nar
+- [x] #3 VM tournament half arm (graphviz 1 ms and 20 ms, mpv 1 ms) has no realise over 2x direct from a peer wait; the harness waits until the peer has admitted its share (or measures the in-admission case as its own arm)
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -37,4 +37,12 @@ Frozen arm: 8 narinfos still went out raw before the peer was suspect; the daemo
 Cross-model review (GPT 6.1 Sol) of ea88aaa: NOT meeting contract. In lane: hold back the final chunk until size+sha256 over the delivered bytes verify (Content-Length framing otherwise lets hyper stop before the error frame); continuation hashed the upstream prefix instead of the peer's; no overrun guard; lzma-rs LZMA2 buffers the whole NAR (xz dropped from the fallback); periodic refresh never signs late-published aliases. Decided: unsupported/malformed upstream narinfo stays 404, not 502 - Nix falls back on 404 at once but retries 5xx with ~4.5 s backoff (TASK-352 redirect evidence), so 502 would be slower than direct. Follow-ups: cancellation (filed), trickling peer (filed), restart (TASK-339). Carbon review timed out twice (30 min, no output).
 
 AC#3 measured on ea88aaa (medians of 3, % of direct cold/warm; evidence/task-353/ea88aaa/ on the branch): graphviz 1 ms half 75/103 (A/B run 703df6b, same code path), graphviz 20 ms half 99/102 full 99/100 frozen 89/119 none 93/111, mpv 1 ms half 82/81 full 83/86. No half realise over 2x direct. Remaining over direct: 20 ms frozen warm 119% (daemon fetched 3.0 MB itself = raw handed out before suspect) and 20 ms none warm 111% (no peer; TASK-347).
+
+Landed 8a02934. AC#1 NOT done as written, decided instead (KISS): gating persisted aliases on a re-published provider record made a restarted lone producer drop its custom paths (e2e), and the stall it addressed is now bounded by the raw fallback (1 s, then the upstream beside the peer), so aliases are advertised at startup as before. Final tournament on 2b2a086 (graphviz 1 ms, medians of 3, % of direct c/w): none 123/90, half 102/90, full 57/53, frozen 113/98 (cold none/frozen noise vs earlier 98/89 runs on equivalent code). Cross-model review (GPT 6.1 Sol): round 1 NOT meeting contract -> fixed (56bdb9b); round 2 clean; round 3 (hedge, d611008): one warning, a second upstream attempt only when peer AND upstream both errored - accepted (same single extra attempt as the non-hedged path). Gates on the merged branch: fmt-check, clippy, cargo-test 90 suites 1252 passed 0 failed. e2e: lan-custom-private-bootstrap 38/38, lan-share-cross-host-serve 12/12, lan-share-zeroconfig 14/14 pass; libp2p-lan-custom-build fails its two restart checks identically on master and on a48e003 (pre-existing: a restarted consumer treats a peer that has not pushed holdings yet as not holding -> TASK-364).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+A raw NAR URL the daemon hands out is now always backed: daemon-core/src/raw_fallback.rs bounds the peer (1 s headers, 1 s body idle), past the bound asks the upstream beside the peer (first verified 200 wins; an upstream miss leaves the peer its deadline), continues a stalled peer body from the upstream at the same offset, and serves the upstream's zstd/none file decompressed; every raw 200 goes through one verifier that holds back the last chunk until size and sha256 of the delivered bytes match NarHash (xz dropped: lzma-rs buffers whole NARs). Half-arm stall gone: graphviz 1 ms half was 605/136% of direct at TASK-352, now 75-102/90-103%; mpv half 82/81%. RTT-only suspect timeout kept (A/B: frozen 89/86% vs 122/107% with the metadata-time rule).
+<!-- SECTION:FINAL_SUMMARY:END -->

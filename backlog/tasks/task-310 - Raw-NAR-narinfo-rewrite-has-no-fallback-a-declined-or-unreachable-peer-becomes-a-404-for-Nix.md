@@ -3,10 +3,10 @@ id: TASK-310
 title: >-
   Raw-NAR narinfo rewrite has no fallback: a declined or unreachable peer
   becomes a 404 for Nix
-status: To Do
+status: Done
 assignee: []
 created_date: 2026-10-07 05:17
-updated_date: '2026-12-14T23:45:00Z'
+updated_date: '2026-12-15T09:08:00Z'
 labels:
   - bug
   - nix-contract
@@ -48,3 +48,9 @@ Review findings (2026-10-07):
 
 2026-12-14: mechanism implemented on branch task-353 (daemon-core/src/raw_fallback.rs, 7847610): raw URL backed by the upstream's decompressed file; peer bounded at 1 s headers / 1 s body idle. Close with TASK-353.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Implemented by TASK-353 (8a02934): a raw URL whose peer declines or is unreachable is served from the upstream's compressed file, decompressed and verified, instead of a 404 (the upstream 404 only remains for a path the upstream lacks - a custom build, which Nix then falls back on). Restart case remains TASK-339.
+<!-- SECTION:FINAL_SUMMARY:END -->
