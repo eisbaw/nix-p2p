@@ -45,9 +45,10 @@
 //!
 //! A discovery [`Lookup::Miss`]/[`Lookup::Unavailable`], and an exhausted offer set, all
 //! fold to a fast [`SourceError::Unreachable`] - the clean signal a
-//! [`crate::discovery::FallbackNarSource`] turns into an upstream fetch. A deliberate size
-//! abort ([`TransferError::TooLarge`]) is the ONE exception: it PROPAGATES as
-//! [`SourceError::TooLarge`] (never papered over by upstream fallback).
+//! [`crate::discovery::FallbackNarSource`] turns into an upstream fetch. A provider over the
+//! signed NarSize ([`TransferError::TooLarge`]) is one bad offer: the next is tried. A size
+//! abort against the local bound when no signed NarSize is known is the ONE exception: it
+//! PROPAGATES as [`SourceError::TooLarge`] (never papered over by upstream fallback).
 
 use std::io;
 use std::pin::Pin;
@@ -85,33 +86,12 @@ pub struct PeerFabricNarSource {
 }
 
 impl PeerFabricNarSource {
-    /// Run `work` while at least one LAN holder of `nar_hash` is usable; `None` once every
-    /// known holder stopped answering (TASK-335). A frozen peer keeps its connection, so a
-    /// kad walk or a stream open to it would otherwise wait out its whole deadline; liveness
-    /// flags it within about one ping interval plus its RTT timeout. Without holdings
-    /// knowledge `work` simply runs to completion.
-    async fn while_a_holder_lives<T>(
-        &self,
-        nar_hash: &[u8; 32],
-        work: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
-        const RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
-        let alive = || {
-            self.fabric.known_holders(nar_hash).is_none_or(|holders| {
-                no_listed_holder_is_down(&holders, |h| self.fabric.peer_usable(h))
-            })
-        };
-        tokio::pin!(work);
-        loop {
-            tokio::select! {
-                done = &mut work => return Some(done),
-                () = tokio::time::sleep(RECHECK) => {
-                    if !alive() {
-                        return None;
-                    }
-                }
-            }
-        }
+    /// False once every LAN peer that lists `nar_hash` is down. Without holdings
+    /// knowledge, or with nobody listing it yet, a holder may still exist.
+    fn a_listed_holder_lives(&self, nar_hash: &[u8; 32]) -> bool {
+        self.fabric.known_holders(nar_hash).is_none_or(|holders| {
+            no_listed_holder_is_down(&holders, |h| self.fabric.peer_usable(h))
+        })
     }
 
     /// A source discovering + fetching through `fabric`, under the given bounds. The
@@ -295,13 +275,7 @@ impl NarSource for PeerFabricNarSource {
         // discovery deadline. When no peer lists it, the holdings may just not be complete
         // yet (this node or a holder restarted, a holder not connected yet), so the
         // directory is asked: for a custom path it is the only source.
-        if self
-            .fabric
-            .known_holders(canonical.as_bytes())
-            .is_some_and(|holders| {
-                !no_listed_holder_is_down(&holders, |h| self.fabric.peer_usable(h))
-            })
-        {
+        if !self.a_listed_holder_lives(canonical.as_bytes()) {
             self.record(crate::operator::LookupOutcome::Miss, None);
             return Err(SourceError::Unreachable(format!(
                 "no live LAN peer holds {content_key} (holdings)"
@@ -324,9 +298,8 @@ impl NarSource for PeerFabricNarSource {
             &content_key,
             &self.discovery_budget,
         );
-        let Some(lookup) = self
-            .while_a_holder_lives(canonical.as_bytes(), lookup)
-            .await
+        let Some(lookup) =
+            while_alive(|| self.a_listed_holder_lives(canonical.as_bytes()), lookup).await
         else {
             self.record(crate::operator::LookupOutcome::Unavailable, None);
             return Err(SourceError::Unreachable(format!(
@@ -406,17 +379,18 @@ impl NarSource for PeerFabricNarSource {
                 };
                 let attempt = std::time::Instant::now();
                 let source = record.provider.to_hex();
-                let opened = self
-                    .while_a_holder_lives(
-                        canonical.as_bytes(),
-                        transfer.fetch_stream(content, offer, expected_size, &self.envelope),
-                    )
-                    .await
-                    .unwrap_or_else(|| {
-                        Err(TransferError::Unavailable(
-                            "the LAN holder stopped answering while the stream opened".into(),
-                        ))
-                    });
+                // Only THIS provider going down ends the attempt: another live holder must
+                // not keep a frozen one's stream open, it is the next one to try.
+                let opened = while_alive(
+                    || self.fabric.peer_usable(&record.provider),
+                    transfer.fetch_stream(content, offer, expected_size, &self.envelope),
+                )
+                .await
+                .unwrap_or_else(|| {
+                    Err(TransferError::Unavailable(
+                        "the provider stopped answering while the stream opened".into(),
+                    ))
+                });
                 match opened {
                     // The header phase passed inside the transfer (NotHeld/Declined/TooLarge/
                     // size-mismatch are Err below, BEFORE any body byte), so a genuine size-agreed
@@ -444,10 +418,11 @@ impl NarSource for PeerFabricNarSource {
                             attempt,
                         ));
                     }
-                    // A deliberate size abort PROPAGATES (never an upstream fallback): every
-                    // offer addresses the same oversized content, so trying more is pointless
-                    // and falling back would paper over a deliberate abort.
-                    Err(TransferError::TooLarge { limit, streamed }) => {
+                    // Without a signed NarSize the bound is local policy, which every holder
+                    // of this NAR exceeds alike: the size abort PROPAGATES (never an upstream
+                    // fallback). With one, a size over it is this provider's lie alone (its
+                    // transfer is already aborted): a bad offer, try the next below.
+                    Err(TransferError::TooLarge { limit, streamed }) if expected_size.is_none() => {
                         return Err(SourceError::TooLarge {
                             limit,
                             declared: streamed,
@@ -575,6 +550,27 @@ impl RawServeDecision for PeerFabricRawServe {
     }
 }
 
+/// Run `work` while `alive()` holds, rechecked every 50 ms; `None` once it fails. A frozen
+/// peer keeps its connection, so a kad walk or a stream open to it would otherwise wait out
+/// its whole deadline; liveness flags it within about one ping interval plus its RTT timeout.
+async fn while_alive<T>(
+    alive: impl Fn() -> bool,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    const RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            done = &mut work => return Some(done),
+            () = tokio::time::sleep(RECHECK) => {
+                if !alive() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// False only when peers list the NAR and every one of them is down: then no peer can
 /// serve it soon. An empty list is not proof of absence (holdings may be incomplete).
 fn no_listed_holder_is_down(
@@ -600,7 +596,7 @@ mod shipped_path_tests {
     //! false SERVE or a hang, and is never cached as a negative (structural: this source
     //! holds no negative cache).
 
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use peer_fabric::{
         DiscoveryBudget, ExposureLedger, ExposureSurface, FakeFabric, FakeProviderDirectory,
@@ -804,7 +800,7 @@ mod shipped_path_tests {
         /// `listed_holders` when it differs (a LAN peer that never pushed holdings).
         listed: Option<Vec<NodeId>>,
         /// Peers liveness reports down.
-        down: Vec<NodeId>,
+        down: Arc<Mutex<Vec<NodeId>>>,
     }
 
     impl peer_fabric::PeerFabric for HoldingsFabric {
@@ -842,7 +838,7 @@ mod shipped_path_tests {
             self.holders.clone()
         }
         fn peer_usable(&self, provider: &NodeId) -> bool {
-            !self.down.contains(provider)
+            !self.down.lock().unwrap().contains(provider)
         }
         fn listed_holders(&self, nar: &[u8; 32]) -> Option<Vec<NodeId>> {
             self.listed.clone().or_else(|| self.known_holders(nar))
@@ -869,7 +865,7 @@ mod shipped_path_tests {
                     ))),
                 holders,
                 listed: None,
-                down: Vec::new(),
+                down: Arc::default(),
             })
         };
         let nar_hash = NarHashKey::from_sha256_bytes([0x11; 32]).to_string();
@@ -890,7 +886,7 @@ mod shipped_path_tests {
         // A NAR whose only listed holder is down falls back at once, without the directory.
         let down = PeerFabricNarSource::new(
             Arc::new(HoldingsFabric {
-                down: vec![holder],
+                down: Arc::new(Mutex::new(vec![holder])),
                 ..Arc::into_inner(fabric(Some(vec![holder]))).unwrap()
             }),
             DiscoveryBudget::default(),
@@ -927,6 +923,140 @@ mod shipped_path_tests {
         let unknown = super::PeerFabricRawServe::new(fabric(None), DiscoveryBudget::default());
         let _ = unknown.will_serve_raw(&nar_hash).await;
         assert_eq!(ledger.len(), 2);
+    }
+
+    /// Serves by provider (the offer's node): `frozen` is reported down once asked and never
+    /// answers, `oversized` declares more than the size bound, any other serves `nar`.
+    struct PerProviderTransfer {
+        frozen: Option<NodeId>,
+        oversized: Option<NodeId>,
+        nar: &'static [u8],
+        down: Arc<Mutex<Vec<NodeId>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl peer_fabric::NarTransfer for PerProviderTransfer {
+        fn tag(&self) -> peer_fabric::TransportTag {
+            peer_fabric::TransportTag::Iroh
+        }
+        async fn fetch(
+            &self,
+            _content: &peer_fabric::Blake3Digest,
+            offer: &peer_fabric::TransportOffer,
+            expected_size: Option<u64>,
+            _envelope: &SafetyEnvelope,
+        ) -> Result<Vec<u8>, peer_fabric::TransferError> {
+            let peer_fabric::TransportOffer::Iroh { node } = offer else {
+                panic!("test records carry iroh offers");
+            };
+            if Some(*node) == self.frozen {
+                self.down.lock().unwrap().push(*node);
+                return std::future::pending().await;
+            }
+            if Some(*node) == self.oversized {
+                let limit = expected_size.unwrap_or(4);
+                return Err(peer_fabric::TransferError::TooLarge {
+                    limit,
+                    streamed: limit + 1,
+                });
+            }
+            Ok(self.nar.to_vec())
+        }
+    }
+
+    /// A source whose directory and LAN holdings both list `first` then `second`.
+    fn two_holder_source(
+        first: NodeId,
+        second: NodeId,
+        transfer: PerProviderTransfer,
+    ) -> PeerFabricNarSource {
+        let down = Arc::clone(&transfer.down);
+        let fabric = HoldingsFabric {
+            inner: FakeFabric::upstream_only(NodeId::from_bytes([0x01; 32]))
+                .with_provider_directory(Arc::new(fake_directory(Lookup::Found(vec![
+                    record_from(first),
+                    record_from(second),
+                ]))))
+                .with_transfer(Arc::new(transfer)),
+            holders: Some(vec![first, second]),
+            listed: None,
+            down,
+        };
+        PeerFabricNarSource::new(
+            Arc::new(fabric),
+            DiscoveryBudget::default(),
+            SafetyEnvelope::default(),
+        )
+    }
+
+    async fn body_of(resp: crate::source::UpstreamResponse) -> Vec<u8> {
+        use http_body_util::BodyExt;
+        resp.body.collect().await.expect("body").to_bytes().to_vec()
+    }
+
+    /// A provider that freezes after it was selected ends its stream open within about one
+    /// liveness recheck, although the other holder is live, and the live one serves.
+    #[tokio::test(start_paused = true)]
+    async fn a_frozen_selected_holder_fails_over_to_the_live_one_at_once() {
+        let frozen = NodeId::from_bytes([0x31; 32]);
+        let live = NodeId::from_bytes([0x32; 32]);
+        let source = two_holder_source(
+            frozen,
+            live,
+            PerProviderTransfer {
+                frozen: Some(frozen),
+                oversized: None,
+                nar: b"live nar",
+                down: Arc::default(),
+            },
+        );
+        let started = tokio::time::Instant::now();
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            source.resolve(&signed_key(), Some(8)),
+        )
+        .await
+        .expect("the live holder must serve instead of waiting on the frozen one")
+        .expect("the live holder serves");
+        assert!(
+            started.elapsed() <= std::time::Duration::from_millis(100),
+            "failover took {:?}, more than about one recheck",
+            started.elapsed()
+        );
+        assert_eq!(body_of(resp).await, b"live nar");
+    }
+
+    /// A provider declaring more than the signed NarSize is one bad offer: the next holder
+    /// serves. Without a signed NarSize the bound is local policy and the abort propagates.
+    #[tokio::test]
+    async fn a_holder_over_the_signed_nar_size_is_one_bad_offer() {
+        // Fresh node ids per source: the process-wide transfer stats order the providers.
+        let source = |id: u8| {
+            let liar = NodeId::from_bytes([id; 32]);
+            two_holder_source(
+                liar,
+                NodeId::from_bytes([id + 1; 32]),
+                PerProviderTransfer {
+                    frozen: None,
+                    oversized: Some(liar),
+                    nar: b"good nar",
+                    down: Arc::default(),
+                },
+            )
+        };
+        let resp = source(0x33)
+            .resolve(&signed_key(), Some(8))
+            .await
+            .expect("the honest second holder serves");
+        assert_eq!(body_of(resp).await, b"good nar");
+        match source(0x35).resolve(&signed_key(), None).await {
+            Err(SourceError::TooLarge {
+                limit: 4,
+                declared: 5,
+            }) => {}
+            Ok(_) => panic!("a size abort against the local bound must not serve"),
+            Err(other) => panic!("a size abort against the local bound propagates, got {other}"),
+        }
     }
 
     /// The invariant itself, counted at the directory (not the metrics boundary): a key whose
