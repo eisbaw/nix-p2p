@@ -4,7 +4,7 @@ title: Rewrite upstream-served narinfos to an absolute upstream NAR URL
 status: To Do
 assignee: []
 created_date: '2026-12-15T13:53:00Z'
-updated_date: '2026-12-15T22:35:00Z'
+updated_date: '2026-12-15T23:13:00Z'
 labels:
   - performance
   - lan-share
@@ -28,4 +28,6 @@ From the 2026-12-15 model panel (Kimi K3.1 Pro, Gemini Carbon, GPT 6.2 Astra) on
 
 <!-- SECTION:NOTES:BEGIN -->
 Implemented on branch task-394 (commit 94ca362), stacked with TASK-391 (13df355) and the sampling retirement (46912db). rewrite::absolute_url + App.nar_url_base gated on nar_redirect_allowed; raw narinfos keep relative URLs. Unit+integration tests in rewrite.rs and narinfo_rewrite.rs. Real-Nix absolute-URL acceptance is covered by the A/B itself (the tournament VM's Nix 2.34.8 must import the closure through absolute URLs; assert_store already proves the bytes). Gates on the branch: fmt-check, clippy, cargo-test 90 suites 1261 passed 0 failed.
+
+Landed with task-394 at 933bf94.
 <!-- SECTION:NOTES:END -->

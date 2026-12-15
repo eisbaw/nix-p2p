@@ -4,6 +4,7 @@ title: No LAN head start for public paths
 status: To Do
 assignee: []
 created_date: '2026-12-15T13:53:00Z'
+updated_date: '2026-12-15T23:13:00Z'
 labels:
   - performance
   - lan-share
@@ -22,3 +23,9 @@ From the 2026-12-15 model panel (Kimi K3.1 Pro, Gemini Carbon, GPT 6.2 Astra) on
 - [ ] #1 Frozen-peer cold narinfos show head_start_ms=0 for public paths
 - [ ] #2 Healthy full-peer arm stays at its current ~55-60% of direct; custom-path tests still see no upstream request during the head start
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Landed with task-394 at 933bf94.
+<!-- SECTION:NOTES:END -->
