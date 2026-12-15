@@ -644,17 +644,37 @@ impl NarSource for BoundedRawPeer {
         };
         let want = promised_hash(hash)?;
         let started = Instant::now();
-        let headers = tokio::time::timeout(
-            self.headers_within,
-            self.peer.resolve_within(key, expected_size, budget),
-        )
-        .await;
-        match headers {
-            Err(_) => Err(SourceError::Unreachable(format!(
-                "peer sent no NAR headers within {:?}",
-                self.headers_within
-            ))),
-            Ok(Ok(response)) if response.status == 200 => {
+        let peer = self.peer.resolve_within(key, expected_size, budget);
+        tokio::pin!(peer);
+        let peer_answer = match tokio::time::timeout(self.headers_within, &mut peer).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                // Past the bound the upstream is started beside the peer, not instead of it:
+                // whichever serves first wins, and an upstream miss (a custom path, which only
+                // the LAN has) leaves the peer its own deadline.
+                eprintln!(
+                    "daemon: peer sent no NAR headers within {:?}; asking the upstream too",
+                    self.headers_within
+                );
+                let upstream = self.upstream.resolve_within(key, expected_size, budget);
+                tokio::pin!(upstream);
+                tokio::select! {
+                    answer = &mut peer => match answer {
+                        Ok(response) if response.status == 200 => Ok(response),
+                        _ => return upstream.await,
+                    },
+                    answer = &mut upstream => match answer {
+                        Ok(response) if response.status == 200 => return Ok(response),
+                        miss => match peer.await {
+                            Ok(response) if response.status == 200 => Ok(response),
+                            _ => return miss,
+                        },
+                    },
+                }
+            }
+        };
+        match peer_answer {
+            Ok(response) if response.status == 200 => {
                 tracing::debug!(
                     target: "request_timing",
                     headers_ms = started.elapsed().as_millis() as u64,
@@ -662,7 +682,7 @@ impl NarSource for BoundedRawPeer {
                 );
                 Ok(self.continued(response, key.clone(), want, nar_size))
             }
-            Ok(other) => other,
+            other => other,
         }
     }
 }
@@ -775,6 +795,8 @@ mod tests {
         Hangs,
         Sends(Vec<Vec<u8>>),
         StallsAfter(Vec<Vec<u8>>),
+        /// Answers with the whole NAR, but only after this delay.
+        SendsAfter(Duration, Vec<Vec<u8>>),
     }
 
     #[async_trait]
@@ -787,6 +809,12 @@ mod tests {
             match self {
                 Peer::Fails => Err(SourceError::Unreachable("peer declined".into())),
                 Peer::Hangs => std::future::pending().await,
+                Peer::SendsAfter(delay, chunks) => {
+                    tokio::time::sleep(*delay).await;
+                    Peer::Sends(chunks.clone())
+                        .resolve(&raw_key_for(&[]), None)
+                        .await
+                }
                 Peer::Sends(chunks) | Peer::StallsAfter(chunks) => {
                     let (tx, rx) = tokio::sync::mpsc::channel(1);
                     let chunks: Vec<Bytes> = chunks.iter().cloned().map(Bytes::from).collect();
@@ -1027,6 +1055,58 @@ mod tests {
             .await
             .expect("served");
         assert!(started.elapsed() < RAW_PEER_HEADERS_WITHIN + Duration::from_millis(100));
+        assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    /// A peer slower than the header bound for a path the upstream lacks (a custom build)
+    /// is still served by the peer: the upstream miss does not end the peer's attempt.
+    #[tokio::test]
+    async fn a_slow_peer_still_serves_a_path_the_upstream_lacks() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: None,
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: Vec::new(),
+        };
+        let peer = Peer::SendsAfter(
+            RAW_PEER_HEADERS_WITHIN + Duration::from_millis(300),
+            chunks_of(&raw),
+        );
+        let response = chain(peer, narinfo, files, &raw)
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("served");
+        assert_eq!(response.status, 200);
+        assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    /// Past the header bound the upstream is asked beside the peer and the first to serve
+    /// wins: a peer that would answer in 10 s does not hold up a NAR the upstream has.
+    #[tokio::test]
+    async fn past_the_bound_the_upstream_serves_while_the_peer_is_still_slow() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(&raw),
+        };
+        let started = tokio::time::Instant::now();
+        let response = chain(
+            Peer::SendsAfter(Duration::from_secs(10), chunks_of(&raw)),
+            narinfo,
+            files,
+            &raw,
+        )
+        .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+        .await
+        .expect("served");
+        assert!(started.elapsed() < RAW_PEER_HEADERS_WITHIN + Duration::from_millis(300));
         assert_eq!(body_of(response).await.unwrap(), raw);
     }
 
