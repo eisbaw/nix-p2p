@@ -920,12 +920,10 @@ impl UpstreamHttp {
     }
 
     /// Fetch a small body in full (narinfo): needed so the rewrite allowlist can
-    /// be applied and byte-fidelity asserted. Bounded by [`MAX_BUFFERED_BODY`].
-    ///
-    /// KNOWN GAP (TASK-225): unlike [`Self::fetch_streaming`], this buffered read has
-    /// NO body-idle timeout - an upstream that sends narinfo headers then stalls the
-    /// body would hang `collect()`. Lower severity (narinfo is ~1 KB, size-capped),
-    /// but the same S2 no-hang bound belongs here; filed as TASK-225.
+    /// be applied and byte-fidelity asserted. Bounded by [`MAX_BUFFERED_BODY`] in size
+    /// and by [`Self::body_idle_timeout`] in time for the WHOLE body: a narinfo is small,
+    /// so a body that has not completed by then is stalled or dripping, and the request
+    /// fails cleanly instead of hanging.
     async fn fetch_buffered(
         &self,
         path: &str,
@@ -934,10 +932,18 @@ impl UpstreamHttp {
         let response = self.send(path, budget).await?;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
-        let collected = Limited::new(response.into_body(), MAX_BUFFERED_BODY)
-            .collect()
-            .await
-            .map_err(|e| SourceError::Upstream(format!("reading body from {path}: {e}")))?;
+        let collected = tokio::time::timeout(
+            self.body_idle_timeout,
+            Limited::new(response.into_body(), MAX_BUFFERED_BODY).collect(),
+        )
+        .await
+        .map_err(|_| {
+            SourceError::Upstream(format!(
+                "reading body from {path}: not complete within {:?}",
+                self.body_idle_timeout
+            ))
+        })?
+        .map_err(|e| SourceError::Upstream(format!("reading body from {path}: {e}")))?;
         let bytes = collected.to_bytes();
         Ok(UpstreamResponse {
             status,
@@ -3378,6 +3384,58 @@ mod streaming_bounds_tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "the 200ms idle timeout must bound the stall; took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_narinfo_body_that_stalls_after_headers_fails_within_the_bound() {
+        let addr = spawn_stall(b"StorePath: /nix/store/".to_vec()).await;
+        let client = plain_client(addr, Duration::from_millis(200));
+        let hash = StoreHash::new("0123456789abcdfghijklmnpqrsvwxyz");
+        let start = std::time::Instant::now();
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(3), client.fetch_within(&hash, None)).await;
+        let result = outcome.expect("a stalled narinfo body must not hang the request");
+        match result {
+            Err(SourceError::Upstream(m)) => assert!(m.contains("not complete within"), "{m}"),
+            Err(other) => panic!("expected the body deadline error, got {other:?}"),
+            Ok(r) => panic!("a stalled narinfo body must fail, got status {}", r.status),
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_narinfo_body_dripping_slower_than_the_bound_fails_too() {
+        // One byte every 50 ms never idles past 200 ms, but the body is not done in time.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            read_request(&mut sock).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await;
+            for _ in 0..200 {
+                if sock.write_all(b"1\r\nx\r\n").await.is_err() {
+                    return;
+                }
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        let client = plain_client(addr, Duration::from_millis(200));
+        let hash = StoreHash::new("0123456789abcdfghijklmnpqrsvwxyz");
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(3), client.fetch_within(&hash, None)).await;
+        assert!(
+            matches!(outcome, Ok(Err(SourceError::Upstream(_)))),
+            "a dripping narinfo body must fail within the bound"
         );
     }
 
