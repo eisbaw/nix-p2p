@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
-updated_date: '2026-12-14T23:41:00Z'
+updated_date: '2026-12-15T09:39:00Z'
 labels:
   - performance
   - lan-share
@@ -31,4 +31,6 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #4). daemon-lib
 
 <!-- SECTION:NOTES:BEGIN -->
 Related: TASK-354 (lone provider with consume-only peers cannot announce).
+
+Related TASK-387 (2026-12-15): unknown-vs-absent fixed on the NAR fetch path and for a starting publisher; the raw-serve decision (listed_holders treating a never-pushed peer as not holding) is unchanged, so this task's compressed-offload gap remains.
 <!-- SECTION:NOTES:END -->
