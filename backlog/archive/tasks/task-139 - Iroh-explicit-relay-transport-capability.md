@@ -4,8 +4,8 @@ title: Iroh explicit relay transport capability
 status: To Do
 assignee:
   - claude
-created_date: '2026-08-11 06:01'
-updated_date: '2026-08-18 20:23'
+created_date: 2026-08-11 06:01
+updated_date: '2026-12-14T23:44:00Z'
 labels:
   - iroh
   - discovery
@@ -75,4 +75,6 @@ The environment CAN create rootless-podman internal networks (verified). The blo
 
 ### Rejected approaches
 - In-process real relayed-connection integration test via iroh test_utils::run_relay_server (feature "test-utils" is available): rejected as an AC#2 proof because loopback cannot block the direct path, so it would prove "a relay connection established" but NOT relay attribution — the exact thing AC#2 demands. Left to the routed harness. (Also avoids pulling a hyper-based relay server into daemon dev-deps + Cargo.lock churn.)
+
+2026-12-14 backlog refinement: obsolete. The iroh backend was removed in TASK-327 (resurrect from 6868d31); this task targets only iroh (or compares against it). Current focus is LAN-share performance. Archived, not done.
 <!-- SECTION:NOTES:END -->

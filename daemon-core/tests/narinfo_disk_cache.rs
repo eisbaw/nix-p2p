@@ -205,6 +205,37 @@ async fn ac1_repeat_lookup_is_served_from_disk_not_upstream() {
     );
 }
 
+/// A leaf path's narinfo as cache.nixos.org sends it (no References line, a real
+/// signed body) and with an empty one: both are cached and the repeat is served from disk.
+#[tokio::test]
+async fn a_leaf_narinfo_with_absent_or_empty_references_is_served_from_disk() {
+    let real = include_bytes!("real-corpus/coreutils.narinfo").to_vec();
+    let empty = String::from_utf8(real.clone())
+        .unwrap()
+        .replace("Deriver:", "References: \nDeriver:")
+        .into_bytes();
+    for (shape, body) in [("absent", real), ("empty", empty)] {
+        let dir = TempDir::new(&format!("leaf-{shape}"));
+        let upstream = FakeUpstream::new(Behavior::Body(body.clone()));
+        let cache = NarinfoDiskCache::new(
+            dir.path(),
+            upstream.clone(),
+            Arc::new(ManualClock::new(1000)),
+        )
+        .unwrap();
+        let hash = StoreHash::new("5k1cggdm36x8mr0pldpqdfnk15vs7371");
+        let first = cache.fetch(&hash).await.unwrap();
+        assert_eq!(body_bytes(first).await, body, "{shape}: first fetch");
+        let second = cache.fetch(&hash).await.unwrap();
+        assert_eq!(body_bytes(second).await, body, "{shape}: repeat from disk");
+        assert_eq!(
+            upstream.hits(),
+            1,
+            "{shape}: the repeat must not reach upstream"
+        );
+    }
+}
+
 // =============================================================================
 // AC#2 - negative AND positive caching, both TTLs, both directions
 // =============================================================================

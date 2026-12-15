@@ -6,8 +6,8 @@ title: >-
 status: To Do
 assignee:
   - '@claude'
-created_date: '2026-08-11 21:22'
-updated_date: '2026-08-18 20:24'
+created_date: 2026-08-11 21:22
+updated_date: '2026-12-14T23:44:00Z'
 labels:
   - iroh
   - seam
@@ -102,4 +102,6 @@ DEFERRED (large; filed):
 ACs #1-#7 of TASK-141 remain to be completed by TASK-144/145 (the IrohFabric struct, backend wiring, crate split, two-binary composition root); inc 1 delivered the debt-removal keystone (delete daemon dups + re-point + guard) those build on.
 
 PARKED 2026-08-18 (owner steer: deprioritize iroh; tournament is eventually-nice, not required). Verified at HEAD: daemon-core/Cargo.toml declares NO iroh dependency (deps are peer-fabric, proc-supervisor, hyper/tokio stack, serde, rustls). The 124 iroh hits in daemon-core/src are frozen claim-wire TAG STRINGS (TransportTag::Iroh, "transport":"iroh") which are stack-neutral by design, not concrete iroh types. So inc-1/inc-2 AC#1 is satisfied IN FACT. The only real residual is the missing GUARD asserting it stays true, plus the AC#6 s6-p2p re-run. The guard is extracted to its own small task so parking this does not lose it. Remaining iroh-specific de-welding value is low while iroh is deprioritized.
+
+2026-12-14 backlog refinement: obsolete. The iroh backend was removed in TASK-327 (resurrect from 6868d31); this task targets only iroh (or compares against it). Current focus is LAN-share performance. Archived, not done.
 <!-- SECTION:NOTES:END -->

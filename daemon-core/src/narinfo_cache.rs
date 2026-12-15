@@ -1100,7 +1100,6 @@ pub fn is_well_formed_narinfo(body: &[u8]) -> bool {
     let mut url = false;
     let mut nar_hash = false;
     let mut nar_size = false;
-    let mut references = false;
     let mut sig = false;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("StorePath:") {
@@ -1111,13 +1110,13 @@ pub fn is_well_formed_narinfo(body: &[u8]) -> bool {
             nar_hash |= v.trim().starts_with("sha256:") && v.trim().len() > "sha256:".len();
         } else if let Some(v) = line.strip_prefix("NarSize:") {
             nar_size |= v.trim().parse::<u64>().is_ok();
-        } else if line.strip_prefix("References:").is_some() {
-            references = true;
         } else if let Some(v) = line.strip_prefix("Sig:") {
             sig |= !v.trim().is_empty();
         }
     }
-    store_path && url && nar_hash && nar_size && references && sig
+    // References is not required: a leaf path has none, and Nix reads an absent line as
+    // the empty set.
+    store_path && url && nar_hash && nar_size && sig
 }
 
 /// Reject a store hash that is not a valid Nix store-path hash. A real hash is
@@ -1405,6 +1404,12 @@ Sig: k:AAAA==\n";
             NarinfoLayer::PassThrough { .. } => "PassThrough",
             NarinfoLayer::ExplicitOpenFailed { .. } => "ExplicitOpenFailed",
         }
+    }
+
+    #[test]
+    fn a_leaf_narinfo_without_references_is_cacheable() {
+        let real = include_bytes!("../tests/real-corpus/coreutils.narinfo");
+        assert!(is_well_formed_narinfo(real));
     }
 
     #[test]

@@ -1,0 +1,23 @@
+---
+id: TASK-380
+title: 'proc-supervisor: cancel can signal a retired process-group id'
+status: To Do
+assignee: []
+created_date: '2026-12-14T23:40:00Z'
+labels:
+  - hardening
+  - review-2026-12
+dependencies: []
+priority: low
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #18). proc-supervisor/src/process_group.rs:149-160, 650-664: cancel copies launch.pgid, drops the lock, then kill_process_group; the worker may reap and clear meanwhile; a reused pgid gets the signal. Race by inspection, not observed.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Signalling and retirement happen under one lifecycle owner; no bare pgid crosses retirement
+<!-- AC:END -->

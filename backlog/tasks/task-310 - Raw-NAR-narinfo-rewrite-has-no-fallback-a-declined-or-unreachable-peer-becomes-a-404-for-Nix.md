@@ -5,8 +5,8 @@ title: >-
   becomes a 404 for Nix
 status: To Do
 assignee: []
-created_date: '2026-10-07 05:17'
-updated_date: '2026-10-07 05:32'
+created_date: 2026-10-07 05:17
+updated_date: '2026-12-14T23:45:00Z'
 labels:
   - bug
   - nix-contract
@@ -45,4 +45,6 @@ Review findings (2026-10-07):
 - There are two raw-rewrite sites, and the fix must cover both: (1) `respond_narinfo` / `will_serve_raw` in daemon-core/src/server.rs; (2) LAN metadata, where `validate_lan_metadata` (daemon-libp2p/src/lan_metadata.rs) converts a peer's LAN-signed narinfo to raw via `rewrite::to_raw`, and that narinfo takes precedence over upstream.
 - This is a known fail-closed limitation: see the `AllowlistRawServe` doc comment in daemon-core/src/rewrite.rs and `scenario_s6_fallback`, and TASK-164 option (c). That doc comment points at task-44, but TASK-44 is now an unrelated MODEL-FIT task; fix the stale reference.
 - AC#3 relies on peers happening to decline, so it is live evidence only. AC#1 (the container regression) is the real gate.
+
+2026-12-14: mechanism implemented on branch task-353 (daemon-core/src/raw_fallback.rs, 7847610): raw URL backed by the upstream's decompressed file; peer bounded at 1 s headers / 1 s body idle. Close with TASK-353.
 <!-- SECTION:NOTES:END -->

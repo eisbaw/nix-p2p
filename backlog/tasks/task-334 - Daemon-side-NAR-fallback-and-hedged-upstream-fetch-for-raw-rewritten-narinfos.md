@@ -4,6 +4,7 @@ title: Daemon-side NAR fallback and hedged upstream fetch for raw-rewritten nari
 status: To Do
 assignee: []
 created_date: '2026-12-03T22:44:00Z'
+updated_date: '2026-12-14T23:45:00Z'
 labels:
   - performance
   - lan-share
@@ -25,3 +26,9 @@ Supersedes the mechanism of TASK-310. When a narinfo was rewritten to raw and th
 - [ ] #2 Hash verification unchanged: the served raw NAR still matches the signed NarHash
 - [ ] #3 Hedge delay is RTT-derived, not a fixed constant
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-14: fallback half implemented on branch task-353 (raw_fallback.rs): peer bounded (1 s headers, 1 s body idle) then upstream decompressed at the same offset. Not yet: RTT-derived hedge delay (AC#3) - the bounds are fixed constants.
+<!-- SECTION:NOTES:END -->

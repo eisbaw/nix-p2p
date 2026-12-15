@@ -3,8 +3,8 @@ id: TASK-125
 title: 'TOURNAMENT Stage A: uncompressed Iroh versus BitTorrent qualification'
 status: To Do
 assignee: []
-created_date: '2026-08-10 22:30'
-updated_date: '2026-08-14 21:48'
+created_date: 2026-08-10 22:30
+updated_date: '2026-12-14T23:43:00Z'
 labels:
   - tournament
   - diagnostic
@@ -50,4 +50,6 @@ The user explicitly allows the first tournament without compression. Stage B lat
 COMPASS 2026-08-14 (stale-framing flag): this Stage-A tournament is framed 'uncompressed Iroh vs BitTorrent' but Wave-2c makes libp2p-stream the PRIMARY transport (TASK-157 shipped) and libp2p-kad the mandatory discovery layer (TASK-103). Racing iroh vs BitTorrent while EXCLUDING the default libp2p-stream arm measures two non-default transports. RE-SCOPE before this runs: include libp2p-stream as the reference arm, or explicitly justify its omission. Same iroh-worded staleness TASK-198 records for profile_p2p.py + iroh_throughput.rs. ALSO: the value-thesis answer (TASK-99: compression is the binding constraint, near-parity on constrained uplinks, LAN needs pipelining) means the tournament's axis shifted from transport-choice to compression-throughput+discovery — this task is rung-6 and correctly parked behind its large dep wall + the pipelining cornerstone (F1).
 
 Deprioritized to Low in the Wave-2c cleanup (2026-08-14): libp2p-PRIMARY trunk proven (libp2p-kad discovery + store-supply + streamed NAR). Per PRD §634-691 (normative owner-direction authority) content discovery is libp2p-kad; iroh is an OPTIONAL transport only. This task belongs to a superseded-discovery / premature-tournament / far-future-BitTorrent / optional-comparator track. Fate confirmed by TASK-202 (owner-gated §693-743 reconcile). Reversible — not deleted; revisit after 202.
+
+2026-12-14 backlog refinement: obsolete. The iroh backend was removed in TASK-327 (resurrect from 6868d31); this task targets only iroh (or compares against it). Current focus is LAN-share performance. Archived, not done.
 <!-- SECTION:NOTES:END -->

@@ -345,8 +345,8 @@ pub fn prove_public(
 
     // The four signed fingerprint fields, plus the structurally-required `URL` (a narinfo
     // with no `URL:` is not a servable cache response - Nix's parser requires it). Each is
-    // fetched with duplicate-rejection. `References:` may be EMPTY (a leaf path), so only
-    // its PRESENCE is required - an absent line is malformed metadata.
+    // fetched with duplicate-rejection. A leaf path has an empty or absent `References:`
+    // line; Nix reads both as the empty set, and so does the signed fingerprint.
     let store_path = field(text, "StorePath:")
         .map_err(|_| PublicProofReject::DuplicateField("StorePath"))?
         .ok_or(PublicProofReject::MissingField("StorePath"))?;
@@ -367,7 +367,7 @@ pub fn prove_public(
         .ok_or(PublicProofReject::MissingField("NarSize"))?;
     let references = field(text, "References:")
         .map_err(|_| PublicProofReject::DuplicateField("References"))?
-        .ok_or(PublicProofReject::MissingField("References"))?;
+        .unwrap_or("");
 
     // Parse the canonical identity we will record. A NarHash that is not
     // `sha256:<52 nix-base32>` is refused (hash guard); a non-`u64` NarSize is refused
@@ -1445,19 +1445,28 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
     }
 
     #[test]
-    fn guard_missing_field_bites_absent_references() {
-        let no_refs = String::from_utf8(APP_NARINFO.to_vec())
-            .unwrap()
-            .lines()
-            .filter(|l| !l.starts_with("References:"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        // Re-terminate (the join drops the trailing newline; the newline guard is tested
-        // separately, so keep this a pure missing-References bite).
-        let no_refs = format!("{no_refs}\n");
+    fn an_absent_references_line_is_the_empty_set() {
+        // A cache.nixos.org leaf narinfo has no References line; its signature covers an
+        // empty reference list.
+        let real = include_bytes!("../tests/real-corpus/coreutils.narinfo");
+        let trusted = TrustedNarKeys::from_lines([
+            "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+        ])
+        .expect("cache.nixos.org key");
+        let proof = prove_public(real, &trusted).expect("a real leaf narinfo is provable");
+        assert_eq!(proof.store_hash, "5k1cggdm36x8mr0pldpqdfnk15vs7371");
+        // The same body with an explicit empty line proves the same; a forged reference
+        // added to it does not.
+        let text = String::from_utf8(real.to_vec()).unwrap();
+        let with_empty = text.replace("Deriver:", "References: \nDeriver:");
+        assert!(prove_public(with_empty.as_bytes(), &trusted).is_ok());
+        let forged = text.replace(
+            "Deriver:",
+            "References: 0a0lslqb6gbqnj6xqjlaljjqg6kgb3wz-evil\nDeriver:",
+        );
         assert_eq!(
-            prove_public(no_refs.as_bytes(), &trusted()),
-            Err(PublicProofReject::MissingField("References"))
+            prove_public(forged.as_bytes(), &trusted),
+            Err(PublicProofReject::BadSignature)
         );
     }
 

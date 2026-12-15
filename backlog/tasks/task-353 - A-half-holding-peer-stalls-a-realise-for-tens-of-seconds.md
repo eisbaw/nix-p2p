@@ -4,7 +4,7 @@ title: A half-holding peer stalls a realise for tens of seconds
 status: In Progress
 assignee: []
 created_date: '2026-12-05T15:06:00Z'
-updated_date: '2026-12-05T19:37:00Z'
+updated_date: '2026-12-15T00:26:00Z'
 labels:
   - performance
   - lan-share
@@ -26,3 +26,15 @@ Found by TASK-352 (evidence/task-352/RESULTS.md, 'Half-arm stall'). VM tournamen
 - [ ] #2 A raw peer NAR request is bounded (header and body) and falls back within that bound to a source that serves the raw URL (upstream file with a narinfo Nix accepts, or a clean error Nix falls back on), never an upstream 404 on /nar/<narhash>.nar
 - [ ] #3 VM tournament half arm (graphviz 1 ms and 20 ms, mpv 1 ms) has no realise over 2x direct from a peer wait; the harness waits until the peer has admitted its share (or measures the in-admission case as its own arm)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-14: branch task-353 = 7847610 (raw_fallback.rs) + WIP committed (advertise a persisted alias only after its provider record is published; vm-tournament peer_holds waits for every new path) + master merged (66b417e); cargo test -p daemon-core -p fabric-libp2p -p daemon-libp2p: 66 suites, 946 passed, 0 failed.
+Quick tournament graphviz 1 ms all arms, one repeat, load 1.7->4.6 (evidence/task-353/20261214T235003Z-vm-tournament-quick-small-all on the branch), cold/warm % of direct (3207/2518 ms): none 96/123, half 82/115 (was 605/136 at TASK-352), full 59/55, frozen 113/131. Half stall gone (no raw_peer_no_headers, no raw_upstream_404, no nar_404).
+Frozen arm: 8 narinfos still went out raw before the peer was suspect; the daemon served them from the upstream zstd file (raw_from_upstream 8, 7.5 MB via the daemon). substitution-aborted lines there are Nix closing after Content-Length (byte totals = closure once). Suspect timeout rose from 20 ms to 407 ms through the metadata-answer-time rule: costs frozen-peer detection, gains only a peer win -> A/B running (703df6b = RTT-only suspect, 47ce45b = metadata-time), medians of 3.
+
+Cross-model review (GPT 6.1 Sol) of ea88aaa: NOT meeting contract. In lane: hold back the final chunk until size+sha256 over the delivered bytes verify (Content-Length framing otherwise lets hyper stop before the error frame); continuation hashed the upstream prefix instead of the peer's; no overrun guard; lzma-rs LZMA2 buffers the whole NAR (xz dropped from the fallback); periodic refresh never signs late-published aliases. Decided: unsupported/malformed upstream narinfo stays 404, not 502 - Nix falls back on 404 at once but retries 5xx with ~4.5 s backoff (TASK-352 redirect evidence), so 502 would be slower than direct. Follow-ups: cancellation (filed), trickling peer (filed), restart (TASK-339). Carbon review timed out twice (30 min, no output).
+
+AC#3 measured on ea88aaa (medians of 3, % of direct cold/warm; evidence/task-353/ea88aaa/ on the branch): graphviz 1 ms half 75/103 (A/B run 703df6b, same code path), graphviz 20 ms half 99/102 full 99/100 frozen 89/119 none 93/111, mpv 1 ms half 82/81 full 83/86. No half realise over 2x direct. Remaining over direct: 20 ms frozen warm 119% (daemon fetched 3.0 MB itself = raw handed out before suspect) and 20 ms none warm 111% (no peer; TASK-347).
+<!-- SECTION:NOTES:END -->
