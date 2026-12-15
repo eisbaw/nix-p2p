@@ -295,6 +295,7 @@ async fn seed_stays_discoverable_and_fetchable_past_ttl_with_resign() {
         correlation: Arc::new(NullCorrelation),
         cache_info: CacheInfo::default(),
         upstream_label: "task285-run-upstream".to_string(),
+        nar_url_base: None,
         discovery_budget,
         envelope: SafetyEnvelope::default(),
         required_axes: vec![

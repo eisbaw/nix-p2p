@@ -162,6 +162,7 @@ fn build_app(canned_nar: &[u8], seen: Arc<Mutex<Vec<SeenKey>>>) -> Arc<App> {
         cache_info: CacheInfo::default(),
         catalog: Arc::new(NarCatalog::new()),
         upstream_label: "test-upstream".to_string(),
+        nar_url_base: None,
         correlation: Arc::new(daemon_core::NullCorrelation),
         raw_serve: Arc::new(daemon_core::NoRawServe),
         public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),

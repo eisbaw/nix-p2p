@@ -416,6 +416,7 @@ async fn production_config_builds_libp2p_source_that_discovers_and_serves_with_c
         cache_info: CacheInfo::default(),
         catalog: Arc::new(NarCatalog::new()),
         upstream_label: "task162-upstream".to_string(),
+        nar_url_base: None,
         correlation: Arc::new(NullCorrelation),
         raw_serve: Arc::new(daemon_core::NoRawServe),
         public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),

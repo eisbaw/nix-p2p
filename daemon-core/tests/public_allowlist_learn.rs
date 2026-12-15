@@ -87,6 +87,7 @@ fn app_with(narinfo: &[u8], allowlist: Arc<PublicNarAllowlist>) -> Arc<App> {
         cache_info: CacheInfo::default(),
         catalog: Arc::new(NarCatalog::new()),
         upstream_label: "test-upstream".to_string(),
+        nar_url_base: None,
         correlation: Arc::new(daemon_core::NullCorrelation),
         raw_serve: Arc::new(NoRawServe),
         public_allowlist: allowlist,

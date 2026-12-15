@@ -136,6 +136,48 @@ pub fn apply(body: &[u8]) -> Cow<'_, [u8]> {
     Cow::Borrowed(body)
 }
 
+/// Rewrite a narinfo's `URL:` to an ABSOLUTE upstream URL (`base` has no trailing
+/// slash), so the client fetches the file from the upstream itself and the daemon is out
+/// of that NAR's path. Only the unsigned URL line changes; a URL that is already absolute,
+/// a body with no URL, and every other byte stay untouched (a raw/peer narinfo must keep its
+/// relative URL, so the CALLER decides when this is allowed). `Cow::Borrowed` when nothing
+/// changed.
+pub fn absolute_url<'a>(body: &'a [u8], base: &str) -> Cow<'a, [u8]> {
+    let starts_at = |i: usize| body.len() >= i + 4 && &body[i..i + 4] == b"URL:";
+    // Every URL line's start offset (a line start: 0, or just past a newline).
+    let starts: Vec<usize> = std::iter::once(0usize)
+        .chain(
+            body.iter()
+                .enumerate()
+                .filter_map(|(i, b)| (b == &b'\n' && i < body.len()).then_some(i + 1)),
+        )
+        .filter(|&i| starts_at(i))
+        .collect();
+    if starts.len() != 1 {
+        // No URL, or a duplicated one (ambiguous): leave the body untouched.
+        return Cow::Borrowed(body);
+    }
+    let start = starts[0];
+    let line_end = body[start..]
+        .iter()
+        .position(|b| *b == b'\n')
+        .map(|n| start + n)
+        .unwrap_or(body.len());
+    let value = &body[start + 4..line_end];
+    let trimmed = value.trim_ascii_start();
+    if trimmed.windows(3).any(|w| w == b"://") {
+        return Cow::Borrowed(body);
+    }
+    let mut out = Vec::with_capacity(body.len() + base.len() + 2);
+    out.extend_from_slice(&body[..start]);
+    out.extend_from_slice(b"URL: ");
+    out.extend_from_slice(base.as_bytes());
+    out.push(b'/');
+    out.extend_from_slice(trimmed);
+    out.extend_from_slice(&body[line_end..]);
+    Cow::Owned(out)
+}
+
 /// The result of rewriting a narinfo to describe the RAW nar the daemon will
 /// serve. Carries both the new bytes and the correlation the serving layer must
 /// record so the follow-up `GET /nar/<url_token>` dispatches by the SIGNED
@@ -885,5 +927,31 @@ FileHash: sha256:a\nFileSize: 1\nNarHash: sha256:abc\nNarSize: not-a-number\nRef
         let any = AnyRawServe::new(vec![no, yes]);
         assert!(any.will_serve_raw("sha256:aaa").await);
         assert!(!any.will_serve_raw("sha256:zzz").await);
+    }
+
+    #[test]
+    fn absolute_url_rewrites_only_the_url_line() {
+        let body = b"StorePath: /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x\nURL: nar/1abc.nar.xz\nCompression: xz\nNarHash: sha256:1b2c\nNarSize: 4096\nReferences: \nSig: k:AAA\n";
+        let out = absolute_url(body, "https://cache.example");
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(
+            text,
+            "StorePath: /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x\nURL: https://cache.example/nar/1abc.nar.xz\nCompression: xz\nNarHash: sha256:1b2c\nNarSize: 4096\nReferences: \nSig: k:AAA\n"
+        );
+        // Nothing to do: already absolute, no URL, a duplicate URL, or no base given.
+        assert!(matches!(
+            absolute_url(text.as_bytes(), "https://cache.example"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            absolute_url(b"StorePath: x\n", "https://c"),
+            Cow::Borrowed(_)
+        ));
+        let dup = b"URL: a\nURL: b\n";
+        assert!(matches!(absolute_url(dup, "https://c"), Cow::Borrowed(_)));
+        // Leading whitespace on the value survives as the rewrite consumes it.
+        let padded = b"URL:   nar/1abc.nar.xz\n";
+        let out = absolute_url(padded, "http://u");
+        assert!(out.starts_with(b"URL: http://u/nar/1abc.nar.xz"), "{out:?}");
     }
 }

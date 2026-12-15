@@ -456,6 +456,7 @@ async fn restart_durable_sequence_serves_through_run() {
         correlation: Arc::new(NullCorrelation),
         cache_info: CacheInfo::default(),
         upstream_label: "task185-run-upstream".to_string(),
+        nar_url_base: None,
         discovery_budget,
         envelope: SafetyEnvelope::default(),
         required_axes: vec![

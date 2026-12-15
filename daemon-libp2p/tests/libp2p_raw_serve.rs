@@ -433,6 +433,7 @@ async fn libp2p_hit_under_compressed_narinfo_is_rewritten_to_raw_and_a_nix_clien
         cache_info: CacheInfo::default(),
         catalog: Arc::new(NarCatalog::new()),
         upstream_label: "task164-upstream".to_string(),
+        nar_url_base: None,
         correlation: Arc::new(NullCorrelation),
         // The fix under test: the libp2p dynamic raw-serve decision, so a libp2p HIT
         // rewrites its compressed narinfo to raw.

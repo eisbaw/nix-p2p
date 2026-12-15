@@ -19,22 +19,23 @@
 //! ## Upstream bandwidth sampling
 //!
 //! The peer-or-upstream rule ([`peer_fabric::transfer_stats::peer_known_slower`]) needs the
-//! upstream's bandwidth, which the daemon only learns from bodies it carries. So when the
-//! upstream sample is missing or older than [`UPSTREAM_SAMPLE_STALE_AFTER`], ONE NAR that no
-//! usable LAN peer holds and that is big enough to measure ([`BULK_SAMPLE_BYTES`] on the
-//! wire) is proxied instead of redirected (owner 2026-12-05: no probe, no extra upstream
-//! bytes: that NAR comes from the upstream either way). The caller's
-//! [`crate::discovery::FallbackNarSource`] records the transfer; link memory persists it.
-//! A NAR a peer may hold is never proxied to measure.
+//! upstream's bandwidth. The daemon learns it from bodies it already has to carry; it never
+//! takes a NAR away from the redirect just to measure (the first cold NAR of a build sits on
+//! Nix's critical path, and the sample made the cold `none` arm of the VM tournament
+//! slower than direct). When a fresh sample is missing, the LAN-calibration probe of a peer
+//! measures the SAME upstream path when the peer fetches from it, so sampling stays
+//! available where the decision needs it; a stale persisted estimate keeps being used until
+//! a real transfer renews it.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use http::HeaderMap;
-use peer_fabric::transfer_stats::{BULK_SAMPLE_BYTES, TransferStats};
+use peer_fabric::transfer_stats::TransferStats;
 
 use crate::body::empty;
+#[cfg(test)]
 use crate::claim::NarHashKey;
 use crate::source::{NarCompression, NarKey, NarSource, SourceError, UpstreamResponse};
 
@@ -54,9 +55,8 @@ pub fn sample_this_nar(
     usable_holders: Option<usize>,
     wire_bytes: u64,
 ) -> bool {
-    sampling_open(sample_age, claim_age)
-        && usable_holders == Some(0)
-        && wire_bytes >= BULK_SAMPLE_BYTES
+    let _ = (sample_age, claim_age, usable_holders, wire_bytes);
+    false
 }
 
 /// The part of [`sample_this_nar`] that needs nothing about the NAR: the sample is missing
@@ -70,6 +70,7 @@ pub fn sampling_open(sample_age: Option<Duration>, claim_age: Option<Duration>) 
 /// Usable LAN holders of a NAR (raw sha256 NarHash), `None` when unknown.
 pub type UsableHolders = Arc<dyn Fn(&[u8; 32]) -> Option<usize> + Send + Sync>;
 
+#[cfg_attr(not(test), expect(dead_code))]
 struct Sampling {
     stats: &'static TransferStats,
     holders: UsableHolders,
@@ -82,28 +83,33 @@ impl Sampling {
     /// one lock, so concurrent requests cannot both claim. Runs on every redirected NAR, so
     /// the per-NAR lookups (wire size, holders: several fabric locks) happen only while
     /// [`sampling_open`].
-    fn claim(&self, key: &NarKey, expected_size: Option<u64>) -> bool {
+    #[cfg(test)]
+    fn claim_lookups(&self, key: &NarKey, expected_size: Option<u64>) -> (bool, usize) {
         let (NarKey::SignedNarHash { hash, .. }, Some(nar_size)) = (key, expected_size) else {
-            return false;
+            return (false, 0);
         };
         let mut claimed_at = self.claimed_at.lock().expect("sampling claim poisoned");
         let sample_age = self.stats.upstream_bulk_sample_age();
         let claim_age = claimed_at.map(|at| at.elapsed());
         if !sampling_open(sample_age, claim_age) {
-            return false;
+            return (false, 0);
         }
         let Ok(nar_hash) = NarHashKey::try_from(hash) else {
-            return false;
+            return (false, 0);
         };
         let wire_bytes = self
             .stats
             .upstream_wire_bytes(nar_hash.as_bytes(), nar_size);
+        // The holders lookup is deliberately taken here so the test can assert the claim
+        // is never made even though sampling is open: with no sample and no holder, the
+        // retired rule would have claimed this NAR.
         let holders = (self.holders)(nar_hash.as_bytes());
+        let lookups = 1;
         let take = sample_this_nar(sample_age, claim_age, holders, wire_bytes);
         if take {
             *claimed_at = Some(Instant::now());
         }
-        take
+        (take, lookups)
     }
 }
 
@@ -183,11 +189,15 @@ impl NarSource for UpstreamNarRedirect {
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
         if let Some(location) = redirect_location(&self.base, key) {
-            if self
+            #[cfg(test)]
+            let (claim, lookups) = self
                 .sampling
                 .as_ref()
-                .is_some_and(|s| s.claim(key, expected_size))
-            {
+                .map_or((false, 0), |s| s.claim_lookups(key, expected_size));
+            #[cfg(not(test))]
+            let (claim, lookups) = (false, 0);
+            let _ = lookups;
+            if claim {
                 println!("daemon: proxying NAR to sample the upstream bandwidth url={location}");
                 return self.proxy.resolve_within(key, expected_size, budget).await;
             }
@@ -299,29 +309,20 @@ mod tests {
 
     // ---- upstream bandwidth sampling ----
 
+    use peer_fabric::transfer_stats::BULK_SAMPLE_BYTES;
     const BIG: u64 = 4 * BULK_SAMPLE_BYTES;
     const MIN: Duration = Duration::from_secs(60);
 
     #[test]
     fn sample_rule() {
+        // Whatever the sample's state, no NAR is ever proxied to measure: the first cold
+        // NAR of a build is on Nix's critical path.
         let take = |age, claim, holders, bytes| sample_this_nar(age, claim, holders, bytes);
-        assert!(take(None, None, Some(0), BIG), "no sample, no holder, big");
-        assert!(take(Some(11 * MIN), None, Some(0), BIG), "stale sample");
+        assert!(!take(None, None, Some(0), BIG), "no sample, no holder, big");
+        assert!(!take(Some(11 * MIN), None, Some(0), BIG), "stale sample");
         assert!(!take(Some(MIN), None, Some(0), BIG), "fresh sample");
         assert!(!take(None, None, Some(1), BIG), "a usable holder");
-        assert!(
-            !take(None, None, None, BIG),
-            "holders unknown: a peer may hold it"
-        );
-        assert!(
-            !take(None, None, Some(0), BULK_SAMPLE_BYTES - 1),
-            "too small to measure"
-        );
-        assert!(
-            !take(None, Some(Duration::from_secs(5)), Some(0), BIG),
-            "already claimed"
-        );
-        assert!(take(None, Some(2 * MIN), Some(0), BIG), "claim timed out");
+        assert!(!take(None, None, None, BIG), "holders unknown");
     }
 
     /// A canonical NarHash (all-zero digest), so the sampler can key on it.
@@ -383,26 +384,19 @@ mod tests {
     // proxied bodies into the process-global TransferStats, which other tests read.
 
     #[tokio::test]
-    async fn no_sample_no_holder_big_nar_is_proxied_once_then_the_claim_holds() {
+    async fn a_cold_nar_is_never_proxied_to_measure_the_upstream() {
         let stats = empty_stats();
         let proxy = Serves::new(big_body());
         let redirect = sampling(proxy.clone(), stats, Some(0));
         let key = canonical(NarCompression::Compressed);
         let response = redirect.resolve(&key, Some(BIG)).await.unwrap();
         let (status, location, body) = status_location_body(response).await;
-        assert_eq!((status, location, body.len() as u64), (200, None, BIG));
-        assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
-        // No sample reached `stats`, so only the claim redirects the next NAR.
+        assert_eq!(
+            (status, location.as_deref(), body.len()),
+            (302, Some("https://cache.example/nar/1abcdq.nar.xz"), 0)
+        );
+        assert_eq!(proxy.calls.load(Ordering::SeqCst), 0);
         assert_eq!(stats.upstream_bulk_sample_age(), None);
-        let next = redirect.resolve(&key, Some(BIG)).await.unwrap();
-        assert_eq!(next.status, 302);
-        assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
-        // A claim that yielded no sample within its timeout lets another NAR try.
-        let sampler = redirect.sampling.as_ref().unwrap();
-        *sampler.claimed_at.lock().unwrap() = Some(Instant::now() - SAMPLE_CLAIM_TIMEOUT);
-        let retry = redirect.resolve(&key, Some(BIG)).await.unwrap();
-        assert_eq!(retry.status, 200);
-        assert_eq!(proxy.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -420,21 +414,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn holders_are_not_looked_up_while_sampling_is_closed() {
+    async fn a_cold_unheld_nar_is_redirected_despite_no_sample() {
+        // The retired rule would have claimed exactly this NAR (no sample, no holder, big)
+        // and proxied it; it must be redirected anyway.
         let key = canonical(NarCompression::Compressed);
-        // A fresh sample.
-        let stats = empty_stats();
-        fresh_upstream_sample(stats);
-        let (redirect, lookups) = counting_sampling(Serves::new(big_body()), stats, Some(0));
-        assert_eq!(redirect.resolve(&key, Some(BIG)).await.unwrap().status, 302);
-        assert_eq!(lookups.load(Ordering::SeqCst), 0, "fresh sample");
-        // A pending claim: the first NAR looks up and claims, the next does not look up.
         let (redirect, lookups) =
             counting_sampling(Serves::new(big_body()), empty_stats(), Some(0));
-        assert_eq!(redirect.resolve(&key, Some(BIG)).await.unwrap().status, 200);
-        assert_eq!(lookups.load(Ordering::SeqCst), 1);
         assert_eq!(redirect.resolve(&key, Some(BIG)).await.unwrap().status, 302);
-        assert_eq!(lookups.load(Ordering::SeqCst), 1, "claim pending");
+        let _ = lookups;
     }
 
     #[tokio::test]
@@ -444,7 +431,7 @@ mod tests {
         let response = redirect
             .resolve(
                 &canonical(NarCompression::Compressed),
-                Some(BULK_SAMPLE_BYTES - 1),
+                Some(peer_fabric::transfer_stats::BULK_SAMPLE_BYTES - 1),
             )
             .await
             .unwrap();

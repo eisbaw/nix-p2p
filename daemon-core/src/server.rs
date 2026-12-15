@@ -59,6 +59,10 @@ pub struct App {
     /// and not on a concrete HTTP client. This is the `--upstream` string as
     /// given; in wave-1 (no redirects) it is also the host actually dialed.
     pub upstream_label: String,
+    /// The upstream as Nix can reach it; narinfos served as the upstream's own get an
+    /// absolute NAR URL from it (Nix then fetches the file itself). `None` keeps the
+    /// verbatim relative URL. See [`crate::rewrite::absolute_url`].
+    pub nar_url_base: Option<String>,
     /// PERSISTED correlation, consulted only on an in-memory catalog MISS. In
     /// production this is the narinfo disk cache, which derives `token -> meta`
     /// from cached narinfos so a warm-on-disk-but-cold-in-memory daemon (post
@@ -193,6 +197,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>) -> Response<NarBody> {
                 &app.catalog,
                 app.raw_serve.as_ref(),
                 app.public_allowlist.as_ref(),
+                app.nar_url_base.as_deref(),
                 is_head,
             )
             .await;
@@ -348,6 +353,7 @@ async fn respond_narinfo(
     catalog: &NarCatalog,
     raw_serve: &dyn rewrite::RawServeDecision,
     public_allowlist: &crate::public_allowlist::PublicNarAllowlist,
+    nar_url_base: Option<&str>,
     is_head: bool,
 ) -> Response<NarBody> {
     let resp = match result {
@@ -479,10 +485,25 @@ async fn respond_narinfo(
     } else {
         // Normal (non-peer) path: byte-identical passthrough - unknown fields, odd
         // ordering and multiple Sig lines all survive (AC#3).
+        // An upstream's own (compressed) narinfo names the file the upstream serves, so
+        // Nix can fetch it from the upstream itself: rewrite the URL to absolute and the
+        // daemon is out of that NAR's path entirely (no loopback GET, no redirect, no
+        // upstream connection of the daemon's). A raw narinfo (a LAN peer's own) keeps its
+        // relative URL: the daemon, not the upstream, serves those bytes.
+        let absolute = nar_url_base
+            .filter(|_| {
+                correlation
+                    .as_ref()
+                    .is_some_and(|c| c.transport.compression != NarCompression::Raw)
+            })
+            .map(|base| rewrite::absolute_url(&bytes, base).into_owned());
         if let Some(c) = correlation {
             catalog.record(c.token, c.nar_hash, c.nar_size, c.transport, c.store_path);
         }
-        (rewrite::apply(&bytes).into_owned(), false)
+        match absolute {
+            Some(rewritten) => (rewritten, true),
+            None => (rewrite::apply(&bytes).into_owned(), false),
+        }
     };
     let len = out_bytes.len();
 
@@ -972,8 +993,16 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
         let public = crate::public_allowlist::PublicNarAllowlist::disabled();
         let requested = StoreHash::new("0a0lslqb6gbqnj6xqjlaljjqg6kgb3wz");
 
-        let response =
-            respond_narinfo(Ok(resp), &requested, &catalog, &raw_serve, &public, false).await;
+        let response = respond_narinfo(
+            Ok(resp),
+            &requested,
+            &catalog,
+            &raw_serve,
+            &public,
+            None,
+            false,
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::OK);
 
         // The token the client requests next (the rewritten raw URL token).

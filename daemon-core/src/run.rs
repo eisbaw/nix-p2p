@@ -54,6 +54,10 @@ pub struct RunConfig {
     pub cache_info: CacheInfo,
     /// The configured upstream string, echoed as `source=` in the per-substitution log.
     pub upstream_label: String,
+    /// The upstream as NIX can reach it, when NAR URLs in upstream-served narinfos may be
+    /// made absolute so Nix fetches those files itself (the same condition as the NAR
+    /// redirect). `None`: keep relative URLs and serve the NARs through the daemon.
+    pub nar_url_base: Option<String>,
     /// The bound on each `find_providers` consultation (deadline + peer cap).
     pub discovery_budget: DiscoveryBudget,
     /// The fetch time envelope handed to each transfer.
@@ -177,6 +181,7 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
         cache_info: cfg.cache_info,
         catalog,
         upstream_label: cfg.upstream_label,
+        nar_url_base: cfg.nar_url_base,
         correlation: cfg.correlation,
         raw_serve,
         public_allowlist: cfg.public_allowlist,

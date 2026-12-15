@@ -1402,20 +1402,17 @@ impl LanNarinfoSource {
         Some((node.to_hex(), rtt_ms))
     }
 
-    /// Before the race: are all `holders` listed as holding a PUBLIC copy and known slower
-    /// than the upstream for small or for large NARs? Then the upstream is asked at once
-    /// (no head start; the LAN lookup still runs and its answer is judged if it comes
-    /// first). Public paths have no hash to protect (TASK-341).
-    fn holders_public_and_slower(&self, hash: &StoreHash, holders: &[PeerId]) -> bool {
+    /// Before the race: are all `holders` listed as holding a PUBLIC copy? Then the
+    /// upstream is asked at once, beside the LAN lookup, and the first answer wins: a
+    /// public hash has nothing to protect, and a head start would only add a frozen or
+    /// slow peer's delay to the narinfo. Whether the NAR then comes from a peer is decided
+    /// separately (raw serve), so a fast peer still serves it.
+    fn holders_all_public(&self, hash: &StoreHash, holders: &[PeerId]) -> bool {
         let holdings = self.handle.lan_holdings();
-        let stats = peer_fabric::transfer_stats::global();
         !holders.is_empty()
-            && holders.iter().all(|peer| {
-                holdings.may_be_custom(peer, hash.as_str()) == Some(false)
-                    && self
-                        .peer_inputs(peer)
-                        .is_some_and(|(key, rtt)| stats.peer_known_slower_at_either_end(&key, rtt))
-            })
+            && holders
+                .iter()
+                .all(|peer| holdings.may_be_custom(peer, hash.as_str()) == Some(false))
     }
 
     /// What to do with a valid LAN answer (TASK-341), see [`lan_verdict`].
@@ -1512,8 +1509,8 @@ impl NarinfoSource for LanNarinfoSource {
         let (candidates, skipped) = self.candidates(hash).await;
         let candidates_ms = started.elapsed().as_millis() as u64;
         let holders = candidates.len();
-        // TASK-341: a public path whose holders are all known slower goes upstream at once.
-        let skip_head_start = self.holders_public_and_slower(hash, &candidates);
+        // A public path (every holder says so) races the upstream from the start.
+        let skip_head_start = self.holders_all_public(hash, &candidates);
         let head_start = if skip_head_start {
             Duration::ZERO
         } else {

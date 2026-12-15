@@ -417,6 +417,7 @@ async fn run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss() {
         correlation: Arc::new(NullCorrelation),
         cache_info: CacheInfo::default(),
         upstream_label: "task146-run-upstream".to_string(),
+        nar_url_base: None,
         discovery_budget,
         envelope: SafetyEnvelope::default(),
         required_axes: vec![
