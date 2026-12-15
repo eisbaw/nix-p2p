@@ -793,6 +793,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]

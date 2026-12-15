@@ -2572,6 +2572,11 @@ async fn main() -> ExitCode {
         // TASK-240: the observability bundle + the OPT-IN admin listener.
         observability: Some(observability),
         admin_listener,
+        // TASK-353: a raw NAR URL whose peer fails is served from the upstream's own file.
+        upstream_files: Some(daemon_core::raw_fallback::UpstreamFiles {
+            narinfo: upstream.clone() as Arc<dyn NarinfoSource>,
+            nar: upstream.clone() as Arc<dyn NarSource>,
+        }),
     };
 
     // `fabric_dyn` was built above per the AUTHORITATIVE profile: a FakeFabric (no swarm) for

@@ -790,6 +790,7 @@ impl LocalLanMetadata {
             .await
             .ok_or("LAN publication failed")?;
         tracing::info!(
+            path = %path_text,
             size,
             verified_ms,
             announced_ms = started.elapsed().as_millis() as u64,

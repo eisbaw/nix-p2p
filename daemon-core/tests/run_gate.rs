@@ -53,6 +53,7 @@ async fn run_config(required_axes: Vec<Axis>) -> RunConfig {
         post_fetch_announce: None,
         observability: None,
         admin_listener: None,
+        upstream_files: None,
     }
 }
 

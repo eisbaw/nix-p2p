@@ -468,6 +468,7 @@ async fn restart_durable_sequence_serves_through_run() {
         post_fetch_announce: None,
         observability: None,
         admin_listener: None,
+        upstream_files: None,
     };
     let fabric_dyn: Arc<dyn PeerFabric> = consumer.clone();
     let run_task = tokio::spawn(run(fabric_dyn, run_cfg));
