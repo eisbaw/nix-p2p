@@ -1945,6 +1945,9 @@ NarSize: 40";
     /// A cold narinfo is answered without waiting for its disk write (held up here by
     /// the bookkeeping lock the write needs), and a repeat before the write lands is a
     /// hit from memory, not a second upstream fetch.
+    // Holding the bookkeeping write lock across the fetch is the point: it stalls the
+    // disk write, and the response must not wait for it.
+    #[allow(clippy::await_holding_lock, clippy::readonly_write_lock)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cold_narinfo_is_answered_before_its_disk_write() {
         let root =
