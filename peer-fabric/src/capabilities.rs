@@ -314,8 +314,8 @@ pub trait NodeLocator: Send + Sync {
 
 /// Why one [`NarTransfer::fetch`] attempt did not yield gate-1-verified bytes. A
 /// per-offer failure: the fetch driver records it and tries the next offer, except
-/// [`TooLarge`](TransferError::TooLarge), which is a deliberate abort that
-/// short-circuits (every offer addresses the same oversized content).
+/// [`TooLarge`](TransferError::TooLarge) against a local bound (no signed NarSize
+/// known), which short-circuits (every holder exceeds that bound alike).
 #[derive(Debug)]
 pub enum TransferError {
     /// The holder does not have this content identity.
@@ -349,8 +349,8 @@ pub enum TransferError {
     /// FileSize). Legacy streaming carriers set `streamed` to the cumulative
     /// count that crossed `limit`; `/nar/4` rejects an oversized declared
     /// `raw_size` before reading its body and sets `streamed` to that rejected
-    /// declaration. A deliberate abort of a lying claim, not a "try the next
-    /// holder" signal.
+    /// declaration. Over a signed NarSize it is this holder's lie: abort its
+    /// transfer, the next holder may still serve.
     TooLarge { limit: u64, streamed: u64 },
 }
 
