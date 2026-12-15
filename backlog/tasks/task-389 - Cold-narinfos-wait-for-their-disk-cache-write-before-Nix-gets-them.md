@@ -4,6 +4,7 @@ title: Cold narinfos wait for their disk-cache write before Nix gets them
 status: In Progress
 assignee: []
 created_date: '2026-12-15T12:59:00Z'
+updated_date: '2026-12-15T13:38:00Z'
 labels:
   - performance
   - lan-share
@@ -21,6 +22,12 @@ Paired VM tournament (direct cold realise right before each nix-p2p cold realise
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A cold narinfo is answered without waiting for its disk write; a repeat before the write lands is served from memory
+- [x] #1 A cold narinfo is answered without waiting for its disk write; a repeat before the write lands is served from memory
 - [ ] #2 Paired cold tournaments (graphviz none/frozen, mpv none) at or below 100% of direct
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Landed c159cba (commit 9930570 + test allow). Paired cold (evidence/task-389): graphviz none 114 -> 102% (rounds 102,97,73,84,107,102,109), frozen 110 -> 102%; mpv none 105 -> 105% (104-107): narinfo phase now 0.67-0.70 s vs 0.58 s direct, the mpv residual is in the NAR phase. Experiment (exp branch 0518c32): no daemon narinfo disk cache + no prefetch -> mpv still 103-104% (rounds 3-5; 1-2 invalid at load 33), so disk writes are not the mpv residual. Gates on the branch: fmt-check, clippy, cargo-test 90 suites 1259 passed 0 failed. AC#2 open for mpv.
+<!-- SECTION:NOTES:END -->
