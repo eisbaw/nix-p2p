@@ -440,6 +440,21 @@
           runs = 5;
           arms = [ "direct" "none" "frozen" ];
         };
+        # Cold realises paired with a direct one right before (drift-robust ratio).
+        vm-tournament-small-paired = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          closureFile = ./nixos/vm-tournament/closure-graphviz.json;
+          minFetched = 15;
+          runs = 7;
+          arms = [ "direct" "none" "frozen" ];
+          pairedCold = true;
+        };
+        vm-tournament-mpv-paired = import ./nixos/vm-tournament-test.nix {
+          inherit pkgs daemonLibp2p;
+          runs = 5;
+          arms = [ "direct" "none" ];
+          pairedCold = true;
+        };
         vm-tournament-small-wg-nowin = import ./nixos/vm-tournament-test.nix {
           inherit pkgs daemonLibp2p;
           closureFile = ./nixos/vm-tournament/closure-graphviz.json;

@@ -46,13 +46,16 @@
 # `arms` restricts the arm list; `probeLinks` adds a link probe after the arms
 # (iperf3 LAN and upstream, 1 and 8 streams; the daemon's peer NAR path for the largest
 # NAR alone and the 8 largest in parallel), recorded under "link_probe".
+# `pairedCold` runs a direct cold realise right before each cold realise of every other
+# arm and reports the median of the per-round ratios ("paired_cold_pct"): host load that
+# drifts during a run then hits both sides of each pair, not one arm.
 # `loadNote` records the host load the runner applies (e.g. a stress-ng command line);
 # it also makes the loaded variant a distinct derivation, so Nix does not reuse an
 # unloaded result.
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
 , closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null
 , arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false
-, loadNote ? null }:
+, loadNote ? null, pairedCold ? false }:
 
 let
   lib = pkgs.lib;
@@ -183,6 +186,7 @@ let
     min_fetched = minFetched;
     arms = arms;
     probe_links = probeLinks;
+    paired_cold = pairedCold;
     holdings_encoding = holdingsEncoding;
     load_note = loadNote;
   };
@@ -586,8 +590,11 @@ pkgs.testers.runNixOSTest {
         elif arm == "full":
             settle_ms[arm] = peer_holds([p for p in order if p not in set(half)])
         with subtest(f"arm {arm}"):
-            cold, warm = [], []
+            cold, warm, paired = [], [], []
             for _ in range(RUNS):
+                if P["paired_cold"] and arm != "direct":
+                    fresh_nix_narinfo_cache()
+                    paired.append(realise_once("direct"))
                 fresh_nix_narinfo_cache()
                 if arm != "direct":
                     fresh_p2p_narinfo_cache()
@@ -601,6 +608,12 @@ pkgs.testers.runNixOSTest {
                 "cold_median_ms": median([r["ms"] for r in cold]),
                 "warm_median_ms": median([r["ms"] for r in warm]),
             }
+            if paired:
+                ratios = [c["ms"] * 100 // d["ms"] for c, d in zip(cold, paired)]
+                results[arm]["paired_direct_cold_runs"] = paired
+                results[arm]["paired_cold_pcts"] = ratios
+                results[arm]["paired_cold_pct"] = median(ratios)
+                print(f"arm {arm}: paired cold % of direct per round {ratios}, median {median(ratios)}")
             print(f"arm {arm}: {results[arm]}")
 
     link_probe = None
