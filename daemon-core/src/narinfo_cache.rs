@@ -345,6 +345,7 @@ enum EntryKind {
 }
 
 /// A parsed cache entry: the framed header fields plus the verbatim body.
+#[derive(Clone)]
 struct Entry {
     kind: EntryKind,
     fetched_at: u64,
@@ -513,6 +514,9 @@ struct Shared {
     book: RwLock<Bookkeeping>,
     /// The sidecar log. Lock order: `book` before `index_log`, never the reverse.
     index_log: Mutex<IndexLog>,
+    /// Entries answered to a client and still being written to disk, by store hash: a
+    /// repeat request is served from here, so the write never delays a response.
+    pending: Mutex<std::collections::HashMap<String, Entry>>,
     /// Bytes written to the sidecar, for the per-install cost oracle.
     #[cfg(test)]
     index_bytes_written: AtomicU64,
@@ -530,6 +534,53 @@ pub struct NarinfoDiskCache {
 }
 
 impl NarinfoDiskCache {
+    /// Write `entry` to disk without making the caller wait: the response to Nix goes out
+    /// at once, and until the write lands a repeat request is served from memory. Under
+    /// a burst of cold narinfos the writes queue on the disk; awaited, that queue sat on
+    /// Nix's critical path (one closure level per wait).
+    /// Wait until every answered entry is on disk (tests and orderly shutdown).
+    pub async fn settled(&self) {
+        while !self
+            .shared
+            .pending
+            .lock()
+            .expect("narinfo pending poisoned")
+            .is_empty()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    fn install_in_background(&self, store_hash: &StoreHash, entry: Entry) {
+        let key = store_hash.as_str().to_string();
+        let fetched_at = entry.fetched_at;
+        self.shared
+            .pending
+            .lock()
+            .expect("narinfo pending poisoned")
+            .insert(key.clone(), entry.clone());
+        let shared = std::sync::Arc::clone(&self.shared);
+        tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            shared.install(&key, &entry);
+            let mut pending = shared.pending.lock().expect("narinfo pending poisoned");
+            // A newer answer for the same hash may have replaced this one meanwhile.
+            if pending
+                .get(&key)
+                .is_some_and(|e| e.fetched_at == fetched_at)
+            {
+                pending.remove(&key);
+            }
+            drop(pending);
+            tracing::debug!(
+                target: "request_timing",
+                hash = key.as_str(),
+                install_ms = started.elapsed().as_millis() as u64,
+                "NARINFO-CACHE-INSTALL"
+            );
+        });
+    }
+
     /// Build a cache rooted at `root`, fronting `inner`, timed by `clock`, bounded
     /// by [`DEFAULT_MAX_ENTRIES`]. See [`NarinfoDiskCache::with_max_entries`] to
     /// choose the cap.
@@ -591,6 +642,7 @@ impl NarinfoDiskCache {
             tmp_seq: AtomicU64::new(0),
             book: RwLock::new(Bookkeeping::default()),
             index_log: Mutex::new(IndexLog::default()),
+            pending: Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             index_bytes_written: AtomicU64::new(0),
         });
@@ -759,6 +811,11 @@ impl Shared {
             let _ = std::fs::remove_file(&path);
             return None;
         };
+        self.is_fresh(&entry).then_some(entry)
+    }
+
+    /// Whether `entry` is within its TTL (positive or negative) now.
+    fn is_fresh(&self, entry: &Entry) -> bool {
         let ttl = match entry.kind {
             EntryKind::Positive => self.positive_ttl,
             EntryKind::Negative => self.negative_ttl,
@@ -766,10 +823,7 @@ impl Shared {
         let now = self.clock.now_unix_secs();
         // saturating_sub: a clock that went backwards must not underflow into a
         // huge "age" that wrongly expires everything.
-        if now.saturating_sub(entry.fetched_at) >= ttl.as_secs() {
-            return None;
-        }
-        Some(entry)
+        now.saturating_sub(entry.fetched_at) < ttl.as_secs()
     }
 
     /// Validate then atomically install an entry. The body is validated by the
@@ -974,12 +1028,23 @@ impl NarinfoSource for NarinfoDiskCache {
         // OFF the Tokio worker on a `spawn_blocking` thread (TASK-28) - the worker
         // stays free to poll other connections while a slow disk answers.
         let started = std::time::Instant::now();
-        let hit = {
-            let shared = std::sync::Arc::clone(&self.shared);
-            let key = store_hash.as_str().to_string();
-            tokio::task::spawn_blocking(move || shared.read_fresh(&key))
-                .await
-                .expect("narinfo cache read task panicked")
+        let pending = self
+            .shared
+            .pending
+            .lock()
+            .expect("narinfo pending poisoned")
+            .get(store_hash.as_str())
+            .filter(|entry| self.shared.is_fresh(entry))
+            .cloned();
+        let hit = match pending {
+            Some(entry) => Some(entry),
+            None => {
+                let shared = std::sync::Arc::clone(&self.shared);
+                let key = store_hash.as_str().to_string();
+                tokio::task::spawn_blocking(move || shared.read_fresh(&key))
+                    .await
+                    .expect("narinfo cache read task panicked")
+            }
         };
         if let Some(entry) = hit {
             return Ok(match entry.kind {
@@ -1005,11 +1070,7 @@ impl NarinfoSource for NarinfoDiskCache {
                 fetched_at: self.shared.clock.now_unix_secs(),
                 body: Vec::new(),
             };
-            let shared = std::sync::Arc::clone(&self.shared);
-            let key = store_hash.as_str().to_string();
-            tokio::task::spawn_blocking(move || shared.install(&key, &entry))
-                .await
-                .expect("narinfo cache install task panicked");
+            self.install_in_background(store_hash, entry);
             return Ok(negative_response());
         }
 
@@ -1060,18 +1121,12 @@ impl NarinfoSource for NarinfoDiskCache {
                 fetched_at: self.shared.clock.now_unix_secs(),
                 body: bytes.to_vec(),
             };
-            let shared = std::sync::Arc::clone(&self.shared);
-            let key = store_hash.as_str().to_string();
-            let install_start = std::time::Instant::now();
-            tokio::task::spawn_blocking(move || shared.install(&key, &entry))
-                .await
-                .expect("narinfo cache install task panicked");
+            self.install_in_background(store_hash, entry);
             tracing::debug!(
                 target: "request_timing",
                 hash = store_hash.as_str(),
                 read_ms,
                 inner_ms,
-                install_ms = install_start.elapsed().as_millis() as u64,
                 "NARINFO-CACHE-MISS"
             );
         } else {
@@ -1729,6 +1784,7 @@ NarSize: 40";
             tmp_seq: AtomicU64::new(0),
             book: RwLock::new(Bookkeeping::default()),
             index_log: Mutex::new(IndexLog::default()),
+            pending: Mutex::new(std::collections::HashMap::new()),
             index_bytes_written: AtomicU64::new(0),
         };
         let mut rng = Rng(0x1234_5678_9abc_def0);
@@ -1871,6 +1927,54 @@ NarSize: 40";
         async fn fetch(&self, _hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
             Err(SourceError::Upstream("noop".into()))
         }
+    }
+
+    /// Serves [`GOOD`] for any hash.
+    struct GoodSource;
+    #[async_trait]
+    impl NarinfoSource for GoodSource {
+        async fn fetch(&self, _hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: http::HeaderMap::new(),
+                body: crate::body::full(bytes::Bytes::from_static(GOOD)),
+            })
+        }
+    }
+
+    /// A cold narinfo is answered without waiting for its disk write (held up here by
+    /// the bookkeeping lock the write needs), and a repeat before the write lands is a
+    /// hit from memory, not a second upstream fetch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_narinfo_is_answered_before_its_disk_write() {
+        let root =
+            std::env::temp_dir().join(format!("nixp2p-nic-background-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = NarinfoDiskCache::new(
+            &root,
+            std::sync::Arc::new(GoodSource),
+            std::sync::Arc::new(SystemClock),
+        )
+        .unwrap();
+        let hash = StoreHash::new("0123456789abcdfghijklmnpqrsvwxyz");
+        let held = cache.shared.book.write().unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(2), cache.fetch(&hash)).await;
+        let response = answer
+            .expect("the response must not wait for the disk write")
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let again = tokio::time::timeout(Duration::from_secs(2), cache.fetch(&hash))
+            .await
+            .expect("a repeat must not wait either")
+            .unwrap();
+        assert_eq!(again.status, 200);
+        drop(held);
+        cache.settled().await;
+        assert!(
+            cache.shared.read_fresh(hash.as_str()).is_some(),
+            "written once released"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ---- AC#2 bite: restart warms bookkeeping from the SIDECAR, not a .nic scan -
