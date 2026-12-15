@@ -4,7 +4,7 @@ title: Daemon's own upstream fetch is slower than direct
 status: In Progress
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
-updated_date: '2026-12-05T03:46:00Z'
+updated_date: '2026-12-15T12:59:00Z'
 labels:
   - performance
 dependencies: []
@@ -41,4 +41,6 @@ Full write-up: evidence/task-347/RESULTS.md.
 * lan-overhead cannot test keep-alive (testproxy Connection: close); 3 partial runs at load 8-11 passed narinfo (unreachable 61-63 vs direct 70-93).
 * Gates on 9187f07: fmt ok, just lint 18/18, just test 1187/0, e2e lan-custom-build 37/37 + lan-custom-private-bootstrap 38/38.
 Open: attribute the daemon CPU (e.g. a VM variant with perf in the guest, or tokio-console / per-thread /proc stat sampling); medians-of-3 graphviz+mpv direct+none (variants small-none, mpv-none added) and just lan-overhead x3 at load < 12 not run.
+
+2026-12-15: cold cost isolated to the awaited disk-cache install on the narinfo response path -> TASK-389 (branch task-389, 9930570).
 <!-- SECTION:NOTES:END -->
