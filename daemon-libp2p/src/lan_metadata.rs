@@ -419,12 +419,161 @@ pub struct LocalLanMetadata {
     /// Store hash -> file name of every entry in the store directory, maintained by
     /// [`LocalLanMetadata::start_store_index`] (rescanned only when the directory changes).
     /// `None` until the first scan finished.
-    store_names: Mutex<Option<HashMap<String, StoreEntry>>>,
-    store_scan: tokio::sync::Mutex<StoreScan>,
+    names: StoreNames,
     /// New store paths found by a rescan, admitted by the index task's next poll.
     pending_admission: Mutex<Vec<String>>,
     /// How often each name was found not valid yet (bounded retries).
     admission_attempts: Mutex<HashMap<String, u32>>,
+}
+
+/// The incremental `/nix/store` NAME index the LAN holdings exchange pushes, shared by
+/// the custom-signing publisher ([`LocalLanMetadata`]) and the key-less store publisher
+/// ([`StoreBackedHoldings`]): store hash -> file name of every entry in the store
+/// directory, rescanned only when the directory's mtime moved. The inode tells a replaced
+/// path (deleted and substituted again under the same name) from an unchanged one, and
+/// the last scan's mtime makes "the store was unchanged since this scan" (the pushed
+/// `store_quiet` flag) a single stat.
+struct StoreNames {
+    store_dir: PathBuf,
+    /// `None` until the first scan finished.
+    names: Mutex<Option<HashMap<String, StoreEntry>>>,
+    scan: tokio::sync::Mutex<StoreScan>,
+}
+
+impl StoreNames {
+    fn new(store_dir: PathBuf) -> Self {
+        StoreNames {
+            store_dir,
+            names: Mutex::new(None),
+            scan: tokio::sync::Mutex::new(StoreScan::default()),
+        }
+    }
+
+    /// The file name for `hash`; `None` while the first scan is still pending.
+    fn name(&self, hash: &str) -> Option<String> {
+        self.names
+            .lock()
+            .expect("store index poisoned")
+            .as_ref()?
+            .get(hash)
+            .map(|entry| entry.name.clone())
+    }
+
+    /// Read the scanned names under the index lock, so a caller can keep its own lock
+    /// ORDER (the holdings snapshot takes the index first, then its answers).
+    fn with_names<R>(&self, read: impl FnOnce(Option<&HashMap<String, StoreEntry>>) -> R) -> R {
+        let names = self.names.lock().expect("store index poisoned");
+        read(names.as_ref())
+    }
+
+    fn len(&self) -> usize {
+        self.with_names(|names| names.map_or(0, HashMap::len))
+    }
+
+    /// True iff the store directory's mtime is unchanged since the scan this index
+    /// reflects (one stat per push tick): the index then names every entry that exists,
+    /// so a "not held" from this snapshot is provable absence. A rescan in flight
+    /// (`try_lock` refused) or a failed stat answers false - the safe direction keeps
+    /// peers asking.
+    fn is_quiet(&self) -> bool {
+        let Ok(scan) = self.scan.try_lock() else {
+            return false;
+        };
+        scan.mtime.is_some_and(|scanned| {
+            std::fs::metadata(&self.store_dir)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime == scanned)
+        })
+    }
+
+    /// Record a path the daemon just fetched, ahead of the next rescan.
+    fn index_path(&self, name: &str) {
+        let Some(hash) = indexable_name(name) else {
+            return;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(self.store_dir.join(name)) else {
+            return;
+        };
+        if let Some(names) = self.names.lock().expect("store index poisoned").as_mut() {
+            use std::os::unix::fs::MetadataExt;
+            names.insert(
+                hash.to_owned(),
+                StoreEntry {
+                    name: name.to_owned(),
+                    ino: meta.ino(),
+                    fingerprint: fabric_libp2p::holdings::store_fingerprint(hash),
+                },
+            );
+        }
+    }
+
+    /// List the store directory and replace the index, returning the names that are new
+    /// (or replaced) since the previous scan. The first scan returns none: the whole
+    /// index is new, and callers bootstrap from the scan result instead.
+    async fn rescan(&self) -> Result<Vec<String>, String> {
+        let mut entries = tokio::fs::read_dir(&self.store_dir)
+            .await
+            .map_err(|e| format!("listing {}: {e}", self.store_dir.display()))?;
+        let mut names = HashMap::new();
+        while let Some(entry) = entries
+            .next_entry()
+            .await
+            .map_err(|e| format!("listing {}: {e}", self.store_dir.display()))?
+        {
+            if let Some(name) = entry.file_name().to_str()
+                && let Some(hash) = indexable_name(name)
+            {
+                names.insert(
+                    hash.to_owned(),
+                    StoreEntry {
+                        name: name.to_owned(),
+                        ino: entry.ino(),
+                        fingerprint: fabric_libp2p::holdings::store_fingerprint(hash),
+                    },
+                );
+            }
+        }
+        let added = {
+            let mut index = self.names.lock().expect("store index poisoned");
+            let added = match index.as_ref() {
+                Some(old) => names
+                    .iter()
+                    .filter(|(hash, entry)| old.get(*hash) != Some(*entry))
+                    .map(|(hash, entry)| (hash.clone(), entry.name.clone()))
+                    .collect(),
+                None => Vec::new(),
+            };
+            *index = Some(names);
+            added
+        };
+        Ok(added.into_iter().map(|(_, name)| name).collect())
+    }
+
+    /// Rescan only if the store directory's mtime moved since the last scan and the
+    /// last scan is at least [`STORE_RESCAN_SPACING`] of its own duration ago.
+    /// Single-flight. Returns the scan's added names (empty when nothing changed).
+    async fn rescan_if_changed(&self) -> Result<Vec<String>, String> {
+        let mut scan = self.scan.lock().await;
+        let mtime = tokio::fs::metadata(&self.store_dir)
+            .await
+            .and_then(|m| m.modified())
+            .map_err(|e| format!("stat {}: {e}", self.store_dir.display()))?;
+        if scan.mtime == Some(mtime)
+            || scan
+                .finished
+                .is_some_and(|at| at.elapsed() < scan.took * STORE_RESCAN_SPACING)
+        {
+            return Ok(Vec::new());
+        }
+        let started = std::time::Instant::now();
+        let added = self.rescan().await?;
+        *scan = StoreScan {
+            mtime: Some(mtime),
+            finished: Some(std::time::Instant::now()),
+            took: started.elapsed(),
+        };
+        Ok(added)
+    }
 }
 
 /// When the store directory was last listed, and how long that took.
@@ -633,7 +782,7 @@ impl LocalLanMetadata {
             serve_budget,
             announce_budget,
             path_limit,
-            store_dir,
+            store_dir: store_dir.clone(),
             aliases,
             key_locks: KeyedLocks::new(),
             path_locks: KeyedLocks::new(),
@@ -643,8 +792,7 @@ impl LocalLanMetadata {
             work: Arc::new(tokio::sync::Semaphore::new(2)),
             answers: Mutex::new(HashMap::new()),
             holdings_ready: std::sync::atomic::AtomicBool::new(false),
-            store_names: Mutex::new(None),
-            store_scan: tokio::sync::Mutex::new(StoreScan::default()),
+            names: StoreNames::new(store_dir.clone()),
             pending_admission: Mutex::new(Vec::new()),
             admission_attempts: Mutex::new(HashMap::new()),
         })
@@ -688,12 +836,7 @@ impl LocalLanMetadata {
     /// The store index's file name for `hash`; a path added since the last rescan is
     /// looked up directly (one stat-free name check is impossible without the name).
     fn store_name(&self, hash: &str) -> Option<String> {
-        self.store_names
-            .lock()
-            .expect("store index poisoned")
-            .as_ref()?
-            .get(hash)
-            .map(|entry| entry.name.clone())
+        self.names.name(hash)
     }
 
     /// True iff `/nix/store`'s mtime is unchanged since the scan the pushed store index
@@ -702,40 +845,12 @@ impl LocalLanMetadata {
     /// (`try_lock` refused) or a failed stat answers false - the safe direction keeps
     /// peers asking.
     fn store_is_quiet(&self) -> bool {
-        let Ok(scan) = self.store_scan.try_lock() else {
-            return false;
-        };
-        scan.mtime.is_some_and(|scanned| {
-            std::fs::metadata(&self.store_dir)
-                .and_then(|m| m.modified())
-                .is_ok_and(|mtime| mtime == scanned)
-        })
+        self.names.is_quiet()
     }
 
     /// Record a path the daemon just fetched, ahead of the next store rescan.
     fn index_path(&self, name: &str) {
-        let Some(hash) = indexable_name(name) else {
-            return;
-        };
-        let Ok(meta) = std::fs::symlink_metadata(self.store_dir.join(name)) else {
-            return;
-        };
-        if let Some(names) = self
-            .store_names
-            .lock()
-            .expect("store index poisoned")
-            .as_mut()
-        {
-            use std::os::unix::fs::MetadataExt;
-            names.insert(
-                hash.to_owned(),
-                StoreEntry {
-                    name: name.to_owned(),
-                    ino: meta.ino(),
-                    fingerprint: fabric_libp2p::holdings::store_fingerprint(hash),
-                },
-            );
-        }
+        self.names.index_path(name)
     }
 
     /// Sign, verify, register and announce one path; on success its narinfo is servable.
@@ -927,29 +1042,12 @@ impl LocalLanMetadata {
     /// is at least [`STORE_RESCAN_SPACING`] of its own duration ago. Single-flight.
     /// Names that appeared are queued for background admission (the first scan queues none).
     async fn rescan_if_changed(&self) -> Result<(), String> {
-        let mut scan = self.store_scan.lock().await;
-        let mtime = tokio::fs::metadata(&self.store_dir)
-            .await
-            .and_then(|m| m.modified())
-            .map_err(|e| format!("stat {}: {e}", self.store_dir.display()))?;
-        if scan.mtime == Some(mtime)
-            || scan
-                .finished
-                .is_some_and(|at| at.elapsed() < scan.took * STORE_RESCAN_SPACING)
-        {
-            return Ok(());
-        }
-        let started = std::time::Instant::now();
-        let added = self.rescan_store().await?;
+        let added = self.names.rescan_if_changed().await?;
+        self.prune_answers(&added);
         self.pending_admission
             .lock()
             .expect("pending admission poisoned")
             .extend(added);
-        *scan = StoreScan {
-            mtime: Some(mtime),
-            finished: Some(std::time::Instant::now()),
-            took: started.elapsed(),
-        };
         Ok(())
     }
 
@@ -962,11 +1060,7 @@ impl LocalLanMetadata {
     }
 
     fn store_len(&self) -> usize {
-        self.store_names
-            .lock()
-            .expect("store index poisoned")
-            .as_ref()
-            .map_or(0, HashMap::len)
+        self.names.len()
     }
 
     fn servable_len(&self) -> usize {
@@ -976,52 +1070,22 @@ impl LocalLanMetadata {
             .len()
     }
 
-    /// List the store directory; replace the index; drop answers for vanished or replaced
-    /// paths. Returns the names that are new (or replaced) since the previous scan.
-    async fn rescan_store(&self) -> Result<Vec<String>, String> {
-        let mut entries = tokio::fs::read_dir(&self.store_dir)
-            .await
-            .map_err(|e| format!("listing {}: {e}", self.store_dir.display()))?;
-        let mut names = HashMap::new();
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(|e| format!("listing {}: {e}", self.store_dir.display()))?
-        {
-            if let Some(name) = entry.file_name().to_str()
-                && let Some(hash) = indexable_name(name)
-            {
-                names.insert(
-                    hash.to_owned(),
-                    StoreEntry {
-                        name: name.to_owned(),
-                        ino: entry.ino(),
-                        fingerprint: fabric_libp2p::holdings::store_fingerprint(hash),
-                    },
-                );
-            }
-        }
-        let added: Vec<(String, String)> = {
-            let mut index = self.store_names.lock().expect("store index poisoned");
-            let added = match index.as_ref() {
-                Some(old) => names
-                    .iter()
-                    .filter(|(hash, entry)| old.get(*hash) != Some(*entry))
-                    .map(|(hash, entry)| (hash.clone(), entry.name.clone()))
-                    .collect(),
-                None => Vec::new(),
+    /// Apply a fresh scan to the answer cache: drop answers for vanished paths, and for
+    /// replaced (newly re-appeared) ones so they are re-admitted. Called right after
+    /// [`StoreNames::rescan`] replaced the index.
+    fn prune_answers(&self, added: &[String]) {
+        self.names.with_names(|names| {
+            let Some(names) = names else {
+                return;
             };
-            *index = Some(names);
-            added
-        };
-        let index = self.store_names.lock().expect("store index poisoned");
-        let names = index.as_ref().expect("just set");
-        let mut answers = self.answers.lock().expect("LAN answer cache poisoned");
-        answers.retain(|hash, _| names.contains_key(hash));
-        for (hash, _) in &added {
-            answers.remove(hash);
-        }
-        Ok(added.into_iter().map(|(_, name)| name).collect())
+            let mut answers = self.answers.lock().expect("LAN answer cache poisoned");
+            answers.retain(|hash, _| names.contains_key(hash));
+            for name in added {
+                if let Some(hash) = indexable_name(name) {
+                    answers.remove(hash);
+                }
+            }
+        });
     }
 
     /// Pre-sign the persisted (already verified) aliases so they are servable at once.
@@ -1303,10 +1367,94 @@ impl fabric_libp2p::holdings::HoldingsSource for LocalLanMetadata {
             return None;
         }
         let store_quiet = self.store_is_quiet();
-        // Same lock order as `rescan_store`: the index, then the answers.
-        let names = self.store_names.lock().expect("store index poisoned");
-        let answers = self.answers.lock().expect("LAN answer cache poisoned");
-        Some(local_holdings(&answers, names.as_ref(), store_quiet))
+        // Same lock order as `prune_answers`: the index, then the answers.
+        self.names.with_names(|names| {
+            let answers = self.answers.lock().expect("LAN answer cache poisoned");
+            Some(local_holdings(&answers, names, store_quiet))
+        })
+    }
+}
+
+/// The LAN holdings publisher for a lan-share peer with a serve-able store but NO custom
+/// signing key: the full store index (the same `StoreNames` scan the signing publisher
+/// pushes) plus the NAR fingerprints of the availability index's provisions - exactly
+/// the paths this peer verified, announced and serves through its supply catalog, so a
+/// consumer may rewrite a compressed PUBLIC narinfo to raw and fetch the NAR from the
+/// LAN (the consumer verifies the bytes against the upstream-signed narinfo's NarHash;
+/// the custom key was only ever needed for custom-path narinfos). Custom-path CLAIMS stay
+/// with the signing key: this publisher never claims a custom path, so a consumer never
+/// skips its upstream on a key-less peer's word.
+pub struct StoreBackedHoldings {
+    names: StoreNames,
+    index: Arc<AvailabilityIndex>,
+    /// Set once the first store scan finished: before that nothing is pushed (an exact
+    /// set would claim absence for paths not yet scanned).
+    ready: std::sync::atomic::AtomicBool,
+}
+
+impl StoreBackedHoldings {
+    /// A publisher over `index` (the serve-able store provisions) and the store at
+    /// `store_dir` (the full name index).
+    pub fn new(index: Arc<AvailabilityIndex>, store_dir: PathBuf) -> Arc<Self> {
+        Arc::new(StoreBackedHoldings {
+            names: StoreNames::new(store_dir),
+            index,
+            ready: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Build the first store index, then keep it current (the same poll cadence as the
+    /// signing publisher's store index task, minus its background admission, which is
+    /// the custom-narinfo signing path a key-less peer must never run).
+    pub fn start(self: &Arc<Self>) -> fabric_libp2p::metadata::LanMetadataServer {
+        let publisher = self.clone();
+        fabric_libp2p::metadata::LanMetadataServer::new(tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            if let Err(error) = publisher.names.rescan().await {
+                tracing::warn!(%error, "LAN store index build failed");
+            }
+            tracing::info!(
+                paths = publisher.names.len(),
+                provisions = publisher.index.registered_nar_hashes().len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "LAN store index built (key-less publisher)"
+            );
+            publisher
+                .ready
+                .store(true, std::sync::atomic::Ordering::Release);
+            loop {
+                tokio::time::sleep(STORE_INDEX_POLL).await;
+                if let Err(error) = publisher.names.rescan_if_changed().await {
+                    tracing::warn!(%error, "LAN store index rescan failed");
+                }
+            }
+        }))
+    }
+}
+
+impl fabric_libp2p::holdings::HoldingsSource for StoreBackedHoldings {
+    fn holdings(&self) -> Option<fabric_libp2p::holdings::LocalHoldings> {
+        if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let mut holdings = fabric_libp2p::holdings::LocalHoldings {
+            store_quiet: self.names.is_quiet(),
+            ..Default::default()
+        };
+        self.names.with_names(|names| {
+            if let Some(names) = names {
+                for entry in names.values() {
+                    holdings.store.insert(entry.fingerprint);
+                }
+            }
+        });
+        for key in self.index.registered_nar_hashes() {
+            holdings
+                .nar
+                .insert(fabric_libp2p::holdings::nar_fingerprint(key.as_bytes()));
+        }
+        // `custom` stays empty: a key-less peer never claims a custom path.
+        Some(holdings)
     }
 }
 
@@ -3025,5 +3173,107 @@ mod tests {
         let result = String::from_utf8(result).unwrap();
         assert!(!result.contains("attacker.invalid"));
         assert!(result.contains("URL: nar/"));
+    }
+
+    /// A temp directory that removes itself on drop (the scanned "store").
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!(
+                "nixp2p-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock after epoch")
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&path).expect("create temp dir");
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn holdings_index() -> Arc<AvailabilityIndex> {
+        Arc::new(
+            AvailabilityIndex::open(
+                NodeId::from_bytes([0x33; 32]),
+                Arc::new(daemon_core::MemoryNarDumper::new(b"verified".to_vec())),
+                Arc::new(daemon_core::NullStore),
+                Arc::new(daemon_core::NullAnnounce),
+            )
+            .expect("index opens"),
+        )
+    }
+
+    /// A key-less store-backed publisher pushes nothing until its first scan is in
+    /// (the starting-node rule: an exact set pushed early would claim absence for paths
+    /// it has not scanned yet), then the store index plus its provisions' NAR
+    /// fingerprints - and NEVER a custom claim.
+    #[tokio::test]
+    async fn keyless_holdings_publish_the_store_index_and_provisions_never_custom() {
+        use fabric_libp2p::holdings::HoldingsSource;
+        let store = TempDir::new("keyless-holdings");
+        std::fs::create_dir(store.0.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-plain-path"))
+            .expect("create a store entry");
+        let index = holdings_index();
+        let nar = NarHashKey::from_raw_nar(b"verified");
+        index
+            .register(nar, daemon_core::StorePath::new("/nix/store/served"))
+            .expect("register provision");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let publisher = StoreBackedHoldings::new(index.clone(), store.0.clone());
+        assert!(
+            publisher.holdings().is_none(),
+            "nothing is pushed before the first store scan"
+        );
+        // The publisher's own index task does the first scan; keep its handle alive for
+        // the whole test (dropping it aborts the task).
+        let _index_task = publisher.start();
+        let holdings = loop {
+            if let Some(holdings) = publisher.holdings() {
+                break holdings;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first scan never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            holdings.store,
+            std::iter::once(fabric_libp2p::holdings::store_fingerprint(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ))
+            .collect(),
+            "the pushed store set names the whole store index"
+        );
+        assert_eq!(
+            holdings.nar,
+            std::iter::once(fabric_libp2p::holdings::nar_fingerprint(nar.as_bytes())).collect(),
+            "the pushed nar set names the availability index's provisions"
+        );
+        assert!(
+            holdings.custom.is_empty(),
+            "a key-less peer never claims a custom path"
+        );
+        // A newly fetched + registered provision grows the pushed nar set on the next
+        // tick - the exchange's delta push carries it without a rescan.
+        let later = NarHashKey::from_sha256_bytes([0x44; 32]);
+        index
+            .register(later, daemon_core::StorePath::new("/nix/store/later"))
+            .expect("register provision");
+        let holdings = publisher.holdings().expect("still pushed");
+        assert!(
+            holdings
+                .nar
+                .contains(&fabric_libp2p::holdings::nar_fingerprint(later.as_bytes()))
+        );
     }
 }

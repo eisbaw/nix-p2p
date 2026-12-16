@@ -1787,6 +1787,21 @@ impl AvailabilityIndex {
         self.supply_catalog.read_handle()
     }
 
+    /// Every registered NarHash key. The one enumeration accessor, for the LAN
+    /// holdings publisher only: the entries are the paths this node registered,
+    /// verified and announced, so they are exactly what the lan-share holdings push
+    /// claims. The yes/no-only query shapes (and the public DHT) keep the
+    /// no-enumeration privacy rule; the LAN holdings exchange is the sanctioned
+    /// surface that already pushes the whole store index.
+    pub fn registered_nar_hashes(&self) -> Vec<NarHashKey> {
+        self.entries
+            .lock()
+            .expect("index poisoned")
+            .keys()
+            .copied()
+            .collect()
+    }
+
     /// The versioned wire envelope for a single [`HoldQuery`] probe from an
     /// authenticated `asker`, bounded by the per-peer/global `ledger` (task-229). The
     /// RESPONDER single-key path: unlike [`hold`](Self::hold) (the LOCAL self-probe,
@@ -2333,6 +2348,34 @@ mod tests {
 
     fn asker() -> NodeId {
         NodeId::from_bytes([0x22; 32])
+    }
+
+    /// The LAN-holdings enumeration accessor names every registered key, and only
+    /// registered keys: unregistering (a GC) removes one immediately, so a pushed
+    /// holdings set never claims a path the index disowned.
+    #[test]
+    fn registered_nar_hashes_track_the_index() {
+        let backing = TempFile::new("holdings-enum");
+        let index = AvailabilityIndex::open(
+            node(),
+            Arc::new(MemoryNarDumper::new(b"verified bytes".to_vec())),
+            Arc::new(NullStore),
+            Arc::new(NullAnnounce),
+        )
+        .unwrap();
+        let held = NarHashKey::from_raw_nar(b"verified bytes");
+        let gone = NarHashKey::from_sha256_bytes([0x55; 32]);
+        index
+            .register(held, StorePath::new(backing.0.clone()))
+            .unwrap();
+        index
+            .register(gone, StorePath::new(backing.0.clone()))
+            .unwrap();
+        let mut keys = index.registered_nar_hashes();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![held, gone]);
+        index.unregister(&gone).unwrap();
+        assert_eq!(index.registered_nar_hashes(), vec![held]);
     }
 
     /// A bounded backing store that can reject replacement snapshots as well.

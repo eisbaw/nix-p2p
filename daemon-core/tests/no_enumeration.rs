@@ -179,6 +179,17 @@ const ALLOWED: &[(&str, &str, &str, &str)] = &[
          seam; it takes the entries as an argument.",
     ),
     (
+        "availability.rs",
+        "AvailabilityIndex",
+        "registered_nar_hashes",
+        "AvailabilityIndex::registered_nar_hashes reads THIS node's own registered \
+         provisions for the lan-share holdings PUBLISHER (the one sanctioned \
+         enumeration surface - the exchange already pushes the node's whole store \
+         index to its LAN pool). No peer input reaches it: it takes no arguments, \
+         runs only inside the local push task, and the public DHT keeps the \
+         yes/no-only query shapes; no peer can ask this node to enumerate.",
+    ),
+    (
         "public_allowlist.rs",
         "AllowlistStore",
         "load",
