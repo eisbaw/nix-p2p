@@ -48,6 +48,7 @@ jobs:
           - build
           - clippy
           - fmt-check
+          - fuzz-check
           - ruff-check
           - ruff-format-check
           - mainline-client-only-oracle

@@ -105,6 +105,12 @@ clippy: _toolchain
 fmt-check: _toolchain
     cargo fmt --all --check
 
+# Compile-check every coverage-guided fuzz target against fuzz/Cargo.lock on the
+# pinned stable toolchain (FAST lint gate so crate changes cannot silently break
+# fuzz targets).
+fuzz-check: _toolchain
+    cd fuzz && cargo check --locked --bins
+
 # Ruff lint over scripts/: the gate scripts are safety-critical and the repo gates at -D warnings.
 ruff-check: _python
     ruff check scripts

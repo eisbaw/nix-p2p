@@ -882,7 +882,7 @@ const HOP_BY_HOP: &[&str] = &[
 /// token list per RFC 7230 §6.1: `Connection: X-Foo` marks `X-Foo` hop-by-hop
 /// for this message, so it is stripped too - a keep-alive/desync hazard the
 /// long-chain hardening (task-11/task-13) specifically guards against.
-fn forward_headers(dst: &mut HeaderMap, src: &HeaderMap) {
+pub(crate) fn forward_headers(dst: &mut HeaderMap, src: &HeaderMap) {
     let connection_tokens = connection_listed_tokens(src);
     for (name, value) in src {
         if is_hop_by_hop(name) || connection_tokens.contains(name.as_str().as_bytes()) {
@@ -899,7 +899,7 @@ fn forward_headers(dst: &mut HeaderMap, src: &HeaderMap) {
 /// parse the raw bytes and add EVERY listed token, incl `close`/`keep-alive`:
 /// those are connection directives with no legitimate end-to-end header of the
 /// same name, so stripping a same-named header is harmless and strictly safer.
-fn connection_listed_tokens(src: &HeaderMap) -> std::collections::HashSet<Vec<u8>> {
+pub(crate) fn connection_listed_tokens(src: &HeaderMap) -> std::collections::HashSet<Vec<u8>> {
     let mut tokens = std::collections::HashSet::new();
     for value in src.get_all(http::header::CONNECTION) {
         for token in value.as_bytes().split(|&b| b == b',') {

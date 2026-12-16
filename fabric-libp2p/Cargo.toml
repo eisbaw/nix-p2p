@@ -123,5 +123,10 @@ ed25519-dalek = "3"
 # reproducibility pin forbids). Already in Cargo.lock via daemon-core.
 proptest = "1"
 
+[features]
+# Expose crate-private wire/framing decoders to the standalone fuzz workspace
+# without widening the default production API.
+fuzzing = []
+
 [lints]
 workspace = true

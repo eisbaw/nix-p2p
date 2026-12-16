@@ -1,0 +1,2 @@
+Connection: x-hop x-other
+X-Hop: secret

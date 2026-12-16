@@ -19,9 +19,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-daemon-core = { path = "../daemon-core" }
+http = "1"
+daemon-core = { path = "../daemon-core", features = ["fuzzing"] }
 peer-fabric = { path = "../peer-fabric" }
-fabric-libp2p = { path = "../fabric-libp2p" }
+fabric-libp2p = { path = "../fabric-libp2p", features = ["fuzzing"] }
 libp2p = { version = "0.57", default-features = false }
 
 # Its own workspace root: keeps this nightly-only crate out of the stable workspace.
@@ -67,6 +68,34 @@ bench = false
 [[bin]]
 name = "multiaddr_lan_provenance"
 path = "fuzz_targets/multiaddr_lan_provenance.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_http_framing"
+path = "fuzz_targets/fuzz_http_framing.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_narinfo_rewrite"
+path = "fuzz_targets/fuzz_narinfo_rewrite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lan_wire_codecs"
+path = "fuzz_targets/fuzz_lan_wire_codecs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lan_provenance"
+path = "fuzz_targets/fuzz_lan_provenance.rs"
 test = false
 doc = false
 bench = false

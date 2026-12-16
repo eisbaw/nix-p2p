@@ -93,6 +93,9 @@ xz2 = "0.1"
 # Opt-in heap profiling for the `claim_wire_load` example (TASK-253 `just profile-ram`).
 # Enabling it installs dhat's global allocator; keep it OUT of any shipped build.
 dhat-heap = ["dep:dhat"]
+# Expose crate-private parse/framing helpers to the standalone fuzz workspace
+# without widening the default production API.
+fuzzing = []
 
 [[bench]]
 # The claim-wire criterion microbench (TASK-253 `just bench`). harness = false: criterion

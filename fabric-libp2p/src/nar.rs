@@ -747,40 +747,88 @@ where
                     )));
                 }
             }
-            let codec = WireCodec::from_wire(header[0]).ok_or_else(|| {
-                TransferError::Unavailable(format!(
-                    "provider chose unknown NAR codec byte {} for {content}",
-                    header[0]
-                ))
-            })?;
-            let codec_bit = match codec {
-                WireCodec::Raw => peer_fabric::ACCEPT_RAW,
-                WireCodec::Zstd => peer_fabric::ACCEPT_ZSTD,
-            };
-            if accept & codec_bit == 0 {
-                return Err(TransferError::Unavailable(format!(
-                    "provider selected {codec:?} for {content}, but request accept mask {accept:#04x} did not offer it"
-                )));
-            }
-            let raw_size = u64::from_le_bytes(header[1..].try_into().expect("8-byte size"));
-            let cap = expected_size.unwrap_or(MAX_NAR_RESPONSE_BYTES);
-            if raw_size > cap {
-                return Err(TransferError::TooLarge {
-                    limit: cap,
-                    streamed: raw_size,
-                });
-            }
-            if let Some(expected) = expected_size
-                && raw_size != expected
-            {
-                return Err(TransferError::Unavailable(format!(
-                    "provider declared raw_size {raw_size} for {content}, signed NarSize is {expected}"
-                )));
-            }
-            Ok(NarHeader { codec, raw_size })
+            parse_nar_status_header(header, expected_size, content, accept)
         }
         other => Err(TransferError::Unavailable(format!(
             "unknown NAR response status byte {other} from the provider for {content}"
+        ))),
+    }
+}
+
+/// Validate the 9-byte `/nar/4` `STATUS_NAR` header (`codec: u8 || raw_size: u64 LE`)
+/// against the request accept mask and the signed size bound.
+fn parse_nar_status_header(
+    header: [u8; 9],
+    expected_size: Option<u64>,
+    content: &Blake3Digest,
+    accept: u8,
+) -> Result<NarHeader, TransferError> {
+    let codec = WireCodec::from_wire(header[0]).ok_or_else(|| {
+        TransferError::Unavailable(format!(
+            "provider chose unknown NAR codec byte {} for {content}",
+            header[0]
+        ))
+    })?;
+    let codec_bit = match codec {
+        WireCodec::Raw => peer_fabric::ACCEPT_RAW,
+        WireCodec::Zstd => peer_fabric::ACCEPT_ZSTD,
+    };
+    if accept & codec_bit == 0 {
+        return Err(TransferError::Unavailable(format!(
+            "provider selected {codec:?} for {content}, but request accept mask {accept:#04x} did not offer it"
+        )));
+    }
+    let raw_size = u64::from_le_bytes(header[1..].try_into().expect("8-byte size"));
+    let cap = expected_size.unwrap_or(MAX_NAR_RESPONSE_BYTES);
+    if raw_size > cap {
+        return Err(TransferError::TooLarge {
+            limit: cap,
+            streamed: raw_size,
+        });
+    }
+    if let Some(expected) = expected_size
+        && raw_size != expected
+    {
+        return Err(TransferError::Unavailable(format!(
+            "provider declared raw_size {raw_size} for {content}, signed NarSize is {expected}"
+        )));
+    }
+    Ok(NarHeader { codec, raw_size })
+}
+
+#[cfg(feature = "fuzzing")]
+pub(crate) fn parse_nar_header_bytes(
+    bytes: &[u8],
+    expected_size: Option<u64>,
+    accept: u8,
+) -> Result<(WireCodec, u64, usize), TransferError> {
+    let content = Blake3Digest::from_bytes([0u8; peer_fabric::BLAKE3_DIGEST_LEN]);
+    let (&status, rest) = bytes
+        .split_first()
+        .ok_or_else(|| TransferError::Unavailable("empty NAR header".to_string()))?;
+    match status {
+        STATUS_NOT_HELD => Err(TransferError::NotHeld(content)),
+        STATUS_DECLINED => {
+            let reason = rest
+                .first()
+                .map(|&b| DeclineReason::from_wire(b))
+                .unwrap_or(DeclineReason::SupplyFailed);
+            Err(TransferError::Unavailable(format!(
+                "provider declined to serve {content}: {reason}"
+            )))
+        }
+        STATUS_NAR => {
+            if rest.len() < 9 {
+                return Err(TransferError::Unavailable(
+                    "truncated NAR codec/size header".to_string(),
+                ));
+            }
+            let header: [u8; 9] = rest[..9].try_into().expect("9 bytes");
+            let parsed = parse_nar_status_header(header, expected_size, &content, accept)?;
+            Ok((parsed.codec, parsed.raw_size, 10))
+        }
+        other => Err(TransferError::Unavailable(format!(
+            "unknown NAR response status byte {other}"
         ))),
     }
 }
