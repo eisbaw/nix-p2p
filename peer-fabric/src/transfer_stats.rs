@@ -23,9 +23,9 @@
 //! upstream; without a bandwidth measurement a peer is not known slower (RTT alone is no
 //! measure of bandwidth). Inputs ([`LinkEstimate`]): peer latency is its median NAR TTFB,
 //! else [`PEER_FETCH_ROUND_TRIPS`] x its ping RTT (or x its calibration TTFB); peer
-//! bandwidth is its best NAR rate in the window (link capacity; see [`LinkEstimate`]),
-//! else its calibrated rate (a 1 MB probe alone on the link, `fabric_libp2p::calibration`);
-//! the upstream's come from real NAR fetches, restored across restarts by
+//! bandwidth is its best rate among bulk NAR transfers in the window (link capacity; see
+//! [`LinkEstimate`]), else its calibrated rate (a 1 MB probe alone on the link,
+//! `fabric_libp2p::calibration`); the upstream's come from real NAR fetches, restored across restarts by
 //! [`TransferStats::memory`]. FileSize comes from the upstream narinfo when one was seen
 //! for that NarHash, else the raw size scaled by the compression ratio of the upstream
 //! narinfos seen so far ([`TransferStats::upstream_wire_bytes`]).
@@ -63,20 +63,38 @@ pub struct LinkEstimate {
 
 impl LinkEstimate {
     /// A peer from its NAR transfer samples, its calibration samples and its ping RTT;
-    /// `None` when nothing is known about it.
+    /// `None` when nothing is known about it. Latency and bandwidth are combined
+    /// independently: a transfer's TTFB is the best latency once one exists, but only a
+    /// bulk transfer (or the calibration, which runs alone) measures bandwidth, so a small
+    /// transfer alone does not drop the calibrated rate.
     pub fn peer(
         transfers: Option<&Summary>,
         calibration: Option<&Summary>,
         rtt_ms: Option<u64>,
     ) -> Option<LinkEstimate> {
-        if let Some(t) = transfers {
-            return Some(LinkEstimate::of(t));
-        }
-        let rtt_ms = rtt_ms.or(calibration.map(|c| c.ttfb_ms.median))?;
         Some(LinkEstimate {
-            latency_ms: rtt_ms.saturating_mul(PEER_FETCH_ROUND_TRIPS),
-            bytes_per_s: calibration.map(|c| c.bytes_per_s.median),
+            latency_ms: match transfers {
+                Some(t) => t.ttfb_ms.median,
+                None => rtt_ms
+                    .or_else(|| calibration.map(|c| c.ttfb_ms.median))?
+                    .saturating_mul(PEER_FETCH_ROUND_TRIPS),
+            },
+            bytes_per_s: Self::bandwidth(transfers, calibration),
         })
+    }
+
+    /// The peer's bandwidth: the bulk rate of its transfers (0 when most failed), else
+    /// its calibrated rate — a smaller transfer reads socket buffers, not the link.
+    fn bandwidth(transfers: Option<&Summary>, calibration: Option<&Summary>) -> Option<u64> {
+        if let Some(t) = transfers {
+            if t.bytes_per_s.median == 0 {
+                return Some(0);
+            }
+            if let Some(bulk) = t.bulk_bytes_per_s {
+                return Some(bulk);
+            }
+        }
+        calibration.map(|c| c.bytes_per_s.median)
     }
 
     /// The upstream from its NAR transfer samples; `None` before any.
@@ -244,12 +262,10 @@ impl TransferStats {
         summarize(&self.calibrations, source)
     }
 
-    /// The peer's bandwidth estimate (transfers, else calibration), for the minimum
-    /// acceptable bandwidth of custom paths. `None`: not measured.
+    /// The peer's bandwidth estimate (bulk transfer rate, else calibration), for the
+    /// minimum acceptable bandwidth of custom paths. `None`: not measured.
     pub fn peer_bytes_per_s(&self, peer: &str) -> Option<u64> {
-        self.summary(peer)
-            .or_else(|| self.calibration(peer))
-            .map(|s| s.bytes_per_s.median)
+        LinkEstimate::bandwidth(self.summary(peer).as_ref(), self.calibration(peer).as_ref())
     }
 
     /// Every source with its summary, sorted by key (for the periodic stats log).
@@ -628,6 +644,36 @@ mod tests {
         stats.record("p", sample(5, 1_000_000, 15));
         assert!(!stats.peer_known_slower("p", Some(100), &NAR, 1_000_000));
         assert_eq!(stats.peer_bytes_per_s("p"), Some(100_000_000));
+    }
+
+    /// A small transfer measures latency but not bandwidth: the calibrated rate still
+    /// decides large NARs and the custom-path minimum, so a known-slow link stays known
+    /// slow after a tiny socket-buffered success.
+    #[test]
+    fn calibration_survives_a_small_transfer() {
+        let stats = TransferStats::new();
+        // The upstream: 50 ms + 9 MB/s.
+        stats.record(UPSTREAM, sample(50, 9_000_000, 1050));
+        stats.observe_upstream_narinfo(NAR, 20_000_000, 6_800_000);
+        // A slow peer, calibrated: 100 ms + 1 MB/s.
+        stats.record_calibration("p", sample(100, 1_000_000, 1100));
+        assert!(stats.peer_known_slower("p", Some(1), &NAR, 20_000_000));
+        // One small NAR succeeded: 64 KiB in 4 ms of body — "16 MB/s" from socket buffers.
+        stats.record("p", sample(5, 65_536, 9));
+        let peer = LinkEstimate::peer(
+            stats.summary("p").as_ref(),
+            stats.calibration("p").as_ref(),
+            Some(1),
+        )
+        .unwrap();
+        // Latency from the transfer, bandwidth still the calibrated rate.
+        assert_eq!(peer.latency_ms, 5);
+        assert_eq!(peer.bytes_per_s, Some(1_000_000));
+        assert_eq!(stats.peer_bytes_per_s("p"), Some(1_000_000));
+        // 5 ms + 20 s from the peer vs 50 ms + ~0.76 s from the upstream: still known
+        // slower, so a large NAR is not fetched from it.
+        assert!(stats.peer_known_slower("p", Some(1), &NAR, 20_000_000));
+        assert!(stats.peer_known_slower_at_either_end("p", Some(1)));
     }
 
     /// A failing peer (zero-byte samples) is known slower once the upstream is measured.
