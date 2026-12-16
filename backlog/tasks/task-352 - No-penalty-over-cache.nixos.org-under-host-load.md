@@ -4,7 +4,7 @@ title: No penalty over cache.nixos.org under host load
 status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-16T09:33:00Z'
+updated_date: '2026-12-16T17:45:00Z'
 labels:
   - performance
 dependencies:
@@ -102,4 +102,6 @@ OWNER DECISION (2026-12-16, this session): the never-slower rule now carries the
 2026-12-16 10:28: TASK-352 AC#4 CLOSED. The loaded qualification grid (28 host CPU burners, stress-ng) PASSES: gate: pass, stall not reproduced, all arms comparable (unloaded+loaded both recorded; the loaded run caught the unreachable stall -> TASK-399, and the healthy-arm canary regression in its first fix -> refined to ping-liveness). Remaining on this task: AC#2 daemon-CPU attribution is superseded by the tournament CPU columns and the VM evidence.
 
 2026-12-16: real-host live check done on the deployed daemon: it predates every fix (3.5x cold narinfo) - deployment update filed as TASK-400 (owner action). The never-slower rule is not verifiable on the real deployment until that lands.
+
+2026-12-16 FINAL-CODE PAIRED CLOSE-OUT (mpv-paired on master e26ed14, all merges in; evidence/task-404-quiet/20261216T174459Z; load 3.5->5.0, valid): cold no-peer arm = 101% of direct, per-round [101,101,101,102,101], median of 5; WARM no-peer = 99% (FASTER than direct). Full-peer arms remain 57-62% (earlier runs). This is the definitive record for the owner carve-out: the final code's cold no-peer cost is ~1% (inside the accepted ~2%), and warm is a net win. The earlier 102-103% readings were pre-TASK-378/311-fix code. Never-slower state on final master: every arm at-or-below direct except the carve-out-bounded cold no-peer at 101% [101-102].
 <!-- SECTION:NOTES:END -->
