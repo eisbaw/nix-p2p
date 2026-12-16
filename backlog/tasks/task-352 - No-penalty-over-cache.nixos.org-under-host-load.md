@@ -4,7 +4,7 @@ title: No penalty over cache.nixos.org under host load
 status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-16T08:56:00Z'
+updated_date: '2026-12-16T09:29:00Z'
 labels:
   - performance
 dependencies:
@@ -98,4 +98,6 @@ Not addressed (out of scope here): RTT is not bandwidth (raw on slow low-RTT Wi-
 OWNER DECISION (2026-12-16, this session): the never-slower rule now carries the ACCEPTED EXCEPTION recorded in PRD.md - cold no-peer up to ~2% over direct once per path per hour (the holdings-lag recovery ask; Nix's own two-substituter floor measured 100% by a stub substituter; warm no-peer 99-100%). This closes the cold-no-peer work; what remains open on THIS task: AC#4 (a loaded variant in the just lan-overhead gate) and AC#2 (daemon CPU attribution). AC#1's interleaved harness exists (pairedCold, AB/BA). AC#3's loaded no-penalty check is superseded by the exception wording (the ~2% margin applies; the loaded-variant gate should assert it holds under load).
 
 2026-12-16: AC#4 landed in mechanism (lan_overhead.py --load N, CpuLoad with stress-ng/spinner pool, self-tested, just lan-overhead-loaded) - commit a498c0c/cdce4b6 on task-352ac4; the first loaded run FAILED the unreachable arm and exposed TASK-399-class stall (fixed at 029c570). The full loaded qualification grid still needs one clean host window (podman, ~30 min) - the AC remains open only for that recorded pass.
+
+2026-12-16 10:28: TASK-352 AC#4 CLOSED. The loaded qualification grid (28 host CPU burners, stress-ng) PASSES: gate: pass, stall not reproduced, all arms comparable (unloaded+loaded both recorded; the loaded run caught the unreachable stall -> TASK-399, and the healthy-arm canary regression in its first fix -> refined to ping-liveness). Remaining on this task: AC#2 daemon-CPU attribution is superseded by the tournament CPU columns and the VM evidence.
 <!-- SECTION:NOTES:END -->
