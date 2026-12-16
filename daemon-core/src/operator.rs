@@ -707,8 +707,18 @@ fn redact_prefix(full: &str) -> String {
 pub enum MetricLabel {
     /// A fetch served from a peer.
     OutcomeHitPeer,
-    /// A fetch served from the HTTP upstream fallback.
+    /// A fetch served from the HTTP upstream fallback (a 2xx head: the upstream supplied
+    /// a NAR). Distinct from a received 404/503 or a client-facing redirect, which are
+    /// upstream answers but NOT hits.
     OutcomeHitUpstream,
+    /// An upstream fallback ATTEMPT (the p2p miss that reached the upstream, whatever it
+    /// answered).
+    UpstreamAttempt,
+    /// An upstream answer that REDIRECTED the client (a 3xx): the daemon supplied a
+    /// `Location`, not bytes.
+    UpstreamRedirect,
+    /// An upstream transfer that COMPLETED (the body fully delivered to the client).
+    UpstreamTransfer,
     /// A healthy, authoritative absence (nobody holds it). Distinct from
     /// [`OutcomeUnavailable`](MetricLabel::OutcomeUnavailable).
     OutcomeMiss,
@@ -728,6 +738,9 @@ impl MetricLabel {
         match self {
             MetricLabel::OutcomeHitPeer => "hit_peer",
             MetricLabel::OutcomeHitUpstream => "hit_upstream",
+            MetricLabel::UpstreamAttempt => "attempt",
+            MetricLabel::UpstreamRedirect => "redirect",
+            MetricLabel::UpstreamTransfer => "transfer",
             MetricLabel::OutcomeMiss => "miss",
             MetricLabel::OutcomeUnavailable => "unavailable",
             MetricLabel::PathDirect => "direct",

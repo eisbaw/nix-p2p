@@ -26,7 +26,13 @@
 //!   directory probe, which consults the same directory for the narinfo-rewrite decision;
 //! * the SERVE source (hit_peer / hit_upstream) is recorded at the fetch boundary: a peer hit in
 //!   `PeerFabricNarSource`, an upstream hit ONCE in [`crate::discovery::FallbackNarSource`]'s
-//!   `resolve_within` (the single production boundary; `resolve` delegates to it).
+//!   `resolve_within` (the single production boundary; `resolve` delegates to it). An upstream
+//!   "hit" is a 2xx head only: a received 404/503 answered nothing and a 3xx redirected the
+//!   client elsewhere — neither supplied NAR bytes.
+//! * the upstream fallback LIFECYCLE (attempts / redirects / completed transfers) is recorded at
+//!   that SAME single boundary: an `attempt` for every p2p miss that reaches the upstream, a
+//!   `redirect` for a 3xx answer, and a `transfer` when a 2xx body fully streams
+//!   ([`count_upstream_transfer`]).
 //!
 //! The two families are ORTHOGONAL: a discovery `found` whose bytes could not be fetched is a
 //! `found` lookup AND a `hit_upstream` serve — both true, never reconciled into one label. A size
@@ -46,13 +52,16 @@
 //! Every counter is an integer `u64`; the surfaces render integers only.
 
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body::{Body, Frame};
+use http_body_util::{BodyExt, Full};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -62,6 +71,7 @@ use tokio::net::TcpListener;
 use crate::operator::{
     LookupOutcome, MetricLabel, OperatorContract, PeerPath, PrivacyPolicy, StatusInputs,
 };
+use crate::source::{NarBody, UpstreamResponse};
 
 /// The admin surface routes. Namespaced under `/nix-p2p/` so they can never collide with the
 /// root-level Nix cache API (`<hash>.narinfo`, `nar/*`).
@@ -85,6 +95,11 @@ pub struct RuntimeMetrics {
     // ---- serve source: where the served NAR bytes came from ----
     hit_peer: AtomicU64,
     hit_upstream: AtomicU64,
+    // ---- upstream fallback lifecycle: an attempt may answer 3xx (a redirect), 2xx (a hit)
+    // or 404/503 (no NAR); a 2xx body that fully streams completes a transfer ----
+    upstream_attempts: AtomicU64,
+    upstream_redirects: AtomicU64,
+    upstream_transfers: AtomicU64,
     // ---- discovery outcome: the TASK-100 typed miss-vs-unavailable distinction ----
     found: AtomicU64,
     miss: AtomicU64,
@@ -130,10 +145,31 @@ impl RuntimeMetrics {
         self.hit_peer.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record that the HTTP upstream served the NAR bytes (the S2 fallback path). Called ONCE by
-    /// [`crate::discovery::FallbackNarSource`] when the secondary satisfies a p2p miss.
+    /// Record that the HTTP upstream answered with a NAR (a 2xx head — the S2 fallback hit).
+    /// Called ONCE by [`crate::discovery::FallbackNarSource`] when the secondary satisfies a
+    /// p2p miss with a 2xx. A received 404/503 (no NAR) and a client-facing 3xx redirect are
+    /// NOT hits: they are recorded by the lifecycle methods below.
     pub fn record_upstream_serve(&self) {
         self.hit_upstream.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record an upstream fallback ATTEMPT: a p2p miss that reached the upstream, whatever it
+    /// answered (2xx, 3xx, 404/503, or an error). The denominator of the upstream lifecycle.
+    pub fn record_upstream_attempt(&self) {
+        self.upstream_attempts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record an upstream REDIRECT: a 3xx answer whose `Location` the daemon forwarded to the
+    /// client. The daemon supplied a location, not bytes — never a hit.
+    pub fn record_upstream_redirect(&self) {
+        self.upstream_redirects.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a COMPLETED upstream transfer: a 2xx body fully delivered to the client. Called
+    /// by [`count_upstream_transfer`]'s body wrapper when the body ends — the body streams
+    /// after `resolve_within` returns, so this cannot be recorded inline at the resolve boundary.
+    pub fn record_upstream_transfer(&self) {
+        self.upstream_transfers.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The current integer count for a serve-source label (bounded-cardinality read).
@@ -141,6 +177,11 @@ impl RuntimeMetrics {
         match label {
             MetricLabel::OutcomeHitPeer => self.hit_peer.load(Ordering::Relaxed),
             MetricLabel::OutcomeHitUpstream => self.hit_upstream.load(Ordering::Relaxed),
+            MetricLabel::UpstreamAttempt => self.upstream_attempts.load(Ordering::Relaxed),
+            MetricLabel::UpstreamRedirect => self.upstream_redirects.load(Ordering::Relaxed),
+            MetricLabel::UpstreamTransfer => self.upstream_transfers.load(Ordering::Relaxed),
+            // The lookup outcomes and peer-path labels are not serve counters; a series
+            // for them is never emitted from this family.
             _ => 0,
         }
     }
@@ -161,6 +202,16 @@ impl RuntimeMetrics {
             self.found.load(Ordering::Relaxed),
             self.miss.load(Ordering::Relaxed),
             self.unavailable.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The upstream fallback lifecycle totals `(attempts, redirects, transfers)` — for tests
+    /// and drill oracles that read the SSOT directly.
+    pub fn upstream_totals(&self) -> (u64, u64, u64) {
+        (
+            self.upstream_attempts.load(Ordering::Relaxed),
+            self.upstream_redirects.load(Ordering::Relaxed),
+            self.upstream_transfers.load(Ordering::Relaxed),
         )
     }
 
@@ -216,6 +267,19 @@ impl RuntimeMetrics {
                 self.serve_count(label)
             ));
         }
+        out.push("# HELP nix_p2p_upstream_total upstream fallback lifecycle by phase".to_string());
+        out.push("# TYPE nix_p2p_upstream_total counter".to_string());
+        for label in [
+            MetricLabel::UpstreamAttempt,
+            MetricLabel::UpstreamRedirect,
+            MetricLabel::UpstreamTransfer,
+        ] {
+            out.push(format!(
+                "nix_p2p_upstream_total{{phase=\"{}\"}} {}",
+                label.as_str(),
+                self.serve_count(label)
+            ));
+        }
         out.push("# HELP nix_p2p_lookup_total discovery lookups by typed outcome".to_string());
         out.push("# TYPE nix_p2p_lookup_total counter".to_string());
         for outcome in [
@@ -234,6 +298,101 @@ impl RuntimeMetrics {
             u8::from(privacy.diagnostics_opt_in)
         ));
         out.join("\n")
+    }
+}
+
+/// Wrap a 2xx upstream response so a COMPLETED transfer — the body fully delivered, or dropped
+/// after every byte the response promised — increments [`RuntimeMetrics`]'s `transfer` counter
+/// ONCE. Completion is decided by the same rule as the transfer-bandwidth metering body
+/// ([`crate::stats_body`]): a clean end-of-body, or a drop at/after the promised `Content-Length`
+/// (Nix often closes once it has enough, before the final empty poll); a body abandoned short
+/// of that is NOT a completed transfer and counts as nothing.
+pub fn count_upstream_transfer(
+    response: UpstreamResponse,
+    metrics: &Arc<RuntimeMetrics>,
+) -> UpstreamResponse {
+    if !(200..300).contains(&response.status) {
+        return response;
+    }
+    let expected = response
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    let UpstreamResponse {
+        status,
+        headers,
+        body,
+    } = response;
+    UpstreamResponse {
+        status,
+        headers,
+        body: TransferCountingBody {
+            inner: body,
+            metrics: Arc::clone(metrics),
+            expected,
+            bytes: 0,
+            counted: false,
+        }
+        .boxed(),
+    }
+}
+
+/// The body wrapper behind [`count_upstream_transfer`]. Counts bytes as they pass and records
+/// the completed transfer exactly once (at end-of-body, or at drop once the promised byte count
+/// was delivered — mirroring [`crate::stats_body`]'s metering body's completion rule).
+struct TransferCountingBody {
+    inner: NarBody,
+    metrics: Arc<RuntimeMetrics>,
+    expected: Option<u64>,
+    bytes: u64,
+    counted: bool,
+}
+
+impl TransferCountingBody {
+    fn record(&mut self) {
+        if self.counted {
+            return;
+        }
+        self.counted = true;
+        self.metrics.record_upstream_transfer();
+    }
+}
+
+impl Body for TransferCountingBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled
+            && let Some(data) = frame.data_ref()
+        {
+            self.bytes += data.len() as u64;
+        }
+        if matches!(polled, Poll::Ready(None)) {
+            self.record();
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for TransferCountingBody {
+    fn drop(&mut self) {
+        if self.expected.is_some_and(|n| n > 0 && self.bytes >= n) {
+            self.record();
+        }
     }
 }
 
@@ -460,11 +619,18 @@ mod tests {
         m.record_peer_serve();
         m.record_peer_serve();
         m.record_upstream_serve();
+        m.record_upstream_attempt();
+        m.record_upstream_attempt();
+        m.record_upstream_redirect();
+        m.record_upstream_transfer();
         m.record_lookup(LookupOutcome::Found, Some(3));
         m.record_lookup(LookupOutcome::Miss, None);
         let text = m.render(&privacy, "12D3KooWFULLnodeid");
         assert!(text.contains("nix_p2p_serve_total{source=\"hit_peer\"} 2"));
         assert!(text.contains("nix_p2p_serve_total{source=\"hit_upstream\"} 1"));
+        assert!(text.contains("nix_p2p_upstream_total{phase=\"attempt\"} 2"));
+        assert!(text.contains("nix_p2p_upstream_total{phase=\"redirect\"} 1"));
+        assert!(text.contains("nix_p2p_upstream_total{phase=\"transfer\"} 1"));
         assert!(text.contains("nix_p2p_lookup_total{outcome=\"found\"} 1"));
         assert!(text.contains("nix_p2p_lookup_total{outcome=\"miss\"} 1"));
         assert!(text.contains("nix_p2p_lookup_total{outcome=\"unavailable\"} 0"));
@@ -490,20 +656,25 @@ mod tests {
         m.record_lookup(LookupOutcome::Found, Some(2));
         m.record_peer_serve();
         let text = m.render(&PrivacyPolicy::default(), "12D3KooWFULLnodeid");
-        let vocab: std::collections::HashSet<&str> =
-            [MetricLabel::OutcomeHitPeer, MetricLabel::OutcomeHitUpstream]
-                .into_iter()
-                .map(|l| l.as_str())
-                .chain(
-                    [
-                        LookupOutcome::Found,
-                        LookupOutcome::Miss,
-                        LookupOutcome::Unavailable,
-                    ]
-                    .into_iter()
-                    .map(|o| o.as_str()),
-                )
-                .collect();
+        let vocab: std::collections::HashSet<&str> = [
+            MetricLabel::OutcomeHitPeer,
+            MetricLabel::OutcomeHitUpstream,
+            MetricLabel::UpstreamAttempt,
+            MetricLabel::UpstreamRedirect,
+            MetricLabel::UpstreamTransfer,
+        ]
+        .into_iter()
+        .map(|l| l.as_str())
+        .chain(
+            [
+                LookupOutcome::Found,
+                LookupOutcome::Miss,
+                LookupOutcome::Unavailable,
+            ]
+            .into_iter()
+            .map(|o| o.as_str()),
+        )
+        .collect();
         for line in text.lines() {
             if line.starts_with('#') {
                 continue; // comment/info lines are not series
@@ -546,6 +717,63 @@ mod tests {
             diag.contains(full_node),
             "diagnostics must reveal the full NodeId"
         );
+    }
+
+    /// A COMPLETED 2xx body counts exactly ONE upstream transfer; a body dropped short of its
+    /// promised length counts none (an abandoned transfer did not complete).
+    #[tokio::test]
+    async fn a_completed_body_counts_one_upstream_transfer() {
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let counted = count_upstream_transfer(
+            UpstreamResponse {
+                status: 200,
+                headers: content_length(10),
+                body: crate::body::full(Bytes::from_static(b"0123456789")),
+            },
+            &metrics,
+        );
+        assert_eq!(
+            metrics.upstream_totals(),
+            (0, 0, 0),
+            "nothing is counted before the body streams"
+        );
+        counted.body.collect().await.expect("body").to_bytes();
+        assert_eq!(metrics.upstream_totals(), (0, 0, 1));
+
+        // Dropped before any byte: NOT a completed transfer.
+        let short = count_upstream_transfer(
+            UpstreamResponse {
+                status: 200,
+                headers: content_length(10),
+                body: crate::body::full(Bytes::from_static(b"0123456789")),
+            },
+            &metrics,
+        );
+        drop(short);
+        assert_eq!(metrics.upstream_totals(), (0, 0, 1));
+    }
+
+    /// A non-2xx response passes through unwrapped: a redirect or error answer never counts a
+    /// transfer.
+    #[test]
+    fn a_non_2xx_response_never_counts_a_transfer() {
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let passed = count_upstream_transfer(
+            UpstreamResponse {
+                status: 302,
+                headers: http::HeaderMap::new(),
+                body: crate::body::full(Bytes::new()),
+            },
+            &metrics,
+        );
+        assert_eq!(passed.status, 302);
+        assert_eq!(metrics.upstream_totals(), (0, 0, 0));
+    }
+
+    fn content_length(n: u64) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(http::header::CONTENT_LENGTH, n.into());
+        headers
     }
 
     // ---- AC#4: the live status surface joins the contract with runtime state -------

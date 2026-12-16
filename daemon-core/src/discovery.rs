@@ -1312,6 +1312,11 @@ impl NarSource for FallbackNarSource {
                 // starting a fresh full wait the chain has no time for.
                 let remaining = budget.map(|b| b.saturating_sub(started.elapsed()));
                 let secondary_started = Instant::now();
+                if let Some(m) = &self.metrics {
+                    // Every p2p miss that reaches the upstream is an ATTEMPT, whatever it
+                    // answers — the denominator of the upstream lifecycle counters.
+                    m.record_upstream_attempt();
+                }
                 let served = self
                     .secondary
                     .resolve_within(key, expected_size, remaining)
@@ -1333,13 +1338,25 @@ impl NarSource for FallbackNarSource {
                             )
                         }
                     });
-                // The upstream served the bytes (the S2 fallback hit): record it ONCE here — the
-                // single serve-source boundary for the upstream path. A secondary error (a genuine
-                // absence, or a size abort surfaced through) is NOT a hit and is not recorded.
-                if let (true, Some(m)) = (served.is_ok(), &self.metrics) {
-                    m.record_upstream_serve();
+                // The upstream outcome, classified by STATUS — the single serve-source boundary
+                // for the upstream path. Only a 2xx head is a HIT: the upstream supplied a NAR.
+                // A 3xx is a client-facing REDIRECT (a location, not bytes), and a received
+                // 404/503 answered NO NAR — an attempt, never a hit. The counter wraps the 2xx
+                // body so a COMPLETED transfer (the body fully delivered) is counted at body
+                // end, not at head time.
+                match (&self.metrics, served) {
+                    (Some(m), Ok(resp)) if (200..300).contains(&resp.status) => {
+                        m.record_upstream_serve();
+                        Ok(crate::observ::count_upstream_transfer(resp, m))
+                    }
+                    (Some(m), Ok(resp)) => {
+                        if (300..400).contains(&resp.status) {
+                            m.record_upstream_redirect();
+                        }
+                        Ok(resp)
+                    }
+                    (_, served) => served,
                 }
-                served
             }
             // A size abort is not a "try elsewhere" - do not paper over it.
             Err(err @ SourceError::TooLarge { .. }) => Err(err),
@@ -2615,6 +2632,98 @@ mod tests {
             .await
             .expect("the miss falls back and the upstream serves");
         assert_eq!(collect(resp).await, upstream_bytes);
+    }
+
+    /// An upstream that answers every key with a fixed status (a CDN 404/503/302 arrives
+    /// as an Ok response carrying the status, not as an Err).
+    struct StatusUpstream(u16);
+    #[async_trait]
+    impl NarSource for StatusUpstream {
+        async fn resolve(
+            &self,
+            _key: &NarKey,
+            _expected_size: Option<u64>,
+        ) -> Result<UpstreamResponse, SourceError> {
+            Ok(UpstreamResponse {
+                status: self.0,
+                headers: HeaderMap::new(),
+                body: Full::new(Bytes::new())
+                    .map_err(|never| match never {})
+                    .boxed(),
+            })
+        }
+    }
+
+    /// A key a non-raw (compressed) narinfo resolves to, so the fallback meters the body
+    /// exactly like production compressed traffic.
+    fn compressed_key() -> NarKey {
+        NarKey::SignedNarHash {
+            hash: NarHash::new(key_x().to_string()),
+            upstream_hint: NarPathToken::new("nar/1abc.nar.xz"),
+            transport: crate::source::NarinfoTransport::default(),
+        }
+    }
+
+    /// THE BITE: a received 404 (the upstream answered, but with NO NAR) is an upstream
+    /// ATTEMPT and never a `hit_upstream`. The old code counted every `Ok` response — a 404
+    /// answer reported a hit while no source supplied a NAR — and reddens this test.
+    #[tokio::test]
+    async fn a_received_404_is_an_attempt_not_a_hit() {
+        let metrics = Arc::new(crate::observ::RuntimeMetrics::new());
+        let fallback = FallbackNarSource::new(Arc::new(AlwaysMiss), Arc::new(StatusUpstream(404)))
+            .with_metrics(metrics.clone());
+        let resp = fallback
+            .resolve(&compressed_key(), None)
+            .await
+            .expect("the 404 answer is forwarded to the client");
+        assert_eq!(resp.status, 404);
+        assert_eq!(metrics.serve_totals(), (0, 0), "no NAR was served: no hit");
+        assert_eq!(
+            metrics.upstream_totals(),
+            (1, 0, 0),
+            "one upstream attempt, no redirect, no transfer"
+        );
+    }
+
+    /// A 3xx answer REDIRECTED the client (a location, not bytes): a redirect, not a hit.
+    #[tokio::test]
+    async fn a_302_redirect_is_recorded_as_a_redirect_not_a_hit() {
+        let metrics = Arc::new(crate::observ::RuntimeMetrics::new());
+        let fallback = FallbackNarSource::new(Arc::new(AlwaysMiss), Arc::new(StatusUpstream(302)))
+            .with_metrics(metrics.clone());
+        let resp = fallback
+            .resolve(&compressed_key(), None)
+            .await
+            .expect("the redirect is forwarded to the client");
+        assert_eq!(resp.status, 302);
+        assert_eq!(metrics.serve_totals(), (0, 0), "no bytes were supplied");
+        assert_eq!(metrics.upstream_totals(), (1, 1, 0));
+    }
+
+    /// A 2xx head IS a hit, and a fully drained body completes ONE transfer (a body abandoned
+    /// short of its promise does not — see the observ wrapper's own unit test).
+    #[tokio::test]
+    async fn a_200_head_is_a_hit_and_a_drained_body_completes_a_transfer() {
+        let metrics = Arc::new(crate::observ::RuntimeMetrics::new());
+        let fallback = FallbackNarSource::new(
+            Arc::new(AlwaysMiss),
+            Arc::new(StubUpstream {
+                body: b"upstream bytes".to_vec(),
+            }),
+        )
+        .with_metrics(metrics.clone());
+        let resp = fallback
+            .resolve(&compressed_key(), None)
+            .await
+            .expect("the upstream serves the miss");
+        assert_eq!(metrics.serve_totals(), (0, 1), "a 2xx head is a hit");
+        assert_eq!(
+            metrics.upstream_totals(),
+            (1, 0, 0),
+            "the transfer is counted only when the body completes"
+        );
+        assert_eq!(collect(resp).await, b"upstream bytes".to_vec());
+        assert_eq!(metrics.upstream_totals(), (1, 0, 1));
     }
 
     #[tokio::test]
