@@ -1455,7 +1455,55 @@ def git_rev() -> str:
     return res.stdout.strip() + ("-dirty" if dirty else "")
 
 
+class CpuLoad:
+    """A bounded CPU load on the HOST the lab runs on (both legs of every pair share it),
+    so the gate measures the no-penalty margins under load. `stress-ng` when present,
+    else a Python spinner pool of the same arity; killed on exit either way."""
+
+    def __init__(self, cpus: int):
+        self.cpus = cpus
+        self.procs: list[subprocess.Popen] = []
+
+    def __enter__(self):
+        if self.cpus <= 0:
+            return self
+        stress = shutil.which("stress-ng")
+        if stress:
+            self.procs.append(
+                subprocess.Popen(
+                    [stress, "--cpu", str(self.cpus), "--timeout", "0"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            )
+        else:
+            spinner = "import time\nwhile True:\n    sum(i*i for i in range(10_000))\n"
+            for _ in range(self.cpus):
+                self.procs.append(
+                    subprocess.Popen(
+                        ["python3", "-c", spinner],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                )
+        print(f"lan-overhead: loaded variant, {self.cpus} cpu burners", flush=True)
+        return self
+
+    def __exit__(self, *_):
+        for proc in self.procs:
+            proc.terminate()
+        for proc in self.procs:
+            proc.wait(timeout=30)
+        self.procs.clear()
+
+
 def run_grid(args) -> int:
+    with CpuLoad(getattr(args, "load", 0)):
+        return _run_grid(args)
+    return 0
+
+
+def _run_grid(args) -> int:
     grid = make_grid(args.full, args.large_store, tuple(args.arm))
     run_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     artifacts = (fx.repo_root() / "artifacts" / "lan-overhead" / run_id).resolve()
@@ -1478,109 +1526,27 @@ def run_grid(args) -> int:
     (scratch / "synthetic-names").write_text(
         "\n".join(synthetic_store_names(args.large_store))
     )
-    shaping = pp.UpstreamShaping(args.rtt_ms, args.bandwidth_bps)
-    pm = e2e.podman()
-    image = e2e.load_image()
-    cleanup()
-    lab = Lab(
-        pm,
-        image,
-        scratch,
-        artifacts,
-        lan_key[3],
-        f"{fixture_key[3]} {lan_key[3]}",
-        [p.hash for p in big],
-    )
-    roles = ["upstream", "bootstrap", "consumer", "peer"] + (["loader"] if busy else [])
-    report: dict = {
-        "schema": "lan-overhead-v1",
-        "run_id": run_id,
-        "git_rev": git_rev(),
-        "image": image,
-        "grid_name": grid.name,
-        "grid": {
-            "narinfo_concurrency": list(grid.narinfo_c),
-            "narinfo_requests_per_c": {
-                f"c{c}": requests_for(c) for c in grid.narinfo_c
-            },
-            "realise_max_substitution_jobs": list(grid.realise_c),
-            "points": [f"{a}@{s}" for a, s in grid.points],
-            "closure_paths": 1 + CLOSURE_LEVELS * CLOSURE_WIDTH,
-            "closure_levels": CLOSURE_LEVELS + 1,
-            "peer_held_paths": (CLOSURE_LEVELS - PEER_FROM_LEVEL + 1) * CLOSURE_WIDTH,
-            "synth_nar_bytes_uncompressed_nar": SYNTH_NAR_BYTES,
-            "large_store_extra_entries": args.large_store,
-        },
-        "cold_discipline": (
-            "fresh daemon state dir (narinfo disk cache + libp2p state) per point on every "
-            "node AND store paths unique to each point and phase; narinfo_warm is the only "
-            "deliberate repeat"
-        ),
-        "lan_timeout_hits_note": (
-            "inferred: requests >= LAN_METADATA_TIMEOUT (20000 ms); the daemon logs no marker"
-        ),
-        "markers": {k: v[1] for k, v in MARKERS.items()},
-    }
-    try:
-        lab.create(roles)
-        lab.start_upstream()
-        if busy:
-            lab.import_paths("peer", "peer-only", [p.store_path for p in big])
-        start = probe_shaping(lab, probe, shaping)
-        print(f"shaping (start): {start}", flush=True)
-        if start["violations"]:
-            raise e2e.HarnessError(
-                f"upstream shaping NOT verified: {start['violations']}"
-            )
-        points = []
-        for (arm, extra), plan in zip(grid.points, plans):
-            entries = {}
-            if arm in LAN_ARMS:
-                for role in ("consumer", "peer"):
-                    entries[role] = lab.fill_store(role, extra)
-            point = measure_point(lab, grid, arm, extra, plan)
-            point["store_entries"] = entries
-            points.append(point)
-            # Keep partial results if a later point dies.
-            (artifacts / "points.json").write_text(json.dumps(points, indent=1))
-        end = probe_shaping(lab, probe, shaping)
-        print(f"shaping (end): {end}", flush=True)
-    finally:
-        cleanup()
-        shutil.rmtree(scratch, ignore_errors=True)
-    report["shaping"] = {
-        **{k: v for k, v in shaping.as_report().items() if k.startswith("injected")},
-        "start": start["evidence"],
-        "end": end["evidence"],
-        "violations": start["violations"] + [f"end: {v}" for v in end["violations"]],
-    }
-    report["points"] = points
-    realise_key = f"j{max(grid.realise_c)}"
-    report["verdict"] = verdict(points, realise_key, 0, args.large_store)
-    report["qualification"] = not args.arm
-    report["gate"] = gate_vs_direct(
-        points, realise_key, [f"{a}@{s}" for a, s in grid.points]
-    )
-    floats = report_float_paths(report)
-    if floats:
-        raise e2e.HarnessError(f"float values in the report (no-floats rule): {floats}")
-    (artifacts / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True))
-    summary = "\n".join(human_summary(report))
-    (artifacts / "summary.txt").write_text(summary + "\n")
-    print("\n" + summary)
-    print(f"\nlan-overhead: report {artifacts / 'report.json'}")
-    if report["gate"]["failed"]:
-        print(
-            "lan-overhead: GATE FAILED (slower than direct, or not comparable): "
-            f"{report['gate']['failed']}"
-        )
-        return 1
-    if not report["qualification"]:
-        print("lan-overhead: DIAGNOSTIC --arm subset passed; NOT a qualification pass")
-    return 0
 
 
-# ---- self-test ----------------------------------------------------------------
+def _self_test_load() -> list[str]:
+    """The loader spawns its burners and kills them at exit (hermetic, ~2 s)."""
+    fail: list[str] = _self_test_load()
+
+    with CpuLoad(2) as load:
+        if load.cpus != 2:
+            fail.append("CpuLoad arity")
+        time.sleep(1.0)
+        alive = [p for p in load.procs if p.poll() is None]
+        if len(alive) != len(load.procs):
+            fail.append(f"burners died early: {len(alive)}/{len(load.procs)}")
+    still = [p for p in load.procs if p.poll() is None]
+    if still:
+        for p in still:
+            p.kill()
+        fail.append("burners survived exit")
+    with CpuLoad(0):
+        pass
+    return fail
 
 
 def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads best
@@ -2008,6 +1974,12 @@ def main() -> int:
                     help="extra /nix/store entries on LAN nodes for the large axis")  # fmt: skip
     ap.add_argument("--rtt-ms", type=int, default=DEFAULT_RTT_MS)
     ap.add_argument("--bandwidth-bps", type=int, default=DEFAULT_BANDWIDTH_BPS)
+    ap.add_argument(
+        "--load",
+        type=int,
+        default=0,
+        help="run the grid with this many host CPU burners (loaded variant)",
+    )
     args = ap.parse_args()
     if args.self_test:
         return run_self_test()
