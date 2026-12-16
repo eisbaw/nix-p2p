@@ -285,9 +285,11 @@ buffering default seam. The AC#4 cold-start chunked-framing path (unreachable th
 is also untested. Hedged/prefetch fetches and deeper eclipse/sybil bounds also remain.
 
 **Record-lifecycle hardening.** The durable floor still needs a fail-closed eviction
-bound, consumer-side TTL-cap enforcement, a durable-reload sweep/cap, fail-closed
-consumer durability, a shared-state-dir advisory lock, save-before-publish for
-withdrawals, and per-line persistence integrity.
+bound, consumer-side TTL-cap enforcement, a durable-reload sweep/cap, a shared-state-dir
+advisory lock, save-before-publish for withdrawals, and per-line persistence integrity.
+The floor's own I/O now fails closed in durable mode (an unreadable floor file, or a persist
+that repeatedly fails, disables admission rather than silently degrading to a fresh floor;
+per-line skip of a malformed line stays — that costs one slot, not the whole floor).
 
 **Swarm-level profiling.** `just bench-criterion` / `bench-hyperfine` / `profile-cpu` / `profile-ram` cover the claim
 wire codec only, and `just profile` runs only `--discovery-only`: its swarm, speedup and

@@ -512,6 +512,18 @@ fn fetch_over(
         }
     }
 
+    // A coded body (Transfer-Encoding: chunked and friends) is refused BEFORE any
+    // caller can forward or cache it. This client never re-frames, so passing the
+    // body on would deliver the chunk framing itself as if it were body bytes - a
+    // "valid" 200 whose bytes are wrong, then cached and replayed on later hits.
+    // Refusing keeps the mock honest: a visible failure and nothing cached.
+    if headers.iter().any(|(name, _)| name == "transfer-encoding") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing a Transfer-Encoding (chunked) upstream body",
+        ));
+    }
+
     let body = Box::new(io::Cursor::new(leftover).chain(conn));
     Ok(UpstreamResponse {
         status,
