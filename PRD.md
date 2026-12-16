@@ -193,6 +193,16 @@ Standing test topologies (settled, round 4, owner):
   Load is a test condition, not noise: it is measured by running both
   sides interleaved under the same bounded load, and the daemon's own
   CPU per realise counts, because under load it becomes wall time.
+  **Accepted exception** (owner, 2026-12-16): the cold no-peer state may
+  run up to ~2% over direct (measured 101-103%), once per path per hour
+  (Nix negative-caches the delegation's 404; warm no-peer is 99-100%).
+  The ~2% is the per-path LAN ask that recovers a freshly built custom
+  path while its holdings push lags; Nix's own two-substituter floor was
+  measured at 100% by a stub substituter, and the ask is load-bearing
+  (removing it loses those paths). Full-peer is 57-62% of direct; every
+  other arm is at or below direct. Evidence: evidence/task-347/RESULTS.md.
+  Removing the exception needs a protocol change (batch asks or a
+  holdings-freshness signal), tracked as a task, not a shortcut.
 - A daemon started with empty state can resolve claims via the DHT
   and fetch from peers on its first request — no warm-up requirement.
 - **Additive invariant, precisely**: the daemon advertises correct
