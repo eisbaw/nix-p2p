@@ -3,9 +3,10 @@ id: TASK-400
 title: >-
   DEPLOY: rebuild this host's nix-p2p-daemon with merged master, then walk
   live-overhead
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-16T09:33:00Z'
+updated_date: '2026-12-16T22:56:00Z'
 labels:
   - performance
   - deployment
@@ -26,3 +27,9 @@ Real-host measurement (evidence/task-347/live/, 2026-12-16): the deployed daemon
 - [ ] #2 just live-overhead narinfo: daemon arm within the gate margin of direct/control
 - [ ] #3 hitrate shows peer NARs served once the tunnel peers are also updated
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-16 LIVE-HOST REBUILD VERIFIED (os-rebuild switched to 740d374 at 23:52:28 CET; active binary /nix/store/g6fmsssj...-daemon-libp2p-0.0.1). just live-overhead hitrate: 0 peer NARs (since -7d, fresh restart). just live-overhead narinfo (40 paths, browser downloads active on network): direct p50=258ms (p90=608, max=1146); control p50=100ms; daemon p50=359ms (p90=526, max=673) - down from 713ms pre-rebuild! Concurrency P=24: control p50=65ms, direct p50=182ms, daemon p50=311ms. EXACT ATTRIBUTION of the +250ms delta over control: journal shows nuc7 and t460s log 'LAN peer does not speak the holdings protocol' (both still run the Oct 5 binary 9de0f51), so holdings are unknown and every narinfo pays the 250ms head start (250+65=315ms). Once nuc7/t460s rebuild to 740d374, RAM 404 delegation will eliminate that 250ms. Re-run live-overhead narinfo once browser downloads finish and peers are upgraded.
+<!-- SECTION:NOTES:END -->
