@@ -6,11 +6,12 @@
 //! peer failure was a 404 for Nix. Here:
 //!
 //! * [`BoundedRawPeer`] bounds the peer: headers within [`RAW_PEER_HEADERS_WITHIN`], then no
-//!   body gap longer than [`RAW_PEER_BODY_IDLE`]. A peer over either bound is left for the
-//!   upstream; a body that stalls after bytes went to Nix is continued from the upstream at
-//!   the same offset. A NAR whose holders are all known down at request time (a holder that
-//!   died between its narinfo and the NAR request) skips the peer grace: the upstream is
-//!   hedged at once, beside the peer.
+//!   body gap longer than [`RAW_PEER_BODY_IDLE`], and body progress that projects a later
+//!   finish than the upstream's measured estimate ([`upstream_estimate_ms`]). A peer over a
+//!   bound is left for the upstream; a body that stalls after bytes went to Nix is continued
+//!   from the upstream at the same offset. A NAR whose holders are all known down at request
+//!   time (a holder that died between its narinfo and the NAR request) skips the peer grace:
+//!   the upstream is hedged at once, beside the peer.
 //! * [`UpstreamRawNar`] produces the promised raw bytes from the upstream: it fetches the
 //!   upstream's narinfo for the same store path, requires the same NarHash and NarSize,
 //!   streams the file it names (uncompressed or zstd) and decompresses it, never past
@@ -53,13 +54,46 @@ use crate::source::{
 /// first chunk takes 10-60 ms on a LAN; a peer still silent after this is busy or stuck,
 /// and the upstream (one narinfo plus one file round trip) is the faster bet.
 pub const RAW_PEER_HEADERS_WITHIN: Duration = Duration::from_secs(1);
-/// The longest gap between two body chunks from a peer before the rest of the NAR is taken
-/// from the upstream.
+/// The longest gap without body BYTES from a peer before the rest of the NAR is taken from
+/// the upstream. Progress is measured in bytes: empty frames neither count nor reset the
+/// bound, and a peer that trickles a small chunk just inside it is judged against the
+/// upstream's measured estimate ([`peer_later_than_upstream`]).
 pub const RAW_PEER_BODY_IDLE: Duration = Duration::from_secs(1);
 /// Decompressed chunks buffered between the decoder thread and the HTTP body.
 const CHANNEL_DEPTH: usize = 4;
 
 type Chunk = Result<Bytes, io::Error>;
+
+/// The upstream's predicted milliseconds for this whole NAR: its measured bandwidth over
+/// the wire bytes it would send ([`peer_fabric::transfer_stats`]). `None` before any measured
+/// upstream transfer - then a slow peer is not "known slower" (the same rule as
+/// [`peer_fabric::transfer_stats::peer_known_slower`]).
+fn upstream_estimate_ms(want: &NarHashKey, nar_size: u64) -> Option<u64> {
+    let stats = peer_fabric::transfer_stats::global();
+    let wire = stats.upstream_wire_bytes(want.as_bytes(), nar_size);
+    peer_fabric::transfer_stats::LinkEstimate::upstream(
+        stats.summary(peer_fabric::transfer_stats::UPSTREAM).as_ref(),
+    )?
+    .predict_ms(wire)
+}
+
+/// Would this NAR finish later from the peer than the upstream's whole predicted fetch?
+/// `sent` body bytes have arrived during `body` (measured from the first one), `rest`
+/// remain. Judged only once the peer has streamed as long as the upstream's whole estimate:
+/// before that its rate is one chunk out of a socket buffer, and the upstream would not be
+/// finished either. An unmeasured upstream is never "later" - the peer keeps the NAR (the
+/// LAN could still serve it acceptably).
+fn peer_later_than_upstream(body: Duration, sent: u64, rest: u64, upstream_ms: Option<u64>) -> bool {
+    let Some(upstream_ms) = upstream_ms else {
+        return false;
+    };
+    let body_ms = u64::try_from(body.as_millis()).unwrap_or(u64::MAX);
+    if sent == 0 || body_ms < upstream_ms {
+        return false;
+    }
+    let rate = sent.saturating_mul(1000) / body_ms.max(1);
+    rest.saturating_mul(1000) / rate.max(1) > upstream_ms
+}
 
 /// The upstream file that carries a raw NAR, and how to decode it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -631,29 +665,52 @@ impl BoundedRawPeer {
             body: mut peer_body,
         } = peer;
         tokio::spawn(async move {
+            let upstream_ms = upstream_estimate_ms(&want, nar_size);
             let mut sent: u64 = 0;
+            let mut since_bytes = tokio::time::Instant::now();
+            let mut first_byte: Option<tokio::time::Instant> = None;
             let why = loop {
                 // The response body owns cancellation: the client hanging up drops the
                 // receiving end of `tx`, and the peer read selects on that closure, so a
                 // hang-up stops the body at once instead of waiting out the peer's bound.
+                // The gap bound anchors at the last BYTES, not at any frame: an empty
+                // frame keeps the budget shrinking and is not forwarded.
+                let budget = idle.saturating_sub(since_bytes.elapsed());
                 let frame = tokio::select! {
                     _ = tx.closed() => return,
-                    frame = tokio::time::timeout(idle, peer_body.frame()) => match frame {
+                    frame = tokio::time::timeout(budget, peer_body.frame()) => match frame {
                         Ok(frame) => frame,
                         Err(_) => break format!("no body bytes for {idle:?}"),
                     },
                 };
                 match frame {
                     None => return,
-                    Some(Ok(frame)) => {
-                        if let Ok(data) = frame.into_data() {
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(data) if !data.is_empty() => {
+                            let body = first_byte.get_or_insert_with(tokio::time::Instant::now);
+                            // A peer whose projected finish is later than the upstream's
+                            // measured estimate is replaced by it - a chunk just inside the
+                            // gap bound is progress, but not acceptable progress.
+                            if peer_later_than_upstream(
+                                body.elapsed(),
+                                sent,
+                                nar_size.saturating_sub(sent),
+                                upstream_ms,
+                            ) {
+                                break format!(
+                                    "at {sent} of {nar_size} bytes it projects a later \
+                                     finish than the upstream"
+                                );
+                            }
                             sent += data.len() as u64;
+                            since_bytes = tokio::time::Instant::now();
                             // Past NarSize the verified body has already failed.
                             if tx.send(Ok(data)).await.is_err() || sent > nar_size {
                                 return;
                             }
                         }
-                    }
+                        _ => {}
+                    },
                     Some(Err(error)) => break error.to_string(),
                 }
             };
@@ -915,6 +972,8 @@ mod tests {
         StallsAfter(Vec<Vec<u8>>),
         /// Answers with the whole NAR, but only after this delay.
         SendsAfter(Duration, Vec<Vec<u8>>),
+        /// Sends one chunk per `gap`, never stalling: progress, but slower than the upstream.
+        Trickles(Duration, Vec<Vec<u8>>),
     }
 
     #[async_trait]
@@ -932,6 +991,25 @@ mod tests {
                     Peer::Sends(chunks.clone())
                         .resolve(&raw_key_for(&[]), None)
                         .await
+                }
+                Peer::Trickles(gap, chunks) => {
+                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    let chunks: Vec<Bytes> = chunks.iter().cloned().map(Bytes::from).collect();
+                    let gap = *gap;
+                    tokio::spawn(async move {
+                        for chunk in chunks {
+                            tokio::time::sleep(gap).await;
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                return;
+                            }
+                        }
+                        drop(tx);
+                    });
+                    Ok(UpstreamResponse {
+                        status: 200,
+                        headers: http::HeaderMap::new(),
+                        body: channel_body(rx),
+                    })
                 }
                 Peer::Sends(chunks) | Peer::StallsAfter(chunks) => {
                     let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -1537,6 +1615,87 @@ mod tests {
         assert!(
             narinfo.asked.lock().unwrap().is_empty(),
             "the upstream was asked although a live holder serves"
+        );
+    }
+
+    /// The projection rule itself: no bytes, no measurement window, or an unmeasured
+    /// upstream never decides; a trickle of bytes over a long window does.
+    #[test]
+    fn later_than_upstream_needs_bytes_and_a_measured_window() {
+        let upstream = Some(30);
+        // Unmeasured upstream: never later (the peer keeps the NAR).
+        assert!(!peer_later_than_upstream(
+            Duration::from_secs(5),
+            1_000,
+            199_000,
+            None
+        ));
+        // No bytes yet: no rate.
+        assert!(!peer_later_than_upstream(
+            Duration::from_secs(5),
+            0,
+            200_000,
+            upstream
+        ));
+        // One chunk out of a socket buffer, before the upstream would even finish: not judged.
+        assert!(!peer_later_than_upstream(
+            Duration::from_millis(5),
+            1_000,
+            199_000,
+            upstream
+        ));
+        // The 900 ms trickle of 1 KB: a projected finish far past the estimate.
+        assert!(peer_later_than_upstream(
+            Duration::from_millis(900),
+            1_000,
+            199_000,
+            upstream
+        ));
+        // A healthy body: 199_000 bytes in 900 ms projects 4 ms - not later.
+        assert!(!peer_later_than_upstream(
+            Duration::from_millis(900),
+            199_000,
+            1_000,
+            upstream
+        ));
+    }
+
+    /// A peer that trickles - one 1 KB chunk every 900 ms, just inside the 1 s body-gap
+    /// bound - is replaced by the upstream once its projected finish is later than the
+    /// upstream's measured estimate, within that estimate. Old rule: only the gap bound
+    /// decided, and a trickle under it was never replaced (this 200 KB NAR would take 3
+    /// minutes from the peer).
+    #[tokio::test(start_paused = true)]
+    async fn a_trickling_peer_is_replaced_by_the_upstream() {
+        let raw = nar();
+        // A measured upstream: 10 ms TTFB at 10 MB/s, so the 200 KB NAR is ~30 ms of it.
+        peer_fabric::transfer_stats::global().record(
+            peer_fabric::transfer_stats::UPSTREAM,
+            peer_fabric::transfer_stats::Sample {
+                ttfb_ms: 10,
+                bytes: 1_000_000,
+                total_ms: 110,
+            },
+        );
+        let chunks: Vec<Vec<u8>> = raw.chunks(1_000).map(<[u8]>::to_vec).collect();
+        let mut bounded = bounded(
+            Peer::Trickles(Duration::from_millis(900), chunks),
+            &raw,
+        );
+        bounded.body_idle = Duration::from_millis(1_200);
+        let started = tokio::time::Instant::now();
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("peer headers");
+        let (got, end) = delivered(response).await;
+        end.expect("the whole NAR once");
+        assert_eq!(got, raw);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the trickle was served by the peer ({:?}) instead of being replaced by \
+             the upstream",
+            started.elapsed()
         );
     }
 
