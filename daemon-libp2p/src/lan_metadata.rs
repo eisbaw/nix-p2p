@@ -2013,11 +2013,12 @@ fn delegated_not_found() -> UpstreamResponse {
 /// that is not quiet (its store changed <200 ms ago and the next push tick has not
 /// reported it, or a pre-store_quiet legacy push answers `false`) keeps the ask: the
 /// burst barrier that still finds a path built while its consumer asks.
-/// RAM-only delegation: no peer holds the hash and every skipped peer's pushed store
-/// set is quiet, so no network ask is issued. Deliberately independent of peer
-/// liveness (`peer_unusable`): a peer momentarily marked suspect (e.g. busy admitting
-/// another path) or frozen cannot hold a hash absent from its quiet store set, and
-/// must not push unrelated absent paths into a cold upstream relay.
+/// RAM-only delegation: no candidate peer may hold the hash AND either there are no
+/// skipped peers at all (no LAN peers connected, or every peer is backed off) or every
+/// skipped peer's pushed store set is quiet and proves absence. No network ask is
+/// issued, and this is deliberately independent of peer liveness (`peer_unusable`): a
+/// backed-off, suspect, or frozen peer must not push unrelated absent paths into a cold
+/// upstream relay when Nix's own upstream substituter is right beside this daemon.
 fn ram_delegation_applies(
     delegate: bool,
     no_candidates: bool,
@@ -2025,7 +2026,7 @@ fn ram_delegation_applies(
     holdings: &fabric_libp2p::holdings::PeerHoldings,
     hash: &str,
 ) -> bool {
-    delegate && no_candidates && provably_absent(skipped, holdings, hash)
+    delegate && no_candidates && (skipped.is_empty() || provably_absent(skipped, holdings, hash))
 }
 
 fn provably_absent(
@@ -2378,9 +2379,12 @@ mod tests {
         assert!(ram_delegation_applies(
             true, true, &skipped, &holdings, LATER
         ));
+        // Zero peers (lone node, or every peer backed off): nothing to ask, delegate at once.
+        assert!(ram_delegation_applies(true, true, &[], &holdings, LATER));
         assert!(!ram_delegation_applies(
             false, true, &skipped, &holdings, LATER
         ));
+        assert!(!ram_delegation_applies(false, true, &[], &holdings, LATER));
         assert!(!ram_delegation_applies(
             true, false, &skipped, &holdings, LATER
         ));
