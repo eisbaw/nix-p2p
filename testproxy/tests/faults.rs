@@ -5,9 +5,16 @@
 
 mod common;
 
-use common::{Fixture, get, raw_request};
+use common::{Fixture, get, raw_request, raw_request_with_timeout};
+
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use testproxy::http::Request;
+use testproxy::{Config, origin, server};
 
 /// How long [`await_fault_count`] will wait for the server thread to catch up.
 /// This bounds a HANG - it is not a timing assertion, and the value is not a
@@ -324,11 +331,22 @@ fn wrong_narinfo_fault_mutates_the_metadata() {
     assert_eq!(cached_info, origin_info, "cached narinfo stays correct");
 }
 
-/// Mode 7: upstream unreachable - fast, clean gateway failure.
+/// Mode 7: upstream unreachable - fast, clean gateway failure, no upstream
+/// contacted.
+///
+/// "Fails fast" is NOT stated as "< N ms of wall clock" - that is a clock the
+/// test does not own under CI load (a loaded host can push a healthy fast-fail
+/// past any fixed bound). It is stated as the identity the bound stood for: the
+/// gateway answers WITHOUT contacting the upstream. The second proxy below sits
+/// in front of an upstream that ACCEPTS and never answers, so a proxy that
+/// contacted it (the mutation: drop the fast-fail) parks at the upstream's
+/// never-arriving response until its 60 s idle timeout - the client read bound
+/// fires instead of a 502, and the contact counter is nonzero.
 #[test]
-fn unreachable_fault_fails_fast_with_502() {
+fn unreachable_fault_fails_fast_without_contacting_the_upstream() {
     let fx = Fixture::with_nar(4096);
 
+    // Fault off: a real 200 through a healthy upstream.
     assert_eq!(
         get(fx.proxy_addr, "/nar/testnar.nar").unwrap().status,
         Some(200)
@@ -336,15 +354,62 @@ fn unreachable_fault_fails_fast_with_502() {
 
     fx.reset_log();
     fx.set_faults("unreachable=1");
-    let t0 = Instant::now();
     let resp = get(fx.proxy_addr, "/nar/testnar.nar").unwrap();
-    let elapsed = t0.elapsed();
     assert_eq!(resp.status, Some(502), "unreachable surfaces as 502");
-    assert!(
-        elapsed.as_millis() < 500,
-        "must fail fast, took {elapsed:?}"
-    );
     await_fault_count(&fx, "unreachable", 1);
+
+    // The fast-fail identity against an upstream that would hang a proxy that
+    // waited on it. The 30 s read bound is a HANG GUARD between the two
+    // behaviours (immediate 502 vs parked ~60 s at the upstream), not the
+    // claim; the claim is the 502 plus a contact count of zero.
+    let contacts = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&contacts);
+    let hanging_upstream = server::spawn(
+        "127.0.0.1:0".parse().unwrap(),
+        move |_request: Request, _stream: TcpStream| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            // Never answer; bound the leak of a detached handler thread.
+            let deadline = Instant::now() + Duration::from_secs(120);
+            while Instant::now() < deadline {
+                thread::sleep(Duration::from_secs(1));
+            }
+        },
+    )
+    .expect("hanging upstream binds");
+    let cache_dir =
+        std::env::temp_dir().join(format!("testproxy-unreachable-{}", std::process::id()));
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: origin::base_url(hanging_upstream.addr),
+        cache_dir: cache_dir.clone(),
+        ..Config::default()
+    };
+    let (proxy, _state) = testproxy::spawn(config).expect("proxy binds");
+    let armed = raw_request(proxy.addr, "POST", "/__testproxy/faults?unreachable=1").unwrap();
+    assert_eq!(
+        armed.status,
+        Some(200),
+        "fault armed: {}",
+        armed.body_string()
+    );
+
+    let resp = raw_request_with_timeout(
+        proxy.addr,
+        "GET",
+        "/nar/testnar.nar",
+        Duration::from_secs(30),
+    )
+    .expect("the 502 arrives without parking at the hanging upstream");
+    assert_eq!(resp.status, Some(502), "unreachable surfaces as 502");
+    assert_eq!(
+        contacts.load(Ordering::SeqCst),
+        0,
+        "the fault answers WITHOUT contacting the upstream (that is what fails \
+         fast means: no wait on a down upstream)"
+    );
+    proxy.shutdown();
+    let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
 fn admin_held_at(fx: &Fixture) -> Option<u64> {
