@@ -650,6 +650,11 @@ profile-ram: _toolchain
 # max(5%, 10 ms, direct's repeat spread), or when direct or any point is missing, invalid or
 # failed a realise. `--arm` subsets are diagnostic, not a qualification pass.
 # Profile lan-share overhead and first-priority stalls in podman (TASK-329).
+# Loaded variant: the same gate with N host CPU burners (stress-ng when present),
+# so the no-penalty margins are asserted under load, not only idle.
+lan-overhead-loaded cpus="28": _headroom _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/lan_overhead.py --load {{cpus}}
+
 lan-overhead *ARGS: _headroom _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/lan_overhead.py {{ARGS}}
 

@@ -1455,7 +1455,54 @@ def git_rev() -> str:
     return res.stdout.strip() + ("-dirty" if dirty else "")
 
 
+class CpuLoad:
+    """A bounded CPU load on the HOST the lab runs on (both legs of every pair share it),
+    so the gate measures the no-penalty margins under load. `stress-ng` when present,
+    else a Python spinner pool of the same arity; killed on exit either way."""
+
+    def __init__(self, cpus: int):
+        self.cpus = cpus
+        self.procs: list[subprocess.Popen] = []
+
+    def __enter__(self):
+        if self.cpus <= 0:
+            return self
+        stress = shutil.which("stress-ng")
+        if stress:
+            self.procs.append(
+                subprocess.Popen(
+                    [stress, "--cpu", str(self.cpus), "--timeout", "0"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            )
+        else:
+            spinner = "import time\nwhile True:\n    sum(i*i for i in range(10_000))\n"
+            for _ in range(self.cpus):
+                self.procs.append(
+                    subprocess.Popen(
+                        ["python3", "-c", spinner],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                )
+        print(f"lan-overhead: loaded variant, {self.cpus} cpu burners", flush=True)
+        return self
+
+    def __exit__(self, *_):
+        for proc in self.procs:
+            proc.terminate()
+        for proc in self.procs:
+            proc.wait(timeout=30)
+        self.procs.clear()
+
+
 def run_grid(args) -> int:
+    with CpuLoad(args.load):
+        return _run_grid(args)
+
+
+def _run_grid(args) -> int:
     grid = make_grid(args.full, args.large_store, tuple(args.arm))
     run_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     artifacts = (fx.repo_root() / "artifacts" / "lan-overhead" / run_id).resolve()
@@ -1557,6 +1604,7 @@ def run_grid(args) -> int:
     report["points"] = points
     realise_key = f"j{max(grid.realise_c)}"
     report["verdict"] = verdict(points, realise_key, 0, args.large_store)
+    report["loaded_cpus"] = args.load
     report["qualification"] = not args.arm
     report["gate"] = gate_vs_direct(
         points, realise_key, [f"{a}@{s}" for a, s in grid.points]
@@ -1583,8 +1631,28 @@ def run_grid(args) -> int:
 # ---- self-test ----------------------------------------------------------------
 
 
+def _self_test_load() -> list[str]:
+    """The loader spawns its burners and kills them at exit (hermetic, ~2 s)."""
+    fail: list[str] = []
+    with CpuLoad(2) as load:
+        if load.cpus != 2:
+            fail.append("CpuLoad arity")
+        time.sleep(1.0)
+        alive = [p for p in load.procs if p.poll() is None]
+        if len(alive) != len(load.procs):
+            fail.append(f"burners died early: {len(alive)}/{len(load.procs)}")
+    still = [p for p in load.procs if p.poll() is None]
+    if still:
+        for p in still:
+            p.kill()
+        fail.append("burners survived exit")
+    with CpuLoad(0):
+        pass
+    return fail
+
+
 def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads best
-    failures: list[str] = []
+    failures: list[str] = _self_test_load()
 
     def check(ok: bool, name: str, detail="") -> None:
         if not ok:
@@ -2008,6 +2076,12 @@ def main() -> int:
                     help="extra /nix/store entries on LAN nodes for the large axis")  # fmt: skip
     ap.add_argument("--rtt-ms", type=int, default=DEFAULT_RTT_MS)
     ap.add_argument("--bandwidth-bps", type=int, default=DEFAULT_BANDWIDTH_BPS)
+    ap.add_argument(
+        "--load",
+        type=int,
+        default=0,
+        help="run the grid with this many host CPU burners (loaded variant)",
+    )
     args = ap.parse_args()
     if args.self_test:
         return run_self_test()
