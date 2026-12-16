@@ -5,9 +5,12 @@
 //! NarHash, FileSize == NarSize. The upstream has no such file, so forwarding that URL after a
 //! peer failure was a 404 for Nix. Here:
 //!
-//! * [`BoundedRawPeer`] bounds the peer: headers within [`RAW_PEER_HEADERS_WITHIN`], then no
-//!   body gap longer than [`RAW_PEER_BODY_IDLE`], and body progress that projects a later
-//!   finish than the upstream's measured estimate ([`upstream_estimate_ms`]). A peer over a
+//! * [`BoundedRawPeer`] bounds the peer: headers within an RTT-derived bound
+//!   ([`headers_within_for_rtt`] - the same 4 x RTT multiple the narinfo race's head start
+//!   gives a candidate peer, clamped; [`RAW_PEER_HEADERS_WITHIN`] for a peer whose RTT is
+//!   not measured), then no body gap longer than [`RAW_PEER_BODY_IDLE`], and body progress
+//!   that projects a later finish than the upstream's measured estimate
+//!   ([`upstream_estimate_ms`]). A peer over a
 //!   bound is left for the upstream; a body that stalls after bytes went to Nix is continued
 //!   from the upstream at the same offset. A NAR whose holders are all known down at request
 //!   time (a holder that died between its narinfo and the NAR request) skips the peer grace:
@@ -50,14 +53,37 @@ use crate::source::{
     SourceError, StoreHash, UpstreamResponse,
 };
 
-/// How long a peer may take to commit headers for a raw NAR. Discovery plus the peer's
-/// first chunk takes 10-60 ms on a LAN; a peer still silent after this is busy or stuck,
-/// and the upstream (one narinfo plus one file round trip) is the faster bet.
+/// How long a peer whose RTT is NOT measured may take to commit headers for a raw NAR:
+/// the default bound (a measured peer's bound is RTT-derived,
+/// [`headers_within_for_rtt`]). Discovery plus the peer's first chunk takes 10-60 ms on
+/// a LAN; a peer still silent after this is busy or stuck, and the upstream (one
+/// narinfo plus one file round trip) is the faster bet.
 pub const RAW_PEER_HEADERS_WITHIN: Duration = Duration::from_secs(1);
+/// The floor of the RTT-derived header bound: a healthy LAN peer (sub-ms RTT) is
+/// hedged no sooner than this. Well above the narinfo race's 20 ms per-RTT floor
+/// because the raw-NAR window is wider than one ping (discovery, dial, stream open,
+/// first chunk), and the same 250 ms that race gives an UNMEASURED candidate.
+const RAW_PEER_HEADERS_FLOOR: Duration = Duration::from_millis(250);
+/// The ceiling of the RTT-derived header bound: however slow the link, a silent peer
+/// never blocks the upstream hedge longer than this (it is a race bound, and the
+/// request may carry its own budget).
+const RAW_PEER_HEADERS_CEILING: Duration = Duration::from_secs(2);
+
+/// The header bound derived from a holder's measured RTT: 4 x RTT - the SAME multiple
+/// the narinfo race's head start gives a candidate peer (fabric liveness' per-peer
+/// timeout) - clamped to [`RAW_PEER_HEADERS_FLOOR`] and [`RAW_PEER_HEADERS_CEILING`]. A
+/// 250 ms RTT yields exactly the old fixed 1 s, a sub-ms LAN peer is hedged at the floor
+/// (no later than the fixed bound ever fired), and a slow link gets proportionally more
+/// patience up to the ceiling.
+pub fn headers_within_for_rtt(rtt: Duration) -> Duration {
+    (rtt * 4).clamp(RAW_PEER_HEADERS_FLOOR, RAW_PEER_HEADERS_CEILING)
+}
+
 /// The longest gap without body BYTES from a peer before the rest of the NAR is taken from
 /// the upstream. Progress is measured in bytes: empty frames neither count nor reset the
 /// bound, and a peer that trickles a small chunk just inside it is judged against the
-/// upstream's measured estimate ([`peer_later_than_upstream`]).
+/// upstream's measured estimate ([`peer_later_than_upstream`]). A STALL detector, not a
+/// race bound: it stays a constant and is not RTT-derived.
 pub const RAW_PEER_BODY_IDLE: Duration = Duration::from_secs(1);
 /// Decompressed chunks buffered between the decoder thread and the HTTP body.
 const CHANNEL_DEPTH: usize = 4;
@@ -451,6 +477,12 @@ pub struct UpstreamFiles {
 /// stays in the pool). `None`-wired daemons (tests, no holdings exchange) never refuse.
 pub type KnownCustom = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// The measured RTT this NAR's holders run at, for the RTT-derived header bound
+/// ([`BoundedRawPeer::with_hedge_rtt`]): the same slowest-candidate rule the narinfo
+/// race's head start uses. `None` (no measurement, or no holdings knowledge) keeps the
+/// default bound ([`RAW_PEER_HEADERS_WITHIN`]).
+pub type HedgeRtt = Arc<dyn Fn(&[u8; 32]) -> Option<Duration> + Send + Sync>;
+
 /// The raw NAR from the upstream's compressed file (module docs). As a [`NarSource`] it is the
 /// fallback behind the p2p source: a raw key is served here, any other key by `other` (the
 /// upstream proxy or redirect, unchanged).
@@ -715,6 +747,8 @@ pub struct BoundedRawPeer {
     /// Live LAN holders of a raw NAR ([`crate::nar_redirect::UsableHolders`]): `Some(0)`
     /// means the holdings exchange lists holders and every one of them fails liveness.
     usable_holders: Option<crate::nar_redirect::UsableHolders>,
+    /// The measured RTT of this NAR's holders ([`HedgeRtt`]), for the derived bound.
+    hedge_rtt: Option<HedgeRtt>,
     headers_within: Duration,
     body_idle: Duration,
 }
@@ -725,6 +759,7 @@ impl BoundedRawPeer {
             peer,
             upstream,
             usable_holders: None,
+            hedge_rtt: None,
             headers_within: RAW_PEER_HEADERS_WITHIN,
             body_idle: RAW_PEER_BODY_IDLE,
         }
@@ -735,6 +770,23 @@ impl BoundedRawPeer {
     pub fn with_usable_holders(mut self, holders: crate::nar_redirect::UsableHolders) -> Self {
         self.usable_holders = Some(holders);
         self
+    }
+
+    /// The measured RTT of this NAR's holders, from which the header bound is derived
+    /// ([`headers_within_for_rtt`]). A NAR whose holders' RTT is not measured (or a
+    /// `None`-wired daemon) keeps the default bound ([`RAW_PEER_HEADERS_WITHIN`]).
+    pub fn with_hedge_rtt(mut self, rtt: HedgeRtt) -> Self {
+        self.hedge_rtt = Some(rtt);
+        self
+    }
+
+    /// The header bound for a NAR: RTT-derived when its holders' RTT was measured, else
+    /// the unmeasured default ([`RAW_PEER_HEADERS_WITHIN`] - also the test override point).
+    fn headers_bound(&self, nar: &[u8; 32]) -> Duration {
+        match self.hedge_rtt.as_deref().and_then(|rtt| rtt(nar)) {
+            Some(rtt) => headers_within_for_rtt(rtt),
+            None => self.headers_within,
+        }
     }
 
     /// Ask the upstream beside the peer: whichever serves first wins, and a peer win goes
@@ -925,6 +977,7 @@ impl NarSource for BoundedRawPeer {
         };
         let want = promised_hash(hash)?;
         let started = Instant::now();
+        let headers_within = self.headers_bound(want.as_bytes());
         // A holder that died between its narinfo and this NAR request (liveness reports
         // every known holder down) gets no headers grace: the upstream is hedged at once,
         // beside the peer - a peer that still answers first keeps the NAR. The upstream is
@@ -943,15 +996,14 @@ impl NarSource for BoundedRawPeer {
                 .hedged(key, want, nar_size, expected_size, budget, peer)
                 .await;
         }
-        let peer_answer = match tokio::time::timeout(self.headers_within, &mut peer).await {
+        let peer_answer = match tokio::time::timeout(headers_within, &mut peer).await {
             Ok(answer) => answer,
             Err(_) => {
                 // Past the bound the upstream is started beside the peer, not instead of it:
                 // whichever serves first wins, and an upstream miss (a custom path, which only
                 // the LAN has) leaves the peer its own deadline.
                 eprintln!(
-                    "daemon: peer sent no NAR headers within {:?}; asking the upstream too",
-                    self.headers_within
+                    "daemon: peer sent no NAR headers within {headers_within:?}; asking the upstream too"
                 );
                 return self
                     .hedged(key, want, nar_size, expected_size, budget, peer)
@@ -1328,6 +1380,113 @@ mod tests {
 
     /// TASK-310: the peer fails at NAR time; the raw URL is served from the upstream's
     /// zstd file, decompressed, byte-identical.
+    /// The derived header bound itself: the same 4 x RTT multiple as the narinfo race's
+    /// head start, floored for a healthy LAN peer and ceiled for a very slow link, with
+    /// the old fixed 1 s inside the range (it is exactly 4 x a 250 ms RTT).
+    #[test]
+    fn the_header_bound_follows_the_measured_rtt() {
+        // A healthy sub-ms LAN peer: the floor (no sooner, whatever the RTT).
+        assert_eq!(
+            headers_within_for_rtt(Duration::from_micros(500)),
+            RAW_PEER_HEADERS_FLOOR
+        );
+        assert_eq!(
+            headers_within_for_rtt(Duration::from_millis(250)),
+            Duration::from_secs(1)
+        );
+        // Proportional patience between the floor and the ceiling.
+        assert_eq!(
+            headers_within_for_rtt(Duration::from_millis(400)),
+            Duration::from_millis(1_600)
+        );
+        // A very slow link: the ceiling.
+        assert_eq!(
+            headers_within_for_rtt(Duration::from_secs(10)),
+            RAW_PEER_HEADERS_CEILING
+        );
+    }
+
+    /// A fast measured RTT hedges earlier than the fixed bound ever did: a peer that
+    /// commits headers at 500 ms - inside the old 1 s grace - is already hedged at the
+    /// floor, and the upstream serves first. Old code (the fixed 1 s) never asked it.
+    #[tokio::test]
+    async fn a_fast_measured_rtt_hedges_at_the_floor() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(&raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo.clone(),
+            Arc::new(files),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let bounded = BoundedRawPeer::new(
+            Arc::new(Peer::SendsAfter(
+                Duration::from_millis(500),
+                chunks_of(&raw),
+            )),
+            upstream,
+        )
+        .with_hedge_rtt(Arc::new(|_| Some(Duration::from_millis(1))));
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("served");
+        assert_eq!(response.status, 200);
+        assert_eq!(body_of(response).await.unwrap(), raw);
+        assert!(
+            !narinfo.asked.lock().unwrap().is_empty(),
+            "the 1 ms holder was still given the whole fixed 1 s before the hedge"
+        );
+    }
+
+    /// A slow measured RTT is proportionally more patient: a peer at 750 ms RTT (derived
+    /// bound: the 2 s ceiling) still keeps its 1.5 s header grace, and the upstream is
+    /// never asked (the privacy rule). Old code (the fixed 1 s) hedged at 1 s and lost the
+    /// hash to the upstream cache although a live holder answered.
+    #[tokio::test]
+    async fn a_slow_measured_rtt_gets_proportionally_more_patience() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(&raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo.clone(),
+            Arc::new(files),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let bounded = BoundedRawPeer::new(
+            Arc::new(Peer::SendsAfter(
+                Duration::from_millis(1_500),
+                chunks_of(&raw),
+            )),
+            upstream,
+        )
+        .with_hedge_rtt(Arc::new(|_| Some(Duration::from_millis(750))));
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("served");
+        assert_eq!(response.status, 200);
+        assert_eq!(body_of(response).await.unwrap(), raw);
+        assert!(
+            narinfo.asked.lock().unwrap().is_empty(),
+            "the 750 ms holder answered within its RTT-derived grace, yet the upstream was asked"
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_peer_is_backed_by_the_upstream_file_decompressed() {
         let raw = nar();
@@ -1488,7 +1647,10 @@ mod tests {
         assert!(error.to_string().contains("narinfo promised"), "{error}");
     }
 
-    /// TASK-353: a peer that never commits headers is left after the bound.
+    /// A peer that never commits headers is left after the bound. No holder RTT
+    /// is wired here (and in the tests below): the UNMEASURED default bound
+    /// ([`RAW_PEER_HEADERS_WITHIN`], 1 s) applies - the RTT-derived bound has its own tests
+    /// ([`the_header_bound_follows_the_measured_rtt`] and friends).
     #[tokio::test(start_paused = true)]
     async fn a_silent_peer_is_left_for_the_upstream_after_the_header_bound() {
         let raw = nar();
@@ -1886,6 +2048,9 @@ mod tests {
     /// A NAR whose every known holder fails liveness (it died between its narinfo and this
     /// NAR request) skips the peer grace: the upstream serves at once, at t=0. Old code:
     /// the frozen holder was given its full headers bound before the hedge started.
+    /// The down-holder hedge is immediate BY DESIGN, not RTT-derived: even a holder whose
+    /// measured RTT would buy a long grace is hedged at once when every known holder is
+    /// down (liveness outranks patience).
     #[tokio::test]
     async fn a_known_down_holder_is_hedged_to_the_upstream_at_once() {
         let raw = nar();
@@ -1904,7 +2069,8 @@ mod tests {
             Arc::new(Peer::Fails),
         ));
         let bounded = BoundedRawPeer::new(Arc::new(Peer::Hangs), upstream)
-            .with_usable_holders(Arc::new(|_: &[u8; 32]| Some(0)));
+            .with_usable_holders(Arc::new(|_: &[u8; 32]| Some(0)))
+            .with_hedge_rtt(Arc::new(|_| Some(Duration::from_millis(750))));
         let started = std::time::Instant::now();
         let response = bounded
             .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
@@ -1938,6 +2104,8 @@ mod tests {
             catalog_for(&raw),
             Arc::new(Peer::Fails),
         ));
+        // No holder RTT is wired: the unmeasured 1 s default bound (the RTT-derived
+        // tests cover the measured case).
         let bounded = BoundedRawPeer::new(
             Arc::new(Peer::SendsAfter(
                 RAW_PEER_HEADERS_WITHIN - Duration::from_millis(300),

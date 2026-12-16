@@ -102,6 +102,19 @@ fn usable_holder_count(fabric: &dyn peer_fabric::PeerFabric, nar: &[u8; 32]) -> 
         .map(|holders| holders.iter().filter(|h| fabric.peer_usable(h)).count())
 }
 
+/// The slowest MEASURED RTT among a NAR's usable holders, for the RTT-derived raw-NAR
+/// header bound: the same slowest-candidate rule the narinfo race's head start uses. A
+/// holder without a measurement is skipped; `None` when none is measured (or no
+/// holdings knowledge) keeps the default bound.
+fn holder_rtt(fabric: &dyn peer_fabric::PeerFabric, nar: &[u8; 32]) -> Option<std::time::Duration> {
+    fabric
+        .known_holders(nar)?
+        .iter()
+        .filter(|h| fabric.peer_usable(h))
+        .filter_map(|h| fabric.peer_rtt(h))
+        .max()
+}
+
 /// The narinfo source the frontend serves. Over a cache, each served narinfo's references
 /// are prefetched through the same chain, so Nix's next closure level is already cached.
 /// Without a cache a prefetched narinfo is dropped when its task ends, so prefetch would
@@ -164,10 +177,17 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
                 let fabric = fabric.clone();
                 Arc::new(move |nar: &[u8; 32]| usable_holder_count(fabric.as_ref(), nar))
             };
+            // The holders' measured RTT, from which the header bound (the hedge delay) is
+            // derived instead of a fixed constant.
+            let hedge_rtt: crate::raw_fallback::HedgeRtt = {
+                let fabric = fabric.clone();
+                Arc::new(move |nar: &[u8; 32]| holder_rtt(fabric.as_ref(), nar))
+            };
             (
                 Arc::new(
                     crate::raw_fallback::BoundedRawPeer::new(p2p_source, raw.clone())
-                        .with_usable_holders(usable_holders),
+                        .with_usable_holders(usable_holders)
+                        .with_hedge_rtt(hedge_rtt),
                 ),
                 raw,
             )
