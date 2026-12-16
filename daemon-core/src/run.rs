@@ -139,11 +139,28 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
                 catalog.clone(),
                 cfg.upstream.clone(),
             ));
+            // Holder liveness at NAR time: a holder that died between its narinfo and the
+            // NAR request skips the peer grace (the upstream is hedged at once). The same
+            // holdings + liveness probes the p2p source itself consults on resolve.
+            let usable_holders: crate::nar_redirect::UsableHolders = {
+                let fabric = fabric.clone();
+                Arc::new(move |nar: &[u8; 32]| {
+                    fabric
+                        .known_holders(nar)
+                        .filter(|holders| !holders.is_empty())
+                        .map(|holders| {
+                            holders
+                                .iter()
+                                .filter(|holder| fabric.peer_usable(holder))
+                                .count()
+                        })
+                })
+            };
             (
-                Arc::new(crate::raw_fallback::BoundedRawPeer::new(
-                    p2p_source,
-                    raw.clone(),
-                )),
+                Arc::new(
+                    crate::raw_fallback::BoundedRawPeer::new(p2p_source, raw.clone())
+                        .with_usable_holders(usable_holders),
+                ),
                 raw,
             )
         }

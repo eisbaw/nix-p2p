@@ -6,9 +6,12 @@
 //! peer failure was a 404 for Nix. Here:
 //!
 //! * [`BoundedRawPeer`] bounds the peer: headers within [`RAW_PEER_HEADERS_WITHIN`], then no
-//!   body gap longer than [`RAW_PEER_BODY_IDLE`]. A peer over either bound is left for the
-//!   upstream; a body that stalls after bytes went to Nix is continued from the upstream at
-//!   the same offset.
+//!   body gap longer than [`RAW_PEER_BODY_IDLE`], and body progress that projects a later
+//!   finish than the upstream's measured estimate ([`upstream_estimate_ms`]). A peer over a
+//!   bound is left for the upstream; a body that stalls after bytes went to Nix is continued
+//!   from the upstream at the same offset. A NAR whose holders are all known down at request
+//!   time (a holder that died between its narinfo and the NAR request) skips the peer grace:
+//!   the upstream is hedged at once, beside the peer.
 //! * [`UpstreamRawNar`] produces the promised raw bytes from the upstream: it fetches the
 //!   upstream's narinfo for the same store path, requires the same NarHash and NarSize,
 //!   streams the file it names (uncompressed or zstd) and decompresses it, never past
@@ -17,12 +20,17 @@
 //!   buffer the whole NAR).
 //! * Every raw response goes out through [`VerifiedRawBody`]: the bytes Nix receives (peer
 //!   prefix and upstream continuation alike) must be exactly NarSize bytes hashing to
-//!   NarHash, else the body ends with an error, never a clean EOF.
+//!   NarHash, else the body ends with an error, never a clean EOF. The response body owns
+//!   cancellation: a client hang-up drops the body channel, and every await in the
+//!   pipeline selects on that closure - the input task stops pulling its source, the
+//!   decoder's input channel closes so the blocked decoder thread ends, and no upstream
+//!   continuation is opened for a client that is gone.
 //!
 //! Privacy: the upstream is asked for the store path only after the LAN could not serve it
 //! (the peer failed, was over its bound, or no live peer lists it), the same rule as the
 //! narinfo race. A NAR whose narinfo was not raw never reaches this module.
 
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -46,13 +54,53 @@ use crate::source::{
 /// first chunk takes 10-60 ms on a LAN; a peer still silent after this is busy or stuck,
 /// and the upstream (one narinfo plus one file round trip) is the faster bet.
 pub const RAW_PEER_HEADERS_WITHIN: Duration = Duration::from_secs(1);
-/// The longest gap between two body chunks from a peer before the rest of the NAR is taken
-/// from the upstream.
+/// The longest gap without body BYTES from a peer before the rest of the NAR is taken from
+/// the upstream. Progress is measured in bytes: empty frames neither count nor reset the
+/// bound, and a peer that trickles a small chunk just inside it is judged against the
+/// upstream's measured estimate ([`peer_later_than_upstream`]).
 pub const RAW_PEER_BODY_IDLE: Duration = Duration::from_secs(1);
 /// Decompressed chunks buffered between the decoder thread and the HTTP body.
 const CHANNEL_DEPTH: usize = 4;
 
 type Chunk = Result<Bytes, io::Error>;
+
+/// The upstream's predicted milliseconds for this whole NAR: its measured bandwidth over
+/// the wire bytes it would send ([`peer_fabric::transfer_stats`]). `None` before any measured
+/// upstream transfer - then a slow peer is not "known slower" (the same rule as
+/// [`peer_fabric::transfer_stats::peer_known_slower`]).
+fn upstream_estimate_ms(want: &NarHashKey, nar_size: u64) -> Option<u64> {
+    let stats = peer_fabric::transfer_stats::global();
+    let wire = stats.upstream_wire_bytes(want.as_bytes(), nar_size);
+    peer_fabric::transfer_stats::LinkEstimate::upstream(
+        stats
+            .summary(peer_fabric::transfer_stats::UPSTREAM)
+            .as_ref(),
+    )?
+    .predict_ms(wire)
+}
+
+/// Would this NAR finish later from the peer than the upstream's whole predicted fetch?
+/// `sent` body bytes have arrived during `body` (measured from the first one), `rest`
+/// remain. Judged only once the peer has streamed as long as the upstream's whole estimate:
+/// before that its rate is one chunk out of a socket buffer, and the upstream would not be
+/// finished either. An unmeasured upstream is never "later" - the peer keeps the NAR (the
+/// LAN could still serve it acceptably).
+fn peer_later_than_upstream(
+    body: Duration,
+    sent: u64,
+    rest: u64,
+    upstream_ms: Option<u64>,
+) -> bool {
+    let Some(upstream_ms) = upstream_ms else {
+        return false;
+    };
+    let body_ms = u64::try_from(body.as_millis()).unwrap_or(u64::MAX);
+    if sent == 0 || body_ms < upstream_ms {
+        return false;
+    }
+    let rate = sent.saturating_mul(1000) / body_ms.max(1);
+    rest.saturating_mul(1000) / rate.max(1) > upstream_ms
+}
 
 /// The upstream file that carries a raw NAR, and how to decode it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,8 +516,18 @@ impl UpstreamRawNar {
     ) -> UpstreamResponse {
         let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Chunk>(CHANNEL_DEPTH);
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Chunk>(CHANNEL_DEPTH);
+        // The response body owns cancellation: the client hanging up drops `out_rx`, so
+        // `gone.closed()` fires. The input task stops pulling the upstream body and drops
+        // the decoder's input channel - a decoder blocked on its input ends at its next
+        // read instead of waiting for a send that never comes.
+        let gone = out_tx.clone();
         tokio::spawn(async move {
-            while let Some(frame) = compressed.frame().await {
+            loop {
+                let frame = tokio::select! {
+                    _ = gone.closed() => return,
+                    frame = compressed.frame() => frame,
+                };
+                let Some(frame) = frame else { return };
                 let chunk = match frame {
                     Ok(frame) => match frame.into_data() {
                         Ok(data) => Ok(data),
@@ -479,7 +537,7 @@ impl UpstreamRawNar {
                 };
                 let terminal = chunk.is_err();
                 if in_tx.send(chunk).await.is_err() || terminal {
-                    break;
+                    return;
                 }
             }
         });
@@ -539,6 +597,9 @@ impl NarSource for UpstreamRawNar {
 pub struct BoundedRawPeer {
     peer: Arc<dyn NarSource>,
     upstream: Arc<UpstreamRawNar>,
+    /// Live LAN holders of a raw NAR ([`crate::nar_redirect::UsableHolders`]): `Some(0)`
+    /// means the holdings exchange lists holders and every one of them fails liveness.
+    usable_holders: Option<crate::nar_redirect::UsableHolders>,
     headers_within: Duration,
     body_idle: Duration,
 }
@@ -548,8 +609,49 @@ impl BoundedRawPeer {
         Self {
             peer,
             upstream,
+            usable_holders: None,
             headers_within: RAW_PEER_HEADERS_WITHIN,
             body_idle: RAW_PEER_BODY_IDLE,
+        }
+    }
+
+    /// Answer holder liveness at NAR time: a holder that died between its narinfo and this
+    /// NAR request gets no peer grace, the upstream is hedged at once (module docs).
+    pub fn with_usable_holders(mut self, holders: crate::nar_redirect::UsableHolders) -> Self {
+        self.usable_holders = Some(holders);
+        self
+    }
+
+    /// Ask the upstream beside the peer: whichever serves first wins, and a peer win goes
+    /// out under the bounds ([`Self::continued`]). An upstream miss (a custom path, which
+    /// only the LAN has) leaves the peer its own deadline.
+    async fn hedged(
+        &self,
+        key: &NarKey,
+        want: NarHashKey,
+        nar_size: u64,
+        expected_size: Option<u64>,
+        budget: Option<Duration>,
+        mut peer: Pin<&mut impl Future<Output = Result<UpstreamResponse, SourceError>>>,
+    ) -> Result<UpstreamResponse, SourceError> {
+        let upstream = self.upstream.resolve_within(key, expected_size, budget);
+        tokio::pin!(upstream);
+        tokio::select! {
+            answer = &mut peer => match answer {
+                Ok(response) if response.status == 200 => {
+                    Ok(self.continued(response, key.clone(), want, nar_size))
+                }
+                _ => upstream.await,
+            },
+            answer = &mut upstream => match answer {
+                Ok(response) if response.status == 200 => Ok(response),
+                miss => match peer.await {
+                    Ok(response) if response.status == 200 => {
+                        Ok(self.continued(response, key.clone(), want, nar_size))
+                    }
+                    _ => miss,
+                },
+            },
         }
     }
 
@@ -570,21 +672,53 @@ impl BoundedRawPeer {
             body: mut peer_body,
         } = peer;
         tokio::spawn(async move {
+            let upstream_ms = upstream_estimate_ms(&want, nar_size);
             let mut sent: u64 = 0;
+            let mut since_bytes = tokio::time::Instant::now();
+            let mut first_byte: Option<tokio::time::Instant> = None;
             let why = loop {
-                match tokio::time::timeout(idle, peer_body.frame()).await {
-                    Ok(None) => return,
-                    Ok(Some(Ok(frame))) => {
-                        if let Ok(data) = frame.into_data() {
+                // The response body owns cancellation: the client hanging up drops the
+                // receiving end of `tx`, and the peer read selects on that closure, so a
+                // hang-up stops the body at once instead of waiting out the peer's bound.
+                // The gap bound anchors at the last BYTES, not at any frame: an empty
+                // frame keeps the budget shrinking and is not forwarded.
+                let budget = idle.saturating_sub(since_bytes.elapsed());
+                let frame = tokio::select! {
+                    _ = tx.closed() => return,
+                    frame = tokio::time::timeout(budget, peer_body.frame()) => match frame {
+                        Ok(frame) => frame,
+                        Err(_) => break format!("no body bytes for {idle:?}"),
+                    },
+                };
+                match frame {
+                    None => return,
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(data) if !data.is_empty() => {
+                            let body = first_byte.get_or_insert_with(tokio::time::Instant::now);
+                            // A peer whose projected finish is later than the upstream's
+                            // measured estimate is replaced by it - a chunk just inside the
+                            // gap bound is progress, but not acceptable progress.
+                            if peer_later_than_upstream(
+                                body.elapsed(),
+                                sent,
+                                nar_size.saturating_sub(sent),
+                                upstream_ms,
+                            ) {
+                                break format!(
+                                    "at {sent} of {nar_size} bytes it projects a later \
+                                     finish than the upstream"
+                                );
+                            }
                             sent += data.len() as u64;
+                            since_bytes = tokio::time::Instant::now();
                             // Past NarSize the verified body has already failed.
                             if tx.send(Ok(data)).await.is_err() || sent > nar_size {
                                 return;
                             }
                         }
-                    }
-                    Ok(Some(Err(error))) => break error.to_string(),
-                    Err(_) => break format!("no body bytes for {idle:?}"),
+                        _ => {}
+                    },
+                    Some(Err(error)) => break error.to_string(),
                 }
             };
             drop(peer_body);
@@ -592,7 +726,12 @@ impl BoundedRawPeer {
                 "daemon: peer NAR body stopped after {sent} of {nar_size} bytes ({why}); \
                  continuing from the upstream"
             );
-            let opened = upstream.open(&key, want, nar_size, sent, None).await;
+            // A hang-up while the peer stalled opens no upstream request: the continuation
+            // too selects against the client's receiver closure.
+            let opened = tokio::select! {
+                _ = tx.closed() => return,
+                opened = upstream.open(&key, want, nar_size, sent, None) => opened,
+            };
             match opened {
                 Some(Ok(mut rest)) if rest.status == 200 => {
                     while let Some(frame) = rest.body.frame().await {
@@ -653,8 +792,24 @@ impl NarSource for BoundedRawPeer {
         };
         let want = promised_hash(hash)?;
         let started = Instant::now();
+        // A holder that died between its narinfo and this NAR request (liveness reports
+        // every known holder down) gets no headers grace: the upstream is hedged at once,
+        // beside the peer - a peer that still answers first keeps the NAR. The upstream is
+        // justified by the same rule as a failed peer: the LAN cannot serve acceptably.
+        let usable = self
+            .usable_holders
+            .as_deref()
+            .and_then(|holders| holders(want.as_bytes()));
         let peer = self.peer.resolve_within(key, expected_size, budget);
         tokio::pin!(peer);
+        if usable == Some(0) {
+            eprintln!(
+                "daemon: raw NAR {want}: every known holder is down; asking the upstream at once"
+            );
+            return self
+                .hedged(key, want, nar_size, expected_size, budget, peer)
+                .await;
+        }
         let peer_answer = match tokio::time::timeout(self.headers_within, &mut peer).await {
             Ok(answer) => answer,
             Err(_) => {
@@ -665,21 +820,9 @@ impl NarSource for BoundedRawPeer {
                     "daemon: peer sent no NAR headers within {:?}; asking the upstream too",
                     self.headers_within
                 );
-                let upstream = self.upstream.resolve_within(key, expected_size, budget);
-                tokio::pin!(upstream);
-                tokio::select! {
-                    answer = &mut peer => match answer {
-                        Ok(response) if response.status == 200 => Ok(response),
-                        _ => return upstream.await,
-                    },
-                    answer = &mut upstream => match answer {
-                        Ok(response) if response.status == 200 => return Ok(response),
-                        miss => match peer.await {
-                            Ok(response) if response.status == 200 => Ok(response),
-                            _ => return miss,
-                        },
-                    },
-                }
+                return self
+                    .hedged(key, want, nar_size, expected_size, budget, peer)
+                    .await;
             }
         };
         match peer_answer {
@@ -798,6 +941,36 @@ mod tests {
         }
     }
 
+    /// The upstream's file served as a channel the test feeds chunk by chunk (a transfer
+    /// held mid-flight while the test withholds the rest).
+    struct FeedingFile {
+        token: String,
+        body: Mutex<Option<tokio::sync::mpsc::Receiver<Chunk>>>,
+    }
+
+    #[async_trait]
+    impl NarSource for FeedingFile {
+        async fn resolve(
+            &self,
+            key: &NarKey,
+            _: Option<u64>,
+        ) -> Result<UpstreamResponse, SourceError> {
+            let token = match key {
+                NarKey::SignedNarHash { upstream_hint, .. } => upstream_hint.as_str(),
+                NarKey::UpstreamPath(t) => t.as_str(),
+            };
+            let body = match self.body.lock().unwrap().take() {
+                Some(rx) if token == self.token => channel_body(rx),
+                _ => return Ok(status_only(404)),
+            };
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: http::HeaderMap::new(),
+                body,
+            })
+        }
+    }
+
     /// A p2p source that fails, hangs, sends chunks and ends, or sends chunks and stalls.
     enum Peer {
         Fails,
@@ -806,6 +979,8 @@ mod tests {
         StallsAfter(Vec<Vec<u8>>),
         /// Answers with the whole NAR, but only after this delay.
         SendsAfter(Duration, Vec<Vec<u8>>),
+        /// Sends one chunk per `gap`, never stalling: progress, but slower than the upstream.
+        Trickles(Duration, Vec<Vec<u8>>),
     }
 
     #[async_trait]
@@ -823,6 +998,25 @@ mod tests {
                     Peer::Sends(chunks.clone())
                         .resolve(&raw_key_for(&[]), None)
                         .await
+                }
+                Peer::Trickles(gap, chunks) => {
+                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    let chunks: Vec<Bytes> = chunks.iter().cloned().map(Bytes::from).collect();
+                    let gap = *gap;
+                    tokio::spawn(async move {
+                        for chunk in chunks {
+                            tokio::time::sleep(gap).await;
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                return;
+                            }
+                        }
+                        drop(tx);
+                    });
+                    Ok(UpstreamResponse {
+                        status: 200,
+                        headers: http::HeaderMap::new(),
+                        body: channel_body(rx),
+                    })
                 }
                 Peer::Sends(chunks) | Peer::StallsAfter(chunks) => {
                     let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -1244,6 +1438,269 @@ mod tests {
             "{error}"
         );
         assert!(got.len() <= raw.len(), "{} bytes delivered", got.len());
+    }
+
+    /// A client hang-up mid-transfer is owned by the response body: dropping it stops the
+    /// input task (the upstream feed loses its reader) and ends the blocking decoder
+    /// thread at its next input read - both within the bound, with the upstream stalled.
+    /// Old code: the input task kept awaiting the upstream body and the decoder its input
+    /// channel until the next send, which a stalled upstream never makes (the decoder
+    /// thread then holds the runtime's blocking pool open past any bound).
+    #[test]
+    fn a_client_hang_up_ends_the_input_task_and_the_decoder() {
+        let raw = nar();
+        let (feed_tx, feed_rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar", "none")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo,
+            Arc::new(FeedingFile {
+                token: "f.nar".into(),
+                body: Mutex::new(Some(feed_rx)),
+            }),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let input_task_ended = rt.block_on(async {
+            let response = upstream
+                .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+                .await
+                .expect("served from the upstream");
+            assert_eq!(response.status, 200);
+            let mut body = response.body;
+            // Two small chunks: the decoder emits output (one verified frame reaches the
+            // client), then blocks reading its input channel while the upstream goes quiet.
+            feed_tx
+                .send(Ok(Bytes::copy_from_slice(&raw[..100])))
+                .await
+                .unwrap();
+            feed_tx
+                .send(Ok(Bytes::copy_from_slice(&raw[100..200])))
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .expect("a frame mid-transfer")
+                .expect("verified body")
+                .expect("data");
+            assert!(frame.data_ref().is_some_and(|d| !d.is_empty()));
+            drop(body); // the client hangs up mid-transfer
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !feed_tx.is_closed() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            true
+        });
+        // The decoder thread is the only user of the runtime's blocking pool: it ends iff
+        // the pool shuts down at once instead of waiting out the bound.
+        let shutting_down = std::time::Instant::now();
+        rt.shutdown_timeout(Duration::from_secs(2));
+        let decoder_ended = shutting_down.elapsed();
+        assert!(
+            input_task_ended,
+            "the input task kept awaiting the upstream body after the client hung up"
+        );
+        assert!(
+            decoder_ended < Duration::from_secs(1),
+            "the decoder thread did not end after the client hung up \
+             (the blocking pool waited {decoder_ended:?})"
+        );
+    }
+
+    /// A hang-up while the peer body stalls opens no upstream request: the continuation
+    /// selects against the client's receiver closure and ends the driver at once. Old code:
+    /// the stalled peer still hit its body-idle bound and the upstream was asked after the
+    /// client was gone.
+    #[tokio::test]
+    async fn a_client_hang_up_while_the_peer_stalls_opens_no_upstream_request() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(&raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo.clone(),
+            Arc::new(files),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let mut bounded = BoundedRawPeer::new(Arc::new(Peer::StallsAfter(Vec::new())), upstream);
+        bounded.body_idle = Duration::from_millis(50);
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("peer headers");
+        drop(response.body); // the client hangs up before any body byte
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            narinfo.asked.lock().unwrap().is_empty(),
+            "the upstream was asked although the client hung up"
+        );
+    }
+
+    /// A NAR whose every known holder fails liveness (it died between its narinfo and this
+    /// NAR request) skips the peer grace: the upstream serves at once, at t=0. Old code:
+    /// the frozen holder was given its full headers bound before the hedge started.
+    #[tokio::test]
+    async fn a_known_down_holder_is_hedged_to_the_upstream_at_once() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(&raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo,
+            Arc::new(files),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let bounded = BoundedRawPeer::new(Arc::new(Peer::Hangs), upstream)
+            .with_usable_holders(Arc::new(|_: &[u8; 32]| Some(0)));
+        let started = std::time::Instant::now();
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("served");
+        assert_eq!(response.status, 200);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the known-down holder still cost its peer grace ({:?})",
+            started.elapsed()
+        );
+        assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    /// A live holder keeps the peer its grace: the peer serves and the upstream is never
+    /// asked (the privacy rule - the upstream only after the LAN could not serve).
+    #[tokio::test]
+    async fn a_live_holder_keeps_its_peer_grace() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(&raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo.clone(),
+            Arc::new(files),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let bounded = BoundedRawPeer::new(
+            Arc::new(Peer::SendsAfter(
+                RAW_PEER_HEADERS_WITHIN - Duration::from_millis(300),
+                chunks_of(&raw),
+            )),
+            upstream,
+        )
+        .with_usable_holders(Arc::new(|_: &[u8; 32]| Some(1)));
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("peer serves within its grace");
+        assert_eq!(body_of(response).await.unwrap(), raw);
+        assert!(
+            narinfo.asked.lock().unwrap().is_empty(),
+            "the upstream was asked although a live holder serves"
+        );
+    }
+
+    /// The projection rule itself: no bytes, no measurement window, or an unmeasured
+    /// upstream never decides; a trickle of bytes over a long window does.
+    #[test]
+    fn later_than_upstream_needs_bytes_and_a_measured_window() {
+        let upstream = Some(30);
+        // Unmeasured upstream: never later (the peer keeps the NAR).
+        assert!(!peer_later_than_upstream(
+            Duration::from_secs(5),
+            1_000,
+            199_000,
+            None
+        ));
+        // No bytes yet: no rate.
+        assert!(!peer_later_than_upstream(
+            Duration::from_secs(5),
+            0,
+            200_000,
+            upstream
+        ));
+        // One chunk out of a socket buffer, before the upstream would even finish: not judged.
+        assert!(!peer_later_than_upstream(
+            Duration::from_millis(5),
+            1_000,
+            199_000,
+            upstream
+        ));
+        // The 900 ms trickle of 1 KB: a projected finish far past the estimate.
+        assert!(peer_later_than_upstream(
+            Duration::from_millis(900),
+            1_000,
+            199_000,
+            upstream
+        ));
+        // A healthy body: 199_000 bytes in 900 ms projects 4 ms - not later.
+        assert!(!peer_later_than_upstream(
+            Duration::from_millis(900),
+            199_000,
+            1_000,
+            upstream
+        ));
+    }
+
+    /// A peer that trickles - one 1 KB chunk every 900 ms, just inside the 1 s body-gap
+    /// bound - is replaced by the upstream once its projected finish is later than the
+    /// upstream's measured estimate, within that estimate. Old rule: only the gap bound
+    /// decided, and a trickle under it was never replaced (this 200 KB NAR would take 3
+    /// minutes from the peer).
+    #[tokio::test(start_paused = true)]
+    async fn a_trickling_peer_is_replaced_by_the_upstream() {
+        let raw = nar();
+        // A measured upstream: 10 ms TTFB at 10 MB/s, so the 200 KB NAR is ~30 ms of it.
+        peer_fabric::transfer_stats::global().record(
+            peer_fabric::transfer_stats::UPSTREAM,
+            peer_fabric::transfer_stats::Sample {
+                ttfb_ms: 10,
+                bytes: 1_000_000,
+                total_ms: 110,
+            },
+        );
+        let chunks: Vec<Vec<u8>> = raw.chunks(1_000).map(<[u8]>::to_vec).collect();
+        let mut bounded = bounded(Peer::Trickles(Duration::from_millis(900), chunks), &raw);
+        bounded.body_idle = Duration::from_millis(1_200);
+        let started = tokio::time::Instant::now();
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("peer headers");
+        let (got, end) = delivered(response).await;
+        end.expect("the whole NAR once");
+        assert_eq!(got, raw);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the trickle was served by the peer ({:?}) instead of being replaced by \
+             the upstream",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
