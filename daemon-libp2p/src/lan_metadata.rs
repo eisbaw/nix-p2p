@@ -1469,8 +1469,24 @@ impl LanNarinfoSource {
         let mut requests = tokio::task::JoinSet::new();
         for peer in peers {
             let handle = self.handle.clone();
+            let watch = self.handle.clone();
             let hash = hash.as_str().to_owned();
-            requests.spawn(async move { handle.fetch_lan_metadata(peer, &hash).await });
+            requests.spawn(async move {
+                // An ask that is still unanswered when its peer turns suspect or down
+                // yields nothing: waiting out the request's own timeout for a peer
+                // that cannot answer any more was the unreachable-peer stall.
+                tokio::select! {
+                    answer = handle.fetch_lan_metadata(peer, &hash) => answer,
+                    () = async {
+                        loop {
+                            if watch.peer_unusable(&peer) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    } => None,
+                }
+            });
         }
         while let Some(result) = requests.join_next().await {
             if let Ok(Some(bytes)) = result
@@ -1576,8 +1592,13 @@ impl NarinfoSource for LanNarinfoSource {
         // Holdings lag a store change by up to one rescan plus one push. When the upstream
         // has no answer either (a LAN-only custom build asked for right after it finished),
         // ask the peers the holdings ruled out once, before reporting the miss.
-        if !skipped.is_empty() && !matches!(&answer, Ok(r) if r.status == 200) {
-            let second = tokio::time::timeout(limit, self.ask_peers(hash, skipped)).await;
+        let still_askable = skipped
+            .iter()
+            .filter(|peer| !self.handle.peer_unusable(peer))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !still_askable.is_empty() && !matches!(&answer, Ok(r) if r.status == 200) {
+            let second = tokio::time::timeout(limit, self.ask_peers(hash, still_askable)).await;
             if let Ok(Some(bytes)) = second {
                 tracing::info!(
                     hash = hash.as_str(),
