@@ -4,7 +4,7 @@ title: No penalty over cache.nixos.org under host load
 status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-16T09:29:00Z'
+updated_date: '2026-12-16T09:33:00Z'
 labels:
   - performance
 dependencies:
@@ -100,4 +100,6 @@ OWNER DECISION (2026-12-16, this session): the never-slower rule now carries the
 2026-12-16: AC#4 landed in mechanism (lan_overhead.py --load N, CpuLoad with stress-ng/spinner pool, self-tested, just lan-overhead-loaded) - commit a498c0c/cdce4b6 on task-352ac4; the first loaded run FAILED the unreachable arm and exposed TASK-399-class stall (fixed at 029c570). The full loaded qualification grid still needs one clean host window (podman, ~30 min) - the AC remains open only for that recorded pass.
 
 2026-12-16 10:28: TASK-352 AC#4 CLOSED. The loaded qualification grid (28 host CPU burners, stress-ng) PASSES: gate: pass, stall not reproduced, all arms comparable (unloaded+loaded both recorded; the loaded run caught the unreachable stall -> TASK-399, and the healthy-arm canary regression in its first fix -> refined to ping-liveness). Remaining on this task: AC#2 daemon-CPU attribution is superseded by the tournament CPU columns and the VM evidence.
+
+2026-12-16: real-host live check done on the deployed daemon: it predates every fix (3.5x cold narinfo) - deployment update filed as TASK-400 (owner action). The never-slower rule is not verifiable on the real deployment until that lands.
 <!-- SECTION:NOTES:END -->
