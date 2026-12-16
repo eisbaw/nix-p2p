@@ -512,25 +512,6 @@ impl PeerFabric for Libp2pFabric {
             .lan_srtt(&crate::keys::peer_id_of_provider(provider)?)
     }
 
-    /// From the LAN holdings exchange (TASK-335). Authoritative only when every LAN-connected
-    /// peer that is up has pushed its holdings; one that has not (an older node, or the
-    /// first push still in flight) makes this `None`, so the caller asks kad as before.
-    fn listed_holders(&self, nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>> {
-        let handle = self.handle();
-        handle.lan_holdings_protocol().ok()?;
-        Some(
-            handle
-                .lan_connected_peers()
-                .into_iter()
-                .filter(|(peer, _)| {
-                    !handle.peer_unusable(peer)
-                        && handle.lan_holdings().may_hold_nar(peer, nar_hash_sha256) == Some(true)
-                })
-                .filter_map(|(peer, _)| crate::keys::node_id_of_peer_id(&peer))
-                .collect(),
-        )
-    }
-
     fn known_holders(&self, nar_hash_sha256: &[u8; 32]) -> Option<Vec<NodeId>> {
         let handle = self.handle();
         handle.lan_holdings_protocol().ok()?;
@@ -540,6 +521,10 @@ impl PeerFabric for Libp2pFabric {
             // has since gone down or suspect: callers filter by usability themselves,
             // and dropping it here would turn "a listed holder is frozen" into "no
             // information" - hiding from the hedge exactly the case it exists for.
+            // A peer that never pushed returns `None` from `may_hold_nar`, and the `?`
+            // turns the WHOLE answer UNKNOWN (ask the directory): its holdings are not
+            // known-absent (it may hold the path and have announced it), and a "no" here
+            // would serve the verbatim compressed narinfo, never offloading its raw NAR.
             if handle.lan_holdings().may_hold_nar(&peer, nar_hash_sha256)? {
                 holders.push(crate::keys::node_id_of_peer_id(&peer)?);
             }

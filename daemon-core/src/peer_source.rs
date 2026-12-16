@@ -525,9 +525,14 @@ impl RawServeDecision for PeerFabricRawServe {
                     nar_size,
                 )
         };
-        // lan-share holdings exchange (TASK-335): a local memory probe, no kad query. A
+        // lan-share holdings exchange (TASK-335): a local memory probe, no kad query - but
+        // only when every live LAN peer has PUSHED its holdings. A peer that never pushed
+        // (a plain node with nothing published yet, a content-free router, an older node)
+        // makes the view UNKNOWN (`None`), and the decision asks kad as before: that peer
+        // may hold the path and have announced it, so treating unknown as absent would
+        // serve the verbatim COMPRESSED narinfo and never offload the peer's raw NAR. A
         // stale or false-positive holder only costs the NAR fetch's clean fallback.
-        if let Some(holders) = self.fabric.listed_holders(canonical.as_bytes()) {
+        if let Some(holders) = self.fabric.known_holders(canonical.as_bytes()) {
             return holders.iter().any(worth_asking);
         }
         let content_key = ContentKey::derive_from_signed_nar_hash(canonical.as_bytes());
@@ -800,8 +805,6 @@ mod shipped_path_tests {
     struct HoldingsFabric {
         inner: FakeFabric,
         holders: Option<Vec<NodeId>>,
-        /// `listed_holders` when it differs (a LAN peer that never pushed holdings).
-        listed: Option<Vec<NodeId>>,
         /// Peers liveness reports down.
         down: Arc<Mutex<Vec<NodeId>>>,
     }
@@ -843,9 +846,6 @@ mod shipped_path_tests {
         fn peer_usable(&self, provider: &NodeId) -> bool {
             !self.down.lock().unwrap().contains(provider)
         }
-        fn listed_holders(&self, nar: &[u8; 32]) -> Option<Vec<NodeId>> {
-            self.listed.clone().or_else(|| self.known_holders(nar))
-        }
     }
 
     /// TASK-335 AC#2: with holdings known, the raw-serve decision and a "nobody holds it"
@@ -867,7 +867,6 @@ mod shipped_path_tests {
                         ledger.clone(),
                     ))),
                 holders,
-                listed: None,
                 down: Arc::default(),
             })
         };
@@ -913,19 +912,57 @@ mod shipped_path_tests {
         let _ = source.resolve(&signed_key(), None).await;
         assert_eq!(ledger.len(), 1, "a NAR nobody lists must ask the directory");
         // A LAN peer that never pushed holdings (the content-free bootstrap router of the
-        // lan-overhead lab) makes the strict view unknown; the raw-serve decision still must
-        // not walk kad: that walk waited 5 s on a just-frozen peer (lan-overhead unreachable).
-        let router_connected = Arc::new(HoldingsFabric {
-            listed: Some(Vec::new()),
-            ..Arc::into_inner(fabric(None)).unwrap()
-        });
-        let probe = super::PeerFabricRawServe::new(router_connected, DiscoveryBudget::default());
-        assert!(!probe.will_serve_raw(&nar_hash).await);
-        assert_eq!(ledger.len(), 1, "the raw-serve decision consulted kad");
+        // lan-overhead lab) makes the view UNKNOWN; the raw-serve decision asks kad: that
+        // peer may hold the path and have announced it (a never-pushed plain peer), and a
+        // "no" would serve the verbatim compressed narinfo, never offloading its raw NAR.
+        let never_pushed = super::PeerFabricRawServe::new(fabric(None), DiscoveryBudget::default());
+        assert!(!never_pushed.will_serve_raw(&nar_hash).await);
+        assert_eq!(ledger.len(), 2, "the raw-serve decision consulted kad");
         // No holdings exchange at all (public-share): the directory is asked as before.
         let unknown = super::PeerFabricRawServe::new(fabric(None), DiscoveryBudget::default());
         let _ = unknown.will_serve_raw(&nar_hash).await;
-        assert_eq!(ledger.len(), 2);
+        assert_eq!(ledger.len(), 3);
+    }
+
+    /// A LAN peer that never pushed its holdings (a plain lan-share node with nothing to
+    /// publish yet, a content-free router, an older node) is UNKNOWN, not known-absent:
+    /// `known_holders` answers `None` (ask the directory). The raw-serve decision must
+    /// follow the UNKNOWN reading and ask kad - the never-pushed peer may hold the path
+    /// and have announced it (a plain lan-share peer announces its fetched store paths
+    /// without ever publishing a nar set). Treating unknown as absent serves the verbatim
+    /// COMPRESSED narinfo, so the peer's raw NAR is never offloaded from the LAN.
+    #[tokio::test]
+    async fn a_never_pushed_peer_is_unknown_not_absent_on_the_raw_decision() {
+        use crate::rewrite::RawServeDecision;
+        let ledger = Arc::new(ExposureLedger::new());
+        let holder = NodeId::from_bytes([0x07; 32]);
+        let fabric = Arc::new(HoldingsFabric {
+            inner: FakeFabric::upstream_only(NodeId::from_bytes([0x01; 32]))
+                .with_provider_directory(Arc::new(FakeProviderDirectory::new(
+                    Lookup::Found(vec![record_from(holder)]),
+                    vec![peer_fabric::Exposure::new(
+                        peer_fabric::Recipient::DhtNode,
+                        peer_fabric::Disclosed::ContentKey,
+                    )],
+                    ExposureSurface::none(),
+                    ledger.clone(),
+                ))),
+            // `known_holders`: a connected LAN peer never pushed -> unknown.
+            holders: None,
+            down: Arc::default(),
+        });
+        let probe = super::PeerFabricRawServe::new(fabric, DiscoveryBudget::default());
+        let nar_hash = NarHashKey::from_sha256_bytes([0x11; 32]).to_string();
+        assert!(
+            probe.will_serve_raw(&nar_hash).await,
+            "the never-pushed peer is unknown: the decision asks kad and the announced \
+             holder rewrites to raw"
+        );
+        assert_eq!(
+            ledger.len(),
+            1,
+            "the raw-serve decision consulted kad for the never-pushed peer"
+        );
     }
 
     /// Serves by provider (the offer's node): `frozen` is reported down once asked and never
@@ -1010,7 +1047,6 @@ mod shipped_path_tests {
                 .with_provider_directory(directory)
                 .with_transfer(Arc::new(transfer)),
             holders: Some(vec![first, second]),
-            listed: None,
             down,
         };
         PeerFabricNarSource::new(
