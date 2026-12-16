@@ -72,7 +72,9 @@ fn upstream_estimate_ms(want: &NarHashKey, nar_size: u64) -> Option<u64> {
     let stats = peer_fabric::transfer_stats::global();
     let wire = stats.upstream_wire_bytes(want.as_bytes(), nar_size);
     peer_fabric::transfer_stats::LinkEstimate::upstream(
-        stats.summary(peer_fabric::transfer_stats::UPSTREAM).as_ref(),
+        stats
+            .summary(peer_fabric::transfer_stats::UPSTREAM)
+            .as_ref(),
     )?
     .predict_ms(wire)
 }
@@ -83,7 +85,12 @@ fn upstream_estimate_ms(want: &NarHashKey, nar_size: u64) -> Option<u64> {
 /// before that its rate is one chunk out of a socket buffer, and the upstream would not be
 /// finished either. An unmeasured upstream is never "later" - the peer keeps the NAR (the
 /// LAN could still serve it acceptably).
-fn peer_later_than_upstream(body: Duration, sent: u64, rest: u64, upstream_ms: Option<u64>) -> bool {
+fn peer_later_than_upstream(
+    body: Duration,
+    sent: u64,
+    rest: u64,
+    upstream_ms: Option<u64>,
+) -> bool {
     let Some(upstream_ms) = upstream_ms else {
         return false;
     };
@@ -1678,10 +1685,7 @@ mod tests {
             },
         );
         let chunks: Vec<Vec<u8>> = raw.chunks(1_000).map(<[u8]>::to_vec).collect();
-        let mut bounded = bounded(
-            Peer::Trickles(Duration::from_millis(900), chunks),
-            &raw,
-        );
+        let mut bounded = bounded(Peer::Trickles(Duration::from_millis(900), chunks), &raw);
         bounded.body_idle = Duration::from_millis(1_200);
         let started = tokio::time::Instant::now();
         let response = bounded

@@ -157,8 +157,10 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
                 })
             };
             (
-                Arc::new(crate::raw_fallback::BoundedRawPeer::new(p2p_source, raw.clone())
-                    .with_usable_holders(usable_holders)),
+                Arc::new(
+                    crate::raw_fallback::BoundedRawPeer::new(p2p_source, raw.clone())
+                        .with_usable_holders(usable_holders),
+                ),
                 raw,
             )
         }
