@@ -1891,20 +1891,25 @@ impl NarinfoSource for LanNarinfoSource {
     }
 }
 
-/// How long the LAN lookup runs alone before the upstream is asked too, for a candidate
-/// peer with no RTT measurement yet. A peer answers from its pre-signed map in about one
-/// round trip; a frozen one would otherwise cost LAN_METADATA_TIMEOUT.
-const LAN_HEAD_START: Duration = Duration::from_millis(250);
+/// Upper bound (and unmeasured fallback) for the narinfo race head start before asking
+/// the upstream. Custom paths known from holdings take the LAN-only branch (never asking
+/// upstream), and public paths skip the head start altogether, so this delay only fires
+/// when a candidate peer has not pushed holdings (a legacy or just-started peer). On a
+/// local LAN a peer answers within a few milliseconds; capping at 50 ms keeps fast LAN
+/// privacy intact while preventing a legacy, unmeasured, or distant peer from adding a
+/// 250-400 ms stall to every cold narinfo (a slow custom holder still wins when upstream
+/// answers 404).
+const LAN_HEAD_START: Duration = Duration::from_millis(50);
 
 /// The head start for a set of candidate peers: the slowest one's RTT-derived timeout
-/// (max(20 ms, 4 x smoothed RTT)), [`LAN_HEAD_START`] for one not yet measured, and zero
-/// with no candidate at all (nobody on the LAN holds it: ask upstream at once). Only the
-/// head start is RTT-derived: the LAN lookup itself keeps running up to
-/// LAN_METADATA_TIMEOUT, so a slow but healthy peer (a 100 ms WireGuard link, a busy
-/// node) is never cut off or backed off by it; it just races the upstream.
+/// (max(20 ms, 4 x smoothed RTT)), capped at [`LAN_HEAD_START`] (also the fallback for
+/// one not yet measured), and zero with no candidate at all (nobody on the LAN holds it:
+/// ask upstream at once). Only the head start is RTT-derived: the LAN lookup itself keeps
+/// running up to LAN_METADATA_TIMEOUT, so a slow but healthy peer (a 100 ms WireGuard
+/// link, a busy node) is never cut off or backed off by it; it just races the upstream.
 fn head_start(timeouts: impl Iterator<Item = Option<Duration>>) -> Duration {
     timeouts
-        .map(|t| t.unwrap_or(LAN_HEAD_START))
+        .map(|t| t.unwrap_or(LAN_HEAD_START).min(LAN_HEAD_START))
         .max()
         .unwrap_or(Duration::ZERO)
 }
@@ -2981,9 +2986,11 @@ mod tests {
         };
         assert_eq!(head_start(std::iter::empty()), Duration::ZERO);
         assert_eq!(head_start([rtt(1)].into_iter()), Duration::from_millis(20));
+        assert_eq!(head_start([rtt(10)].into_iter()), Duration::from_millis(40));
         assert_eq!(
             head_start([rtt(1), rtt(100)].into_iter()),
-            Duration::from_millis(400)
+            LAN_HEAD_START,
+            "a distant/legacy peer is capped at LAN_HEAD_START (50 ms), never 400 ms"
         );
         assert_eq!(head_start([None].into_iter()), LAN_HEAD_START);
     }
