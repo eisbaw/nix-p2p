@@ -21,9 +21,12 @@
 //! assertion. The origin is GATED: a leader that reaches it is provably held
 //! there until the test opens the gate, so a same-path waiter is provably parked
 //! in the coalescer (not at the origin). The GREEN direction (coalescing on) is
-//! then timing-independent - exactly one fetch for any concurrency. A short
-//! settle window only gives the MUTATION (independent fetches, which would all
-//! reach the gated origin) time to reveal itself; coalescing is invariant to it.
+//! then timing-independent - exactly one fetch for any concurrency. The MUTATION
+//! (independent fetches, which would all reach the gated origin) is caught by a
+//! sequence point, not a wall-clock window: every handler provably entered while
+//! the gate was closed, the origin counts a contact AT ENTRY, and the count is
+//! read again only after every handler has drained - so an extra fetch reddens
+//! the test whenever it lands, however loaded the host is.
 
 mod common;
 
@@ -41,6 +44,11 @@ use std::time::{Duration, Instant};
 
 use testproxy::http::{self, Request};
 use testproxy::{Config, Server, State, origin, server};
+
+/// The NAR-egress throttle (bytes/second) the negative-control arming injects.
+/// Referenced rather than repeated so the fault query and the derived
+/// completion bound (body bytes / THROTTLE_NAR_BPS) can never drift apart.
+const THROTTLE_NAR_BPS: u64 = 4096;
 
 /// A one-shot gate: origin responses for gated paths block until `release`.
 struct Gate {
@@ -310,16 +318,21 @@ fn truncated_reader_does_not_throttle_shared_cache_fill() {
     );
     // Positive control: this fault really paces connected egress. A missing
     // throttle implementation must not make the detached-client test vacuous.
-    h.arm_fault("throttle_nar_bps=4096");
+    h.arm_fault(&format!("throttle_nar_bps={THROTTLE_NAR_BPS}"));
     let started = Instant::now();
     assert!(get(h.proxy_addr(), control).unwrap().complete());
     assert!(started.elapsed() >= Duration::from_secs(1));
 
     // Zero-byte truncation deterministically closes logical egress on the first
     // chunk, before pacing. No TCP close/buffering race decides that transition.
-    // Wrongly retaining its throttle takes at least 64s for this small body;
-    // correct cache fill has no artificial sleeps and a generous 30s bound.
-    h.arm_fault("truncate_pct=0&throttle_nar_bps=4096");
+    // The waiter's completion bound is DERIVED from the injected throttle, not
+    // an absolute wall clock: wrongly retaining the throttle snapshot needs the
+    // full paced transfer (body bytes / THROTTLE_NAR_BPS ~= 64 s here), while a
+    // correct un-paced cache fill is milliseconds - half the paced time splits
+    // the two behaviours with load headroom on both sides.
+    h.arm_fault(&format!(
+        "truncate_pct=0&throttle_nar_bps={THROTTLE_NAR_BPS}"
+    ));
     let mut truncated = request_nar(h.proxy_addr(), path);
     let leader_started = await_until(Duration::from_secs(60), || h.hits(path) == 1);
     h.arm_fault("");
@@ -336,12 +349,16 @@ fn truncated_reader_does_not_throttle_shared_cache_fill() {
     let overlapped = await_until(Duration::from_secs(60), || h.in_flight() == 2);
     h.gate.release();
     read_nar_head(&mut truncated);
-    let completed = rx.recv_timeout(Duration::from_secs(30));
+    let paced_transfer = Duration::from_secs_f64(nar.len() as f64 / THROTTLE_NAR_BPS as f64);
+    let completed = rx.recv_timeout(paced_transfer / 2);
     drop(truncated);
     waiter.join().unwrap();
-    // The negative control retains a roughly 64s fault snapshot. Drain it before
-    // dropping the cache, but never replace the original 30s completion oracle.
-    let drained = await_until(Duration::from_secs(90), || h.in_flight() == 0);
+    // The negative control retains a roughly paced_transfer fault snapshot. Drain
+    // it before dropping the cache, but never replace the derived completion
+    // oracle above (half the paced time), which the mutation must still cross.
+    let drained = await_until(paced_transfer + Duration::from_secs(30), || {
+        h.in_flight() == 0
+    });
     let response = completed
         .expect("detached egress must not pace the shared cache fill")
         .unwrap();
@@ -420,20 +437,13 @@ fn concurrent_same_path_misses_cause_exactly_one_upstream_fetch() {
         h.hits(path)
     );
 
-    // Settle window: let any NON-coalesced extra fetches reach the gated origin.
-    // Under coalescing none can (the other N-1 are parked in the coalescer), so
-    // this stays 1; the mutation drives it toward N and breaks out early.
-    let settle = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < settle && h.hits(path) == 1 {
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(
-        h.hits(path),
-        1,
-        "exactly ONE upstream fetch for {N} concurrent same-path misses \
-         (all {N} confirmed in-flight)"
-    );
-
+    // No settle window: the release + drain below is the conclusive sequence
+    // point. All N handlers entered BEFORE the release (asserted above) and the
+    // origin counts a contact AT ENTRY, so a waiter that fetched independently
+    // - at any moment, before or after the release - is counted permanently;
+    // waiting for all N responses makes the final `hits == 1` airtight. A fixed
+    // 300 ms wall-clock window would only catch extra fetches that land inside
+    // it, which is a clock the test does not own under CI load.
     h.gate.release();
 
     for (i, handle) in handles.into_iter().enumerate() {
@@ -559,15 +569,12 @@ fn corrupt_fault_reaches_every_coalesced_waiter() {
         h.in_flight(),
         h.hits(path)
     );
-    let settle = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < settle && h.hits(path) == 1 {
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert_eq!(
-        h.hits(path),
-        1,
-        "exactly ONE upstream fetch even with a fault armed"
-    );
+
+    // Same sequence point as BITE 1: no settle window. All N handlers entered
+    // while the fault was armed, the origin counts a contact at entry, and the
+    // drains below wait for every handler - so the post-drain `hits == 1`
+    // catches an extra fetch whenever it lands, not just within a wall-clock
+    // window the test does not own.
 
     h.gate.release();
 
@@ -583,6 +590,15 @@ fn corrupt_fault_reaches_every_coalesced_waiter() {
             "req {i}: a corrupt egress is NOT a clean hit"
         );
     }
+
+    // Conclusive single-fetch count (the sequence point that replaced the
+    // 300 ms settle window): every handler has drained, so any independent
+    // fetch by a waiter - armed-fault or not - would be counted by now.
+    assert_eq!(
+        h.hits(path),
+        1,
+        "exactly ONE upstream fetch even with a fault armed (post-drain)"
+    );
 
     // Fault discipline: the cache holds the upstream-correct bytes, never the
     // corrupted egress bytes (AC#3 preserved under coalescing).
