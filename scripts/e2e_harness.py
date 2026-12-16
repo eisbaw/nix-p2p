@@ -9201,6 +9201,38 @@ def scenario_libp2p_peer_kill_mid_nar(ctx: Ctx, expect) -> None:
 
         time.sleep(LIBP2P_CONVERGE_S)  # bounded kad settle
 
+        # TASK-335-pin readiness: the raw rewrite now requires A's PUSHED holdings
+        # (a kad record alone never rewrites - the kad walk cost a just-frozen kad-server
+        # peer 5 s per narinfo in the lan-overhead unreachable arm). A's push lands only
+        # after its holdings-exchange tick plus B's connection, so a first-contact race
+        # would serve the COMPRESSED narinfo (the offload silently misses AND arm 1's
+        # zero-egress oracle breaks on a duplicated upstream fetch). Wait until B's
+        # daemon ACTUALLY serves the raw rewrite - the exact observable arm 1 depends
+        # on. The narinfo poll is harmless: a holdings GAIN invalidates the cached
+        # narinfo (the store-gain observer), so the answer flips once the push lands.
+        # HOST_DAEMON: the host-side mapping of the consumer daemon's substituter
+        # port (DAEMON_PORT is the in-pod address; the harness polls from the host).
+        narinfo_url = f"http://127.0.0.1:{HOST_DAEMON}/{fx.narinfo_name(target_sp)}"
+        # The observable is the URL REWRITE, not `Compression:` - `big` is UNCOMPRESSED
+        # upstream (`Compression: none` even before any rewrite), so the compression
+        # field cannot distinguish; the rewritten narinfo carries the daemon's own raw
+        # URL instead of the upstream fixture's token.
+        orig_url = fixtures.entry(BIG_ATTR)["url"].encode()
+        raw_ready = False
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            status, body = http_get(narinfo_url)
+            if status == 200 and orig_url not in body:
+                raw_ready = True
+                break
+            time.sleep(0.5)
+        expect(
+            raw_ready,
+            "peer-kill readiness: B serves the RAW rewrite of `big` once A's holdings "
+            "push lands (the first-contact offload race is resolved, not raced)",
+            f"last status={status} body head={body[:120]!r}",
+        )
+
         # -- ARM 1 (positive control): the peer serve of `big` WORKS + is load-bearing. --
         pod.proxy_reset()
         res0 = pod.client_run(

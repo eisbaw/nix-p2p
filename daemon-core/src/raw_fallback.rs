@@ -60,10 +60,16 @@ use crate::source::{
 /// narinfo plus one file round trip) is the faster bet.
 pub const RAW_PEER_HEADERS_WITHIN: Duration = Duration::from_secs(1);
 /// The floor of the RTT-derived header bound: a healthy LAN peer (sub-ms RTT) is
-/// hedged no sooner than this. Well above the narinfo race's 20 ms per-RTT floor
-/// because the raw-NAR window is wider than one ping (discovery, dial, stream open,
-/// first chunk), and the same 250 ms that race gives an UNMEASURED candidate.
-const RAW_PEER_HEADERS_FLOOR: Duration = Duration::from_millis(250);
+/// hedged no sooner than this. It is the OLD fixed bound (1 s), kept as the floor for
+/// a measured sub-250ms-RTT peer - and it must be: the STORE-SUPPLY serve leg
+/// (`nix-store --dump` spawned per serve) takes a spawn-bound ~300-600 ms to its first
+/// byte, and a lower floor (250 ms was tried) makes the hedge fire during a perfectly
+/// healthy dump-serve, wasting an upstream NAR egress and defeating the very offload
+/// the hedge protects (the e2e `libp2p-peer-kill-mid-nar` positive oracle reddened
+/// exactly so). A fast peer's headers still arrive in ms and WIN the race; the floor
+/// only bounds when the hedge ADDS a fallback, and one second is the price of not
+/// racing the spawn.
+const RAW_PEER_HEADERS_FLOOR: Duration = Duration::from_secs(1);
 /// The ceiling of the RTT-derived header bound: however slow the link, a silent peer
 /// never blocks the upstream hedge longer than this (it is a race bound, and the
 /// request may carry its own budget).
@@ -72,9 +78,10 @@ const RAW_PEER_HEADERS_CEILING: Duration = Duration::from_secs(2);
 /// The header bound derived from a holder's measured RTT: 4 x RTT - the SAME multiple
 /// the narinfo race's head start gives a candidate peer (fabric liveness' per-peer
 /// timeout) - clamped to [`RAW_PEER_HEADERS_FLOOR`] and [`RAW_PEER_HEADERS_CEILING`]. A
-/// 250 ms RTT yields exactly the old fixed 1 s, a sub-ms LAN peer is hedged at the floor
-/// (no later than the fixed bound ever fired), and a slow link gets proportionally more
-/// patience up to the ceiling.
+/// 250 ms RTT yields exactly the old fixed 1 s, a sub-250ms LAN peer is hedged at the
+/// 1 s floor (never SOONER than the fixed bound ever fired - the store-dump serve leg
+/// needs that patience), and a slow link gets proportionally more patience up to the
+/// ceiling.
 pub fn headers_within_for_rtt(rtt: Duration) -> Duration {
     (rtt * 4).clamp(RAW_PEER_HEADERS_FLOOR, RAW_PEER_HEADERS_CEILING)
 }
@@ -1406,9 +1413,11 @@ mod tests {
         );
     }
 
-    /// A fast measured RTT hedges earlier than the fixed bound ever did: a peer that
-    /// commits headers at 500 ms - inside the old 1 s grace - is already hedged at the
-    /// floor, and the upstream serves first. Old code (the fixed 1 s) never asked it.
+    /// A fast measured RTT keeps the 1 s floor: a store-supply serve (spawn-bound,
+    /// headers at ~500 ms - `nix-store --dump` per serve) is NOT hedged away by a
+    /// sub-ms-RTT holder; the peer wins and the upstream is never asked. A 250 ms
+    /// floor was tried and reddened the e2e `libp2p-peer-kill-mid-nar` positive
+    /// oracle exactly here: the hedge raced the dump-spawn and wasted upstream egress.
     #[tokio::test]
     async fn a_fast_measured_rtt_hedges_at_the_floor() {
         let raw = nar();
@@ -1441,8 +1450,9 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(body_of(response).await.unwrap(), raw);
         assert!(
-            !narinfo.asked.lock().unwrap().is_empty(),
-            "the 1 ms holder was still given the whole fixed 1 s before the hedge"
+            narinfo.asked.lock().unwrap().is_empty(),
+            "the 1 ms-RTT holder's 500 ms dump-serve was NOT hedged: the 1 s floor is the \
+             spawn-bound serve leg's grace, and racing it would waste upstream egress"
         );
     }
 
