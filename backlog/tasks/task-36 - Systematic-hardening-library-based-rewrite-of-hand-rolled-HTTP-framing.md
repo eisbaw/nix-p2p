@@ -1,10 +1,10 @@
 ---
 id: TASK-36
 title: Systematic hardening / library-based rewrite of hand-rolled HTTP framing
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-08 19:46'
-updated_date: '2026-08-10 22:58'
+created_date: 2026-08-08 19:46
+updated_date: '2026-12-16T18:05:00Z'
 labels:
   - hardening
 dependencies:
@@ -33,3 +33,9 @@ Root-cause task (mark-emulator decision on task-13, 2026-08-08). The daemon laye
 <!-- SECTION:NOTES:BEGIN -->
 Scope correction (task-13 final round, commit 1c317aa): the 'chunked + Content-Length conflict' item is ALREADY FIXED in task-13 - a response carrying both Transfer-Encoding and Content-Length now FAILS CLOSED (502) via source::has_ambiguous_framing (serving + cache gates), pinned by daemon test transfer_encoding_with_conflicting_content_length_fails_closed. task-36 therefore owns only the STILL-open framing edge cases: whitespace-in-Connection-token, empty TE members (e.g. 'chunked,'), legacy v1 poisoned cache entries / cache-format bump, unbounded std::fs::read on the cache-hit path, and cap-before-status 502. Also fixed in task-13 (not task-36): premature-EOF NAR never committed to the testproxy cache, and error/malformed 200s never cached by the narinfo cache.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Done at 47d3793 (merge of 5dd3052/739967d/38b0f64; the already-satisfied AC#3/#6 from task-13 noted in the sweep). AC#1: Connection values split on commas, internal whitespace inside a member fails closed (X-Hop X-Other attack closes the response, never forwards). AC#2: an empty TE member (chunked,) is a malformed coding list per RFC 7230 7. AC#5: fetch_buffered discriminates status BEFORE the body read; non-200 bodies capped at 64 KiB (a 3 MiB 404 stays a 404, not a 502 - pinned at both layers). AC#4: all four disk-cache reads go through read_bounded (size checked before reading; over-bound = corrupt = discarded, never read whole; bites: an oversized entry frame was a poisoned cache hit on old code, an oversized sidecar was replayed as phantom found). Format stays 1 honestly: Entry::decode revalidates the body on every read and only the body is stored. Sidecar bound deliberately derived from the record format (not MAX_NARINFO_BYTES) - a sidecar legitimately holds many short records. All four bite-proven.
+<!-- SECTION:FINAL_SUMMARY:END -->

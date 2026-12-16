@@ -4,7 +4,7 @@ title: Daemon-side NAR fallback and hedged upstream fetch for raw-rewritten nari
 status: To Do
 assignee: []
 created_date: '2026-12-03T22:44:00Z'
-updated_date: '2026-12-15T09:08:00Z'
+updated_date: '2026-12-16T18:05:00Z'
 labels:
   - performance
   - lan-share
@@ -33,4 +33,6 @@ Supersedes the mechanism of TASK-310. When a narinfo was rewritten to raw and th
 2026-12-14: fallback half implemented on branch task-353 (raw_fallback.rs): peer bounded (1 s headers, 1 s body idle) then upstream decompressed at the same offset. Not yet: RTT-derived hedge delay (AC#3) - the bounds are fixed constants.
 
 TASK-353 (8a02934) landed the fallback and a hedge at a FIXED 1 s header bound (RAW_PEER_HEADERS_WITHIN). AC#1/#2 largely met by it; AC#3 (RTT-derived hedge delay) still open.
+
+AC#3 remains open (RTT-derived hedge bound; the lan_min_rtt seam lives one crate away from raw_fallback.rs and the pinned 1s tests need updating with explicit RTT fixtures) - recommend a dedicated lane; ACs #1/#2 remain satisfied as verified in the 2026-12-16 sweep.
 <!-- SECTION:NOTES:END -->
