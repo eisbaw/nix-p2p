@@ -2454,6 +2454,8 @@ async fn main() -> ExitCode {
                 .expect("validated LAN keys"),
             upstream_keys: lan_upstream_keys(&cfg.libp2p_trusted_public_keys),
             min_peer_bytes_per_s: cfg.lan_min_peer_bandwidth,
+            delegate_absent: nar_redirect_allowed(cfg.profile, cfg.listen, cfg.no_nar_redirect)
+                .is_ok(),
         })
     };
     // TASK-29: narinfo disk cache ON BY DEFAULT (a default XDG state dir is resolved
