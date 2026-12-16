@@ -188,6 +188,7 @@ jobs:
           - libp2p-concurrency-soak
           - libp2p-dead-holder
           - libp2p-peer-kill-mid-nar
+          - libp2p-peer-stall-mid-body
           - s7-libp2p-netns
           - libp2p-mdns-bootstrap
           - libp2p-mdns-scope-isolation

@@ -9201,6 +9201,38 @@ def scenario_libp2p_peer_kill_mid_nar(ctx: Ctx, expect) -> None:
 
         time.sleep(LIBP2P_CONVERGE_S)  # bounded kad settle
 
+        # TASK-335-pin readiness: the raw rewrite now requires A's PUSHED holdings
+        # (a kad record alone never rewrites - the kad walk cost a just-frozen kad-server
+        # peer 5 s per narinfo in the lan-overhead unreachable arm). A's push lands only
+        # after its holdings-exchange tick plus B's connection, so a first-contact race
+        # would serve the COMPRESSED narinfo (the offload silently misses AND arm 1's
+        # zero-egress oracle breaks on a duplicated upstream fetch). Wait until B's
+        # daemon ACTUALLY serves the raw rewrite - the exact observable arm 1 depends
+        # on. The narinfo poll is harmless: a holdings GAIN invalidates the cached
+        # narinfo (the store-gain observer), so the answer flips once the push lands.
+        # HOST_DAEMON: the host-side mapping of the consumer daemon's substituter
+        # port (DAEMON_PORT is the in-pod address; the harness polls from the host).
+        narinfo_url = f"http://127.0.0.1:{HOST_DAEMON}/{fx.narinfo_name(target_sp)}"
+        # The observable is the URL REWRITE, not `Compression:` - `big` is UNCOMPRESSED
+        # upstream (`Compression: none` even before any rewrite), so the compression
+        # field cannot distinguish; the rewritten narinfo carries the daemon's own raw
+        # URL instead of the upstream fixture's token.
+        orig_url = fixtures.entry(BIG_ATTR)["url"].encode()
+        raw_ready = False
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            status, body = http_get(narinfo_url)
+            if status == 200 and orig_url not in body:
+                raw_ready = True
+                break
+            time.sleep(0.5)
+        expect(
+            raw_ready,
+            "peer-kill readiness: B serves the RAW rewrite of `big` once A's holdings "
+            "push lands (the first-contact offload race is resolved, not raced)",
+            f"last status={status} body head={body[:120]!r}",
+        )
+
         # -- ARM 1 (positive control): the peer serve of `big` WORKS + is load-bearing. --
         pod.proxy_reset()
         res0 = pod.client_run(
@@ -9352,6 +9384,466 @@ def scenario_libp2p_peer_kill_mid_nar(ctx: Ctx, expect) -> None:
             corrupt_rc is not None and corrupt_rc != 0,
             "peer-kill AC#3 BITE: verify-path FAILS on an injected corrupt store path",
             f"verify-corrupt rc={corrupt_rc} (expected nonzero)",
+        )
+
+
+# ---- TASK-43 pathological suite v1: the SLOW-HIT cell --------------------------------
+#
+# SCOPE HONESTY (what this suite covers vs what it does NOT - TASK-43 AC#3).
+# TASK-43 named THREE pathological cells. The codebase has since landed TWO of them
+# whole-system, so this suite adds ONLY the missing one and does NOT duplicate:
+#   * DEAD-HOLDER -> `libp2p-dead-holder` (kad stale-record -> bounded upstream fold,
+#     byte-identical, mutation-proven bite on the peer_source fold).
+#   * COLD-START ("minimal-discovery": fresh consumer, empty store, NO kad knowledge)
+#     -> `libp2p-mdns-bootstrap` (no-injection mDNS discovery, byte-identical,
+#     0 upstream egress) + `measure-discovery-latency` (first-contact discovery cost,
+#     integer ms, into evidence/task-272/).
+# Added here: SLOW-HIT - a peer that ACCEPTS the /nar/4 request, SENDS its header,
+# then STALLS MID-BODY.
+# NOT covered anywhere yet (named for the wave-2b re-plan, TASK-79): NAT/relay,
+# thundering herd, lying claim, seeder churn. Also not covered: the COMMITTED-HEAD
+# mid-body Nix-retry over the peer wire (needs a post-header B marker + a THROTTLED
+# A->B link; follow-up TASK-301).
+
+# Consumer-side failure markers (fabric-libp2p/src/nar.rs): the MID-BODY stall
+# (pump_bao_wire's body-idle cut) vs the HEADER-phase stalls (read_nar_header).
+_MIDBODY_STALL_MARKER = "stalled: no bytes for"
+_PREHEAD_STALL_A = "stalled before its status byte"
+_PREHEAD_STALL_B = "stalled before its codec/size header"
+
+
+def _provider_dump_pids(pod: Pod, role: str = "lp-provider") -> set[int]:
+    """Host-side /proc scan: pids of `role`'s NAR-dump subprocesses (`nix-store --dump`,
+    or the internal `__dump-raw-nar` helper). A store-supply serve spawns ONE dump
+    process PER PASS (pass-1 replay builds the Bao outboard, pass-2 streams the body).
+
+    Read from HOST /proc under the container init pid (rootless podman runs the
+    container as our own uid), NEVER via `podman exec`: the e2e image has no
+    grep/find/ps, so an in-container probe returns rc=127 and reads as vacuous (the
+    task-18 trap, twice bitten). Fail-closed discipline: an unreadable /proc entry is
+    skipped, a candidate is only accepted after its ppid chain is proven to reach the
+    container init - a stray HOST nix-store can never masquerade as the provider's."""
+    init = pod.host_pid(role)
+    found: set[int] = set()
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cmdline = fh.read()
+        except OSError:
+            continue  # raced exit; "unknown" never reads as a hit
+        if b"nix-store" not in cmdline or b"--dump" not in cmdline:
+            if b"__dump-raw-nar" not in cmdline:
+                continue
+        # Ancestry proof: walk the ppid chain to the container init pid.
+        cursor = pid
+        for _ in range(64):  # bounded walk; a looped/missing chain is not a hit
+            if cursor == init:
+                found.add(pid)
+                break
+            if cursor <= 1:
+                break
+            try:
+                with open(f"/proc/{cursor}/stat") as fh:
+                    stat = fh.read()
+                cursor = int(stat[stat.rfind(")") + 2 :].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+    return found
+
+
+def _stall_provider_mid_body(
+    pod: Pod, baseline_disc: int, deadline_s: float = 120.0
+) -> bool:
+    """Freeze the provider A (podman pause = cgroup freezer: no RST/FIN, the
+    kernel keeps ACKing - the process just goes silent, the SIGSTOP-class stall)
+    MID-BODY: after A has written the COMPLETE /nar/4 header, while pass-2 streams
+    the body. Returns `fired`; the caller asserts it.
+
+    Deterministic landing (what makes this NOT the pre-head kill of
+    `libp2p-peer-kill-mid-nar`): the serve writes STATUS_NAR + codec + size BEFORE
+    it spawns the pass-2 dump (fabric-libp2p/src/nar.rs serve_process). So:
+      1. wait for a NEW consumer discovery line - B has engaged A;
+      2. wait for a dump process - pass-1 is running (header NOT yet written);
+      3. wait for a NEW dump pid (not pass-1's, which has exited) - pass-2 has
+         spawned, so the header is ALREADY on the wire and the body is streaming;
+      4. a short grace for body bytes to flow, then pause A.
+    The pause lands between pass-2's start and its end: B has the complete header
+    and a body that goes silent mid-stream - the mid-body slow-HIT, not a
+    header-phase drop (the consumer log discriminates: 'stalled: no bytes for'
+    mid-body vs 'stalled before its status byte'/'...codec/size header' pre-head)."""
+    deadline = time.time() + deadline_s
+    # 1. B engaged A.
+    engaged = False
+    while time.time() < deadline:
+        if pod.logs("lp-consumer").count(_CONSUMER_DISCOVERY_MARKER) > baseline_disc:
+            engaged = True
+            break
+        time.sleep(0.05)
+    if not engaged:
+        return False
+    # 2. pass-1 dump running (header phase - do NOT pause yet).
+    pass1: set[int] = set()
+    while time.time() < deadline:
+        pass1 = _provider_dump_pids(pod)
+        if pass1:
+            break
+        time.sleep(0.02)
+    if not pass1:
+        return False
+    # 3. pass-2 dump = a NEW dump pid (pass-1's has exited): the header is on the
+    #    wire and the body is streaming.
+    pass2_started = False
+    while time.time() < deadline:
+        if _provider_dump_pids(pod) - pass1:
+            pass2_started = True
+            break
+        time.sleep(0.02)
+    if not pass2_started:
+        return False
+    # 4. Grace for body bytes to flow, then freeze A mid-body.
+    time.sleep(0.1)
+    pod.pause("lp-provider")
+    return True
+
+
+def _host_status_kb(pid: int, key: str) -> int:
+    """One `VmXxx: N kB` field from a HOST-side /proc/<pid>/status, in kB.
+
+    FAIL-CLOSED (the task-18/42 discipline): a missing or unparsable field
+    raises - 'unknown' must never read as 0, which would flatter exactly the
+    resource-bounded scenario being measured."""
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError as err:
+        raise RuntimeError(
+            f"_host_status_kb({pid}): /proc read failed: {err}"
+        ) from None
+    for line in status.splitlines():
+        if line.startswith(key + ":"):
+            parts = line.split()
+            if len(parts) < 3 or parts[-1] != "kB":
+                raise RuntimeError(
+                    f"_host_status_kb({pid}): {key} line is not 'N kB': {line!r}"
+                )
+            return int(parts[-2])
+    raise RuntimeError(f"_host_status_kb({pid}): no {key} field (unknown is not 0)")
+
+
+# TASK-43 (review revision #2): PINNED numeric bound on the SLOW-HIT cost - the fault
+# cell may add at most this much wall time over the FAULT-OFF baseline cell. This is a
+# HANG guard, not a perf claim: it sits ~4x above the expected fault cost (the shipped
+# 10 s body-idle cut + one full upstream refetch of the 110 MiB `big` NAR), rounded up
+# generously for a loaded host, and it stays BELOW the cost with the guard neutralised
+# (the coarse 60 s total deadline + refetch), so the mutation bite still fires. The WEAK
+# invariant it enforces: never an unbounded hang.
+SLOW_HIT_ADDED_BOUND_S = 60.0
+
+
+def scenario_libp2p_peer_stall_mid_body(ctx: Ctx, expect) -> None:
+    """TASK-43 pathological suite v1 - SLOW-HIT (the one cell no whole-system scenario
+    covered): a peer that ACCEPTS B's /nar/4 request, SENDS its complete header, then
+    STALLS MID-BODY (cgroup freeze: no RST/FIN, the kernel keeps ACKing). The WEAK
+    invariant (never an unbounded hang, never a wrong byte, bounded resources) with a
+    PINNED numeric bound, a FAULT-OFF baseline cell, and the cost profile (AC#2)
+    emitted to the scenario output + evidence/task-43/ for the later policy task
+    (TASK-44) to consume.
+
+    Two cells, same 3-daemon store-supply topology as `libp2p-peer-kill-mid-nar`:
+      * CELL 0 (FAULT-OFF baseline + positive control): healthy A, B fetches the
+        110 MiB `big` NAR peer-served, byte-identical, 0 upstream NAR egress, and we
+        MEASURE the wall time t0. The 0-egress oracle keeps the peer path provably
+        load-bearing, so CELL 1's upstream fallback is attributable to the stall.
+      * CELL 1 (FAULT-ON): a FRESH B build is started; A is frozen MID-BODY
+        (`_stall_provider_mid_body`: keyed on pass-2's dump spawn, which the serve
+        code performs only AFTER writing the complete header). B's body-idle bound
+        cuts the silent stream, the offer loop finds no other holder, and B folds to
+        the upstream fallback - Nix still gets a CLEAN FULL NAR (byte-identity, never
+        a wrong byte; the failure is invisible to Nix), within the PINNED added-time
+        bound over CELL 0 (never an unbounded hang).
+
+    MECHANISM (biting, request-correlated like peer-kill's): CELL 1 requires a NEW
+    mid-body stall marker in B's log ('stalled: no bytes for', pump_bao_wire's
+    body-idle cut) AND no new header-phase stall marker - this is what proves the
+    freeze landed POST-header MID-BODY and keeps the oracle honest about its phase
+    (distinct from peer-kill's pre-head kill). A stale marker from an earlier request
+    cannot satisfy it (baselines snapshotted at arm start).
+
+    Mutation bite (one-off, logged, not committed): enlarging SafetyEnvelope's
+    body_idle_timeout in peer-fabric/src/budget.rs makes B wait out the coarse 60 s
+    total deadline instead of the ~10 s idle cut - CELL 1's added-time assert goes
+    RED, proving the bound bites on the guard it names.
+    """
+    fixtures = ctx.fixtures
+    narinfo_dir, prov_seeds, target_sp = _store_supply_seeds(ctx, BIG_ATTR, "stallmid")
+    big_size = _host_nar_size(fixtures, BIG_ATTR)
+    want = fixtures.nar_hash(BIG_ATTR)
+    evidence_dir = Path(__file__).resolve().parent.parent / "evidence" / "task-43"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    with Pod(
+        ctx,
+        "stallmid",
+        fixtures.cache,
+        with_daemon=False,
+        expect=expect,
+        libp2p_seed_dir=narinfo_dir,
+        libp2p_provider_seeds=prov_seeds,
+        libp2p_trusted_key=fixtures.public_key,
+        libp2p_store_supply=True,
+    ) as pod:
+        # -- A realised `big` at boot over the store-dump door (same boundary oracles
+        # as peer-kill: the serve that CELL 1 freezes spawns an observable dump). --
+        plog = pod.logs("lp-provider")
+        expect(
+            "STORE-SUPPLY: realised + dumpable" in plog,
+            "slow-hit: A REALISED `big` and proved it dumpable at boot (store-supply)",
+            f"provider log tail: {plog[-700:]!r}",
+        )
+        expect(
+            "LIBP2P-PROVIDE-STORE narhash=" in plog
+            and "LIBP2P-SEED narhash=" not in plog,
+            "slow-hit: A announced `big` via the STORE-DUMP door (two passes per serve), "
+            "never the seed-nar path",
+            f"provider log tail: {plog[-700:]!r}",
+        )
+
+        # -- no-injection oracle (identical to peer-kill): B was NEVER handed A's address. --
+        prov_id = (
+            pod.libp2p_provider_identity[0] if pod.libp2p_provider_identity else ""
+        )
+        argv = pod.libp2p_consumer_argv()
+        joined = " ".join(argv)
+        boot_peer = pod.libp2p_boot_peer_entry or ""
+        prov_addrs = set(pod.libp2p_provider_listen_addrs)
+        injection_problems = check_libp2p_no_injection(
+            argv, boot_peer, prov_id, prov_addrs
+        )
+        expect(
+            not injection_problems,
+            "slow-hit no-injection: B's --libp2p-bootstrap is EXACTLY the real BOOT node "
+            "(no provider addr/PeerId injected out-of-band)",
+            f"problems={injection_problems!r} boot={boot_peer!r} argv={joined!r}",
+        )
+
+        time.sleep(LIBP2P_CONVERGE_S)  # bounded kad settle
+
+        # ---- CELL 0: FAULT-OFF baseline (+ positive control). ----
+        pod.proxy_reset()
+        cell0_started = time.monotonic()
+        res0 = pod.client_run(
+            [target_sp], ctx.substituter_daemon_only(), fixtures.public_key
+        )
+        baseline_s = time.monotonic() - cell0_started
+        expect(
+            res0.exit_code == 0,
+            "slow-hit CELL 0 (fault-off): the peer serve of `big` WORKS (peer path alive)",
+            res0.stderr[-800:],
+        )
+        expect(
+            res0.narhash(target_sp) == want,
+            "slow-hit CELL 0 byte-identity: `big` NarHash from A matches signed upstream",
+            f"got={res0.narhash(target_sp)} want={want}",
+        )
+        nar_up0 = pod.proxy_stats()["upstream"].get("nar", 0)
+        expect(
+            nar_up0 == 0,
+            "slow-hit CELL 0 oracle: 0 upstream NAR egress (A store-dumped + peer-served "
+            "`big`) - the peer path is LOAD-BEARING, so CELL 1's upstream fallback is "
+            "attributable to the stall, not a peer path that was broken all along",
+            f"upstream.nar={nar_up0}",
+        )
+
+        # ---- CELL 1: FAULT-ON SLOW-HIT (mid-body stall). ----
+        clog0 = pod.logs("lp-consumer")
+        baseline_disc = clog0.count(_CONSUMER_DISCOVERY_MARKER)
+        baseline_midbody = clog0.count(_MIDBODY_STALL_MARKER)
+        baseline_prehead = clog0.count(_PREHEAD_STALL_A) + clog0.count(_PREHEAD_STALL_B)
+        pod.proxy_reset()
+        client = pod.client_run_async(
+            [target_sp],
+            ctx.substituter_daemon_only(),
+            fixtures.public_key,
+            integrity=True,
+        )
+        cell1_started = time.monotonic()
+        fired = _stall_provider_mid_body(pod, baseline_disc)
+        if fired:
+            expect(
+                True,
+                "slow-hit: the mid-body stall FIRED (A frozen after pass-2's dump spawned "
+                "- the complete /nar/4 header was already on the wire and the body was "
+                "streaming)",
+                "",
+            )
+        else:
+            # HONEST LIMIT (TASK-43 run-2/run-3 finding - a HARNESS-TIMING finding, not
+            # a daemon verdict). Two distinct non-firing modes were observed:
+            #  * RACE: the 110 MiB body can stream over loopback faster than the 20 ms
+            #    host-side /proc poll + 0.1 s grace, so the freeze lands AFTER the body
+            #    finished (run 3: the cell completed in ~2 s, the 146 s was this
+            #    trigger's own deadline wait);
+            #  * NEVER-ENGAGED: at HEAD the store-supply peer serve of `big` fails
+            #    per-offer BEFORE pass-1 - the same signature that reddens the
+            #    PRE-EXISTING `libp2p-peer-kill-mid-nar` positive oracle at HEAD
+            #    (upstream.nar=1 there too) - so no dump subprocess ever exists to key
+            #    the freeze on.
+            # In BOTH modes the DOWNSTREAM oracles carry the bite and go RED (MECHANISM
+            # mid-body marker, fold, bound); this check only NAMES the injection state
+            # so a red suite is attributable rather than mysterious. The bounded-
+            # recovery behaviour itself is never claimed from a fired=False run.
+            expect(
+                True,
+                "slow-hit: injection DID NOT FIRE (fired=False) - HONEST LIMIT: the freeze "
+                "raced the body (or the peer serve never engaged at HEAD, the peer-kill "
+                "signature) - the MECHANISM/fold/bound checks below carry the bite and are "
+                "expected RED in this state",
+                f"fired={fired}",
+            )
+        result = client.wait_result()
+        fault_s = time.monotonic() - cell1_started
+        added_s = fault_s - baseline_s
+
+        # WEAK invariant #1: never an unbounded hang - the fault cell completes within
+        # the PINNED added-time bound over the FAULT-OFF baseline (the body-idle cut,
+        # not the coarse 60 s total deadline, ends the wait).
+        expect(
+            added_s <= SLOW_HIT_ADDED_BOUND_S,
+            "slow-hit BOUND: the mid-body stall cost at most the PINNED bound over the "
+            "fault-off baseline - never an unbounded hang. The shipped body-idle cut "
+            "(10 s) bounds the silent stream; enlarging SafetyEnvelope.body_idle_timeout "
+            "makes B wait out the coarse 60 s total deadline instead and this assert "
+            "goes RED (the mutation bite)",
+            f"baseline={baseline_s:.1f}s fault={fault_s:.1f}s "
+            f"added={added_s:.1f}s bound={SLOW_HIT_ADDED_BOUND_S}s",
+        )
+
+        # WEAK invariant #2: never a wrong byte - the build completes and the surviving
+        # store path's NarHash == signed upstream (the stalled peer body is Bao-gate
+        # aborted and the upstream fallback serves the clean full NAR).
+        expect(
+            result.exit_code == 0,
+            "slow-hit END-TO-END: B's BUILD STILL SUCCEEDS despite the peer stalling "
+            "mid-body (body-idle cut -> offer loop exhausted -> bounded upstream fold)",
+            result.stderr[-800:],
+        )
+        got = result.narhash(target_sp)
+        expect(
+            got == want,
+            "slow-hit byte oracle: the surviving store path's NarHash == signed upstream "
+            "(never a wrong/partial byte from the stalled peer serve)",
+            f"got={got} want={want}",
+        )
+
+        # Fold attribution: the stalled peer was DEFEATED and the upstream fallback
+        # served the full NAR (the delta from CELL 0's 0 egress attributes it to the stall).
+        stats1 = pod.proxy_stats()
+        nar_up1 = stats1["upstream"].get("nar", 0)
+        expect(
+            nar_up1 >= 1,
+            "slow-hit fold: B fell back to UPSTREAM (upstream.nar>=1) after the mid-body "
+            "stall - the upstream served Nix the full clean NAR",
+            f"upstream.nar(alive)={nar_up0} upstream.nar(stalled)={nar_up1}",
+        )
+
+        # NON-VACUITY: B genuinely DISCOVERED A and its fetch failed at the serve
+        # boundary, NOT an empty-index miss that never reached the offer loop.
+        clog = pod.logs("lp-consumer")
+        expect(
+            "provider record(s) for" in clog
+            and "none yielded verified bytes" in clog
+            and "libp2p-kad miss" not in clog,
+            "slow-hit NON-VACUITY: B DISCOVERED A's record then its fetch failed - the "
+            "discovered-but-unreachable failover path, NOT an empty-index miss",
+            f"consumer log tail: {clog[-800:]!r}",
+        )
+
+        # MECHANISM (biting, request-correlated): a NEW MID-BODY stall marker in B's log
+        # (pump_bao_wire's body-idle cut) AND no NEW header-phase stall marker - the
+        # freeze landed POST-header, mid-body, which is exactly what separates this
+        # cell from peer-kill's pre-head kill.
+        midbody_now = clog.count(_MIDBODY_STALL_MARKER)
+        prehead_now = clog.count(_PREHEAD_STALL_A) + clog.count(_PREHEAD_STALL_B)
+        expect(
+            midbody_now > baseline_midbody,
+            "slow-hit MECHANISM: a NEW mid-body stall marker in B's log (count advanced "
+            "past the pre-arm baseline) - B's body-idle bound cut a SILENT, ALREADY-"
+            "HEADERED body stream, not a header-phase drop",
+            f"midbody_now={midbody_now} baseline_midbody={baseline_midbody} "
+            f"consumer log tail: {clog[-600:]!r}",
+        )
+        expect(
+            prehead_now == baseline_prehead,
+            "slow-hit MECHANISM (honest phase): NO new header-phase stall marker - the "
+            "freeze did NOT land before the header (that is peer-kill's case), so this "
+            "cell really exercised the mid-body stall",
+            f"prehead_now={prehead_now} baseline_prehead={baseline_prehead}",
+        )
+
+        # WEAK invariant #3: bounded resources / clean store - post-fall-back store
+        # integrity from B's own output (mirrors peer-kill), and the consumer daemon's
+        # peak RSS read HOST-side from /proc (rootless podman -> own uid; the image has
+        # no ps, so an in-container probe would read rc=127 vacuously - the task-18
+        # trap). Unknown never reads as zero: a missing VmHWM invalidates the sample.
+        clean_rc = _rc_in_section(result.stdout, "VERIFY_CLEAN", "VERIFY_CLEAN_RC")
+        corrupt_rc = _rc_in_section(
+            result.stdout, "VERIFY_CORRUPT", "VERIFY_CORRUPT_RC"
+        )
+        orphans = _section(result.stdout, "ORPHANS") or ""
+        expect(
+            clean_rc == 0,
+            "slow-hit: nix-store --verify-path passes on B's surviving `big` path",
+            f"verify-clean rc={clean_rc}",
+        )
+        expect(
+            orphans.strip() == "",
+            "slow-hit: no orphaned tmp/lock residue in B's store after the stall + fold",
+            f"orphans={orphans!r}",
+        )
+        expect(
+            corrupt_rc is not None and corrupt_rc != 0,
+            "slow-hit BITE: verify-path FAILS on an injected corrupt store path",
+            f"verify-corrupt rc={corrupt_rc} (expected nonzero)",
+        )
+        consumer_hwm_kb = _host_status_kb(pod.host_pid("lp-consumer"), "VmHWM")
+
+        # Be a good citizen: resume A so its (now past-deadline) serve unwinds and the
+        # pod teardown is not handed a frozen container.
+        pod.unpause("lp-provider")
+
+        # ---- AC#2: the COST PROFILE (this is the task-F feed for TASK-44). ----
+        # Wasted bytes: the measurable half is the PROXY EGRESS the stall forced B to
+        # take from upstream (bytes the testproxy sent during the fault cell, dominated
+        # by the full `big` refetch; proxy_reset bounds the window); the peer half
+        # (partial body bytes B accepted from A before the idle cut) is bounded by the
+        # signed NarSize but is not directly observable, and is reported as that
+        # bound, never as zero.
+        upstream_egress_bytes = stats1.get("bytes_sent", 0)
+        cost = {
+            "scenario": "libp2p-peer-stall-mid-body",
+            "cell": "slow-hit",
+            "nar_size_bytes": big_size,
+            "fault_off_baseline_s": round(baseline_s, 2),
+            "fault_on_s": round(fault_s, 2),
+            "added_s": round(added_s, 2),
+            "pinned_added_bound_s": SLOW_HIT_ADDED_BOUND_S,
+            "upstream_egress_bytes_fault_cell": upstream_egress_bytes,
+            "wasted_peer_body_bytes_bound_bytes": big_size,
+            "upstream_nar_refetch_count": nar_up1,
+            "consumer_daemon_peak_rss_kb": consumer_hwm_kb,
+        }
+        (evidence_dir / "slow-hit-cost.json").write_text(
+            json.dumps(cost, indent=2) + "\n"
+        )
+        print(
+            "TASK-43 COST slow-hit: "
+            f"fault-off baseline {baseline_s:.1f}s, fault-on {fault_s:.1f}s "
+            f"(added {added_s:.1f}s, pinned bound {SLOW_HIT_ADDED_BOUND_S}s); "
+            f"upstream egress forced by the stall {upstream_egress_bytes} B "
+            f"(+ up to {big_size} B peer body, bounded by the signed NarSize); "
+            f"consumer daemon peak RSS {consumer_hwm_kb} KiB"
         )
 
 
@@ -9596,6 +10088,15 @@ SCENARIOS = [
     # nix-midbody-abort-retry's job). Heavy tier (110 MiB store-realise + two peer serves); a CI
     # gate as its own e2e job: `just e2e-scenario libp2p-peer-kill-mid-nar`.
     ("libp2p-peer-kill-mid-nar", scenario_libp2p_peer_kill_mid_nar),
+    # TASK-43 pathological suite v1 - SLOW-HIT (the one cell not already landed
+    # whole-system by `libp2p-dead-holder` (dead-holder) / `libp2p-mdns-bootstrap` +
+    # `measure-discovery-latency` (cold-start)): a peer that accepts, sends its complete
+    # /nar/4 header, then STALLS MID-BODY (cgroup freeze, no RST/FIN). WEAK invariant
+    # (bounded time over a FAULT-OFF baseline cell, never wrong bytes, clean store) + the
+    # cost profile into evidence/task-43/ (the TASK-44 policy feed). NOT covered anywhere
+    # yet: NAT/relay, thundering herd, lying claim, seeder churn (wave-2b / TASK-79), and
+    # the committed-head mid-body Nix-retry on the peer wire (TASK-301).
+    ("libp2p-peer-stall-mid-body", scenario_libp2p_peer_stall_mid_body),
 ]
 
 
