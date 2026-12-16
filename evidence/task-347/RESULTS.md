@@ -192,3 +192,14 @@ the unit is NixOS-generated (no sudo for the agent). Rebuild the host's nixos co
 this flake's current master and `nixos-rebuild switch`, then re-run `just live-overhead
 narinfo` (the walk) - expected: daemon arm near the control arm. Raw logs:
 evidence/task-347/live/.
+
+## 2026-12-16: TASK-404 landed (store_quiet RAM-404) - first verification under load
+The delegated 404 now answers from memory: consumer journal shows 131-147 instant 404s per
+cold burst (p50 0-1 ms, fetch_ms=2) with the ask running only for the reachability canary
+(8 lagged answers per run). upstream nar_via_daemon 0 everywhere. BUT the paired
+tournament ran at host load 21->14 (user builds): arm none [102,104,103,109,103] median
+103% vs direct - indistinguishable from the pre-404 102% measured at load 5-7. The
+narinfo phase spans 1.6-5.2 s (direct ~0.6 s) even with instant 404s: Nix pays two
+lookups per path (daemon 404 ~0.5 ms loopback + its own upstream fetch) plus ~40
+upstream-served narinfos at ~50-100 ms. A QUIET paired run is still needed to measure the
+true 102->? delta; queue it with the deployment walk (TASK-400).
