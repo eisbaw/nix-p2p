@@ -222,3 +222,15 @@ narinfo phase). The relay is the product working (a real peer chance was taken a
 a faster CDN); closing it would mean never giving the peer those chances. OPTIONAL lever,
 filed: 302 the race-won upstream narinfo to the upstream (Nix re-fetches directly) - saves
 ~50 ms x ~40 paths ~ 0.9%, at the cost of a redirect per narinfo; marginal, not taken.
+
+## 2026-12-16: TASK-406 measured and FALSIFIED - the 302 narinfo handoff is worse
+The optional lever (302 the race-won upstream narinfo so Nix re-fetches it directly,
+saving the ~50 ms relay on the ~40 shared-dep paths) was implemented, gated exactly like
+the NAR redirect, and measured: arm none [103,103,104,104,103] median 103% (was 102%).
+Mechanism (from the upstream log + the daemon journal): the upstream narinfo count rose
+from ~190 to 234-254 - Nix RE-FETCHES every 302'd narinfo from the upstream, a full extra
+serial round trip per race-won path. The relay it replaced was fetched by the daemon IN
+PARALLEL inside the race, so its wall cost had been misattributed; the redirect cannot be
+faster, only equal or worse. REVERTED (76e06a7). The exception stands as attributed:
+two-substituter floor (0 ms 404s) + the shared-deps relay, both at their floor. The 1% is
+the price of taking real peer chances; PRD exception is the correct record.
