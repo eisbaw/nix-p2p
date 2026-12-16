@@ -2568,25 +2568,50 @@ mod budget_tests {
 
     /// An INNER hop caps the propagated budget to the SMALLER of the incoming
     /// budget and its own timeout, and forwards the decremented remainder - the
-    /// shared deadline shrinks monotonically down the chain.
+    /// shared deadline shrinks monotonically down the chain. The timeout numbers
+    /// are far apart on purpose: every assertion pins the COMPUTED composed cap
+    /// (the value written to the wire), never an elapsed wall-clock window, so
+    /// host load cannot flip it. A budget TIGHTER than the local timeout forwards
+    /// that budget's remainder (shaved only by the connect setup, which the
+    /// connect timeout already enforces stays under 1 s); a budget LOOSER than
+    /// the local timeout forwards the local timeout EXACTLY, because the min()
+    /// selects the branch the setup subtraction cannot touch.
     #[tokio::test]
     async fn inner_hop_caps_to_incoming_budget_and_forwards_remainder() {
         let (addr, seen) = spawn_recording_http(Duration::ZERO).await;
         let client = UpstreamHttp::new(&format!("http://{addr}"))
             .expect("http base")
-            .with_header_timeout(Duration::from_millis(1234));
-        // Simulate a downstream client that propagated an 800ms remaining budget.
+            .with_header_timeout(Duration::from_secs(30));
+        // Simulate a downstream client that propagated a 20s remaining budget -
+        // tighter than this hop's own 30s header timeout.
         let resp = client
-            .get_within("/nar/x", Some(Duration::from_millis(800)))
+            .get_within("/nar/x", Some(Duration::from_secs(20)))
             .await
             .expect("served");
         assert_eq!(resp.status, 200);
         let forwarded = seen.lock().expect("seen").clone()[0].expect("budget header present");
-        // min(1234, 800 - sub-ms loopback setup): capped by the incoming budget,
-        // decremented by our own setup (so <= 800, and within a wide grace of it).
+        // min(30s, 20s - setup): capped by the incoming budget, decremented by our
+        // own setup. A successful connect is enforced to take under the 1s connect
+        // cap (it fails typed otherwise), so the remainder sits in [19s, 20s] on
+        // ANY host, however loaded - the incoming budget binds, not the local 30s.
         assert!(
-            (750..=800).contains(&forwarded),
-            "inner hop forwards the incoming budget minus its setup; got {forwarded}ms (want ~800)"
+            (19_000..=20_000).contains(&forwarded),
+            "inner hop forwards the incoming budget minus at most its \
+             connect-capped setup; got {forwarded}ms (want the 20s budget's remainder)"
+        );
+
+        // Control: a budget LOOSER than the local timeout composes to the local
+        // timeout itself, EXACTLY - the min() picks the branch with no setup in
+        // it, so the forwarded value is the computed cap, not a timing sample.
+        let resp = client
+            .get_within("/nar/y", Some(Duration::from_secs(40)))
+            .await
+            .expect("served");
+        assert_eq!(resp.status, 200);
+        let capped = seen.lock().expect("seen").clone()[1].expect("budget header present");
+        assert_eq!(
+            capped, 30_000,
+            "a budget looser than the local timeout forwards the local cap exactly"
         );
     }
 
