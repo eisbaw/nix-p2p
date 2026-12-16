@@ -959,6 +959,14 @@ impl SwarmHandle {
 
     /// Down, or overdue on its pings (see [`crate::liveness::PeerLiveness::overdue`]): not a
     /// provider or LAN metadata candidate right now.
+    /// Ping-liveness says the peer is not answering AT ALL (down or overdue). This is the
+    /// cut-short signal for in-flight asks: a peer that is merely SLOW to answer one
+    /// request (busy, admitting) keeps its full window - only a peer whose pings have
+    /// gone unanswered is provably unable to deliver the answer we are waiting for.
+    pub fn peer_not_answering(&self, peer: &PeerId) -> bool {
+        self.liveness.is_down(peer) || self.liveness.overdue(peer)
+    }
+
     pub fn peer_unusable(&self, peer: &PeerId) -> bool {
         self.liveness.is_down(peer) || self.liveness.overdue(peer) || self.liveness.is_suspect(peer)
     }
