@@ -3,10 +3,10 @@ id: TASK-364
 title: >-
   Lan-share peers without a custom signing key never offload compressed public
   NARs
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
-updated_date: '2026-12-16T16:29:00Z'
+updated_date: '2026-12-16T19:53:00Z'
 labels:
   - performance
   - lan-share
@@ -36,3 +36,9 @@ Related TASK-387 (2026-12-15): unknown-vs-absent fixed on the NAR fetch path and
 
 2026-12-16 verification (no code change): STILL REPRODUCES. 4eea95b widened what lan_metadata peers push but the publisher gate is untouched (daemon-libp2p/src/main.rs ~1749: HoldingsSource built only from lan_metadata; a plain lan-share peer runs run_lan_holdings(None) - receive-only). The fix is bigger than 'push store holdings': may_hold_nar consults only the admitted-NAR set (admission needs the signing key), and a plain peer has no serve leg (AvailabilityIndex/CatalogNarSupplier are key-gated) - pushing positive holdings without a serve leg would advertise unreachable NARs. Also found doc drift: listed_holders doc claims never-pushed => None but code returns Some(empty). Left open, re-scoped: plain peers need an admission+serve path that does not require the custom key before any push.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Done at d8fc5f2. AC#1: unknown-vs-absent fixed at the seam (known_holders None for a never-pusher) AND the raw-serve decision now requires PUSHED holdings - never a kad walk. The 364 first draft's kad-for-unknown change was measured by the lab gate to reintroduce the TASK-335 5s regression (unreachable realise 5.7s vs 0.7s direct: the narinfo answer waits out the kad walk's full budget when the walk queries a just-frozen kad-server peer) - reverted with the pin documented in the code and 3 regression tests. Core landed: a plain lan-share peer (no signing key) publishes its full store index + availability-index NAR fingerprints (StoreBackedHoldings, gated on having a store to serve, custom set always empty) and serves public store NARs. AC#2: e2e libp2p-lan-share-store-serve-compressed (compression ON, signing OFF) proves zero origin NAR bytes with byte-identity; 4 integration tests re-wired to push over the LAN exchange. Lab gate PASSES on the merged state: full warm 95 vs direct 343, control 649/696, unreachable 698/696 (regression gone), healthy 493/696. 92 suites, 1353 tests, 0 failed.
+<!-- SECTION:FINAL_SUMMARY:END -->
