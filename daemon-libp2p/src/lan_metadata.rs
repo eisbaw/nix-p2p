@@ -1598,14 +1598,16 @@ impl NarinfoSource for LanNarinfoSource {
             .cloned()
             .collect::<Vec<_>>();
         if !still_askable.is_empty() && !matches!(&answer, Ok(r) if r.status == 200) {
-            let second = tokio::time::timeout(limit, self.ask_peers(hash, still_askable)).await;
-            if let Ok(Some(bytes)) = second {
-                tracing::info!(
-                    hash = hash.as_str(),
-                    "LAN answer from a peer whose holdings lagged"
-                );
-                answer = Ok(lan_response(bytes));
-            }
+            // Judged over the peers THIS retry asks: they are the holders now (the holdings
+            // just lag), and the candidates were ruled out by the race itself.
+            let holders = still_askable.clone();
+            answer =
+                lagged_holdings_retry(limit, self.ask_peers(hash, still_askable), move |bytes| {
+                    self.verdict(&holders, bytes)
+                })
+                .await
+                .map(Ok)
+                .unwrap_or(answer);
         }
         // Every race outcome, under its own target so measurement runs can enable just
         // this line: RUST_LOG=info,narinfo_race=debug.
@@ -1744,6 +1746,30 @@ async fn delegate_absent_probe(
             Ok(response)
         }
     }
+}
+
+/// The lagged-holdings retry in [`LanNarinfoSource::fetch_within`]: after the race
+/// neither side answered 200, the peers the holdings ruled out are asked once, over
+/// plain futures so it is testable without a swarm. A valid answer gets the SAME
+/// verdict the primary race gives one - holdings lag says who answers, not whether a
+/// custom path may be served from the LAN - so a Refuse (every asked holder below
+/// --lan-min-peer-bandwidth) is the 404 the race itself would answer. Any other
+/// verdict serves the LAN bytes: the upstream has already missed, so a PreferUpstream
+/// has nothing to prefer over them. No answer: None, and the miss stands.
+async fn lagged_holdings_retry(
+    limit: Duration,
+    ask: impl std::future::Future<Output = Option<Vec<u8>>>,
+    verdict: impl Fn(&[u8]) -> LanVerdict,
+) -> Option<UpstreamResponse> {
+    let second = tokio::time::timeout(limit, ask).await;
+    let Ok(Some(bytes)) = second else {
+        return None;
+    };
+    tracing::info!("LAN answer from a peer whose holdings lagged");
+    Some(match verdict(&bytes) {
+        LanVerdict::Refuse => not_found(),
+        LanVerdict::Use | LanVerdict::PreferUpstream => lan_response(bytes),
+    })
 }
 
 async fn race_lan_upstream(
@@ -1964,6 +1990,52 @@ mod tests {
         )
         .await;
         assert_eq!(body(answer).await, (200, b"lan narinfo".to_vec()));
+    }
+
+    /// The retry keeps the verdict the race enforces (TASK-341): a custom path whose
+    /// lagged holder is measured below --lan-min-peer-bandwidth is a 404 (Refuse),
+    /// not the LAN bytes it used to serve unjudged.
+    #[tokio::test]
+    async fn a_lagged_custom_holder_below_the_minimum_bandwidth_is_a_404() {
+        let answer = lagged_holdings_retry(
+            Duration::from_secs(2),
+            async { Some(b"lan narinfo".to_vec()) },
+            // Custom path (not upstream-signed), every holder below the minimum: Refuse.
+            |_| lan_verdict(false, true, true),
+        )
+        .await
+        .expect("the lagged peer answered");
+        assert_eq!(body(Ok(answer)).await, (404, Vec::new()));
+    }
+
+    /// A lagged holder the verdict admits still serves the LAN bytes: the upstream
+    /// has already missed, so there is nothing to prefer over them.
+    #[tokio::test]
+    async fn a_lagged_holder_the_verdict_admits_serves_the_lan_bytes() {
+        let answer = lagged_holdings_retry(
+            Duration::from_secs(2),
+            async { Some(b"lan narinfo".to_vec()) },
+            // Custom path, holder not below the minimum: Use.
+            |_| lan_verdict(false, true, false),
+        )
+        .await
+        .expect("the lagged peer answered");
+        assert_eq!(body(Ok(answer)).await, (200, b"lan narinfo".to_vec()));
+    }
+
+    /// PreferUpstream defers only to an upstream that answers: the retry runs after the
+    /// upstream missed, so the LAN bytes it kept are the only answer left and are served.
+    #[tokio::test]
+    async fn a_lagged_answer_the_verdict_would_prefer_upstream_is_served_anyway() {
+        let answer = lagged_holdings_retry(
+            Duration::from_secs(2),
+            async { Some(b"lan narinfo".to_vec()) },
+            // Public path, every holder known slower: PreferUpstream.
+            |_| lan_verdict(true, true, true),
+        )
+        .await
+        .expect("the lagged peer answered");
+        assert_eq!(body(Ok(answer)).await, (200, b"lan narinfo".to_vec()));
     }
 
     /// TASK-309: a LAN peer that never answers (frozen, asleep) must not delay a path the
