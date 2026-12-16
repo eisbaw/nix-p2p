@@ -225,6 +225,12 @@ struct Config {
 const LIBP2P_MDNS_FLAG_CONTRADICTION: &str =
     "pass exactly one of --libp2p-mdns / --libp2p-no-mdns, not both (contradictory mDNS intent)";
 
+/// Same fail-closed rule for the identity seed's two sources: `--libp2p-identity-seed` (argv)
+/// and `--libp2p-identity-seed-file` (a systemd LoadCredential target) pin the SAME node
+/// identity, so passing both is ambiguous and fails closed rather than silently last-wins.
+const LIBP2P_SEED_FLAG_CONTRADICTION: &str = "pass exactly one of --libp2p-identity-seed \
+     / --libp2p-identity-seed-file, not both (contradictory identity-seed intent)";
+
 /// The default announce-after-fetch budget (distinct paths announced before growth stops). An
 /// integer; the operator raises it with `--libp2p-announce-budget`. Sourced from the ONE
 /// authoritative [`ResourceCaps`] so it cannot drift from the documented contract (TASK-120).
@@ -368,19 +374,43 @@ fn parse_libp2p_peer(flag: &str, raw: &str) -> Result<(PeerId, Multiaddr), Strin
     Ok((peer, addr))
 }
 
-fn parse_libp2p_seed(raw: &str) -> Result<[u8; 32], String> {
+/// Validate the node identity seed: exactly 64 hex chars (32 bytes). ONE validation surface
+/// shared by the literal `--libp2p-identity-seed` and the credential-file
+/// `--libp2p-identity-seed-file`, so the file form can never drift weaker than argv (the seed
+/// is the ed25519 identity AND the public-allowlist MAC key derivation input).
+fn parse_libp2p_seed(raw: &[u8], flag: &str) -> Result<[u8; 32], String> {
     if raw.len() != 64 {
         return Err(format!(
-            "bad --libp2p-identity-seed: expected 64 hex chars (32 bytes), got {}",
+            "bad {flag}: expected 64 hex chars (32 bytes), got {}",
             raw.len()
         ));
     }
     let mut seed = [0u8; 32];
     for (i, byte) in seed.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&raw[2 * i..2 * i + 2], 16)
-            .map_err(|e| format!("bad --libp2p-identity-seed hex at byte {i}: {e}"))?;
+        let pair = std::str::from_utf8(&raw[2 * i..2 * i + 2])
+            .map_err(|e| format!("bad {flag} hex at byte {i}: {e}"))?;
+        *byte =
+            u8::from_str_radix(pair, 16).map_err(|e| format!("bad {flag} hex at byte {i}: {e}"))?;
     }
     Ok(seed)
+}
+
+/// Trim TRAILING ASCII whitespace off a byte slice (the newline an `echo`/editor appends to a
+/// seed file). Leading/interior whitespace is deliberately NOT trimmed: it stays a validation
+/// error, so a mangled seed file fails loud instead of silently accepting a different identity.
+fn trim_trailing_ascii_whitespace(mut raw: &[u8]) -> &[u8] {
+    while matches!(raw.last(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        raw = &raw[..raw.len() - 1];
+    }
+    raw
+}
+
+/// `--libp2p-identity-seed-file <path>`: read the identity seed from a runtime file (a systemd
+/// LoadCredential target), keeping it OFF argv (`/proc/<pid>/cmdline` is world-readable) and
+/// out of the world-readable Nix store. Byte-for-byte the same validation as the literal form.
+fn read_libp2p_seed_file(path: &str, flag: &str) -> Result<[u8; 32], String> {
+    let raw = std::fs::read(path).map_err(|e| format!("bad {flag} {path:?}: {e}"))?;
+    parse_libp2p_seed(trim_trailing_ascii_whitespace(&raw), flag)
 }
 
 fn parse_libp2p_seed_nar(raw: &str) -> Result<(daemon_core::NarHashKey, String), String> {
@@ -492,6 +522,11 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         profile: SharingProfile::UpstreamOnly,
     };
     let mut it = args.into_iter();
+    // Seed-source tracking for the fail-closed contradiction check above: neither source is
+    // "primary", so only the pair is rejected - a repeat of the SAME source keeps its
+    // last-wins behaviour, unchanged from before the file form existed.
+    let mut seed_from_flag = false;
+    let mut seed_from_file = false;
     while let Some(flag) = it.next() {
         let mut value = || {
             it.next()
@@ -572,7 +607,22 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
                 cfg.libp2p_mainline_bootstrap.push(raw);
             }
             "--libp2p-identity-seed" => {
-                cfg.libp2p_identity_seed = Some(parse_libp2p_seed(&value()?)?)
+                if seed_from_file {
+                    return Err(LIBP2P_SEED_FLAG_CONTRADICTION.into());
+                }
+                seed_from_flag = true;
+                let raw = value()?;
+                cfg.libp2p_identity_seed =
+                    Some(parse_libp2p_seed(raw.as_bytes(), "--libp2p-identity-seed")?)
+            }
+            "--libp2p-identity-seed-file" => {
+                if seed_from_flag {
+                    return Err(LIBP2P_SEED_FLAG_CONTRADICTION.into());
+                }
+                seed_from_file = true;
+                let path = value()?;
+                cfg.libp2p_identity_seed =
+                    Some(read_libp2p_seed_file(&path, "--libp2p-identity-seed-file")?)
             }
             "--libp2p-provider" => cfg.libp2p_provider = true,
             "--libp2p-state-dir" => cfg.libp2p_state_dir = Some(value()?.into()),
@@ -4201,6 +4251,122 @@ mod nat_flags_tests {
             err.contains("--libp2p-external-address"),
             "the parse error must name the flag: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod identity_seed_source_tests {
+    //! The identity seed has two config sources: the literal `--libp2p-identity-seed` (argv) and
+    //! `--libp2p-identity-seed-file` (a runtime credential file, so the seed never lands in the
+    //! world-readable Nix store or `/proc/<pid>/cmdline`). These drive the binary's OWN
+    //! `parse_config`, so a dropped flag, a weakened validation, or a silently-last-wins pair is
+    //! caught here.
+    use super::parse_config;
+
+    const SEED_HEX: &str = "2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c";
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// A unique temp path so parallel test runs never share a seed file.
+    fn temp_seed_path(stem: &str) -> std::path::PathBuf {
+        let suffix = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_secs()
+        );
+        std::env::temp_dir().join(format!("nix-p2p-seedfile-{stem}-{suffix}"))
+    }
+
+    #[test]
+    fn seed_file_flag_parses_with_trailing_newline() {
+        let path = temp_seed_path("trailing");
+        std::fs::write(&path, format!("{SEED_HEX}\n")).expect("seed file written");
+        let from_file = parse_config(args(&[
+            "--libp2p-identity-seed-file",
+            path.to_str().expect("utf-8 temp path"),
+        ]))
+        .expect("a 64-hex seed file with a trailing newline parses");
+        let from_flag = parse_config(args(&["--libp2p-identity-seed", SEED_HEX]))
+            .expect("the literal seed form still parses (back-compat)");
+        assert_eq!(
+            from_file.libp2p_identity_seed, from_flag.libp2p_identity_seed,
+            "the file form resolves to the SAME identity as the literal form"
+        );
+    }
+
+    #[test]
+    fn seed_file_rejects_mangled_content_fail_fast() {
+        for (stem, contents) in [
+            ("short", SEED_HEX[..63].to_string()),
+            ("leading", format!(" {SEED_HEX}")),
+            ("badhex", "zz".repeat(32)),
+        ] {
+            let path = temp_seed_path(stem);
+            std::fs::write(&path, contents).expect("seed file written");
+            let Err(err) = parse_config(args(&[
+                "--libp2p-identity-seed-file",
+                path.to_str().expect("utf-8 temp path"),
+            ])) else {
+                panic!(
+                    "a mangled seed file ({stem}) must be refused, never accepted as another identity"
+                );
+            };
+            assert!(
+                err.contains("--libp2p-identity-seed-file"),
+                "the refusal must name the file flag: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn seed_file_missing_fails_fast() {
+        let path = temp_seed_path("missing");
+        let Err(err) = parse_config(args(&[
+            "--libp2p-identity-seed-file",
+            path.to_str().expect("utf-8 temp path"),
+        ])) else {
+            panic!("a missing seed file must be refused");
+        };
+        assert!(
+            err.contains("--libp2p-identity-seed-file"),
+            "the refusal must name the file flag: {err}"
+        );
+    }
+
+    /// FAIL-CLOSED: the two sources pin the SAME identity, so passing both (either order) is
+    /// ambiguous and must be refused - never a silent last-wins.
+    #[test]
+    fn seed_flag_and_seed_file_flag_are_contradictory() {
+        let path = temp_seed_path("contradiction");
+        std::fs::write(&path, SEED_HEX).expect("seed file written");
+        let file_arg = path.to_str().expect("utf-8 temp path");
+        for both in [
+            vec![
+                "--libp2p-identity-seed",
+                SEED_HEX,
+                "--libp2p-identity-seed-file",
+                file_arg,
+            ],
+            vec![
+                "--libp2p-identity-seed-file",
+                file_arg,
+                "--libp2p-identity-seed",
+                SEED_HEX,
+            ],
+        ] {
+            let Err(err) = parse_config(args(&both)) else {
+                panic!("the literal and file seed forms must not both be accepted: {both:?}");
+            };
+            assert!(
+                err.contains("exactly one of --libp2p-identity-seed"),
+                "the refusal must demand exactly one source: {err}"
+            );
+        }
     }
 }
 
