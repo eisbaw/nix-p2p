@@ -380,8 +380,28 @@ in
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = ''
-          `--libp2p-identity-seed` (64 hex chars = 32 bytes). Pins the node's PeerId so
-          peers can address it offline (a relay/bootstrap node needs a fixed identity).
+          DEPRECATED (still honored for back-compat, but WARNS at evaluation): the node's
+          identity seed as a LITERAL string (64 hex chars = 32 bytes). A literal seed lands
+          verbatim in the unit's ExecStart, so it is world-readable BOTH in the Nix store
+          AND via /proc/<pid>/cmdline - treat every seed ever configured this way as
+          disclosed and ROTATE it. Prefer `identitySeedFile`, which loads the seed from a
+          runtime file through a systemd credential.
+        '';
+      };
+
+      identitySeedFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Runtime path to the node's identity seed file (64 hex chars = 32 bytes; trailing
+          whitespace is ignored). Wired as a systemd LoadCredential
+          (`libp2p-identity-seed`) and passed to the daemon as
+          `--libp2p-identity-seed-file`, so the seed never lands in the world-readable Nix
+          store nor on argv. Pins the node's PeerId so peers can address it offline (a
+          relay/bootstrap node needs a fixed identity). Inert unless `libp2p.enable`; when
+          both this and the deprecated literal `identitySeed` are set the config is refused
+          (they pin the SAME identity). When NEITHER is set the daemon keeps its
+          state-dir-persisted generated identity.
         '';
       };
 
@@ -519,7 +539,21 @@ in
         assertion = !lcfg.mainlineRendezvous || lcfg.mainlineBootstrap != [ ];
         message = "services.nix-p2p.libp2p.mainlineRendezvous = true requires at least one libp2p.mainlineBootstrap host:port (there is no default; we never contact router.bittorrent.com).";
       }
+      {
+        # The identity seed's two sources pin the SAME node identity (the daemon fails closed
+        # on the equivalent flag pair), so both set is ambiguous - refuse at evaluation.
+        assertion = !(lcfg.enable && lcfg.identitySeed != null && lcfg.identitySeedFile != null);
+        message = "services.nix-p2p.libp2p: set either identitySeed (deprecated literal) or identitySeedFile, not both - they pin the same node identity.";
+      }
     ];
+
+    # A literal identitySeed keeps working (back-compat) but is DEPRECATED: it is embedded
+    # verbatim in the nix-p2p-daemon ExecStart, i.e. world-readable in the Nix store and via
+    # /proc/<pid>/cmdline. Warn (never silently break a config) and tell the operator to
+    # migrate to identitySeedFile AND rotate the seed - anything ever configured literally
+    # must be considered disclosed.
+    warnings = lib.optional (lcfg.enable && lcfg.identitySeed != null)
+      "services.nix-p2p.libp2p.identitySeed is deprecated: the seed is embedded literally in the nix-p2p-daemon ExecStart (world-readable Nix store + /proc/<pid>/cmdline). Migrate to libp2p.identitySeedFile and ROTATE the existing seed.";
 
     systemd.services.nix-p2p-daemon = {
       description = "nix-p2p decentralized binary cache daemon";
@@ -533,7 +567,11 @@ in
       path = lib.optionals lcfg.enable [ config.nix.package ];
       serviceConfig = {
         LoadCredential = lib.optionals (lcfg.customBuilds.enable && lcfg.customBuilds.signingKeyFile != null)
-          [ "lan-signing-key:${lcfg.customBuilds.signingKeyFile}" ];
+          [ "lan-signing-key:${lcfg.customBuilds.signingKeyFile}" ]
+          # The identity seed rides the same credential channel as the signing key: the unit
+          # text carries only the credential NAME and the runtime FILE PATH, never the bytes.
+          ++ lib.optionals (lcfg.enable && lcfg.identitySeedFile != null)
+            [ "libp2p-identity-seed:${lcfg.identitySeedFile}" ];
         ExecStart = lib.escapeShellArgs (
           [
             (lib.getExe cfg.package)
@@ -588,7 +626,12 @@ in
             # TASK-258 SPIKE: Mainline DHT peer-address rendezvous (default OFF).
             ++ lib.optionals lcfg.mainlineRendezvous [ "--libp2p-mainline-rendezvous" ]
             ++ lib.concatMap (s: [ "--libp2p-mainline-bootstrap" s ]) lcfg.mainlineBootstrap
+            # The identity seed's TWO sources (exactly ONE allowed - the assertions above
+            # refuse both): the deprecated literal argv form (back-compat; warns), and the
+            # credential-file form (%d is systemd's credential directory). The daemon resolves
+            # them identically; only the file form keeps the seed off argv and out of the store.
             ++ lib.optionals (lcfg.identitySeed != null) [ "--libp2p-identity-seed" lcfg.identitySeed ]
+            ++ lib.optionals (lcfg.identitySeedFile != null) [ "--libp2p-identity-seed-file" "%d/libp2p-identity-seed" ]
             ++ lib.optionals (lcfg.stateDir != null) [ "--libp2p-state-dir" lcfg.stateDir ]
             ++ lib.concatMap (s: [ "--libp2p-provide-store" s ]) lcfg.provideStore
             ++ lib.concatMap (s: [ "--libp2p-seed-nar" s ]) lcfg.seedNar
