@@ -17,9 +17,12 @@
 //! consults this catalog at all - it fetches the hint verbatim.
 //!
 //! Scope, stated so the freeze is honest:
-//!   * IN-MEMORY and UNBOUNDED. A long-running daemon accumulates one small entry
-//!     per distinct narinfo seen; task-8 (narinfo disk cache) is where this gains
-//!     persistence and bounding. Wave-1 correctness does not depend on eviction.
+//!   * IN-MEMORY and BOUNDED (TASK-373). At most [`CATALOG_MAX_ENTRIES`] tokens live
+//!     here; recording past the cap evicts the LEAST-RECENTLY-USED entry, never the
+//!     just-recorded one (the disk cache's spare rule). Eviction is safe: an evicted
+//!     entry is only a correlation MISS - the server falls back to the persisted
+//!     [`CorrelationStore`] and then to `UpstreamPath`, never a wrong serve. The disk
+//!     cache (task-8) is where persistence lives.
 //!   * NOT a claims index and NOT prefetch scheduling - just the correlation map.
 //!     The wave-2 DHT/claims resolution replaces the reverse (hash -> transport)
 //!     lookup entirely; this catalog is wave-1's stand-in for it.
@@ -32,7 +35,8 @@
 //!     PROVES the seam can carry the signed hash, which is the point of the
 //!     freeze, not a claim about steady-state hit rate.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
@@ -103,19 +107,60 @@ impl CorrelationStore for NullCorrelation {
     }
 }
 
+/// Live-entry cap for the in-memory catalog: [`NarCatalog`] holds at most this many
+/// tokens before the least-recently-used entry is evicted. Deliberately EQUAL to the
+/// narinfo disk cache's [`crate::narinfo_cache::DEFAULT_MAX_ENTRIES`] - the two caches
+/// learn from the same narinfo stream, so sizing them together keeps the in-memory
+/// correlation and the on-disk narinfos in step; a token evicted from memory is only
+/// a re-parse away via the persisted [`CorrelationStore`].
+pub const CATALOG_MAX_ENTRIES: usize = crate::narinfo_cache::DEFAULT_MAX_ENTRIES;
+
 /// Forward token -> signed-NarHash+NarSize map, learned as narinfos pass through.
 /// FORWARD-ONLY on purpose: see the module docs for why there is no reverse map.
-#[derive(Debug, Default)]
+/// BOUNDED (TASK-373): at most `max_entries` live tokens (default
+/// [`CATALOG_MAX_ENTRIES`]); recording past the cap evicts the least-recently-used
+/// entry, never the just-recorded one. Eviction is safe - see the module docs.
+#[derive(Debug)]
 pub struct NarCatalog {
+    /// Integer COUNT cap on live entries; eviction keeps `by_token.len()` at or
+    /// below this (same shape as the disk cache's `max_entries`).
+    max_entries: NonZeroUsize,
     inner: RwLock<Inner>,
+}
+
+impl Default for NarCatalog {
+    fn default() -> Self {
+        NarCatalog::with_max_entries(
+            NonZeroUsize::new(CATALOG_MAX_ENTRIES).expect("CATALOG_MAX_ENTRIES is nonzero"),
+        )
+    }
 }
 
 #[derive(Debug, Default)]
 struct Inner {
-    /// URL token -> (signed NarHash, NarSize). The server reads this at
-    /// nar-request time to decide `SignedNarHash` vs `UpstreamPath` and to attach
-    /// the signed hash to the request.
-    by_token: HashMap<String, NarMeta>,
+    /// Monotonic recency counter: strictly increasing, larger = more recent.
+    tick: u64,
+    /// URL token -> (signed NarHash, NarSize, ...) plus the entry's LRU tick. The
+    /// server reads this at nar-request time to decide `SignedNarHash` vs
+    /// `UpstreamPath` and to attach the signed hash to the request.
+    by_token: HashMap<String, (NarMeta, u64)>,
+    /// `(tick, token)` for every live entry, ordered oldest-first - the LRU view
+    /// eviction pops from.
+    lru: BTreeSet<(u64, String)>,
+}
+
+impl Inner {
+    /// Insert or refresh `token` as the most-recently-used entry, installing `meta`.
+    /// Keeps `by_token` and `lru` in step: one live entry has exactly one LRU node
+    /// (the old node, if any, is removed first).
+    fn touch(&mut self, token: &str, meta: NarMeta) {
+        if let Some((_, old_tick)) = self.by_token.get(token) {
+            self.lru.remove(&(*old_tick, token.to_string()));
+        }
+        self.tick += 1;
+        self.lru.insert((self.tick, token.to_string()));
+        self.by_token.insert(token.to_string(), (meta, self.tick));
+    }
 }
 
 impl NarCatalog {
@@ -123,8 +168,18 @@ impl NarCatalog {
         NarCatalog::default()
     }
 
+    /// Build a catalog with an explicit live-entry cap (the test seam; `new()`
+    /// applies [`CATALOG_MAX_ENTRIES`]).
+    pub fn with_max_entries(max_entries: NonZeroUsize) -> Self {
+        NarCatalog {
+            max_entries,
+            inner: RwLock::new(Inner::default()),
+        }
+    }
+
     /// Record the correlation learned from a narinfo. Idempotent: re-seeing the
-    /// same narinfo overwrites with identical data.
+    /// same narinfo overwrites with identical data - and REFRESHES the entry's
+    /// recency, so a re-requested token is not the next eviction victim.
     pub fn record(
         &self,
         token: NarPathToken,
@@ -133,9 +188,10 @@ impl NarCatalog {
         transport: NarinfoTransport,
         store_path: Option<String>,
     ) {
+        let key = token.as_str().to_string();
         let mut inner = self.inner.write().expect("catalog lock poisoned");
-        inner.by_token.insert(
-            token.as_str().to_string(),
+        inner.touch(
+            &key,
             NarMeta {
                 nar_hash,
                 nar_size,
@@ -143,16 +199,27 @@ impl NarCatalog {
                 store_path,
             },
         );
+        // Evict the least-recently-used entries while over the cap. The
+        // just-recorded token is never a victim (the disk cache's spare rule):
+        // the newest always survives its own eviction pass, and an evicted entry
+        // is only a correlation MISS (persisted store, then `UpstreamPath`).
+        while inner.by_token.len() > self.max_entries.get() {
+            let Some(victim) = inner.lru.iter().find(|(_, t)| t.as_str() != key).cloned() else {
+                break; // only the spared (just-recorded) entry remains
+            };
+            inner.lru.remove(&victim);
+            inner.by_token.remove(&victim.1);
+        }
     }
 
-    /// Look up what a narinfo told us about this URL token, if we saw it.
+    /// Look up what a narinfo told us about this URL token, if we saw it. A hit
+    /// REFRESHES the entry's recency, so a re-requested token survives later
+    /// evictions (true LRU: reads count as uses, like records).
     pub fn meta_for_token(&self, token: &str) -> Option<NarMeta> {
-        self.inner
-            .read()
-            .expect("catalog lock poisoned")
-            .by_token
-            .get(token)
-            .cloned()
+        let mut inner = self.inner.write().expect("catalog lock poisoned");
+        let meta = inner.by_token.get(token)?.0.clone();
+        inner.touch(token, meta.clone());
+        Some(meta)
     }
 }
 
@@ -458,5 +525,73 @@ URL: nar/1abc.nar.xz\nNarHash: sha256:1b2c3d\nNarSize: 4096\n";
             catalog.meta_for_token("bbbb.nar.zst").unwrap().nar_hash,
             hash
         );
+    }
+
+    /// Test seam for the LRU tests: record token `i` carrying hash `i`.
+    fn record_n(catalog: &NarCatalog, i: usize) {
+        catalog.record(
+            NarPathToken::new(format!("t{i:03}.nar.xz")),
+            NarHash::new(format!("sha256:{i}")),
+            1,
+            NarinfoTransport::default(),
+            None,
+        );
+    }
+
+    #[test]
+    fn eviction_caps_entry_count_drops_the_oldest_and_keeps_the_newest() {
+        // TASK-373 bite: on the pre-cap (unbounded) catalog the len assert below
+        // sees cap+1 entries and nothing is ever evicted (RED there, GREEN here).
+        let cap = NonZeroUsize::new(8).unwrap();
+        let catalog = NarCatalog::with_max_entries(cap);
+        // cap+1 distinct tokens, each newer than the last.
+        for i in 0..cap.get() + 1 {
+            record_n(&catalog, i);
+        }
+        let len = catalog
+            .inner
+            .read()
+            .expect("catalog lock poisoned")
+            .by_token
+            .len();
+        assert_eq!(len, cap.get(), "the cap holds exactly in steady state");
+        // The OLDEST token was the victim; the just-recorded NEWEST survived.
+        assert!(
+            catalog.meta_for_token("t000.nar.xz").is_none(),
+            "the oldest entry must be evicted"
+        );
+        assert!(
+            catalog
+                .meta_for_token(&format!("t{:03}.nar.xz", cap.get()))
+                .is_some(),
+            "the just-recorded entry must survive its own eviction pass"
+        );
+    }
+
+    #[test]
+    fn a_re_requested_token_is_refreshed_and_survives_eviction() {
+        // TASK-373: recency is refreshed on BOTH use paths - a lookup hit (the
+        // GET /nar/<token> re-request) and a re-record (the narinfo served
+        // again) - so the next over-cap eviction drops the untouched entry, not
+        // the re-requested one.
+        let cap = NonZeroUsize::new(4).unwrap();
+        let catalog = NarCatalog::with_max_entries(cap);
+        for i in 0..cap.get() {
+            record_n(&catalog, i);
+        }
+        // Re-request t0 (a NAR-style lookup hit) and t1 (a re-served narinfo).
+        assert!(catalog.meta_for_token("t000.nar.xz").is_some());
+        record_n(&catalog, 1);
+        // One more distinct token pushes over the cap; the victim must be t2
+        // (the new least-recently-used), NOT the refreshed t0/t1.
+        record_n(&catalog, cap.get());
+        assert!(catalog.meta_for_token("t000.nar.xz").is_some());
+        assert!(catalog.meta_for_token("t001.nar.xz").is_some());
+        assert!(
+            catalog.meta_for_token("t002.nar.xz").is_none(),
+            "the untouched entry is the eviction victim"
+        );
+        assert!(catalog.meta_for_token("t003.nar.xz").is_some());
+        assert!(catalog.meta_for_token("t004.nar.xz").is_some());
     }
 }
