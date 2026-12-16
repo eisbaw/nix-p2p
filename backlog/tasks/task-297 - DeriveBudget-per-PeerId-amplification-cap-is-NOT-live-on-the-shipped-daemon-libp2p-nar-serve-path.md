@@ -3,10 +3,10 @@ id: TASK-297
 title: >-
   DeriveBudget per-PeerId amplification cap is NOT live on the shipped
   daemon-libp2p /nar serve path
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-21 07:04'
-updated_date: '2026-08-22 05:49'
+created_date: 2026-08-21 07:04
+updated_date: '2026-12-16T15:44:00Z'
 labels:
   - hardening
   - security
@@ -36,3 +36,9 @@ LANDED (AC-scope): the per-PeerId DeriveBudget amplification cap is LIVE on the 
 
 BEYOND-AC RESIDUAL (codex R8 NO-GO, filed TASK-302, arbitrated within project TCB): the SHARED GLOBAL backstop (not the per-peer bound) has a race-dependent cheap-fill (supervisor creates the worker before polling job-cancel; an early half-close can lose the pre-spawn race and still spawn->charge-full->kill-early) + charge-before-fallible-spawn + a prune identity race + a symlink existence edge. All per-peer-bounded / availability-only; they roll into the documented Sybil-global limitation. Docs corrected to be honest (dd1241d). These do NOT block a normal user and do NOT weaken the per-peer guarantee; deferred to TASK-302 hardening.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Both ACs verified (charge wired on the shipped regenerate path + adversarial e2e oracle RED on revert). Board reconciled 2026-12-16.
+<!-- SECTION:FINAL_SUMMARY:END -->
