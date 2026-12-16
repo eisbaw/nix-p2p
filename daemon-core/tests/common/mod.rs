@@ -210,6 +210,19 @@ impl Drop for DaemonHandle {
     }
 }
 
+impl DaemonHandle {
+    /// Currently queued + running owned tasks in the daemon's supervisor. Tests
+    /// that reason about ADMISSION (the supervisor's bounded registry) need to
+    /// observe the count, e.g. to prove the cap is genuinely full before
+    /// asserting a connection is shed.
+    pub fn active_task_count(&self) -> usize {
+        self.supervisor
+            .handle()
+            .active_task_count()
+            .expect("supervisor registry is alive")
+    }
+}
+
 /// Run an arbitrary [`App`] (used to inject fakes) and return its address.
 pub async fn spawn_app(app: Arc<App>) -> (SocketAddr, DaemonHandle) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
