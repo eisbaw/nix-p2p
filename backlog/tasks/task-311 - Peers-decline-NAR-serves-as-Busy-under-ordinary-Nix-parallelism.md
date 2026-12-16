@@ -4,7 +4,7 @@ title: Peers decline NAR serves as Busy under ordinary Nix parallelism
 status: To Do
 assignee: []
 created_date: 2026-10-07 05:17
-updated_date: '2026-12-14T23:41:00Z'
+updated_date: '2026-12-16T10:16:00Z'
 labels:
   - performance
   - lan
@@ -36,4 +36,6 @@ Observed 2026-10-07 on the deployed lan-share swarm (two peers on a 10.200.200.x
 Coordinate before starting: the master checkout has uncommitted edits (2026-10-07) to daemon-core/src/profile_budget.rs, daemon-core/src/upload_ledger.rs and fabric-libp2p/src/nar.rs, which overlap these budget gates and possibly TASK-308.7. `just live-overhead realise` reports declined_busy per run.
 
 Candidate root cause filed as TASK-374 (InflightMeter charges not released on dropped streams, Kimi 3.1 review 2026-12-14).
+
+2026-12-16: the InflightMeter leak theory (TASK-374) is RULED OUT - the meter is fetch-side, per-transfer, feeds no gate. Most plausible cause: the upload-rate shaper (128 MiB/1 s window) tripping on 248 MiB closures over the fast tunnel; the repeat variance (0/41, 22/41, 39/39 declined) matches a window-boundary trip. Next: TASK-311 AC#1 (expose declined_busy vs refused_upload_rate on the deployed hosts / a run with --status-listen) and consider making the shaper budget refill per-transfer rather than a tumbling window.
 <!-- SECTION:NOTES:END -->
