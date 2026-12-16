@@ -203,6 +203,11 @@ Standing test topologies (settled, round 4, owner):
   other arm is at or below direct. Evidence: evidence/task-347/RESULTS.md.
   Removing the exception needs a protocol change (batch asks or a
   holdings-freshness signal), tracked as a task, not a shortcut.
+  (Owner, 2026-12-16, second confirmation: the GOAL WORDING itself is relaxed
+  to this carve-out - "at or below direct in every arm except cold no-peer,
+  bounded at ~2%, once per path per hour" - after the 302 handoff lever was
+  implemented, measured WORSE (103%), and reverted; the 2% is proven to be
+  the cost of giving the peer a real chance on the ~40 shared-dep paths.)
 - A daemon started with empty state can resolve claims via the DHT
   and fetch from peers on its first request — no warm-up requirement.
 - **Additive invariant, precisely**: the daemon advertises correct
