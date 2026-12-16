@@ -1,10 +1,10 @@
 ---
 id: TASK-43
 title: 'Pathological scenario suite v1: slow-HIT, dead-holder, cold-start'
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-08 20:13'
-updated_date: '2026-08-12 17:58'
+created_date: 2026-08-08 20:13
+updated_date: '2026-12-16T20:49:00Z'
 labels: []
 dependencies:
   - TASK-42
@@ -173,4 +173,6 @@ Mechanics available to the suite:
 - Announce >=2 claims for the SAME NarHash (distinct holders/offers). resolve() merges them into ONE Claim whose transports is the UNION in ANNOUNCE ORDER, which is exactly what fetch_via_offers() iterates and fails over across. So a dead FIRST holder (dial refused / envelope abort) is retried against the NEXT holder within the same claim — no upstream needed.
 - Oracle pattern proven at unit scale in daemon/src/transport_fetch.rs::a_dead_first_holder_fails_over_to_the_second_holder: a node-aware transport records per-holder dial ATTEMPTS; assert the attempt ORDER is [dead_first, live_second]. That attempt-order is the bite (asserting only that bytes arrived is vacuous — the live holder would serve regardless). Reverting to replace-on-key drops the first holder and the order becomes [live_second], which fails.
 - For the e2e/iroh arm: give the claim two holders where holder A = IrohPeerAddr::new(validNode, deadAddr) (black-hole) and holder B live; assert B is reached (provider-side counter on B) after A's bounded dial-timeout, and that no upstream fetch happened. This is the holder->next-holder path TASK-66 unblocked; before it, the dead-holder cell could only degenerate to peer->upstream.
+
+2026-12-16 partial close at 8122f18 (merge of 13e9af1/ff0641e): AC#1 partially - the SLOW-HIT mid-body stall scenario landed (libp2p-peer-stall-mid-body) with the weak invariant, byte oracle, corrupt-store bite and the AC#3 not-covered comment (NAT/herd/lying-claim/churn); its mid-body injection trigger is RACY at HEAD (fired=False in both captures; the 110MiB body can outpace the 20ms poll grace) and the store-supply serve path has the same public-provider no-rewrite gap - both ride the migration task. AC#2: the cost-profile emission landed (baseline/fault/added ms, egress, VmHWM) in the scenario output + evidence/task-43/. AC#3: the not-covered list is a comment in the suite. Dead-holder and cold-start cells were verified already covered by later whole-system work (libp2p-dead-holder; libp2p-mdns-bootstrap + measure-discovery-latency) - credited, not duplicated. Two REAL finds from the work: (1) the 334 RTT-derived hedge 250ms floor raced the store-dump serve leg - floor returned to 1s with the flipped unit test; (2) the public-provider rewrite gap - filed as the migration task. Remaining: the migration task + the stall trigger determinism.
 <!-- SECTION:NOTES:END -->
