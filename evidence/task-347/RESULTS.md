@@ -117,3 +117,20 @@ direct, from the daemon journal's NARINFO-SERVE spans). The delegation idea (404
 narinfo when holdings prove no holder) would remove this but is UNSAFE for the custom-lag
 case (TASK-387's holdings-lag recovery) - needs a trusted-absence tri-state first.
 Invalid runs at load >= 12 are recorded above and in the 2026-12-15 evening section.
+
+## 2026-12-16 final: after TASK-396 (proven-absent delegation)
+Paired cold mpv none on landed master: rounds [124*,104,103,101,106] (*load spike to 9
+mid-run; user builds), and the landing measurement [102,102,103,102,103] at load 5-7 -
+cold median 102%. WARM none: 99-100% (Nix's negative narinfo cache takes the daemon out of
+warm entirely; the cold cost is paid once per path per hour). Phase shape after delegation:
+the daemon answers 182 fast loopback 404s and touches NOTHING else - Nix fetches narinfo
+and NAR from the upstream itself; nar_via_daemon 0, daemon upstream narinfos ~0 (canary
+only), NAR start gap 84-130 ms (direct ~60 ms).
+
+CONCLUSION: the daemon-side levers are exhausted - zero NAR bytes, no double fetches, no
+relay on the no-peer path. The remaining cold 1-4% per round is inside NIX: 182 loopback
+404 requests, its per-path second-substituter processing and sqlite negative-cache inserts
+for having ANY first substituter configured. The only way to make cold-none literally
+100% is to put the upstream first in Nix's substituter order - which sacrifices the peer
+win (full arm 57-62%) and thus the product. Warm is at/below direct; full peer is a 40+%
+win; frozen/none cold are within 1-4% once per path per hour.
