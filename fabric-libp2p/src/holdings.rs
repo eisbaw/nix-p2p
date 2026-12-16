@@ -1974,4 +1974,547 @@ mod tests {
         assert_eq!(receiver.may_hold_store(&peer, LATER), Some(true));
         assert_eq!(receiver.generation(&peer), Some(1));
     }
+
+    // ---- Stateful sequence property tests (honour PROPTEST_CASES) -----------
+
+    fn prop_runner() -> proptest::test_runner::TestRunner {
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .unwrap_or(64);
+        let config = Config {
+            cases,
+            failure_persistence: None,
+            ..Config::default()
+        };
+        if std::env::var_os("PROPTEST_FREE_SEED").is_some() {
+            TestRunner::new(config)
+        } else {
+            TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha))
+        }
+    }
+
+    const PROP_STORES: [&str; 6] = [
+        "0123456789abcdfghijklmnpqrsvwxyz",
+        "1123456789abcdfghijklmnpqrsvwxyz",
+        "2123456789abcdfghijklmnpqrsvwxyz",
+        "3123456789abcdfghijklmnpqrsvwxyz",
+        "4123456789abcdfghijklmnpqrsvwxyz",
+        "5123456789abcdfghijklmnpqrsvwxyz",
+    ];
+
+    fn prop_nar_hash(idx: usize) -> [u8; 32] {
+        let mut h = [0u8; 32];
+        h[0] = idx as u8;
+        h[31] = (idx as u8).wrapping_mul(37).wrapping_add(11);
+        h
+    }
+
+    fn bits_to_store_fps(mask: u8) -> BTreeSet<u64> {
+        (0..PROP_STORES.len())
+            .filter(|i| (mask & (1u8 << i)) != 0)
+            .map(|i| store_fingerprint(PROP_STORES[i]))
+            .collect()
+    }
+
+    fn bits_to_nar_fps(mask: u8) -> BTreeSet<u64> {
+        (0..PROP_STORES.len())
+            .filter(|i| (mask & (1u8 << i)) != 0)
+            .map(|i| nar_fingerprint(&prop_nar_hash(i)))
+            .collect()
+    }
+
+    #[derive(Debug, Clone)]
+    enum DeltaBaseKind {
+        Matching,
+        Stale(u64),
+        Future(u64),
+    }
+
+    #[derive(Debug, Clone)]
+    enum HoldingsAction {
+        Full {
+            peer: usize,
+            bloom: bool,
+            generation: u64,
+            store_quiet: bool,
+            store_bits: u8,
+            nar_bits: u8,
+            custom_bits: u8,
+        },
+        Delta {
+            peer: usize,
+            base_kind: DeltaBaseKind,
+            step: u64,
+            store_quiet: bool,
+            store_add: u8,
+            store_rem: u8,
+            nar_add: u8,
+            nar_rem: u8,
+            custom_add: u8,
+            custom_rem: u8,
+        },
+        Retain {
+            keep_mask: u8,
+        },
+    }
+
+    #[derive(Debug, Clone)]
+    struct ModelPeer {
+        generation: u64,
+        store_quiet: bool,
+        encoding: HoldingsEncoding,
+        store: BTreeSet<u64>,
+        nar: BTreeSet<u64>,
+        custom: BTreeSet<u64>,
+    }
+
+    fn holdings_action_strategy() -> impl proptest::strategy::Strategy<Value = HoldingsAction> {
+        use proptest::prelude::*;
+        let full = (
+            0usize..5,
+            any::<bool>(),
+            1u64..=12,
+            any::<bool>(),
+            0u8..64,
+            0u8..64,
+            0u8..64,
+        )
+            .prop_map(
+                |(peer, bloom, generation, store_quiet, store_bits, nar_bits, custom_bits)| {
+                    HoldingsAction::Full {
+                        peer,
+                        bloom,
+                        generation,
+                        store_quiet,
+                        store_bits,
+                        nar_bits,
+                        custom_bits,
+                    }
+                },
+            );
+        let base_kind = prop_oneof![
+            3 => Just(DeltaBaseKind::Matching),
+            2 => (1u64..=5).prop_map(DeltaBaseKind::Stale),
+            2 => (1u64..=5).prop_map(DeltaBaseKind::Future),
+        ];
+        let delta = (
+            0usize..5,
+            base_kind,
+            0u64..=4,
+            any::<bool>(),
+            (0u8..64, 0u8..64, 0u8..64, 0u8..64, 0u8..64, 0u8..64),
+        )
+            .prop_map(
+                |(
+                    peer,
+                    base_kind,
+                    step,
+                    store_quiet,
+                    (store_add, store_rem, nar_add, nar_rem, custom_add, custom_rem),
+                )| {
+                    HoldingsAction::Delta {
+                        peer,
+                        base_kind,
+                        step,
+                        store_quiet,
+                        store_add,
+                        store_rem,
+                        nar_add,
+                        nar_rem,
+                        custom_add,
+                        custom_rem,
+                    }
+                },
+            );
+        let retain = (0u8..32).prop_map(|keep_mask| HoldingsAction::Retain { keep_mask });
+        prop_oneof![
+            4 => full,
+            4 => delta,
+            2 => retain,
+        ]
+    }
+
+    #[test]
+    fn prop_peer_holdings_stateful_sequences_preserve_invariants() {
+        use proptest::prelude::*;
+        let strategy = prop::collection::vec(holdings_action_strategy(), 1..=35);
+        prop_runner()
+            .run(&strategy, |actions| {
+                let peers: Vec<PeerId> = (0..5).map(|_| PeerId::random()).collect();
+                let unknown_peer = PeerId::random();
+                let receiver = PeerHoldings::default();
+                let mut model: HashMap<PeerId, ModelPeer> = HashMap::new();
+
+                for action in actions {
+                    match action {
+                        HoldingsAction::Full {
+                            peer,
+                            bloom,
+                            generation,
+                            store_quiet,
+                            store_bits,
+                            nar_bits,
+                            custom_bits,
+                        } => {
+                            let peer_id = peers[peer];
+                            let encoding = if bloom {
+                                HoldingsEncoding::Bloom
+                            } else {
+                                HoldingsEncoding::Exact
+                            };
+                            let store = bits_to_store_fps(store_bits);
+                            let nar = bits_to_nar_fps(nar_bits);
+                            let custom = bits_to_store_fps(custom_bits);
+                            let msg = HoldingsMessage::Full {
+                                generation,
+                                store_quiet,
+                                store: HoldingsSet::build(encoding, &store),
+                                nar: HoldingsSet::build(encoding, &nar),
+                                custom: HoldingsSet::build(encoding, &custom),
+                            };
+                            let decoded = HoldingsMessage::decode(&msg.encode())
+                                .map_err(|e| TestCaseError::fail(format!("decode full: {e}")))?;
+                            prop_assert_eq!(&decoded, &msg);
+                            let ack = receiver.apply(peer_id, decoded);
+                            prop_assert_eq!(ack, generation);
+                            model.insert(
+                                peer_id,
+                                ModelPeer {
+                                    generation,
+                                    store_quiet,
+                                    encoding,
+                                    store,
+                                    nar,
+                                    custom,
+                                },
+                            );
+                        }
+                        HoldingsAction::Delta {
+                            peer,
+                            base_kind,
+                            step,
+                            store_quiet,
+                            store_add,
+                            store_rem,
+                            nar_add,
+                            nar_rem,
+                            custom_add,
+                            custom_rem,
+                        } => {
+                            let peer_id = peers[peer];
+                            let cur_gen = model.get(&peer_id).map(|m| m.generation);
+                            let base = match (cur_gen, base_kind) {
+                                (Some(g), DeltaBaseKind::Matching) => g,
+                                (Some(g), DeltaBaseKind::Stale(d)) => g.saturating_sub(d),
+                                (Some(g), DeltaBaseKind::Future(d)) => g + d,
+                                (None, DeltaBaseKind::Matching) => 1,
+                                (None, DeltaBaseKind::Stale(d)) => d,
+                                (None, DeltaBaseKind::Future(d)) => d + 1,
+                            };
+                            let effective_step = if base == 0 { step.max(1) } else { step };
+                            let generation = base + effective_step;
+                            let delta = if effective_step == 0 {
+                                HoldingsDelta::default()
+                            } else {
+                                HoldingsDelta {
+                                    store_added: bits_to_store_fps(store_add).into_iter().collect(),
+                                    store_removed: bits_to_store_fps(store_rem)
+                                        .into_iter()
+                                        .collect(),
+                                    nar_added: bits_to_nar_fps(nar_add).into_iter().collect(),
+                                    nar_removed: bits_to_nar_fps(nar_rem).into_iter().collect(),
+                                    custom_added: bits_to_store_fps(custom_add)
+                                        .into_iter()
+                                        .collect(),
+                                    custom_removed: bits_to_store_fps(custom_rem)
+                                        .into_iter()
+                                        .collect(),
+                                }
+                            };
+                            let msg = HoldingsMessage::Delta {
+                                base,
+                                generation,
+                                store_quiet,
+                                delta: delta.clone(),
+                            };
+                            let decoded = HoldingsMessage::decode(&msg.encode())
+                                .map_err(|e| TestCaseError::fail(format!("decode delta: {e}")))?;
+                            prop_assert_eq!(&decoded, &msg);
+                            let ack = receiver.apply(peer_id, decoded);
+
+                            match model.get_mut(&peer_id) {
+                                None => {
+                                    prop_assert_eq!(ack, 0);
+                                }
+                                Some(m) if m.generation != base => {
+                                    // Out-of-order / stale delta is ignored; ack stays at current generation.
+                                    prop_assert_eq!(ack, m.generation);
+                                }
+                                Some(m) if effective_step == 0 => {
+                                    // In-sync keepalive updates store_quiet only.
+                                    prop_assert_eq!(ack, m.generation);
+                                    m.store_quiet = store_quiet;
+                                }
+                                Some(m) => {
+                                    prop_assert_eq!(ack, generation);
+                                    m.generation = generation;
+                                    m.store_quiet = store_quiet;
+                                    match m.encoding {
+                                        HoldingsEncoding::Exact => {
+                                            m.store.extend(&delta.store_added);
+                                            for r in &delta.store_removed {
+                                                m.store.remove(r);
+                                            }
+                                            m.nar.extend(&delta.nar_added);
+                                            for r in &delta.nar_removed {
+                                                m.nar.remove(r);
+                                            }
+                                            m.custom.extend(&delta.custom_added);
+                                            for r in &delta.custom_removed {
+                                                m.custom.remove(r);
+                                            }
+                                        }
+                                        HoldingsEncoding::Bloom => {
+                                            // Bloom inserts additions and never forgets until next Full.
+                                            m.store.extend(&delta.store_added);
+                                            m.nar.extend(&delta.nar_added);
+                                            m.custom.extend(&delta.custom_added);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HoldingsAction::Retain { keep_mask } => {
+                            let kept: BTreeSet<PeerId> = (0..peers.len())
+                                .filter(|i| (keep_mask & (1u8 << i)) != 0)
+                                .map(|i| peers[i])
+                                .collect();
+                            receiver.retain(|p| kept.contains(p));
+                            model.retain(|p, _| kept.contains(p));
+                        }
+                    }
+
+                    // Check invariants after every single step.
+                    prop_assert_eq!(receiver.footprint().0, model.len());
+                    prop_assert!(receiver.footprint().1 <= MAX_HOLDINGS_BYTES_TOTAL);
+
+                    // Permanently unknown peer always yields None.
+                    prop_assert_eq!(receiver.generation(&unknown_peer), None);
+                    prop_assert_eq!(receiver.store_quiet(&unknown_peer), None);
+                    prop_assert_eq!(receiver.may_hold_store(&unknown_peer, PROP_STORES[0]), None);
+                    prop_assert_eq!(
+                        receiver.may_hold_nar(&unknown_peer, &prop_nar_hash(0)),
+                        None
+                    );
+
+                    for peer_id in &peers {
+                        match model.get(peer_id) {
+                            None => {
+                                prop_assert_eq!(receiver.generation(peer_id), None);
+                                prop_assert_eq!(receiver.store_quiet(peer_id), None);
+                                for (idx, store_hash) in PROP_STORES.iter().enumerate() {
+                                    prop_assert_eq!(
+                                        receiver.may_hold_store(peer_id, store_hash),
+                                        None
+                                    );
+                                    prop_assert_eq!(
+                                        receiver.may_be_custom(peer_id, store_hash),
+                                        None
+                                    );
+                                    prop_assert_eq!(
+                                        receiver.may_hold_nar(peer_id, &prop_nar_hash(idx)),
+                                        None
+                                    );
+                                }
+                            }
+                            Some(m) => {
+                                prop_assert_eq!(receiver.generation(peer_id), Some(m.generation));
+                                prop_assert_eq!(receiver.store_quiet(peer_id), Some(m.store_quiet));
+                                for (idx, store_hash) in PROP_STORES.iter().enumerate() {
+                                    let sfp = store_fingerprint(store_hash);
+                                    let nfp = nar_fingerprint(&prop_nar_hash(idx));
+                                    let held_store = m.store.contains(&sfp);
+                                    let held_custom = m.custom.contains(&sfp);
+                                    let held_nar = m.nar.contains(&nfp);
+                                    match m.encoding {
+                                        HoldingsEncoding::Exact => {
+                                            prop_assert_eq!(
+                                                receiver.may_hold_store(peer_id, store_hash),
+                                                Some(held_store)
+                                            );
+                                            prop_assert_eq!(
+                                                receiver.may_be_custom(peer_id, store_hash),
+                                                Some(held_custom)
+                                            );
+                                            prop_assert_eq!(
+                                                receiver.may_hold_nar(peer_id, &prop_nar_hash(idx)),
+                                                Some(held_nar)
+                                            );
+                                        }
+                                        HoldingsEncoding::Bloom => {
+                                            if held_store {
+                                                prop_assert_eq!(
+                                                    receiver.may_hold_store(peer_id, store_hash),
+                                                    Some(true)
+                                                );
+                                            }
+                                            if held_custom {
+                                                prop_assert_eq!(
+                                                    receiver.may_be_custom(peer_id, store_hash),
+                                                    Some(true)
+                                                );
+                                            }
+                                            if held_nar {
+                                                prop_assert_eq!(
+                                                    receiver
+                                                        .may_hold_nar(peer_id, &prop_nar_hash(idx)),
+                                                    Some(true)
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // known_custom_store: >=1 peer names it AND every naming peer lists it custom.
+                    let all_exact = model
+                        .values()
+                        .all(|m| m.encoding == HoldingsEncoding::Exact);
+                    for store_hash in PROP_STORES {
+                        let sfp = store_fingerprint(store_hash);
+                        let any_naming = model
+                            .keys()
+                            .any(|p| receiver.may_hold_store(p, store_hash) == Some(true));
+                        let every_naming_custom = model.keys().all(|p| {
+                            receiver.may_hold_store(p, store_hash) != Some(true)
+                                || receiver.may_be_custom(p, store_hash) == Some(true)
+                        });
+                        prop_assert_eq!(
+                            receiver.known_custom_store(store_hash),
+                            any_naming && every_naming_custom
+                        );
+                        // One Exact public holder always vetoes known_custom_store.
+                        let exact_public_veto = model.values().any(|m| {
+                            m.encoding == HoldingsEncoding::Exact
+                                && m.store.contains(&sfp)
+                                && !m.custom.contains(&sfp)
+                        });
+                        if exact_public_veto {
+                            prop_assert!(!receiver.known_custom_store(store_hash));
+                        }
+                        if all_exact {
+                            let model_any = model.values().any(|m| m.store.contains(&sfp));
+                            let model_all_custom = model
+                                .values()
+                                .all(|m| !m.store.contains(&sfp) || m.custom.contains(&sfp));
+                            prop_assert_eq!(
+                                receiver.known_custom_store(store_hash),
+                                model_any && model_all_custom
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_peer_holdings_publisher_churn_and_replayed_deltas() {
+        use proptest::prelude::*;
+        let step_strategy = (
+            0u8..64,
+            0u8..64,
+            0u8..64,
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+        );
+        let strategy = (any::<bool>(), prop::collection::vec(step_strategy, 1..=30));
+        prop_runner()
+            .run(&strategy, |(use_bloom, steps)| {
+                let encoding = if use_bloom {
+                    HoldingsEncoding::Bloom
+                } else {
+                    HoldingsEncoding::Exact
+                };
+                let peer = PeerId::random();
+                let receiver = PeerHoldings::default();
+                let mut publisher = HoldingsPublisher::new(encoding);
+                let mut acked = 0u64;
+                let mut seen_deltas: Vec<HoldingsMessage> = Vec::new();
+
+                for (store_bits, nar_bits, custom_bits, store_quiet, lose_ack, replay_stale) in
+                    steps
+                {
+                    let snap = LocalHoldings {
+                        store: bits_to_store_fps(store_bits),
+                        nar: bits_to_nar_fps(nar_bits),
+                        custom: bits_to_store_fps(custom_bits),
+                        store_quiet,
+                    };
+                    publisher.update(snap.clone());
+                    if let Some(msg) = publisher.message_for(acked) {
+                        let decoded = HoldingsMessage::decode(&msg.encode())
+                            .map_err(|e| TestCaseError::fail(format!("decode: {e}")))?;
+                        if matches!(decoded, HoldingsMessage::Delta { .. }) {
+                            seen_deltas.push(decoded.clone());
+                        }
+                        let ack = receiver.apply(peer, decoded);
+                        if !lose_ack {
+                            acked = ack;
+                        }
+                        if ack == publisher.generation() {
+                            prop_assert_eq!(receiver.store_quiet(&peer), Some(store_quiet));
+                            for (idx, store_hash) in PROP_STORES.iter().enumerate() {
+                                let sfp = store_fingerprint(store_hash);
+                                let nfp = nar_fingerprint(&prop_nar_hash(idx));
+                                if snap.store.contains(&sfp) {
+                                    prop_assert_eq!(
+                                        receiver.may_hold_store(&peer, store_hash),
+                                        Some(true)
+                                    );
+                                }
+                                if snap.nar.contains(&nfp) {
+                                    prop_assert_eq!(
+                                        receiver.may_hold_nar(&peer, &prop_nar_hash(idx)),
+                                        Some(true)
+                                    );
+                                }
+                                if encoding == HoldingsEncoding::Exact {
+                                    prop_assert_eq!(
+                                        receiver.may_hold_store(&peer, store_hash),
+                                        Some(snap.store.contains(&sfp))
+                                    );
+                                    prop_assert_eq!(
+                                        receiver.may_be_custom(&peer, store_hash),
+                                        Some(snap.custom.contains(&sfp))
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Replaying an older delta must never regress generation or flip store_quiet.
+                    if replay_stale
+                        && let Some(old_delta) = seen_deltas.first()
+                        && let Some(cur_gen) = receiver.generation(&peer)
+                        && let HoldingsMessage::Delta { base, .. } = old_delta
+                        && *base < cur_gen
+                    {
+                        let cur_quiet = receiver.store_quiet(&peer);
+                        let stale_ack = receiver.apply(peer, old_delta.clone());
+                        prop_assert_eq!(stale_ack, cur_gen);
+                        prop_assert_eq!(receiver.generation(&peer), Some(cur_gen));
+                        prop_assert_eq!(receiver.store_quiet(&peer), cur_quiet);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
 }

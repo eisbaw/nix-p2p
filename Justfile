@@ -119,6 +119,11 @@ ruff-check: _python
 ruff-format-check: _python
     ruff format --check scripts
 
+# Guard: no Rust proptest hardcodes `cases` ignoring PROPTEST_CASES.
+check-proptest: _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/check-proptest-cases.py --self-test
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/check-proptest-cases.py
+
 # The vendored `mainline` client-only patch, semantically: a no_adaptive node
 # stays a client when not firewalled, and its positive control (a stock node
 # under the same condition) does promote. The `adaptive` filter selects exactly
@@ -216,7 +221,7 @@ prop *crates: _toolchain
 
 # The crates with Rust `prop_*` property tests, one per line.
 prop-crates:
-    @printf '%s\n' daemon-core peer-fabric
+    @printf '%s\n' daemon-core peer-fabric fabric-libp2p
 
 # BROAD/SLOW fuzz tier (TASK-282 AC#4, TASK-296): structured proptest fuzzers over
 # the untrusted wire/parse surfaces - the multiaddr LAN-provenance classifier, the

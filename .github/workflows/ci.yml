@@ -88,6 +88,8 @@ jobs:
           - check-nixos-substituters
           - check-ci-scenarios --self-test
           - check-ci-scenarios
+          - check-proptest-cases --self-test
+          - check-proptest-cases
     steps:
       - uses: actions/checkout@v4
       - name: Install Determinate Nix

@@ -2294,4 +2294,346 @@ mod tests {
         assert_eq!(body_of(response).await.unwrap(), b"compressed");
         assert!(narinfo.asked.lock().unwrap().is_empty());
     }
+
+    // ---- Stateful / sequence property tests (honour PROPTEST_CASES) ---------
+
+    struct ScriptedChunksBody {
+        chunks: std::collections::VecDeque<Bytes>,
+        stall_at_end: bool,
+    }
+
+    impl Body for ScriptedChunksBody {
+        type Data = Bytes;
+        type Error = io::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+            let this = self.get_mut();
+            if let Some(chunk) = this.chunks.pop_front() {
+                Poll::Ready(Some(Ok(Frame::data(chunk))))
+            } else if this.stall_at_end {
+                Poll::Pending
+            } else {
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    fn split_by_schedule(bytes: &[u8], schedule: &[usize], allow_empty: bool) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        let mut step = 0usize;
+        let mut zero_streak = 0usize;
+        while offset < bytes.len() {
+            let want = schedule[step % schedule.len()];
+            step += 1;
+            if want == 0 {
+                if allow_empty {
+                    out.push(Bytes::new());
+                }
+                zero_streak += 1;
+                if zero_streak >= schedule.len() {
+                    // Schedule of all zeros: deliver remaining bytes so progress is guaranteed.
+                    out.push(Bytes::copy_from_slice(&bytes[offset..]));
+                    break;
+                }
+                continue;
+            }
+            zero_streak = 0;
+            let end = (offset + want).min(bytes.len());
+            out.push(Bytes::copy_from_slice(&bytes[offset..end]));
+            offset = end;
+        }
+        if allow_empty && bytes.is_empty() && schedule.contains(&0) {
+            out.push(Bytes::new());
+        }
+        out
+    }
+
+    struct ScriptedPeer(Mutex<Option<ScriptedChunksBody>>);
+
+    #[async_trait]
+    impl NarSource for ScriptedPeer {
+        async fn resolve(
+            &self,
+            _: &NarKey,
+            _: Option<u64>,
+        ) -> Result<UpstreamResponse, SourceError> {
+            let body = self
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .expect("scripted peer resolved once");
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: http::HeaderMap::new(),
+                body: body.boxed(),
+            })
+        }
+    }
+
+    #[test]
+    fn prop_verified_raw_body_arbitrary_chunking_verifies_and_ends_authoritatively() {
+        use proptest::prelude::*;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let strategy = (
+            prop::collection::vec(any::<u8>(), 0..=4096),
+            prop::collection::vec(0usize..=512, 1..=16),
+        );
+        crate::prop_support::runner()
+            .run(&strategy, |(raw, schedule)| {
+                let chunks = split_by_schedule(&raw, &schedule, true);
+                let inner = ScriptedChunksBody {
+                    chunks: chunks.into(),
+                    stall_at_end: false,
+                }
+                .boxed();
+                let resp = verified(
+                    UpstreamResponse {
+                        status: 200,
+                        headers: http::HeaderMap::new(),
+                        body: inner,
+                    },
+                    nar_hash(&raw),
+                    raw.len() as u64,
+                );
+                rt.block_on(async {
+                    let mut body = resp.body;
+                    let mut out = Vec::with_capacity(raw.len());
+                    while let Some(frame) = body.frame().await {
+                        let data = frame
+                            .map_err(|e| TestCaseError::fail(format!("valid NAR failed: {e}")))?
+                            .into_data()
+                            .expect("data frame");
+                        out.extend_from_slice(&data);
+                        if out.len() == raw.len() {
+                            prop_assert!(
+                                body.is_end_stream(),
+                                "final chunk must end stream authoritatively"
+                            );
+                        } else {
+                            prop_assert!(!body.is_end_stream());
+                        }
+                    }
+                    prop_assert_eq!(out, raw);
+                    prop_assert!(body.is_end_stream());
+                    Ok(())
+                })
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_verified_raw_body_rejects_any_single_byte_corruption() {
+        use proptest::prelude::*;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let strategy = (
+            prop::collection::vec(any::<u8>(), 1..=4096),
+            any::<prop::sample::Index>(),
+            1u8..=255,
+            prop::collection::vec(0usize..=512, 1..=16),
+        );
+        crate::prop_support::runner()
+            .run(&strategy, |(raw, at, xor, schedule)| {
+                let mut corrupt = raw.clone();
+                let offset = at.index(corrupt.len());
+                corrupt[offset] ^= xor;
+                let chunks = split_by_schedule(&corrupt, &schedule, true);
+                let inner = ScriptedChunksBody {
+                    chunks: chunks.into(),
+                    stall_at_end: false,
+                }
+                .boxed();
+                let resp = verified(
+                    UpstreamResponse {
+                        status: 200,
+                        headers: http::HeaderMap::new(),
+                        body: inner,
+                    },
+                    nar_hash(&raw),
+                    raw.len() as u64,
+                );
+                rt.block_on(async {
+                    let mut body = resp.body;
+                    let mut got = Vec::new();
+                    let mut err = None;
+                    while let Some(frame) = body.frame().await {
+                        match frame {
+                            Ok(f) => got.extend_from_slice(&f.into_data().unwrap_or_default()),
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    prop_assert!(
+                        err.is_some(),
+                        "1-byte corruption at offset {offset} of {} bytes must be rejected",
+                        raw.len()
+                    );
+                    prop_assert!(
+                        got.len() < raw.len(),
+                        "corruption must be rejected before full delivery ({} of {} bytes)",
+                        got.len(),
+                        raw.len()
+                    );
+                    prop_assert!(body.is_end_stream());
+                    Ok(())
+                })
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_bounded_raw_peer_mid_body_continuation_is_byte_identical() {
+        use proptest::prelude::*;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let strategy = (
+            prop::collection::vec(any::<u8>(), 1..=4096),
+            any::<prop::sample::Index>(),
+            prop::collection::vec(0usize..=512, 1..=12),
+            0u8..3,
+            prop::option::of((any::<prop::sample::Index>(), 1u8..=255)),
+        );
+        crate::prop_support::runner()
+            .run(
+                &strategy,
+                |(raw, stall_idx, schedule, codec_choice, corrupt_prefix)| {
+                    let stall_at = stall_idx.index(raw.len() + 1);
+                    let mut prefix = raw[..stall_at].to_vec();
+                    let first_nonempty_len = split_by_schedule(&prefix, &schedule, false)
+                        .first()
+                        .map_or(0, Bytes::len);
+                    let (prefix_corrupted, corrupt_in_first_chunk) =
+                        if let Some((at, xor)) = corrupt_prefix
+                            && stall_at > 0
+                        {
+                            let idx = at.index(stall_at);
+                            prefix[idx] ^= xor;
+                            (true, idx < first_nonempty_len)
+                        } else {
+                            (false, false)
+                        };
+                    let prefix_chunks = split_by_schedule(&prefix, &schedule, true);
+                    let single_full_chunk = stall_at == raw.len()
+                        && prefix_chunks.iter().filter(|c| !c.is_empty()).count() == 1;
+                    let (url, compression, file_bytes) = match codec_choice {
+                        0 => ("nar/f.nar", "none", raw.clone()),
+                        1 => ("nar/f.nar.zst", "zstd", zstd_of(&raw)),
+                        _ => ("nar/f.nar.xz", "xz", xz_of(&raw)),
+                    };
+                    let token = url.strip_prefix("nar/").unwrap().to_owned();
+                    let narinfo = Arc::new(Narinfos {
+                        body: Some(upstream_narinfo(&raw, url, compression)),
+                        asked: Mutex::new(Vec::new()),
+                    });
+                    let files = Files {
+                        token,
+                        file: file_bytes,
+                    };
+                    static PROP_STATS: std::sync::OnceLock<
+                        peer_fabric::transfer_stats::TransferStats,
+                    > = std::sync::OnceLock::new();
+                    let stats = PROP_STATS.get_or_init(peer_fabric::transfer_stats::TransferStats::new);
+                    let upstream = Arc::new(
+                        UpstreamRawNar::new(
+                            narinfo.clone(),
+                            Arc::new(files),
+                            catalog_for(&raw),
+                            Arc::new(Peer::Fails),
+                        )
+                        .with_stats(stats),
+                    );
+                    let peer = Arc::new(ScriptedPeer(Mutex::new(Some(ScriptedChunksBody {
+                        chunks: prefix_chunks.into(),
+                        stall_at_end: true,
+                    }))));
+                    let mut bounded = BoundedRawPeer::new(peer, upstream);
+                    bounded.body_idle = Duration::from_millis(50);
+
+                    rt.block_on(async {
+                        let response = bounded
+                            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+                            .await
+                            .map_err(|e| TestCaseError::fail(format!("resolve failed: {e}")))?;
+                        prop_assert_eq!(response.status, 200);
+                        let mut body = response.body;
+                        let mut got = Vec::new();
+                        let mut end: Result<(), io::Error> = Ok(());
+                        while let Some(frame) = body.frame().await {
+                            match frame {
+                                Ok(f) => {
+                                    let data = f.into_data().expect("data frame");
+                                    got.extend_from_slice(&data);
+                                    if !prefix_corrupted {
+                                        if got.len() == raw.len() {
+                                            prop_assert!(
+                                                body.is_end_stream(),
+                                                "continuation must end authoritatively at final chunk"
+                                            );
+                                        } else {
+                                            prop_assert!(!body.is_end_stream());
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    end = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if corrupt_in_first_chunk {
+                            // First chunk is always forwarded before rate projection can switch
+                            // to upstream, so corruption there must always be rejected early.
+                            prop_assert!(
+                                end.is_err(),
+                                "corrupted first peer chunk before stall at {stall_at} must fail"
+                            );
+                            prop_assert!(
+                                got.len() < raw.len(),
+                                "corrupted prefix must fail before delivering full NAR"
+                            );
+                        } else if prefix_corrupted {
+                            // Later corruption either gets forwarded and rejected before completion,
+                            // or rate projection cuts off the peer earlier and upstream delivers
+                            // the uncorrupted bytes - never a clean delivery of corrupt bytes.
+                            match end {
+                                Err(_) => prop_assert!(got.len() < raw.len()),
+                                Ok(()) => prop_assert_eq!(&got, &raw),
+                            }
+                        } else {
+                            end.map_err(|e| {
+                                TestCaseError::fail(format!(
+                                    "continuation at offset {stall_at}/{} failed: {e}",
+                                    raw.len()
+                                ))
+                            })?;
+                            prop_assert_eq!(&got, &raw);
+                            prop_assert!(body.is_end_stream());
+                            if single_full_chunk {
+                                prop_assert!(
+                                    narinfo.asked.lock().unwrap().is_empty(),
+                                    "peer sending full NAR before stalling must not ask upstream"
+                                );
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .unwrap();
+    }
 }
