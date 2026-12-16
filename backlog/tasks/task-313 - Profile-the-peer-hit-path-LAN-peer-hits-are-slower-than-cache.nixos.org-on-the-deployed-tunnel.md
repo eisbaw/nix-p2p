@@ -5,7 +5,8 @@ title: >-
   the deployed tunnel
 status: To Do
 assignee: []
-created_date: '2026-10-07 05:18'
+created_date: 2026-10-07 05:18
+updated_date: '2026-12-16T17:02:00Z'
 labels:
   - performance
   - lan
@@ -38,3 +39,9 @@ Goal: a hit should never be slower than the CDN on a link at least as fast as th
 - [ ] #1 Per-hit time is broken into lookup, dial/route, provider regeneration, compression, transfer and consumer verification, using integer-ms tracing at each boundary, on a real two-host run.
 - [ ] #2 The dominant cost is identified and either fixed or filed as a follow-up with numbers; docs/profiling.md records the breakdown.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-16: AC#1 effectively satisfied by log-based attribution (no code change needed) - the boundary timings already present in the logs isolated the warm hiccup to a decline->kad-recovery hole; see TASK-311 notes for the chain. AC#2: docs/profiling.md still needs the breakdown write-up; the dominant cost identified is the ~250ms kad get_providers on decline recovery (not lookup/dial/compress/transfer, which read 1-18ms each).
+<!-- SECTION:NOTES:END -->
