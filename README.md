@@ -14,7 +14,7 @@ One mechanism, three uses: trustless CDN offload, a LAN cache with no server, an
 
 ![How one store path is substituted: Nix asks the localhost daemon; the narinfo comes from cache.nixos.org with its signed fields kept; the NAR comes from a peer found on the libp2p-kad DHT, verified per leaf with BLAKE3/Bao, or from cache.nixos.org on a miss; Nix checks the signature and NarHash itself](docs/assets/fetch.svg)
 
-> **Research prototype.** No production deployment and no real public peer network. NAT and relay are proven only on container and VM NAT. On transport bytes, peers supplement the CDN at near-parity; they do not beat it. Speed is an open question. Details: [docs/overview.md](docs/overview.md#does-this-help).
+> **Research prototype.** No public internet peer network yet; NAT and relay are proven only on container and VM NAT. On a **local LAN** (`lan-share`), speed is measured and gated on real NixOS VM closures (`mpv`, 182 paths): a full LAN peer finishes in **48–59% of direct** (1.7–2× faster), a half-held peer in **73–76%**, and cold/warm no-peer or frozen-peer arms stay at parity (**99–102%**). On transport bytes, peers supplement the CDN at near-parity (~1.02×); public-WAN speed remains open. Details: [docs/overview.md](docs/overview.md#does-this-help).
 
 ## Quick start
 
@@ -82,7 +82,7 @@ services.nix-p2p = {
 ```
 
 - `upstream-only`: no serving, no announcing, no DHT, no discovery traffic.
-- `lan-share`: serve LAN peers and find theirs; mDNS on, so the node announces its presence on the local link (`libp2p.mdns = false` declines).
+- `lan-share`: serve LAN peers and find theirs; mDNS on (`libp2p.mdns = false` declines). Peers exchange holdings over the LAN so absent paths delegate straight to Nix's upstream substituter in RAM, and plain key-less peers offload compressed public NARs with zero origin NAR bytes.
 - A profile that contradicts an explicit flag fails closed at startup.
 - Serving costs no disk: a NAR is regenerated from `/nix/store` on demand.
 
@@ -90,9 +90,9 @@ More: [docs/usage.md](docs/usage.md), [custom builds](docs/lan-custom-builds.md)
 
 ## Status
 
-- Works across containers and VMs: kad discovery, address resolution with nothing injected, Bao-authenticated streaming transfer, byte-identical delivery to a real `nix build`, multi-provider fail-over, upstream fallback on a miss.
-- Works: zero-config same-pin LAN sharing, LAN custom-build sharing, the sharing profiles, a NixOS module and VM tests.
-- Not yet: a public swarm at scale, residential NAT hole-punching, authenticated private pools.
+- Works across containers and VMs: kad discovery, address resolution with nothing injected, Bao-authenticated streaming transfer, byte-identical delivery to a real `nix build`, multi-provider fail-over, mid-transfer peer kill/stall continuation from upstream, and upstream fallback on a miss.
+- Works: zero-config same-pin LAN sharing (including key-less compressed public offload), LAN custom-build sharing, the sharing profiles, a NixOS module, VM tournaments (`just vm-tournament`), and the fail-closed LAN overhead gate (`just lan-overhead`).
+- Not yet: a public internet swarm at scale, residential NAT hole-punching, authenticated private pools.
 
 Full inventory: [docs/status.md](docs/status.md).
 
@@ -103,14 +103,15 @@ just                 # list recipes
 just build           # cargo build, all targets
 just cargo-test      # unit, multi-node and property tests (fixed seed)
 just e2e-list        # rootless-podman end-to-end scenarios
+just lan-overhead    # fail-closed LAN performance gate (full, healthy, unreachable, control)
 just fuzz-smoke      # structured fuzzing; `just fuzz` is the coverage-guided tier
 ```
 
-CI runs each recipe as its own job, in parallel ([.gitlab-ci.yml](.gitlab-ci.yml)). Every recipe, test kind and the slow tier: [docs/development.md](docs/development.md).
+CI runs each recipe as its own job, in parallel ([.github/workflows/ci.yml](.github/workflows/ci.yml), [.gitlab-ci.yml](.gitlab-ci.yml)). Every recipe, test kind and the slow tier: [docs/development.md](docs/development.md).
 
 ## Documentation
 
-- [Overview](docs/overview.md): the why, the three uses, whether it helps (measured bytes, open speed question), references.
+- [Overview](docs/overview.md): the why, the three uses, whether it helps (measured bytes and LAN speed, open WAN question), references.
 - [Usage](docs/usage.md): the substituter, `fallback`, the NixOS module, the profiles.
 - [Design](docs/design.md): the seams, discovery, bootstrapping, serving, the trust model.
 - [Status](docs/status.md): what works and what does not, in full.

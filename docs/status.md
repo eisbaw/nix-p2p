@@ -19,7 +19,7 @@ real `nix build`, multi-provider fail-over, and a clean upstream fallback on a m
 - **Streaming serve** — the shipped libp2p `/nar` path streams peer bytes straight to Nix with no whole-NAR RAM collector; each chunk is Bao-verified before it leaves the node, and a mid-transfer peer failure still yields a correct build via Nix's fallback to another substituter (proven against a real Nix client).
 - **Transparent substituter** — additive, with the configured client fallback policy and cache.nixos.org as a second cache; serves by regenerating NARs from `/nix/store` on demand, nothing held at rest.
 - **Zero-config org/LAN same-pin sharing** — mDNS bootstrap, cross-host serving, and a LAN↔public isolation guarantee.
-- **LAN pool decisions without a round trip** — `lan-share` peers push each other what they hold (`/lan-holdings/2`), measure each other's bandwidth, and pick peer or upstream per NAR; a frozen peer stops being a candidate within about a second of missed pings.
+- **LAN pool decisions without a round trip** — `lan-share` peers push each other what they hold (`/lan-holdings/3`, accepting `/lan-holdings/2` legacy peers, with a `store_quiet` bit so absent paths delegate straight to Nix's upstream substituter from RAM), measure each other's bandwidth, and pick peer or upstream per NAR; a frozen peer stops being a candidate within about a second of missed pings. Plain key-less `lan-share` peers also push store holdings and offload compressed public NARs.
 - **Sharing profiles** — the `upstream-only` default gives nothing away; `consume-only` / `lan-share` / `public-share` / `router` opt in; a profile that contradicts a flag fails closed at startup.
 - **Durable seeding** — a node advertising a path stays discoverable across the record TTL (periodic re-sign), not just for the first hour.
 - **Opt-in internet bootstrap** — a Mainline (BitTorrent DHT) rendezvous, strictly client, membership-only, refused under `lan-share`.
@@ -38,7 +38,7 @@ real `nix build`, multi-provider fail-over, and a clean upstream fallback on a m
 - **Proactive whole-store publication** — there is no inventory broadcast beyond a `lan-share` pool's holdings list. Opt-in custom sharing resolves a named local path on demand, including outputs built after daemon startup; static provisions and announce-after-fetch remain available.
 - **Authenticated private pools** — LAN custom signing adds an explicit metadata authority, not pool membership or a confidentiality boundary against other LAN peers.
 - **A compressed-NAR cache** (compress once, serve many) — the lever that would push peer transport bytes below on-the-fly zstd-3, toward the CDN's ratio; measured-but-deferred.
-- **A settled speed thesis** — the transport-**bytes** half is measured (peers supplement at near-parity; see [Does this help?](overview.md#does-this-help)); the **speed** half needs nix's *parallel* CDN throughput, not a single-stream sample, and stays caveated.
+- **A settled public-WAN speed thesis** — on a local LAN (`lan-share`), speed is measured and gated on real NixOS VM closures (`mpv`, 182 paths: 48–59% of direct with a full peer, 99–102% with no/frozen peer). The transport-**bytes** half is measured (peers supplement at near-parity; see [Does this help?](overview.md#does-this-help)); **public-WAN** speed still needs nix's *parallel* CDN throughput and stays caveated.
 
 The full inventory follows.
 
