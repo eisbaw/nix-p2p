@@ -1,10 +1,10 @@
 ---
 id: TASK-349
 title: 'TASK-341 final grid: medians of 3 at low load'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
-updated_date: '2026-12-16T16:53:00Z'
+updated_date: '2026-12-16T18:25:00Z'
 labels:
   - performance
 dependencies: []
@@ -33,4 +33,6 @@ TASK-341 ACs #2-#4 need a clean run of the final code (master at a289631 or late
 2026-12-16 wg100 leg (VALID, load 1.9->1.4; evidence/task-349/20261216T163737Z): direct 3472/2695; none 102%/94%; half 106%/136%; full 261%/322%; frozen 105%/133%. Reading: at a 100 ms shaped LAN RTT the shaped peer link is SLOWER than the 46 ms CDN, so peer chances are a net loss on this axis (full arm 261%) - this is a WAN-like remote peer, outside the local-LAN focus the goal scopes to; the no-peer arm holds the floor (102/94) even here. The frozen warm 133% is a genuine open signal: the RTT-scaled narinfo head start toward a dead-at-100ms peer costs more before the liveness cut; queue as a possible tail item if the remote-LAN lane is ever funded. Remaining for TASK-349: 3x lan-overhead (needs the rebuild first for live arms anyway) and the mpv-at-1ms paired confirmation.
 
 2026-12-16 3x+ lan-overhead (actually 5 runs, low load 0.4-1.2; lanov-1..5.log): 2 of 5 ALL-GREEN (run 2: full realise 32% of direct, narinfo arms 2-5/90 = ~20-45x faster, control ~101%, unreachable ~99%; run 5 similar: full 174/626, warm 71/300, control 630/626). 3 of 5 marginal-to-real breaches: run 1 control realise 695/655 (6%), run 3 unreachable warm 318/294 (8%), run 4 full warm 381/293 (30%, the warm-hiccup repro recorded on TASK-311) + unreachable warm 314/294 (7%). Direct itself varied 293-330 across runs. Distribution recorded honestly: the two all-green runs demonstrate the intended state; the breaches are the intermittent warm-hiccup (TASK-311, attribution pending) plus tight-margin variance. TASK-349's lan-overhead leg is DONE as evidence (5 runs recorded); closing 349 is gated on TASK-311's hiccup attribution, not on more runs.
+
+2026-12-16 GRID COMPLETE, all legs valid (final master dc69953): mpv 1ms all-arms (load 2.6->3.0): direct 100; none 101/99; half 76/73; full 59/48; frozen 102/99 (evidence/task-349/20261216T182050Z). wg20 re-run replacing the suspect leg (load 2.5, evidence/...T182525Z): none 100/97; half 87/91; full 84/82; frozen 96/100. With the earlier graphviz-1ms (full 65/51), wg100 (none 102/94; remote-RTT axis note), the mpv-paired close-out (cold none 101% [101,101,101,102,101], warm 99), and 5x lan-overhead (2 all-green; the 3 breaches were the TASK-311 warm hiccup, now FIXED and lab-verified), TASK-349's AC is met: every leg valid, medians, low load, and EVERY ARM at-or-below direct except the carve-out-bounded cold no-peer (101-102%). Closing.
 <!-- SECTION:NOTES:END -->

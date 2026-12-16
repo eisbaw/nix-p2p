@@ -1,10 +1,10 @@
 ---
 id: TASK-341
 title: Choose peer or upstream per NAR from measured cost
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-04T18:11:00Z'
-updated_date: '2026-12-05T00:30:00Z'
+updated_date: '2026-12-16T18:25:00Z'
 labels:
   - performance
   - lan-share
@@ -93,4 +93,6 @@ fmt ok; clippy -D warnings ok; cargo test --workspace 1183 passed 0 failed (an e
 * master 1 ms 'before' is the cached output of a high-load run (same derivation); not re-runnable without deleting the output.
 
 Cargo gates rerun on 0c3264a (code of 2de136d): fmt ok, clippy -D warnings ok, cargo test --workspace 1184 passed 0 failed, check-no-floats ok. e2e lan-custom not rerun on 2de136d.
+
+AC#2-#4 satisfied by the completed TASK-349 grid (2026-12-16, see TASK-349 notes for the full table); AC#1 was the harness itself (landed earlier). Closing.
 <!-- SECTION:NOTES:END -->
