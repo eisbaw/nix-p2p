@@ -105,7 +105,9 @@ def self_test() -> None:
             f"FAIL self-test: with the module disabled the daemon substituter must be "
             f"absent, got {subs}"
         )
-    print("  self-test [PASS] module-disabled config omits the daemon substituter (absence detected)")
+    print(
+        "  self-test [PASS] module-disabled config omits the daemon substituter (absence detected)"
+    )
 
 
 def default_upstream_scan() -> None:
