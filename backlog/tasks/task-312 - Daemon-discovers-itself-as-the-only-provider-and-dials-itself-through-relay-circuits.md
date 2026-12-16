@@ -3,10 +3,10 @@ id: TASK-312
 title: >-
   Daemon discovers itself as the only provider and dials itself through relay
   circuits
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-10-07 05:17'
-updated_date: '2026-10-07 05:32'
+created_date: 2026-10-07 05:17
+updated_date: '2026-12-16T16:29:00Z'
 labels:
   - bug
   - discovery
@@ -35,3 +35,9 @@ Observed 2026-10-07 on a deployed lan-share host. For hello (a path in the host 
 <!-- SECTION:NOTES:BEGIN -->
 Hypothesis from review, unverified: with --lan-share-custom-builds the generic announce-after-fetch is disabled and supply goes through `LanAfterFetch`, or LAN alias admission in `LocalLanMetadata::produce`, which admits and announces any local path. Either could produce the self provider record. Check these first.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Verified ALREADY FIXED on master by 76756c4 (never fetch from this node's own provider record): the rule lives at the two provider-record consumers in daemon-core/src/peer_source.rs (NAR fetch retains out self and folds only-self into the absent outcome; raw-serve worth_asking returns false for self, narinfo stays verbatim). Existing test peer_source::own_provider_record_is_never_a_source covers it. Residual noted: peer-side GC-triggered withdrawal does not exist (our stale records stay until TTL; peers serve_decline) - recorded as an open edge, no code change.
+<!-- SECTION:FINAL_SUMMARY:END -->

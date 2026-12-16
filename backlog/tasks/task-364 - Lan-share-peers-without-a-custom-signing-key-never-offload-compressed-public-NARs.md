@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
-updated_date: '2026-12-15T09:39:00Z'
+updated_date: '2026-12-16T16:29:00Z'
 labels:
   - performance
   - lan-share
@@ -33,4 +33,6 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #4). daemon-lib
 Related: TASK-354 (lone provider with consume-only peers cannot announce).
 
 Related TASK-387 (2026-12-15): unknown-vs-absent fixed on the NAR fetch path and for a starting publisher; the raw-serve decision (listed_holders treating a never-pushed peer as not holding) is unchanged, so this task's compressed-offload gap remains.
+
+2026-12-16 verification (no code change): STILL REPRODUCES. 4eea95b widened what lan_metadata peers push but the publisher gate is untouched (daemon-libp2p/src/main.rs ~1749: HoldingsSource built only from lan_metadata; a plain lan-share peer runs run_lan_holdings(None) - receive-only). The fix is bigger than 'push store holdings': may_hold_nar consults only the admitted-NAR set (admission needs the signing key), and a plain peer has no serve leg (AvailabilityIndex/CatalogNarSupplier are key-gated) - pushing positive holdings without a serve leg would advertise unreachable NARs. Also found doc drift: listed_holders doc claims never-pushed => None but code returns Some(empty). Left open, re-scoped: plain peers need an admission+serve path that does not require the custom key before any push.
 <!-- SECTION:NOTES:END -->

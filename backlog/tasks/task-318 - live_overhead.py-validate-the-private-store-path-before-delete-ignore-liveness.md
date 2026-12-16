@@ -3,9 +3,10 @@ id: TASK-318
 title: >-
   live_overhead.py: validate the private store path before --delete
   --ignore-liveness
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-03T19:12:00Z'
+updated_date: '2026-12-16T16:29:00Z'
 labels:
   - hardening
   - tooling
@@ -25,3 +26,9 @@ scripts/live_overhead.py:284-290 (realise_once) runs 'nix-store --store WORKDIR/
 - [ ] #2 The store is passed explicitly as local?root=<abs>
 - [ ] #3 Non-store-path entries (e.g. .lock) are not passed to --delete
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at c445139 (merge of 475ede7): realise_once resolves the private store once (Path.resolve, symlink refused, absolute local?root= URI) and store_entries passes only well-formed /nix/store/<hash>-<name> paths (lock files excluded explicitly). 5 unit tests in scripts/test_live_overhead.py, all passing (run direct, 5/5).
+<!-- SECTION:FINAL_SUMMARY:END -->
