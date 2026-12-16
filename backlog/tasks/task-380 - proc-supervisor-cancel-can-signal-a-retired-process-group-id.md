@@ -1,9 +1,10 @@
 ---
 id: TASK-380
 title: 'proc-supervisor: cancel can signal a retired process-group id'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
+updated_date: '2026-12-16T15:03:00Z'
 labels:
   - hardening
   - review-2026-12
@@ -21,3 +22,9 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #18). proc-supe
 <!-- AC:BEGIN -->
 - [ ] #1 Signalling and retirement happen under one lifecycle owner; no bare pgid crosses retirement
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at e6206cc (commit d5a4380). The owning worker is the sole signaller; cancel() only sets the flag and launch.pgid is removed entirely - a retired/reused pgid cannot be signalled by construction. Cost: the kill lands on the worker's next loop poll (~1 ms). Bite: the old copy-pgid shape fails the new deterministic test.
+<!-- SECTION:FINAL_SUMMARY:END -->
