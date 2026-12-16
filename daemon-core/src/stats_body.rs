@@ -18,6 +18,7 @@ use crate::source::{NarBody, UpstreamResponse};
 
 struct StatsBody {
     inner: NarBody,
+    stats: &'static transfer_stats::TransferStats,
     source: String,
     started: Instant,
     ttfb_ms: u64,
@@ -32,7 +33,7 @@ impl StatsBody {
             return;
         }
         self.recorded = true;
-        transfer_stats::global().record(
+        self.stats.record(
             &self.source,
             Sample {
                 ttfb_ms: self.ttfb_ms,
@@ -84,6 +85,17 @@ impl Drop for StatsBody {
 /// Wrap a 200 response so its body is recorded under `source` when it completes. `started`
 /// is when the request began; the headers arriving now give the TTFB.
 pub fn measured(response: UpstreamResponse, source: String, started: Instant) -> UpstreamResponse {
+    measured_at(response, source, started, transfer_stats::global())
+}
+
+/// [`measured`] into `stats` instead of the global table (the raw fallback meters its own
+/// compressed file body and injects a private table in tests).
+pub fn measured_at(
+    response: UpstreamResponse,
+    source: String,
+    started: Instant,
+    stats: &'static transfer_stats::TransferStats,
+) -> UpstreamResponse {
     if response.status != 200 {
         return response;
     }
@@ -102,6 +114,7 @@ pub fn measured(response: UpstreamResponse, source: String, started: Instant) ->
         headers,
         body: StatsBody {
             inner: body,
+            stats,
             source,
             started,
             ttfb_ms: started.elapsed().as_millis() as u64,

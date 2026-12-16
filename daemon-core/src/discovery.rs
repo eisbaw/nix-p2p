@@ -1297,11 +1297,12 @@ impl NarSource for FallbackNarSource {
                 // Only a RAW key can be served by a peer, so only its miss is news. A key whose
                 // narinfo was passed through as-is is refused by the peer source before any
                 // lookup (TASK-338); logging that for every such NAR was noise.
-                if matches!(
+                let raw_key = matches!(
                     key,
                     NarKey::SignedNarHash { transport, .. }
                         if transport.compression == crate::source::NarCompression::Raw
-                ) {
+                );
+                if raw_key {
                     eprintln!("daemon: p2p miss ({err}); falling back to upstream");
                 }
                 // Forward the budget MINUS what the primary attempt consumed. `None`
@@ -1316,11 +1317,21 @@ impl NarSource for FallbackNarSource {
                     .resolve_within(key, expected_size, remaining)
                     .await
                     .map(|resp| {
-                        crate::stats_body::measured(
-                            resp,
-                            peer_fabric::transfer_stats::UPSTREAM.to_string(),
-                            secondary_started,
-                        )
+                        // A raw key's response is the DECODED NAR: it was already metered
+                        // at the compressed wire body inside the raw fallback
+                        // (UpstreamRawNar), and metering it again here would divide the
+                        // predictor's wire bytes by a decoded-bytes rate - the upstream
+                        // estimate inflated by the compression ratio. Every other key's
+                        // body IS its wire body: metered here, once.
+                        if raw_key {
+                            resp
+                        } else {
+                            crate::stats_body::measured(
+                                resp,
+                                peer_fabric::transfer_stats::UPSTREAM.to_string(),
+                                secondary_started,
+                            )
+                        }
                     });
                 // The upstream served the bytes (the S2 fallback hit): record it ONCE here — the
                 // single serve-source boundary for the upstream path. A secondary error (a genuine

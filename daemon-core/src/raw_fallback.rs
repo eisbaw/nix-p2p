@@ -402,6 +402,9 @@ pub struct UpstreamRawNar {
     /// Raw URL token -> store path, learned when the raw narinfo was served.
     catalog: Arc<NarCatalog>,
     other: Arc<dyn NarSource>,
+    /// Where the compressed file body's wire-rate sample is recorded (a private table in
+    /// tests, so concurrent tests recording into the global one cannot bleed in).
+    stats: &'static peer_fabric::transfer_stats::TransferStats,
 }
 
 impl UpstreamRawNar {
@@ -416,7 +419,18 @@ impl UpstreamRawNar {
             files,
             catalog,
             other,
+            stats: peer_fabric::transfer_stats::global(),
         }
+    }
+
+    /// Record the compressed file body's sample into `stats` instead of the global table
+    /// (tests: a private table is the only way to observe one sample deterministically).
+    pub fn with_stats(
+        mut self,
+        stats: &'static peer_fabric::transfer_stats::TransferStats,
+    ) -> Self {
+        self.stats = stats;
+        self
     }
 
     /// The raw NAR `key` names (NarHash `want`), from the upstream, without its first `skip`
@@ -486,6 +500,7 @@ impl UpstreamRawNar {
             upstream_hint: file.token.clone(),
             transport: NarinfoTransport { compression },
         };
+        let file_started = Instant::now();
         let response = self
             .files
             .resolve_within(&file_key, Some(nar_size), budget)
@@ -503,7 +518,17 @@ impl UpstreamRawNar {
             file.token.as_str(),
             file.codec
         );
-        Ok(self.decoded(response.body, file.codec, want, nar_size, skip))
+        // Meter the COMPRESSED file body (the wire bytes), once, before decoding: the
+        // upstream predictor divides wire bytes (FileSize) by this rate, and metering the
+        // decoded body here would overstate the upstream's bandwidth by the compression
+        // ratio - every fallback would then look ~3x faster than it is.
+        let metered = crate::stats_body::measured_at(
+            response,
+            peer_fabric::transfer_stats::UPSTREAM.to_string(),
+            file_started,
+            self.stats,
+        );
+        Ok(self.decoded(metered.body, file.codec, want, nar_size, skip))
     }
 
     fn decoded(
@@ -1159,6 +1184,62 @@ mod tests {
         assert_eq!(
             *narinfo.asked.lock().unwrap(),
             vec!["0123456789abcdfghijklmnpqrsvwxyz"]
+        );
+    }
+
+    /// A raw NAR above the bulk threshold whose wire (compressed) bytes are below it feeds
+    /// the upstream estimate in WIRE bytes per second: the sample is taken at the
+    /// compressed file body, before decoding, and is NOT a bulk sample. Metering the
+    /// decoded body instead would record raw bytes at the wire's pace - the estimate
+    /// overstated by the compression ratio - and would count this 600 KB NAR as a bulk
+    /// transfer of 25 KB of wire bytes.
+    #[tokio::test]
+    async fn the_upstream_estimate_is_fed_in_wire_bytes_per_second() {
+        use peer_fabric::transfer_stats::BULK_SAMPLE_BYTES;
+        let raw: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
+        let wire = zstd_of(&raw);
+        assert!((raw.len() as u64) > BULK_SAMPLE_BYTES);
+        assert!((wire.len() as u64) < BULK_SAMPLE_BYTES);
+        let stats: &'static peer_fabric::transfer_stats::TransferStats =
+            Box::leak(Box::new(peer_fabric::transfer_stats::TransferStats::new()));
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: wire,
+        };
+        let upstream = Arc::new(
+            UpstreamRawNar::new(
+                narinfo,
+                Arc::new(files),
+                catalog_for(&raw),
+                Arc::new(Peer::Fails),
+            )
+            .with_stats(stats),
+        );
+        let chain = FallbackNarSource::new(
+            Arc::new(BoundedRawPeer::new(Arc::new(Peer::Fails), upstream.clone())),
+            upstream,
+        );
+        let response = chain
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("served");
+        assert_eq!(body_of(response).await.unwrap(), raw);
+        let summary = stats
+            .summary(peer_fabric::transfer_stats::UPSTREAM)
+            .expect("the fallback recorded the upstream file body");
+        assert_eq!(summary.samples, 1);
+        assert_eq!(
+            summary.bulk_bytes_per_s, None,
+            "the wire bytes are below the bulk threshold"
+        );
+        assert_eq!(
+            stats.upstream_bulk_sample_age(),
+            None,
+            "the decoded (raw) bytes were metered as if they crossed the wire"
         );
     }
 
