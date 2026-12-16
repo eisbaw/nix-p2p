@@ -203,3 +203,22 @@ narinfo phase spans 1.6-5.2 s (direct ~0.6 s) even with instant 404s: Nix pays t
 lookups per path (daemon 404 ~0.5 ms loopback + its own upstream fetch) plus ~40
 upstream-served narinfos at ~50-100 ms. A QUIET paired run is still needed to measure the
 true 102->? delta; queue it with the deployment walk (TASK-400).
+
+## 2026-12-16: TASK-404 quiet verification - the 2% fully attributed at last
+Quiet paired run (load 3.3-6.9): arm none [102,101,101,103,102] median 102%, warm 100%.
+The RAM-404 works: 144-151 instant 404s per burst (p50 0 ms), zero upstream narinfos via
+the daemon, the ask runs only for the reachability canary. So the asks are GONE - yet the
+gap stayed 102%. Final attribution, from the consumer journal:
+- ~28-40 narinfos per burst are paths the peer's store DOES contain (shared NixOS system
+  deps of the closure: holders=1 -> the peer is a candidate). For those the race correctly
+  runs; the peer's on-demand admission loses to the CDN (~95 ms vs LAN admission slower),
+  the upstream 200 wins and the DAEMON RELAYS it (+50 ms vs Nix fetching it directly).
+  28 race lines show holders=1; 35-47 upstream-served 200s per burst, spread through the
+  burst (NOT a startup window).
+- The remaining ~140 paths are instant 404s (the two-substituter floor: Nix asks the daemon,
+  then fetches from its upstream substituter - the nginx stub measured this floor at 100%).
+So cold no-peer 102% = floor (0 ms 404s) + the shared-deps relay (~250-330 ms on the
+narinfo phase). The relay is the product working (a real peer chance was taken and lost to
+a faster CDN); closing it would mean never giving the peer those chances. OPTIONAL lever,
+filed: 302 the race-won upstream narinfo to the upstream (Nix re-fetches directly) - saves
+~50 ms x ~40 paths ~ 0.9%, at the cost of a redirect per narinfo; marginal, not taken.
