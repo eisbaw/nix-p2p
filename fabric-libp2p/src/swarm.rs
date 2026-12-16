@@ -636,6 +636,9 @@ impl Drop for CancelExactDialOnDrop {
 /// [`StreamProtocol`], and the shared [`ServeSlot`] the accept loop reads. Keeping the byte
 /// path off the command loop is what lets a large fetch/serve run without touching the swarm
 /// poll loop.
+/// A [`SwarmHandle::metadata_peers`] snapshot: when it was taken, and the peers.
+type MetadataPeersCache = Option<(std::time::Instant, Vec<PeerId>)>;
+
 #[derive(Clone)]
 pub struct SwarmHandle {
     tx: mpsc::Sender<Command>,
@@ -665,6 +668,11 @@ pub struct SwarmHandle {
     /// LAN metadata peers that recently failed to answer (dial, stream or timeout), and until
     /// when they are skipped as lookup candidates (TASK-309). Shared by every handle clone.
     metadata_backoff: Arc<std::sync::Mutex<std::collections::HashMap<PeerId, std::time::Instant>>>,
+    /// Snapshot of the LAN metadata peer list, refreshed at most every 250 ms. A cold
+    /// closure asks one metadata question per PATH, and the list only changes on
+    /// connect/disconnect - the per-question actor round trip was a cold-narinfo cost
+    /// the swarm loop paid serially.
+    metadata_peers_cache: Arc<std::sync::Mutex<MetadataPeersCache>>,
     /// LAN peer liveness from ping (TASK-337), shared with the worker.
     liveness: Arc<crate::liveness::PeerLiveness>,
     /// The installed serve gate (or `None`); read by the accept loop, written by install /
@@ -978,6 +986,28 @@ impl SwarmHandle {
     }
 
     pub(crate) async fn metadata_peers(&self) -> Vec<PeerId> {
+        {
+            let cached = self
+                .metadata_peers_cache
+                .lock()
+                .expect("metadata peers cache poisoned");
+            const METADATA_PEERS_CACHE_TTL: std::time::Duration =
+                std::time::Duration::from_millis(250);
+            if let Some((at, peers)) = cached.as_ref()
+                && at.elapsed() < METADATA_PEERS_CACHE_TTL
+            {
+                return peers.clone();
+            }
+        }
+        let peers = self.metadata_peers_uncached().await;
+        self.metadata_peers_cache
+            .lock()
+            .expect("metadata peers cache poisoned")
+            .replace((std::time::Instant::now(), peers.clone()));
+        peers
+    }
+
+    async fn metadata_peers_uncached(&self) -> Vec<PeerId> {
         let offset = self.metadata_cursor.fetch_add(
             crate::metadata::LAN_METADATA_FANOUT,
             std::sync::atomic::Ordering::Relaxed,
@@ -4489,6 +4519,7 @@ impl Node {
                 metadata_lan_conns: lan_serve_conns,
                 metadata_cursor: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 metadata_backoff: Arc::default(),
+                metadata_peers_cache: Arc::default(),
                 liveness,
                 serve_slot,
             },

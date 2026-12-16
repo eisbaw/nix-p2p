@@ -12,6 +12,8 @@ use crate::swarm::SwarmHandle;
 pub use crate::swarm::abort::AbortOnDropHandle as LanMetadataServer;
 
 pub(crate) const LAN_METADATA_FANOUT: usize = 8;
+/// Concurrent metadata serve streams per node. A cold closure asks once per path.
+pub(crate) const METADATA_SERVE_SLOTS: usize = 32;
 pub(crate) const MAX_LAN_METADATA_ADDRESSES: usize = 8;
 
 pub const MAX_LAN_NARINFO: usize = 64 * 1024;
@@ -50,7 +52,10 @@ impl SwarmHandle {
             .accept(protocol)
             .map_err(|e| e.to_string())?;
         let handle = self.clone();
-        let slots = Arc::new(Semaphore::new(4));
+        // A cold closure's narinfo burst asks one metadata question per path (the
+        // holdings-lag probe), so a single-digit slot count makes the peers queue
+        // behind it; Nix's own fetch parallelism (http-connections, 25) is the ceiling.
+        let slots = Arc::new(Semaphore::new(METADATA_SERVE_SLOTS));
         Ok(LanMetadataServer::new(tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             loop {
