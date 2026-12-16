@@ -31,6 +31,10 @@
 //! refused whole — nothing is applied and the ack is 0 — so a peer cannot grow the
 //! receiver's memory without limit; an honest sender answered 0 resends a full set.
 //!
+//! An accepted push that GAINS store fingerprints notifies the [`StoreGainObserver`]
+//! the composition root registered, so state derived from "no peer holds X" (the
+//! daemon's narinfo negative cache) can be dropped for exactly the gained paths.
+//!
 //! Wire (big endian), one message per stream, answered by an 8-byte ack:
 //!   message := version:u8=2 kind:u8 generation:u64 body
 //!   kind 0 (full)  body := set(store) set(nar) set(custom)
@@ -438,13 +442,22 @@ impl PeerState {
 
 /// Consumer side: the latest holdings of every LAN peer that pushed one. Callers combine
 /// it with liveness and connection state; this only answers set membership.
-#[derive(Debug)]
 pub struct PeerHoldings {
     peers: Mutex<HashMap<PeerId, PeerState>>,
     /// Retained-set ceilings in payload bytes; the shipped defaults are the
     /// [`MAX_HOLDINGS_BYTES_*`] constants.
     per_peer: usize,
     total: usize,
+    /// The composition root's [`StoreGainObserver`] (the daemon's narinfo-negative
+    /// invalidation bridge); `None` until registered.
+    observer: Mutex<Option<Arc<dyn StoreGainObserver>>>,
+}
+
+// Manual: the observer is a trait object with no Debug bound.
+impl std::fmt::Debug for PeerHoldings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerHoldings").finish_non_exhaustive()
+    }
 }
 
 impl Default for PeerHoldings {
@@ -453,6 +466,7 @@ impl Default for PeerHoldings {
             peers: Mutex::new(HashMap::new()),
             per_peer: MAX_HOLDINGS_BYTES_PER_PEER,
             total: MAX_HOLDINGS_BYTES_TOTAL,
+            observer: Mutex::new(None),
         }
     }
 }
@@ -465,7 +479,16 @@ impl PeerHoldings {
             peers: Mutex::new(HashMap::new()),
             per_peer,
             total,
+            observer: Mutex::new(None),
         }
+    }
+
+    /// Register the observer notified whenever an accepted push GAINS store
+    /// fingerprints. The composition root (the daemon binary) wires its
+    /// narinfo-negative invalidation here; the fabric itself holds no cache to
+    /// invalidate. Registering replaces any earlier observer.
+    pub fn set_store_gain_observer(&self, observer: Arc<dyn StoreGainObserver>) {
+        *self.observer.lock().expect("store gain observer poisoned") = Some(observer);
     }
 
     /// Apply a pushed message from `peer`; returns the generation now held (the ack).
@@ -477,69 +500,89 @@ impl PeerHoldings {
     /// keeps the peer's last accepted set; a sender whose full set is itself over the
     /// ceiling is refused again on every push, at one bounded message per push.
     pub fn apply(&self, peer: PeerId, message: HoldingsMessage) -> u64 {
-        let mut peers = self.peers.lock().expect("peer holdings poisoned");
-        if peers.len() >= MAX_HOLDINGS_PEERS && !peers.contains_key(&peer) {
-            return 0;
-        }
-        // Bytes retained for every OTHER peer: the aggregate this push competes with.
-        let others = peers
-            .values()
-            .map(|state| state.bytes())
-            .sum::<usize>()
-            .saturating_sub(peers.get(&peer).map_or(0, |state| state.bytes()));
-        let within_ceilings = |peer_bytes: usize| {
-            peer_bytes <= self.per_peer && others.saturating_add(peer_bytes) <= self.total
+        // (ack, the store fingerprints this push newly gained). Computed under the
+        // peers lock, notified AFTER it is released, so a slow observer never
+        // stalls the holdings receive loop. Every early `return` below is a push
+        // that changed nothing, so it skips notification by leaving the function.
+        let (ack, gained) = {
+            let mut peers = self.peers.lock().expect("peer holdings poisoned");
+            if peers.len() >= MAX_HOLDINGS_PEERS && !peers.contains_key(&peer) {
+                return 0;
+            }
+            // Bytes retained for every OTHER peer: the aggregate this push competes with.
+            let others = peers
+                .values()
+                .map(|state| state.bytes())
+                .sum::<usize>()
+                .saturating_sub(peers.get(&peer).map_or(0, |state| state.bytes()));
+            let within_ceilings = |peer_bytes: usize| {
+                peer_bytes <= self.per_peer && others.saturating_add(peer_bytes) <= self.total
+            };
+            match message {
+                HoldingsMessage::Full {
+                    generation,
+                    store,
+                    nar,
+                    custom,
+                } => {
+                    let bytes = store.memory_bytes() + nar.memory_bytes() + custom.memory_bytes();
+                    if !within_ceilings(bytes) {
+                        tracing::warn!(%peer, bytes, "holdings refused: over a retained-set ceiling");
+                        return 0;
+                    }
+                    let gained = gained_by_full(peers.get(&peer).map(|old| &old.store), &store);
+                    peers.insert(
+                        peer,
+                        PeerState {
+                            generation,
+                            store,
+                            nar,
+                            custom,
+                        },
+                    );
+                    (generation, gained)
+                }
+                HoldingsMessage::Delta {
+                    base,
+                    generation,
+                    delta,
+                } => {
+                    let Some(state) = peers.get_mut(&peer) else {
+                        return 0;
+                    };
+                    if state.generation != base || base == generation {
+                        return state.generation;
+                    }
+                    // Transactional: merge into a copy and commit only if it fits the
+                    // ceilings, so a refused delta never lands half-applied.
+                    let mut next = state.clone();
+                    next.store.apply(&delta.store_added, &delta.store_removed);
+                    next.nar.apply(&delta.nar_added, &delta.nar_removed);
+                    next.custom
+                        .apply(&delta.custom_added, &delta.custom_removed);
+                    if !within_ceilings(next.bytes()) {
+                        tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
+                        return 0;
+                    }
+                    next.generation = generation;
+                    *state = next;
+                    (generation, GainedStore::Items(delta.store_added))
+                }
+            }
         };
-        match message {
-            HoldingsMessage::Full {
-                generation,
-                store,
-                nar,
-                custom,
-            } => {
-                let bytes = store.memory_bytes() + nar.memory_bytes() + custom.memory_bytes();
-                if !within_ceilings(bytes) {
-                    tracing::warn!(%peer, bytes, "holdings refused: over a retained-set ceiling");
-                    return 0;
-                }
-                peers.insert(
-                    peer,
-                    PeerState {
-                        generation,
-                        store,
-                        nar,
-                        custom,
-                    },
-                );
-                generation
-            }
-            HoldingsMessage::Delta {
-                base,
-                generation,
-                delta,
-            } => {
-                let Some(state) = peers.get_mut(&peer) else {
-                    return 0;
-                };
-                if state.generation != base || base == generation {
-                    return state.generation;
-                }
-                // Transactional: merge into a copy and commit only if it fits the
-                // ceilings, so a refused delta never lands half-applied.
-                let mut next = state.clone();
-                next.store.apply(&delta.store_added, &delta.store_removed);
-                next.nar.apply(&delta.nar_added, &delta.nar_removed);
-                next.custom
-                    .apply(&delta.custom_added, &delta.custom_removed);
-                if !within_ceilings(next.bytes()) {
-                    tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
-                    return 0;
-                }
-                next.generation = generation;
-                *state = next;
-                generation
+        let observer = self
+            .observer
+            .lock()
+            .expect("store gain observer poisoned")
+            .clone();
+        if let Some(observer) = observer {
+            match gained {
+                GainedStore::Items(added) if !added.is_empty() => observer.store_gained(&added),
+                GainedStore::Items(_) => {}
+                GainedStore::Unknown => observer.store_gained_unknown(),
             }
         }
+        ack
     }
 
     /// The generation held for `peer`, if it ever pushed (an ack for an empty delta).
@@ -763,6 +806,66 @@ impl HoldingsPublisher {
 /// instead of trusting an exact set that is still missing paths.
 pub trait HoldingsSource: Send + Sync {
     fn holdings(&self) -> Option<LocalHoldings>;
+}
+
+/// The invalidation hook the composition root wires into [`PeerHoldings`]: an accepted
+/// push made some LAN peer admit store paths it did not hold before.
+///
+/// A consumer may keep state derived from "no peer holds X" - the daemon's narinfo
+/// disk cache keeps a negative entry (an upstream-derived 404) for up to an hour -
+/// and that state must be dropped for a path the moment a peer is known to hold it, or
+/// the gain is hidden until the negative expires. This is a TRAIT (not a fabric ->
+/// daemon edge) so `PeerHoldings` stays a pure set-holder: the daemon registers its
+/// bridge with [`PeerHoldings::set_store_gain_observer`], keeping the crate graph
+/// (daemon -> fabric) one-way.
+///
+/// Called AFTER the push is applied and the peers lock released, so an observer that
+/// does slow work (small disk deletes) never stalls other pushes.
+pub trait StoreGainObserver: Send + Sync {
+    /// The store fingerprints newly held by some peer (a delta's adds, or an exact
+    /// full set's diff against the set it replaced). Never fires for an empty gain.
+    fn store_gained(&self, added: &[u64]);
+    /// A Bloom full set replaced a peer's holdings: any path may be newly held, but a
+    /// Bloom filter's additions cannot be enumerated - treat every cached absence of
+    /// a peer-held path as suspect.
+    fn store_gained_unknown(&self);
+}
+
+/// Which store fingerprints one accepted push newly gained, for the observer. Every
+/// refusal / no-change path leaves `apply` before this is inspected, so an empty
+/// gain is the only "nothing happened" case left.
+enum GainedStore {
+    /// The fingerprints this push newly gained (possibly none).
+    Items(Vec<u64>),
+    /// A Bloom full set replaced the set: new holdings may exist but cannot be listed.
+    Unknown,
+}
+
+/// Which store fingerprints a FULL-set push newly gains, for the invalidation
+/// observer. Over-reporting is always safe (an over-notified consumer just
+/// re-fetches); under-reporting is not, so a first push reports the WHOLE new set
+/// and a Bloom replacement reports "unknown".
+fn gained_by_full(old: Option<&HoldingsSet>, new: &HoldingsSet) -> GainedStore {
+    let HoldingsSet::Exact(new_items) = new else {
+        return GainedStore::Unknown;
+    };
+    match old {
+        Some(HoldingsSet::Exact(old_items)) => {
+            GainedStore::Items(exact_gained(old_items, new_items))
+        }
+        // A first push from this peer, or the old set was itself a Bloom filter
+        // (fuzzy membership): the safe superset is the whole new set.
+        _ => GainedStore::Items(new_items.clone()),
+    }
+}
+
+/// `new` items absent from `old`. Both exact sets are sorted (the wire decoder
+/// enforces strictly increasing), so a binary search per new item suffices.
+fn exact_gained(old: &[u64], new: &[u64]) -> Vec<u64> {
+    new.iter()
+        .filter(|item| old.binary_search(item).is_err())
+        .copied()
+        .collect()
 }
 
 /// How often the local snapshot is diffed and out-of-step peers are pushed to.
@@ -1216,6 +1319,99 @@ mod tests {
                 .collect(),
             custom: BTreeSet::new(),
         }
+    }
+
+    /// Records every [`StoreGainObserver`] call, in order.
+    #[derive(Default)]
+    struct RecordingObserver {
+        gained: Mutex<Vec<Vec<u64>>>,
+        unknown: std::sync::atomic::AtomicUsize,
+    }
+    impl StoreGainObserver for RecordingObserver {
+        fn store_gained(&self, added: &[u64]) {
+            self.gained.lock().unwrap().push(added.to_vec());
+        }
+        fn store_gained_unknown(&self) {
+            self.unknown
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// An accepted push that GAINS store fingerprints names them to the observer: a
+    /// first exact full set is all gained (nothing was known before), a delta names
+    /// only its adds, and nothing fires for a push that adds no store item (a nar
+    /// delta, a keepalive, a refusal, or a re-acked base). Without this bite a peer
+    /// could admit a path and a consumer's cached "no peer holds it" would survive.
+    #[test]
+    fn a_store_gain_is_reported_to_the_observer_exactly() {
+        let observer = Arc::new(RecordingObserver::default());
+        let receiver = PeerHoldings::default();
+        receiver.set_store_gain_observer(observer.clone());
+        let peer = PeerId::random();
+
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(local(&[HELD]));
+        let ack = receiver.apply(peer, publisher.full());
+        assert_eq!(
+            observer.gained.lock().unwrap().clone(),
+            vec![vec![store_fingerprint(HELD)]],
+            "the first full set is entirely gained"
+        );
+
+        // A delta that adds no store path (here only the custom bit) gains nothing: no
+        // call.
+        let mut custom_only = local(&[HELD]);
+        custom_only.custom.insert(store_fingerprint(HELD));
+        publisher.update(custom_only);
+        let ack = receiver.apply(peer, publisher.message_for(ack).unwrap());
+        assert_eq!(observer.gained.lock().unwrap().len(), 1);
+
+        // A delta adding a store path names exactly that fingerprint.
+        publisher.update(local(&[HELD, LATER]));
+        let ack = receiver.apply(peer, publisher.message_for(ack).unwrap());
+        assert_eq!(
+            observer.gained.lock().unwrap().clone(),
+            vec![
+                vec![store_fingerprint(HELD)],
+                vec![store_fingerprint(LATER)],
+            ],
+            "the delta gains only the added path"
+        );
+
+        // A keepalive (an empty delta at the current base) changes nothing: no call.
+        assert_eq!(receiver.apply(peer, publisher.keepalive()), ack);
+        assert_eq!(observer.gained.lock().unwrap().len(), 2);
+
+        // A refused push (over the per-peer ceiling) applies nothing: no call.
+        let tight = PeerHoldings::with_ceilings(8, 16);
+        tight.set_store_gain_observer(observer.clone());
+        let mut big = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        big.update(local(&[HELD, LATER]));
+        big.update(holdings(0..100));
+        assert_eq!(tight.apply(peer, big.full()), 0);
+        assert_eq!(
+            observer.gained.lock().unwrap().len(),
+            2,
+            "a refusal gains nothing"
+        );
+    }
+
+    /// A Bloom FULL set cannot be enumerated: the observer is told the gain is
+    /// unknown, so a consumer drops every cached absence rather than miss a gain.
+    #[test]
+    fn a_bloom_full_set_reports_an_unknown_gain() {
+        let observer = Arc::new(RecordingObserver::default());
+        let receiver = PeerHoldings::default();
+        receiver.set_store_gain_observer(observer.clone());
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        publisher.update(local(&[HELD]));
+        receiver.apply(PeerId::random(), publisher.full());
+        assert_eq!(
+            observer.unknown.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a Bloom full set's additions are not enumerable"
+        );
+        assert!(observer.gained.lock().unwrap().is_empty());
     }
 
     /// TASK-341: the custom bit follows full sets and deltas; a peer that never pushed
