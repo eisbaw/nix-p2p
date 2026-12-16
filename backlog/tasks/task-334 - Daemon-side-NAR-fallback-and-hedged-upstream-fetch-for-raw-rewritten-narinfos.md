@@ -1,10 +1,10 @@
 ---
 id: TASK-334
 title: Daemon-side NAR fallback and hedged upstream fetch for raw-rewritten narinfos
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-03T22:44:00Z'
-updated_date: '2026-12-16T18:05:00Z'
+updated_date: '2026-12-16T18:36:00Z'
 labels:
   - performance
   - lan-share
@@ -36,3 +36,9 @@ TASK-353 (8a02934) landed the fallback and a hedge at a FIXED 1 s header bound (
 
 AC#3 remains open (RTT-derived hedge bound; the lan_min_rtt seam lives one crate away from raw_fallback.rs and the pinned 1s tests need updating with explicit RTT fixtures) - recommend a dedicated lane; ACs #1/#2 remain satisfied as verified in the 2026-12-16 sweep.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Done at 3fd4ba8 (merge of 0304d09). AC#3: the raw-NAR hedge header bound is now clamp(4 x slowest measured holder RTT, 250ms, 2s) via the existing PeerFabric::peer_rtt seam threaded as a HedgeRtt closure - the same closure-over-fabric pattern as UsableHolders/KnownCustom; k=4 mirrors the narinfo head-start rule (one rule shape); unmeasured keeps the 1s default; BODY_IDLE stays constant (stall detector, not a race bound); down-holder immediate hedge untouched. All 3 ACs now satisfied (AC#1/#2 verified in the 2026-12-16 sweep, AC#3 landed here). Bite: 3 new RTT tests fail with the derivation pinned back to constant 1s.
+<!-- SECTION:FINAL_SUMMARY:END -->
