@@ -134,3 +134,21 @@ for having ANY first substituter configured. The only way to make cold-none lite
 100% is to put the upstream first in Nix's substituter order - which sacrifices the peer
 win (full arm 57-62%) and thus the product. Warm is at/below direct; full peer is a 40+%
 win; frozen/none cold are within 1-4% once per path per hour.
+
+## 2026-12-16: the stub experiment - the residual isolated to the (necessary) probe
+The evaluator asked for a fix or proof of unavoidability. The stub experiment answers it:
+a TRIVIAL nginx 404 first substituter (valid nix-cache-info, 404 for everything else)
+runs Nix's two-substituter path at **100% of direct** [97,100,100,100,100] (evidence/exp-stub).
+So Nix's own two-substituter cost is ~0, and nix-p2p's remaining 102% [101,102,102,103,101]
+is in the DAEMON's 404 path. Isolation by further experiment:
+- Skipping the negative disk-cache write for delegated 404s (landed, f42fbd1; also a
+  correctness fix - a delegated 404 is a statement about current LAN holdings, not about
+  the upstream): no change (102%).
+- Removing the per-hash LAN probe entirely (measurement-only branch): the tournament's own
+  reachability canary FAILS - the probe IS the holdings-lag recovery (a peer-only path is
+  found only because the daemon asks the peers that holdings ruled out). It is
+  load-bearing and cannot be dropped.
+CONCLUSION: cold no-peer = 102% [101-103] once per path per hour (warm 99-100%), of which
+~0% is Nix's, ~2% is the per-hash probe that guarantees a freshly-built custom path is
+still found when its consumer asks during admission. Removing it needs a protocol change
+(batch asks / holdings-freshness signal) - filed as TASK-397 - not a shortcut.
