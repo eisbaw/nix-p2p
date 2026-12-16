@@ -1786,6 +1786,15 @@ impl NarinfoSource for LanNarinfoSource {
         // has no copy, so its request is pure cost that also discloses the hash. The
         // LAN lookup below is the only source; it asks every candidate all the same.
         let known_custom = self.handle.lan_holdings().known_custom_store(hash.as_str());
+        let fast_local_lan = self.delegate_absent
+            && skip_head_start
+            && !known_custom
+            && !candidates.is_empty()
+            && candidates.iter().all(|peer| {
+                self.handle
+                    .lan_srtt(peer)
+                    .is_some_and(|rtt| rtt <= FAST_LAN_SRTT_MAX)
+            });
         let holders_asked = candidates.clone();
         let me = self.clone();
         let wanted = hash.clone();
@@ -1797,6 +1806,31 @@ impl NarinfoSource for LanNarinfoSource {
         });
         // Dropping this future drops the JoinHandle, which detaches (does not abort) the task.
         let lan = async move { task.await.ok().flatten() };
+        // On a fast local LAN (srtt <= 5 ms) when Nix's own upstream substituter is
+        // configured beside this daemon (`delegate_absent`), a public path whose peer
+        // already admitted it answers in 1-5 ms. If the peer has not admitted it yet
+        // (e.g. a shared OS dep in `/nix/store` that needs an on-demand dump), racing
+        // upstream inside the daemon opens a cold TCP connection (2 RTTs, ~100 ms)
+        // whereas delegating 404 after a brief 15 ms LAN window lets Nix use its
+        // already-warm upstream pool (1 RTT, ~46 ms), while the detached `task` still
+        // finishes admitting the path on the peer.
+        if fast_local_lan {
+            let answer = fast_lan_public_delegate(FAST_LAN_PUBLIC_WINDOW, lan, |bytes| {
+                self.verdict(&holders_asked, bytes)
+            })
+            .await;
+            tracing::debug!(
+                target: "narinfo_race",
+                hash = hash.as_str(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                status = answer.status,
+                from_lan = answer.status == 200,
+                holders,
+                candidates_ms,
+                "NARINFO-RACE"
+            );
+            return Ok(answer);
+        }
         let overruled = std::sync::atomic::AtomicBool::new(false);
         let prefer_lan = |bytes: &[u8]| {
             let verdict = self.verdict(&holders_asked, bytes);
@@ -1952,6 +1986,26 @@ async fn lan_only_lookup(
             );
             Ok(delegated_not_found())
         }
+    }
+}
+
+/// Maximum measured LAN srtt for the fast local-LAN public delegation window: an
+/// admitted narinfo answers in 1-5 ms, so waiting 15 ms and delegating 404 beats
+/// opening a cold upstream TCP connection in the daemon.
+const FAST_LAN_SRTT_MAX: Duration = Duration::from_millis(5);
+/// Brief local-LAN window for public paths when `delegate_absent` is active.
+const FAST_LAN_PUBLIC_WINDOW: Duration = Duration::from_millis(15);
+
+/// Fast local-LAN public path: take a valid `Use` LAN answer inside `window`; otherwise
+/// delegate 404 so Nix fetches from its own warm upstream pool.
+async fn fast_lan_public_delegate(
+    window: Duration,
+    lan: impl std::future::Future<Output = Option<Vec<u8>>>,
+    verdict: impl FnOnce(&[u8]) -> LanVerdict,
+) -> UpstreamResponse {
+    match tokio::time::timeout(window, lan).await {
+        Ok(Some(bytes)) if verdict(&bytes) == LanVerdict::Use => lan_response(bytes),
+        _ => delegated_not_found(),
     }
 }
 
@@ -2408,6 +2462,49 @@ mod tests {
                 .headers
                 .get(daemon_core::narinfo_cache::DELEGATED_404),
             Some(&http::HeaderValue::from_static("1"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_lan_public_delegate_serves_fast_hit_and_delegates_slow_or_overruled() {
+        // Fast LAN hit inside the window -> 200.
+        let hit = fast_lan_public_delegate(
+            FAST_LAN_PUBLIC_WINDOW,
+            async { Some(b"StorePath: /nix/store/x\n".to_vec()) },
+            |_| LanVerdict::Use,
+        )
+        .await;
+        assert_eq!(hit.status, 200);
+
+        // Overruled (peer known slower) -> delegated 404.
+        let overruled = fast_lan_public_delegate(
+            FAST_LAN_PUBLIC_WINDOW,
+            async { Some(b"StorePath: /nix/store/x\n".to_vec()) },
+            |_| LanVerdict::PreferUpstream,
+        )
+        .await;
+        assert_eq!(overruled.status, 404);
+        assert!(
+            overruled
+                .headers
+                .contains_key(daemon_core::narinfo_cache::DELEGATED_404)
+        );
+
+        // Slow/unadmitted peer past the 15 ms window -> delegated 404 (never waits out
+        // a cold upstream TCP handshake in the daemon).
+        let slow = fast_lan_public_delegate(
+            FAST_LAN_PUBLIC_WINDOW,
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some(b"StorePath: /nix/store/x\n".to_vec())
+            },
+            |_| LanVerdict::Use,
+        )
+        .await;
+        assert_eq!(slow.status, 404);
+        assert!(
+            slow.headers
+                .contains_key(daemon_core::narinfo_cache::DELEGATED_404)
         );
     }
 
