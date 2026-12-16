@@ -516,20 +516,32 @@ impl PeerFabric for Libp2pFabric {
         let handle = self.handle();
         handle.lan_holdings_protocol().ok()?;
         let mut holders = Vec::new();
+        let mut any_unknown = false;
         for (peer, _) in handle.lan_connected_peers() {
             // Every peer whose PUSHED SET lists the NAR is reported, including one that
             // has since gone down or suspect: callers filter by usability themselves,
             // and dropping it here would turn "a listed holder is frozen" into "no
             // information" - hiding from the hedge exactly the case it exists for.
-            // A peer that never pushed returns `None` from `may_hold_nar`, and the `?`
-            // turns the WHOLE answer UNKNOWN (ask the directory): its holdings are not
-            // known-absent (it may hold the path and have announced it), and a "no" here
-            // would serve the verbatim compressed narinfo, never offloading its raw NAR.
-            if handle.lan_holdings().may_hold_nar(&peer, nar_hash_sha256)? {
-                holders.push(crate::keys::node_id_of_peer_id(&peer)?);
+            // A peer that never pushed (a content-free router, a node still starting)
+            // returns `None`, which makes ABSENCE unknown (never turns a positive
+            // holder into `None`): if at least one peer positively lists the NAR we
+            // report those holders; only when NO peer lists it and at least one peer
+            // never pushed do we return `None` (unknown).
+            match handle.lan_holdings().may_hold_nar(&peer, nar_hash_sha256) {
+                Some(true) => {
+                    if let Some(node) = crate::keys::node_id_of_peer_id(&peer) {
+                        holders.push(node);
+                    }
+                }
+                Some(false) => {}
+                None => any_unknown = true,
             }
         }
-        Some(holders)
+        if holders.is_empty() && any_unknown {
+            None
+        } else {
+            Some(holders)
+        }
     }
 }
 

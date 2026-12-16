@@ -481,20 +481,20 @@ async fn restart_durable_sequence_serves_through_run() {
         .dial(p2_addr)
         .await
         .expect("consumer dials P2 (LAN connect for the holdings push)");
-    // Wait until BOTH pushes arrive (P2 holds it; the bootstrap pushes an empty set).
+    // Wait until P2's holdings push arrives (a positive holder is never erased by
+    // an un-pushed bootstrap router; waiting on boot_peer's empty push raced with
+    // consumer starting run_lan_holdings after its bootstrap dial).
     {
         let nar_hash_bytes: [u8; 32] = Sha256::digest(&nar).into();
         let deadline_push = Instant::now() + Duration::from_secs(25);
         loop {
             let h = consumer.handle().lan_holdings();
-            if h.may_hold_nar(&p2.peer_id(), &nar_hash_bytes) == Some(true)
-                && h.may_hold_nar(&boot_peer, &nar_hash_bytes) == Some(false)
-            {
+            if h.may_hold_nar(&p2.peer_id(), &nar_hash_bytes) == Some(true) {
                 break;
             }
             assert!(
                 Instant::now() < deadline_push,
-                "the LAN holdings pushes never arrived at the consumer"
+                "P2's LAN holdings push never arrived at the consumer"
             );
             tokio::time::sleep(Duration::from_millis(150)).await;
         }

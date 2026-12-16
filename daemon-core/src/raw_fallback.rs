@@ -71,9 +71,25 @@ pub const RAW_PEER_HEADERS_WITHIN: Duration = Duration::from_secs(1);
 /// racing the spawn.
 const RAW_PEER_HEADERS_FLOOR: Duration = Duration::from_secs(1);
 /// The ceiling of the RTT-derived header bound: however slow the link, a silent peer
-/// never blocks the upstream hedge longer than this (it is a race bound, and the
-/// request may carry its own budget).
+/// never blocks the upstream hedge longer than this for a small NAR (it is a race bound,
+/// and the request may carry its own budget).
 const RAW_PEER_HEADERS_CEILING: Duration = Duration::from_secs(2);
+/// Hard cap on the header bound even for a huge store-dump NAR (a live peer computing
+/// its pass-1 `nix-store --dump` + BLAKE3 outboard before emitting the `/nar/4` header).
+const RAW_PEER_HEADERS_MAX: Duration = Duration::from_secs(5);
+/// Assumed minimum pass-1 dump+hash rate (bytes/s) when sizing the header grace for a
+/// large NAR: 32 MiB/s adds ~30 ms for a 1 MiB NAR (negligible) and ~3.4 s for a 110 MiB
+/// store-dump NAR so the hedge does not race pass-1 and waste upstream bandwidth.
+const RAW_PEER_PASS1_BYTES_PER_SEC: u64 = 32 * 1024 * 1024;
+
+/// Additional header grace for a live peer's pass-1 dump+hash of a large NAR.
+fn pass1_grace_for_size(nar_size: u64) -> Duration {
+    let ms = nar_size
+        .saturating_mul(1000)
+        .checked_div(RAW_PEER_PASS1_BYTES_PER_SEC)
+        .unwrap_or(0);
+    Duration::from_millis(ms)
+}
 
 /// The header bound derived from a holder's measured RTT: 4 x RTT - the SAME multiple
 /// the narinfo race's head start gives a candidate peer (fabric liveness' per-peer
@@ -788,12 +804,20 @@ impl BoundedRawPeer {
     }
 
     /// The header bound for a NAR: RTT-derived when its holders' RTT was measured, else
-    /// the unmeasured default ([`RAW_PEER_HEADERS_WITHIN`] - also the test override point).
-    fn headers_bound(&self, nar: &[u8; 32]) -> Duration {
-        match self.hedge_rtt.as_deref().and_then(|rtt| rtt(nar)) {
+    /// the unmeasured default ([`RAW_PEER_HEADERS_WITHIN`] - also the test override point),
+    /// plus a size-scaled pass-1 grace for large store-dump NARs (capped at
+    /// [`RAW_PEER_HEADERS_MAX`]). Tests that override `headers_within` below the default
+    /// keep their exact tiny bound.
+    fn headers_bound(&self, nar: &[u8; 32], nar_size: u64) -> Duration {
+        let base = match self.hedge_rtt.as_deref().and_then(|rtt| rtt(nar)) {
             Some(rtt) => headers_within_for_rtt(rtt),
             None => self.headers_within,
+        };
+        if self.headers_within < RAW_PEER_HEADERS_WITHIN {
+            return base;
         }
+        base.saturating_add(pass1_grace_for_size(nar_size))
+            .min(RAW_PEER_HEADERS_MAX)
     }
 
     /// Ask the upstream beside the peer: whichever serves first wins, and a peer win goes
@@ -984,7 +1008,7 @@ impl NarSource for BoundedRawPeer {
         };
         let want = promised_hash(hash)?;
         let started = Instant::now();
-        let headers_within = self.headers_bound(want.as_bytes());
+        let headers_within = self.headers_bound(want.as_bytes(), nar_size);
         // A holder that died between its narinfo and this NAR request (liveness reports
         // every known holder down) gets no headers grace: the upstream is hedged at once,
         // beside the peer - a peer that still answers first keeps the NAR. The upstream is
@@ -1411,6 +1435,33 @@ mod tests {
             headers_within_for_rtt(Duration::from_secs(10)),
             RAW_PEER_HEADERS_CEILING
         );
+    }
+
+    /// A live store-dump serve streams the whole NAR through `nix-store --dump` + BLAKE3
+    /// pass-1 before emitting its header; a large NAR (e.g. 110 MiB) needs a size-scaled
+    /// pass-1 grace so the hedge does not race pass-1 and waste upstream bandwidth, while
+    /// a small NAR adds negligible grace and the total stays hard-capped.
+    #[test]
+    fn large_nar_header_bound_scales_for_pass1_and_is_capped() {
+        let small = RAW_PEER_HEADERS_WITHIN
+            .saturating_add(pass1_grace_for_size(1024 * 1024))
+            .min(RAW_PEER_HEADERS_MAX);
+        assert!(
+            small < Duration::from_millis(1_100),
+            "small NAR stays ~1s: {small:?}"
+        );
+        let big = RAW_PEER_HEADERS_WITHIN
+            .saturating_add(pass1_grace_for_size(110 * 1024 * 1024))
+            .min(RAW_PEER_HEADERS_MAX);
+        assert!(
+            big >= Duration::from_secs(4),
+            "110 MiB NAR gets pass-1 grace: {big:?}"
+        );
+        assert!(big <= RAW_PEER_HEADERS_MAX);
+        let huge = RAW_PEER_HEADERS_WITHIN
+            .saturating_add(pass1_grace_for_size(10 * 1024 * 1024 * 1024))
+            .min(RAW_PEER_HEADERS_MAX);
+        assert_eq!(huge, RAW_PEER_HEADERS_MAX, "huge NAR stays hard-capped");
     }
 
     /// A fast measured RTT keeps the 1 s floor: a store-supply serve (spawn-bound,
