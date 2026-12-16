@@ -317,6 +317,7 @@ e2e:
           - libp2p-concurrency-soak
           - libp2p-dead-holder
           - libp2p-peer-kill-mid-nar
+          - libp2p-peer-stall-mid-body
 
 # Scenarios on the fixed podman subnets: each holds the address-plan flock while its
 # networks exist, so these queue behind each other, across pipelines too; the
