@@ -359,6 +359,41 @@ fn serve(
     outcome
 }
 
+/// The bound on an upstream metadata body held in memory. A narinfo is a few
+/// hundred bytes; 1 MiB is generous and keeps a misbehaving upstream from
+/// ballooning the proxy's memory.
+const METADATA_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Ingest an upstream metadata body, BOUNDED at [`METADATA_BODY_LIMIT`] and -
+/// where the upstream declared a Content-Length - required to match it
+/// EXACTLY. A short read is not a cacheable object: committing it would serve a
+/// truncated narinfo as a self-consistent "complete" 200 on the next hit and
+/// poison every test that trusts this mock. A clean EOF without a declared
+/// length stays legitimate (close-delimited; the Nix client is the hash
+/// arbiter), and chunked framing is already refused at the fetch (http.rs).
+fn read_metadata_body(body: &mut dyn Read, declared_len: Option<u64>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // Read one byte PAST the bound so an over-limit body is an error, never a
+    // silently truncated "valid" object.
+    body.take(METADATA_BODY_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > METADATA_BODY_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "metadata body exceeds the size bound",
+        ));
+    }
+    if let Some(len) = declared_len
+        && len as usize != bytes.len()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "metadata body does not match the declared Content-Length",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Serve small metadata (cache-info / narinfo): buffered, cached, gap-tracked.
 /// The cache-info body is passed through verbatim - Priority/WantMassQuery are
 /// never rewritten (substituter-ordering scenarios depend on them).
@@ -382,12 +417,23 @@ fn serve_metadata(
     } else {
         match http::upstream_get(&state.config.upstream, request.path()) {
             Ok(mut resp) if resp.status == 200 => {
-                let mut bytes = Vec::new();
-                if resp.body.read_to_end(&mut bytes).is_err() {
-                    let _ =
-                        http::write_response(stream, 502, "text/plain", b"upstream read error\n");
-                    return Outcome::served(502, 0, true);
-                }
+                let declared_len = resp.content_length();
+                let bytes = match read_metadata_body(&mut resp.body, declared_len) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        eprintln!(
+                            "testproxy: upstream metadata rejected for {}: {err}",
+                            request.path()
+                        );
+                        let _ = http::write_response(
+                            stream,
+                            502,
+                            "text/plain",
+                            b"upstream read error\n",
+                        );
+                        return Outcome::served(502, 0, true);
+                    }
+                };
                 if let Err(err) = state.cache.store_small(&disk, &bytes) {
                     let _ = http::write_response(stream, 500, "text/plain", b"cache write error\n");
                     eprintln!(
@@ -940,5 +986,40 @@ mod tests {
         let faults = parse_faults("hold_nar_at_bytes=65536").unwrap();
         assert_eq!(faults.hold_nar_at_bytes, Some(65536));
         assert!(parse_faults("hold_nar_at_bytes=-1").is_err());
+    }
+
+    #[test]
+    fn a_metadata_body_short_of_its_declared_length_is_refused() {
+        // BITE: the old read-to-end would hand back the 2 bytes and cache them
+        // as a "complete" narinfo; now the mismatch is an error.
+        let mut short = std::io::Cursor::new(b"he".to_vec());
+        assert!(read_metadata_body(&mut short, Some(10)).is_err());
+        // A body past the declared length is equally not the promised object.
+        let mut long = std::io::Cursor::new(b"hello, world!!".to_vec());
+        assert!(read_metadata_body(&mut long, Some(4)).is_err());
+    }
+
+    #[test]
+    fn a_metadata_body_matching_its_declared_length_is_admitted() {
+        let mut body = std::io::Cursor::new(b"StorePath: x\n".to_vec());
+        assert_eq!(
+            read_metadata_body(&mut body, Some(b"StorePath: x\n".len() as u64))
+                .expect("an exact-length body is admitted"),
+            b"StorePath: x\n".to_vec()
+        );
+        // And a close-delimited body with no declared length stays legitimate.
+        let mut undeclared = std::io::Cursor::new(b"a".to_vec());
+        assert_eq!(
+            read_metadata_body(&mut undeclared, None).expect("EOF-delimited is fine"),
+            b"a".to_vec()
+        );
+    }
+
+    #[test]
+    fn a_metadata_body_past_the_size_bound_is_refused() {
+        // BITE: the old unbounded read would take the whole thing (and cache it);
+        // the bound makes an over-limit body an error, never a truncated object.
+        let mut huge = std::io::Cursor::new(vec![b'a'; METADATA_BODY_LIMIT + 1]);
+        assert!(read_metadata_body(&mut huge, None).is_err());
     }
 }

@@ -1,0 +1,142 @@
+//! Upstream framing honesty: a coded (Transfer-Encoding: chunked) upstream
+//! response, or a body short of its declared Content-Length, is REFUSED before
+//! it can be forwarded or cached. This proxy is the mock upstream that Nix
+//! integration tests trust; silently delivering chunk framing as if it were
+//! body bytes, or caching a truncated metadata object as a "complete" 200,
+//! would poison every test built on it.
+
+mod common;
+
+use common::get;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use testproxy::Config;
+
+/// A raw origin answering every request with the canned `response` bytes,
+/// draining the request head to its terminator first (an origin that answers
+/// mid-write hands the code under test EPIPE).
+fn raw_origin(response: &'static [u8]) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("origin binds");
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(mut stream) = incoming else { continue };
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => head.push(byte[0]),
+                    }
+                }
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+            });
+        }
+    });
+    addr
+}
+
+fn scratch_cache(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "testproxy-framing-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn spawn_proxy(origin: std::net::SocketAddr, cache_dir: PathBuf) -> testproxy::Server {
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: format!("http://{origin}"),
+        cache_dir,
+        ..Config::default()
+    };
+    testproxy::spawn(config).expect("proxy binds").0
+}
+
+/// A chunked framing of a narinfo body. Decoded, the body is a plain narinfo;
+/// forwarded RAW (the defect), the client and the cache receive the chunk sizes
+/// and CRLFs as if they were object bytes.
+const CHUNKED_NARINFO: &[u8] = b"HTTP/1.1 200 OK\r\n\
+     Content-Type: text/plain\r\n\
+     Transfer-Encoding: chunked\r\n\
+     Connection: close\r\n\
+     \r\n\
+     4\r\n\
+     Stor\r\n\
+     1c\r\n\
+     ePath: /nix/store/x\nURL: nar/x.nar\n\r\n\
+     0\r\n\
+     \r\n";
+
+#[test]
+fn a_chunked_upstream_response_is_refused_and_never_cached() {
+    // BITE on the old client: it never looked at Transfer-Encoding, so the chunk
+    // framing itself was forwarded to the client (a 200 whose bytes are wrong)
+    // AND committed to the cache. Refusal must be visible (a 502) and leave the
+    // cache cold.
+    let origin = raw_origin(CHUNKED_NARINFO);
+    let cache_dir = scratch_cache("chunked");
+    let proxy = spawn_proxy(origin, cache_dir.clone());
+
+    let first = get(proxy.addr, "/x.narinfo").unwrap();
+    assert_eq!(
+        first.status,
+        Some(502),
+        "a chunked upstream body must be refused, not forwarded with its framing"
+    );
+    assert!(
+        std::fs::metadata(cache_dir.join("x.narinfo")).is_err(),
+        "chunk framing bytes must never be committed to the cache"
+    );
+
+    // Still refused on the retry: nothing poisoned was committed.
+    let second = get(proxy.addr, "/x.narinfo").unwrap();
+    assert_eq!(second.status, Some(502));
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let _ = TcpStream::connect(origin); // nudge the accept loop toward exit
+}
+
+#[test]
+fn metadata_short_of_its_declared_length_is_refused_and_never_cached() {
+    // Declares 10 bytes, sends 2, closes: the same premature-EOF honesty the
+    // NAR path already enforces, now for metadata - a truncated narinfo must
+    // not be cached and replayed as a self-consistent "complete" 200.
+    let origin = raw_origin(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhe".as_slice(),
+    );
+    let cache_dir = scratch_cache("short");
+    let proxy = spawn_proxy(origin, cache_dir.clone());
+
+    let first = get(proxy.addr, "/x.narinfo").unwrap();
+    assert_eq!(
+        first.status,
+        Some(502),
+        "a metadata body short of its declared Content-Length must be refused"
+    );
+    assert!(
+        std::fs::metadata(cache_dir.join("x.narinfo")).is_err(),
+        "a truncated narinfo must NOT be committed to the cache"
+    );
+
+    // Nothing was committed, so the retry refetches and is refused again -
+    // it is NOT served a poisoned cache hit.
+    let second = get(proxy.addr, "/x.narinfo").unwrap();
+    assert_eq!(
+        second.status,
+        Some(502),
+        "the retry must not serve a poisoned cache hit"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let _ = TcpStream::connect(origin); // nudge the accept loop toward exit
+}
