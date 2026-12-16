@@ -178,6 +178,26 @@ pkgs.testers.runNixOSTest {
             "systemctl cat nix-p2p-daemon.service | grep -E -- '--libp2p-(provider|leech|announce-after-fetch)'"
         )
 
+        # SANDBOX IN FORCE: the daemon holds the LAN signing key credential and parses
+        # untrusted LAN/upstream input, so the module confines it like the sibling upstream
+        # relay (plus AF_NETLINK: glibc getifaddrs / if-watch behind libp2p-mdns interface
+        # enumeration and wildcard TCP listens need rtnetlink). Removing any directive from
+        # the module's unit makes one of these fail. MemoryMax is asserted with libp2p OFF
+        # (the module default here): the cgroup memory backstop is UNCONDITIONAL.
+        client.succeed("systemctl show nix-p2p-daemon -p NoNewPrivileges | grep -q 'NoNewPrivileges=yes'")
+        client.succeed("systemctl show nix-p2p-daemon -p ProtectSystem | grep -q 'ProtectSystem=strict'")
+        client.succeed("systemctl show nix-p2p-daemon -p ProtectHome | grep -q 'ProtectHome=yes'")
+        client.succeed("systemctl show nix-p2p-daemon -p PrivateTmp | grep -q 'PrivateTmp=yes'")
+        client.succeed("systemctl show nix-p2p-daemon -p PrivateDevices | grep -q 'PrivateDevices=yes'")
+        client.succeed("systemctl show nix-p2p-daemon -p CapabilityBoundingSet | grep -q 'CapabilityBoundingSet=$'")
+        # RestrictAddressFamilies is a SET for systemctl show (order not guaranteed),
+        # so assert the exact SET, order-independent - dropping any family fails this.
+        raf = client.succeed("systemctl show nix-p2p-daemon -p RestrictAddressFamilies").strip()
+        assert set(raf.split("=", 1)[1].split()) == {
+            "AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"
+        }, f"unexpected RestrictAddressFamilies: {raf}"
+        client.succeed("systemctl show nix-p2p-daemon -p MemoryMax | grep -q 'MemoryMax=2147483648'")
+
         # ABSENT-BEFORE: neither the closure root nor its dependency is a valid
         # path yet, so the substitution below cannot pass vacuously.
         assert_invalid(client, "${libPath}", "S1 lib")

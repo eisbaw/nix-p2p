@@ -621,7 +621,11 @@ in
         # 2 GiB is killed and restarted (Restart=on-failure + the S2 fallback keep builds working)
         # rather than wedging the host. The load-bearing per-NAR/inflight memory is separately bounded by
         # ServeBudget; the daemon surfaces the effective cgroup memory.max in --preflight.
-        MemoryMax = lib.mkIf lcfg.enable (toString (2 * activeBudget.inflight_nar_bytes_uncompressed_nar));
+        # UNCONDITIONAL: the backstop applies with libp2p off too. `profile` then defaults to
+        # upstream-only, so the figure is the SAME one the sibling nix-p2p-upstream unit
+        # enforces - and the HTTP-only daemon serves through the same in-flight NAR envelope,
+        # so the same runaway/leak class needs the same kernel bound.
+        MemoryMax = toString (2 * activeBudget.inflight_nar_bytes_uncompressed_nar);
         # A crashing daemon must never wedge the box: on-failure restart, and
         # the substituter wiring below keeps builds working via the fallback
         # while it is down (the S2 additive invariant).
@@ -639,6 +643,33 @@ in
         # (narinfoCacheDir = null) and libp2p is disabled, in which case no state
         # dir is required at all.
         StateDirectory = lib.mkIf (cfg.narinfoCacheDir != null || lcfg.enable) "nix-p2p";
+        # SANDBOX, parity with the sibling nix-p2p-upstream unit below: this daemon holds
+        # the LAN signing key credential and parses untrusted LAN/upstream input, so it gets
+        # the same confinement the upstream relay has, plus what its own duties need.
+        # Invariants the daemon's operation imposes on the sandbox:
+        #   * sockets: exactly AF_UNIX (the local nix tooling it spawns), AF_INET/AF_INET6
+        #     (loopback HTTP listener, upstream fetches, libp2p transports incl. mDNS
+        #     multicast) and AF_NETLINK — a PASSIVE query/event family: glibc getifaddrs
+        #     (behind libp2p-mdns interface enumeration) and if-watch (wildcard TCP listens)
+        #     need rtnetlink; refusing it would silently break LAN mDNS. Anything else is
+        #     refused.
+        #   * writes: with ProtectSystem="strict" the filesystem hierarchy is read-only; the
+        #     ONLY writable paths are the StateDirectory roots systemd creates (it makes
+        #     them writable automatically), so the default narinfo cache, the libp2p state
+        #     dir and the public-NAR allowlist all live under /var/lib/nix-p2p. Credentials
+        #     (signing key, identity seed) are READ from %d, never written.
+        #   * devices: only systemd's minimal PrivateDevices set (null/zero/full/random/urandom
+        #     - the daemon reads /dev/urandom for its generated identity); no real device.
+        #   * privilege: the daemon needs NO capability and gains none — an empty
+        #     CapabilityBoundingSet plus NoNewPrivileges pin it to the DynamicUser's
+        #     unprivileged identity, which is all a spawned nix-store can inherit.
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        CapabilityBoundingSet = "";
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" "AF_NETLINK" ];
       };
     };
 
