@@ -1,9 +1,10 @@
 ---
 id: TASK-340
 title: 'NixOS VM tournament: nix-p2p vs direct on real closures, cold and warm'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-04T10:28:00Z'
+updated_date: '2026-12-16T16:37:00Z'
 labels:
   - performance
   - vm-test
@@ -30,3 +31,9 @@ Arms: direct (consumer Nix -> upstream only), nix-p2p with peer holding the whol
 - [ ] #4 Output: JSON + a human table (arm, cold, warm, vs direct); a just recipe; documented runtime
 - [ ] #5 Results recorded in the task notes, with an honest note of what the VM setup does not model (CDN edge, HTTP/2, TLS)
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-16 verification close: AC#1-#4 satisfied by the harness and recorded runs (evidence/task-340/20261204T122402Z: mpv, 182/288 paths, 188 MiB compressed; cdn-link.json host-measured RTT 46ms/bw 9.3MB/s and recorded in results.json; all arms x cold/warm via NIX_REMOTE=daemon nix-store --realise, medians of 3; JSON+table+just recipe, runtime documented). AC#5: results were recorded under TASK-341/348/352/353/404 instead of here - now noted. HONEST NOT-MODELLED: the VM upstream is a plain-HTTP/1.1 nginx serving cache.nixos.org's own bytes, so CDN edge caching, HTTP/2 and TLS are not modelled; deployed-host parity is the live-overhead walk (TASK-400).
+<!-- SECTION:NOTES:END -->
