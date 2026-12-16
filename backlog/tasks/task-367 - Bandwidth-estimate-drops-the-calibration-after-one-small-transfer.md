@@ -1,9 +1,10 @@
 ---
 id: TASK-367
 title: Bandwidth estimate drops the calibration after one small transfer
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
+updated_date: '2026-12-16T11:37:00Z'
 labels:
   - performance
   - lan-share
@@ -20,6 +21,12 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #14). peer-fabr
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Latency and bulk bandwidth are combined independently (calibration kept until a qualifying bulk sample exists)
-- [ ] #2 Test: calibration -> small transfer -> large-path decision still uses the calibrated rate
+- [x] #1 Latency and bulk bandwidth are combined independently (calibration kept until a qualifying bulk sample exists)
+- [x] #2 Test: calibration -> small transfer -> large-path decision still uses the calibrated rate
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at 9c7cf6e (commit 56433cc). LinkEstimate::peer splits latency (transfer TTFB) from bandwidth (bulk transfer rate, else Some(0) when most fail, else the calibration); TransferStats::peer_bytes_per_s uses the same bandwidth helper (one rule). Bite: reverted, calibration_survives_a_small_transfer fails (calibrated 1 MB/s vanished after one 64-KiB transfer; a known-slow peer would be selected for a 20 MB NAR). Gates on the merged branch: 91 suites, 1302 passed.
+<!-- SECTION:FINAL_SUMMARY:END -->
