@@ -4,7 +4,7 @@ title: No penalty over cache.nixos.org under host load
 status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-14T23:45:00Z'
+updated_date: '2026-12-16T01:41:00Z'
 labels:
   - performance
 dependencies:
@@ -90,4 +90,6 @@ Fixes, each with a test that fails without it (evidence/integrate-348-352/RESULT
 Gates on b0c94cd: fmt ok; just lint 18/18; just test rc 0 (1211/0); nar-redirect-vm-test ok; e2e libp2p-lan-custom-build 37/37, libp2p-lan-custom-private-bootstrap 38/38 (inside the measure lock).
 Quick tournaments on b0c94cd (one repeat, load 28-46): graphviz 20 ms all arms <= direct (none 67/83, half 73/40, full 52/45, frozen 89/40 %; 0 peer NARs, peer known slower). mpv 1 ms: none 120/101, half 195/204, full 199/142, frozen 83/97. A/B the same on 05d8a73 (load 28-33): half 229/184, full 193/105, frozen 152/110: the mpv half/full penalty predates the fixes; full-arm raw misses rose 0 -> 170 (holder unusable at NAR time) but the 05d8a73 full arm asked the peer for only 19 NARs; needs paired medians.
 Not addressed (out of scope here): RTT is not bandwidth (raw on slow low-RTT Wi-Fi); serve caps not exposed as flags; uncorrelated .nar tokens still go upstream (predates); redirect with upstreamRelay goes to the loopback relay; 302 counted by record_upstream_serve; owner rule "never slower under load" still unmet (AC#1 interleaved harness, TASK-310/353 raw-miss 404s).
+
+2026-12-16: cold none residual isolated to Nix's two-substituter processing (see evidence/task-347/RESULTS.md). Today: sampling retired + public head start off + absolute NAR URLs + in-flight narinfo sharing landed; paired cold none 122 -> 104% (mpv), 114 -> 102% (graphviz); daemon carries 0 NAR bytes and exactly 182 upstream narinfos on the no-peer path. Remaining lever: TASK-396 (trusted-absence delegation, needs the tri-state).
 <!-- SECTION:NOTES:END -->
