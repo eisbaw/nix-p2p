@@ -1365,6 +1365,13 @@ pub struct LanNarinfoSource {
     pub upstream_keys: TrustedNarKeys,
     /// A custom path is not fetched from peers measured below this (bytes/s; 0: no minimum).
     pub min_peer_bytes_per_s: u64,
+    /// Answer 404 at once for a hash every connected metadata peer listed as not holding
+    /// (after asking those peers once, for a holdings lag): no peer can serve it, and the
+    /// upstream substituter Nix has configured beside this daemon answers the whole path
+    /// itself. Only when such a fallback is guaranteed - the same loopback lan-share
+    /// condition as the NAR redirect; a daemon that is Nix's only substituter must keep
+    /// racing the upstream.
+    pub delegate_absent: bool,
 }
 
 impl LanNarinfoSource {
@@ -1509,6 +1516,24 @@ impl NarinfoSource for LanNarinfoSource {
         let (candidates, skipped) = self.candidates(hash).await;
         let candidates_ms = started.elapsed().as_millis() as u64;
         let holders = candidates.len();
+        // Proven-absent delegation: every connected metadata peer pushed a holdings set
+        // that does not name this hash. Ask those peers once - holdings lag admission, so
+        // a path the peer is admitting right now answers HERE (the same retry the upstream
+        // miss below runs, without paying that miss first) - and when none holds it, say
+        // so at once: Nix's own upstream substituter then answers the whole path, with this
+        // daemon out of its way entirely. Only while every skipped peer is answering (a
+        // suspect or down peer is the frozen case: its ask would wait out the limit, so
+        // the race below keeps handling it) and only with the fallback guaranteed
+        // (delegate_absent). The hash reaches no upstream from THIS daemon either way.
+        if delegation_applies(
+            self.delegate_absent,
+            candidates.is_empty(),
+            &skipped,
+            |peer| !self.handle.peer_unusable(peer),
+        ) {
+            let validate = move |bytes: &[u8]| self.validate(bytes, hash);
+            return delegate_absent_probe(limit, self.ask_peers(hash, skipped), validate).await;
+        }
         // A public path (every holder says so) races the upstream from the start.
         let skip_head_start = self.holders_all_public(hash, &candidates);
         let head_start = if skip_head_start {
@@ -1653,6 +1678,48 @@ fn lan_response(bytes: Vec<u8>) -> UpstreamResponse {
 /// so it is testable without a swarm. `verdict` judges a LAN answer (TASK-341):
 /// `PreferUpstream` keeps it only as the fallback for an upstream that does not answer 200;
 /// `Refuse` answers 404 at once (the upstream is not asked on its account).
+/// Whether the proven-absent delegation applies: no candidate, every connected metadata
+/// peer pushed a holdings set not naming the hash (skipped is exactly those peers), each
+/// of them answering now (a suspect or down peer is the frozen case: its ask would wait
+/// out the limit, so the race keeps handling it), and Nix's own upstream substituter is
+/// guaranteed to exist beside this daemon (`delegate`).
+fn delegation_applies(
+    delegate: bool,
+    no_candidates: bool,
+    skipped: &[PeerId],
+    mut alive: impl FnMut(&PeerId) -> bool,
+) -> bool {
+    delegate && no_candidates && !skipped.is_empty() && skipped.iter().all(&mut alive)
+}
+
+/// The proven-absent delegation: ask the skipped peers once (holdings lag admission, so
+/// a path the peer is admitting right now answers HERE - the same retry an upstream miss
+/// runs, without paying that miss first). A valid answer is served from the LAN; none
+/// means no peer holds or is admitting the path, and Nix's own upstream substituter
+/// answers it - this daemon does not fetch or relay the path at all.
+async fn delegate_absent_probe(
+    limit: Duration,
+    ask: impl std::future::Future<Output = Option<Vec<u8>>>,
+    validate: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Result<UpstreamResponse, SourceError> {
+    let second = tokio::time::timeout(limit, ask).await;
+    match second {
+        Ok(Some(bytes)) => match validate(&bytes) {
+            Some(bytes) => {
+                tracing::info!("LAN answer from a peer whose holdings lagged");
+                Ok(lan_response(bytes))
+            }
+            None => Ok(not_found()),
+        },
+        _ => {
+            tracing::debug!(
+                "no peer holds or is admitting this path; Nix's upstream substituter answers it"
+            );
+            Ok(not_found())
+        }
+    }
+}
+
 async fn race_lan_upstream(
     lan: impl std::future::Future<Output = Option<Vec<u8>>>,
     upstream: impl std::future::Future<Output = Result<UpstreamResponse, SourceError>>,
@@ -1825,6 +1892,52 @@ mod tests {
         let response = response.expect("a response");
         let bytes = response.body.collect().await.unwrap().to_bytes().to_vec();
         (response.status, bytes)
+    }
+
+    #[test]
+    fn delegation_gates() {
+        let peers = || vec![PeerId::random(), PeerId::random()];
+        // Applies: no candidate, every skipped peer alive, the fallback guaranteed.
+        assert!(delegation_applies(true, true, &peers(), |_| true));
+        // Never without the guaranteed fallback (a daemon that is Nix's only substituter
+        // must keep racing the upstream).
+        assert!(!delegation_applies(false, true, &peers(), |_| true));
+        // A candidate exists: the normal race decides.
+        assert!(!delegation_applies(true, false, &peers(), |_| true));
+        // No skipped peers at all (a lonely node): nothing is proven.
+        assert!(!delegation_applies(true, true, &[], |_| true));
+        // A frozen peer (unusable) must not be asked; the race handles it.
+        assert!(!delegation_applies(true, true, &peers(), |_| false));
+    }
+
+    /// The delegation: a peer that does not hold the path is answered 404 at once,
+    /// without the upstream ever being asked by this daemon.
+    #[tokio::test]
+    async fn an_absent_path_is_a_404_without_touching_the_upstream() {
+        let answer = delegate_absent_probe(
+            Duration::from_millis(100),
+            async { Some(Vec::new()) },
+            |_| None,
+        )
+        .await;
+        assert_eq!(body(answer).await, (404, Vec::new()));
+    }
+
+    /// The delegation keeps the holdings-lag recovery: a peer that answers late (it is
+    /// admitting the path right now) still serves the LAN answer, before any upstream
+    /// miss would have been paid.
+    #[tokio::test]
+    async fn a_lagging_peer_answer_wins_over_the_404() {
+        let answer = delegate_absent_probe(
+            Duration::from_secs(2),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Some(b"lan narinfo".to_vec())
+            },
+            |bytes| Some(bytes.to_vec()),
+        )
+        .await;
+        assert_eq!(body(answer).await, (200, b"lan narinfo".to_vec()));
     }
 
     /// TASK-309: a LAN peer that never answers (frozen, asleep) must not delay a path the
