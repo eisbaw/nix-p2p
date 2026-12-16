@@ -1,10 +1,10 @@
 ---
 id: TASK-391
 title: No LAN head start for public paths
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-15T13:53:00Z'
-updated_date: '2026-12-15T23:13:00Z'
+updated_date: '2026-12-16T15:43:00Z'
 labels:
   - performance
   - lan-share
@@ -31,3 +31,9 @@ Landed with task-394 at 933bf94.
 
 Landed in 933bf94 (commit 13df355).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed (64fb190, merge of task-391): no LAN head start for public paths. Board left To Do by an earlier close; reconciled 2026-12-16.
+<!-- SECTION:FINAL_SUMMARY:END -->

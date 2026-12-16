@@ -3,10 +3,10 @@ id: TASK-314
 title: >-
   Narinfo disk cache never caches leaf paths: is_well_formed_narinfo requires a
   References line
-status: To Do
+status: Done
 assignee: []
 created_date: 2026-10-07 05:32
-updated_date: '2026-12-15T00:41:00Z'
+updated_date: '2026-12-16T15:43:00Z'
 labels:
   - bug
   - performance
@@ -46,3 +46,9 @@ Nix treats a missing References as the empty set. The signature fingerprint Nix 
 
 Merged ef6407c (commit c182c91). AC#1/#2: real signed coreutils narinfo (absent References) proves, is cacheable, repeat served from disk (upstream hits 1); with the old rule the repeat test gets 2 hits and the proof test panics. guard_missing_field_bites_absent_references replaced by an_absent_references_line_is_the_empty_set (a forged reference still BadSignature). Gates: just fmt-check, clippy, cargo-test 90 suites 1231 passed 0 failed. AC#3 open: needs just live-overhead narinfo on the deployed host (owner).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed (4855bd4 close notes): absent References = empty set, leaf narinfos cacheable. Residual AC#3 (deployed-host verification) rides the TASK-400 rebuild.
+<!-- SECTION:FINAL_SUMMARY:END -->

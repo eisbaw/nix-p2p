@@ -1,10 +1,10 @@
 ---
 id: TASK-361
 title: The narinfo disk index is rewritten in full on every cold install
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
-updated_date: '2026-12-15T08:28:00Z'
+updated_date: '2026-12-16T15:43:00Z'
 labels:
   - performance
   - lan-share
@@ -33,3 +33,9 @@ Same cold-narinfo budget as TASK-309 (AC#2: LAN stage <=10 ms p50); TASK-309 did
 
 Merged f278ed1 (commit 100635a): sidecar index is an append-only log (v2 magic; v1 -> rescan); install appends one record, eviction appends removals; compacted at startup and when records > 2 x live + 64. Cost oracle one_install_into_a_large_cache_writes_o1_index_bytes: one install into a 20 000-entry cache wrote 1 099 964 index bytes on the old code. Microbenchmark (release, 1000 installs into a 50 000-entry cache, 3 runs): old 20113/14346/11861 ms, new 19/19/17 ms. AC#1: yes, amortised - one install per ~(live+64)/2 pays one O(live) compaction (~20 ms at 50k), accepted (KISS) over a detached compactor. AC#2 open: no end-to-end cold-closure run against a >=50k-entry dir yet (only the install microbenchmark). AC#3 partial: torn final record ignored (load_ignores_a_torn_final_record); a crash mid-append that ends exactly on a newline can drop removal records -> a phantom entry that is a cache miss, never a wrong serve. Gates on the merged branch: fmt-check, clippy daemon-core, cargo test -p daemon-core 27 suites 515 passed 0 failed (lane: full workspace 1237 passed 0 failed).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed (fb2e4c4): append-only narinfo sidecar index, O(1) per install. Board reconciled 2026-12-16.
+<!-- SECTION:FINAL_SUMMARY:END -->

@@ -1,10 +1,10 @@
 ---
 id: TASK-390
 title: Rewrite upstream-served narinfos to an absolute upstream NAR URL
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-15T13:53:00Z'
-updated_date: '2026-12-15T23:13:00Z'
+updated_date: '2026-12-16T15:43:00Z'
 labels:
   - performance
   - lan-share
@@ -33,3 +33,9 @@ Landed with task-394 at 933bf94.
 
 Landed in 933bf94 (commit 94ca362).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed (095f610, merge task-394): upstream-served narinfos rewritten to absolute upstream NAR URLs. The narinfo 302 variant (TASK-406) was later measured worse and reverted; the NAR URL rewrite stands.
+<!-- SECTION:FINAL_SUMMARY:END -->
