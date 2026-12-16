@@ -4,7 +4,7 @@ title: Peers decline NAR serves as Busy under ordinary Nix parallelism
 status: To Do
 assignee: []
 created_date: 2026-10-07 05:17
-updated_date: '2026-12-16T10:16:00Z'
+updated_date: '2026-12-16T16:53:00Z'
 labels:
   - performance
   - lan
@@ -38,4 +38,6 @@ Coordinate before starting: the master checkout has uncommitted edits (2026-10-0
 Candidate root cause filed as TASK-374 (InflightMeter charges not released on dropped streams, Kimi 3.1 review 2026-12-14).
 
 2026-12-16: the InflightMeter leak theory (TASK-374) is RULED OUT - the meter is fetch-side, per-transfer, feeds no gate. Most plausible cause: the upload-rate shaper (128 MiB/1 s window) tripping on 248 MiB closures over the fast tunnel; the repeat variance (0/41, 22/41, 39/39 declined) matches a window-boundary trip. Next: TASK-311 AC#1 (expose declined_busy vs refused_upload_rate on the deployed hosts / a run with --status-listen) and consider making the shaper budget refill per-transfer rather than a tumbling window.
+
+2026-12-16 REPRODUCTION WITH COUNTERS (5x lan-overhead sweep, low load, logs-349 lanov-*.log): the warm FULL arm intermittently realises at ~5x its typical cost - repeats [416,381,68] and [69,356,71] vs typical 68-71ms - while the counters show up=0/99 upstream fetches, zero declines (rc=0, 404=0), all 99 NARs peer-served. VERDICT: the upload-shaper DECLINE theory is NOT supported by this reproduction (a decline would surface as upstream fallback fetches or errors, and there are none); the hiccup is inside the peer-serve warm path with no upstream and no declines. Attribution pending - needs the TASK-313 boundary tracing (lookup/dial/regenerate/compress/transfer/verify) on a repro loop; the intermittent pattern (sometimes 2 of 3 repeats, sometimes none) suggests host/container fs or scheduling interference is also a live hypothesis. The gate fail-closed on it correctly (run 4 full warm 381/293 = 30% breach).
 <!-- SECTION:NOTES:END -->
