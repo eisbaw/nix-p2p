@@ -1733,32 +1733,37 @@ impl NarinfoSource for LanNarinfoSource {
         let (candidates, skipped) = self.candidates(hash).await;
         let candidates_ms = started.elapsed().as_millis() as u64;
         let holders = candidates.len();
-        // Proven-absent delegation: every connected metadata peer pushed a holdings set
-        // that does not name this hash. Ask those peers once - holdings lag admission, so
-        // a path the peer is admitting right now answers HERE (the same retry the upstream
-        // miss below runs, without paying that miss first) - and when none holds it, say
-        // so at once: Nix's own upstream substituter then answers the whole path, with this
-        // daemon out of its way entirely. Only while every skipped peer is answering (a
-        // suspect or down peer is the frozen case: its ask would wait out the limit, so
-        // the race below keeps handling it) and only with the fallback guaranteed
-        // (delegate_absent). The hash reaches no upstream from THIS daemon either way.
+        // Store-quiet proof: every skipped peer pushed a set that names its WHOLE
+        // (unchanged) store and not this hash. The 404 is answered from RAM; `ask_peers`
+        // is not even called, so a peer currently marked suspect (e.g. busy admitting
+        // another path) or down/frozen cannot block delegation and force unrelated
+        // absent paths into a cold upstream relay.
+        if ram_delegation_applies(
+            self.delegate_absent,
+            candidates.is_empty(),
+            &skipped,
+            self.handle.lan_holdings(),
+            hash.as_str(),
+        ) {
+            tracing::debug!(
+                hash = hash.as_str(),
+                "no peer holds this path and every store is quiet; 404 without the ask"
+            );
+            return Ok(delegated_not_found());
+        }
+        // Proven-absent delegation (not-quiet fallback): every connected metadata peer
+        // pushed a holdings set that does not name this hash, and at least one peer's
+        // store was not quiet (changed <200 ms ago, or a legacy push). Ask those peers
+        // once - holdings lag admission, so a path the peer is admitting right now
+        // answers HERE - and when none holds it, say so at once. Only while every
+        // skipped peer is answering (a suspect or down peer's ask would wait out the
+        // limit, so the race below keeps handling it).
         if delegation_applies(
             self.delegate_absent,
             candidates.is_empty(),
             &skipped,
             |peer| !self.handle.peer_unusable(peer),
         ) {
-            // Store-quiet proof: every skipped peer pushed a set that names its WHOLE
-            // (unchanged) store and not this hash. The 404 is answered from memory;
-            // `ask_peers` is not even called. Any not-quiet peer (its store changed
-            // <200 ms ago, or a legacy push) keeps the ask below.
-            if provably_absent(&skipped, self.handle.lan_holdings(), hash.as_str()) {
-                tracing::debug!(
-                    hash = hash.as_str(),
-                    "no peer holds this path and every store is quiet; 404 without the ask"
-                );
-                return Ok(delegated_not_found());
-            }
             let asked = skipped.clone();
             let validate = move |bytes: &[u8]| self.validate(bytes, hash);
             let verdict = move |bytes: &[u8]| self.verdict(&asked, bytes);
@@ -2008,6 +2013,21 @@ fn delegated_not_found() -> UpstreamResponse {
 /// that is not quiet (its store changed <200 ms ago and the next push tick has not
 /// reported it, or a pre-store_quiet legacy push answers `false`) keeps the ask: the
 /// burst barrier that still finds a path built while its consumer asks.
+/// RAM-only delegation: no peer holds the hash and every skipped peer's pushed store
+/// set is quiet, so no network ask is issued. Deliberately independent of peer
+/// liveness (`peer_unusable`): a peer momentarily marked suspect (e.g. busy admitting
+/// another path) or frozen cannot hold a hash absent from its quiet store set, and
+/// must not push unrelated absent paths into a cold upstream relay.
+fn ram_delegation_applies(
+    delegate: bool,
+    no_candidates: bool,
+    skipped: &[PeerId],
+    holdings: &fabric_libp2p::holdings::PeerHoldings,
+    hash: &str,
+) -> bool {
+    delegate && no_candidates && provably_absent(skipped, holdings, hash)
+}
+
 fn provably_absent(
     skipped: &[PeerId],
     holdings: &fabric_libp2p::holdings::PeerHoldings,
@@ -2352,6 +2372,18 @@ mod tests {
             provably_absent(&skipped, &holdings, LATER),
             "a quiet peer's complete set not naming the hash is proven absence"
         );
+        // Even while the skipped peer is marked suspect/unusable (blocking the probe
+        // delegation), the RAM-only delegation still fires because no ask is sent.
+        assert!(!delegation_applies(true, true, &skipped, |_| false));
+        assert!(ram_delegation_applies(
+            true, true, &skipped, &holdings, LATER
+        ));
+        assert!(!ram_delegation_applies(
+            false, true, &skipped, &holdings, LATER
+        ));
+        assert!(!ram_delegation_applies(
+            true, false, &skipped, &holdings, LATER
+        ));
         // The store changed under the pushed set: the ask still runs.
         assert_eq!(holdings.apply(peer, full(2, false)), 2);
         assert!(!provably_absent(&skipped, &holdings, LATER));
