@@ -49,6 +49,7 @@ mod fake;
 mod fuzz;
 mod hexfmt;
 mod ids;
+pub mod nar_dump;
 mod outcome;
 #[cfg(test)]
 mod props;

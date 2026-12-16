@@ -1386,8 +1386,10 @@ fn build_provider_supply(
         let store_index = Arc::new(store_index);
 
         // The supplier reads the index's inert reverse-map. The helper program is THIS binary's
-        // `__dump-raw-nar` mode, spawned ONLY for a ProbedSource::RegularFile; a real store path is
-        // a ProbedSource::Process (nix-store --dump) and never invokes it.
+        // `__dump-raw-nar` mode, spawned ONLY for a ProbedSource::RegularFile; a real store path
+        // is a ProbedSource::Process (nix-store --dump) or, when small, an inert
+        // ProbedSource::StorePath plan (dumped in process on the serve path), and never
+        // invokes the helper.
         let helper_program = std::env::current_exe().map_err(|e| {
             format!("resolving daemon-libp2p executable for the raw-NAR helper: {e}")
         })?;

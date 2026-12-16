@@ -17,6 +17,13 @@
 //! COMPLETE, and FIN; cancellation kills and reaps owned process groups under a separately
 //! bounded measured tail.
 //!
+//! The SMALL-STORE-PATH exception: a NAR within the in-process bound
+//! ([`peer_fabric::nar_dump::IN_PROCESS_MAX_BYTES`]) is planned INERTLY (path + verified size)
+//! and serialised ONCE at serve time on a `spawn_blocking` worker, only after admission and
+//! one regeneration charge - a LAN peer is then faster than a WAN round trip to a binary
+//! cache. The produced bytes re-enter the resident-Memory write path, so the wire contract
+//! and Bao guarantees are unchanged.
+//!
 //! The transport pipeline is bounded to codec/process chunks, one encoded leaf, one
 //! transport-owned verified raw leaf, and O(tree depth), plus the provider's ephemeral outboard.
 //! The raw-leaf bound assumes pull discipline: the verifier advances only when the caller asks
@@ -1602,6 +1609,21 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShapingWriter<W> {
 
 /// Generic over the stream type purely so it is unit-testable over an in-memory mock; the
 /// swarm passes a `libp2p::Stream`.
+/// Test-only: how many times the serve path invoked [`dump_store_path_nar`]. The unit tests
+/// assert a DECLINED serve never reaches it (zero filesystem production) and an admitted one
+/// reaches it exactly once.
+#[cfg(test)]
+static STORE_PATH_DUMP_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The ONE in-process production call on the serve path: serialise `path` as a NAR bounded by
+/// `declared_size` (the admission-bounded, index-verified size - a tree that outgrew it fails
+/// closed). Runs on a `spawn_blocking` worker; see [`NarSource::StorePath`].
+fn dump_store_path_nar(path: &std::path::Path, declared_size: u64) -> io::Result<Vec<u8>> {
+    #[cfg(test)]
+    STORE_PATH_DUMP_CALLS.fetch_add(1, Ordering::Relaxed);
+    peer_fabric::nar_dump::dump(path, declared_size)
+}
+
 pub(crate) async fn serve_stream<S>(stream: S, gate: Option<Arc<ServeGate>>, peer: PeerId)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1692,17 +1714,160 @@ async fn serve_stream_with_process_pools<S>(
             },
             Serve::OffLoop {
                 plan, reservation, ..
-            } => match plan.into_replayable_process() {
-                Ok(source) => AdmittedServe::Process {
-                    gate,
-                    source,
-                    reservation,
-                },
-                Err(why) => {
-                    tracing::error!(%content, %why, "libp2p serve: admitted process plan was not replayable");
-                    return;
+            } => {
+                // The IN-PROCESS store-path plan (the small-NAR lan-share path): the probe
+                // answered with INERT metadata (the path + the index-verified size), so this
+                // arm is the FIRST point any filesystem production happens - strictly AFTER
+                // `admit_plan` checked the stop / unknown / per-NAR / egress / in-flight
+                // gates. Ordering mirrors the supervised Process path below: codec
+                // negotiation first (a request offering no honourable codec produces and
+                // charges nothing), then the ONE-pass amplification charge, then the walk
+                // itself on a `spawn_blocking` worker. On success the produced bytes re-enter
+                // the Memory write path: the tail below serves them exactly like a resident
+                // NAR (Bao proof + body + counters).
+                let declared_size = plan.declared_size();
+                let store_path = match &plan.source {
+                    NarSource::StorePath { path } => Some(path.clone()),
+                    _ => None,
+                };
+                match store_path {
+                    Some(dump_path) => {
+                        // Codec negotiation BEFORE production, so a hostile accept=0 probe neither
+                        // walks the store nor draws amplification budget. The tail re-negotiates with
+                        // identical inputs; the choice is a pure function of them, so this early
+                        // pass only decides "would it succeed", never changes the wire answer.
+                        if let Err(no_codec) =
+                            negotiate_serve_codec(accept, &codec_policy, declared_size)
+                        {
+                            tracing::debug!(
+                                %content,
+                                %no_codec,
+                                "libp2p serve: declining - no common NAR codec offered"
+                            );
+                            let _ = tokio::time::timeout_at(
+                                deadline_at,
+                                write_response(
+                                    &mut write_half,
+                                    NarResponse::Declined(DeclineReason::NoCommonCodec),
+                                    WireCodec::Raw,
+                                    codec_policy.level,
+                                    &content,
+                                ),
+                            )
+                            .await;
+                            return;
+                        }
+                        // The ONE-pass charge, at the point the work becomes inevitable (charged at
+                        // the walk, never refunded - the peer caused it). Over cap -> coalesced Busy,
+                        // nothing produced.
+                        let over_cap = match gate.serve_in_process_dump_charge(&peer, declared_size)
+                        {
+                            None => false,
+                            Some(charge) => !charge(),
+                        };
+                        if over_cap {
+                            gate.refused_amplification.fetch_add(1, Ordering::Relaxed);
+                            tracing::debug!(
+                                target: "serve_decline",
+                                bound = "amplification",
+                                %content,
+                                %peer,
+                                declared = declared_size,
+                                "libp2p serve: declined an in-process store-path dump - authenticated \
+                                 peer over its per-peer/global amplification budget for this window"
+                            );
+                            let _ = tokio::time::timeout_at(
+                                deadline_at,
+                                write_response(
+                                    &mut write_half,
+                                    NarResponse::Declined(DeclineReason::Busy),
+                                    WireCodec::Raw,
+                                    codec_policy.level,
+                                    &content,
+                                ),
+                            )
+                            .await;
+                            return;
+                        }
+                        // The walk itself, OFF the poll loop and under the absolute deadline. The
+                        // declared size - the index's VERIFIED NarSize - is the serialiser's limit,
+                        // and the exactness check below turns a tree that changed since verification
+                        // into a supply failure instead of wrong bytes on the wire.
+                        match tokio::time::timeout_at(
+                            deadline_at,
+                            tokio::task::spawn_blocking(move || {
+                                dump_store_path_nar(&dump_path, declared_size)
+                            }),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Ok(bytes))) if bytes.len() as u64 == declared_size => {
+                                AdmittedServe::Immediate {
+                                    response: NarResponse::Nar(Arc::new(bytes)),
+                                    reservation: Some(reservation),
+                                    gate: Some(Arc::clone(&gate)),
+                                }
+                            }
+                            outcome => {
+                                // Fail closed: a size disagreement, an I/O error, or a failed worker
+                                // is a supply failure (the charge stays - the walk was caused; the
+                                // reservation releases on return). An EXPIRED deadline cannot write
+                                // a decline either, so it only logs and returns.
+                                match outcome {
+                                    Ok(Ok(Ok(bytes))) => tracing::warn!(
+                                        %content,
+                                        declared_size,
+                                        actual = bytes.len(),
+                                        "libp2p serve: store path no longer dumps to its verified size"
+                                    ),
+                                    Ok(Ok(Err(why))) => tracing::warn!(
+                                        %content,
+                                        %why,
+                                        "libp2p serve: in-process store-path dump failed"
+                                    ),
+                                    Ok(Err(join)) => tracing::warn!(
+                                        %content,
+                                        %join,
+                                        "libp2p serve: store-path dump worker failed"
+                                    ),
+                                    Err(_elapsed) => {
+                                        tracing::debug!(
+                                            ?serve_duration,
+                                            %content,
+                                            "libp2p serve: store-path dump exceeded the serve deadline"
+                                        );
+                                        return;
+                                    }
+                                }
+                                gate.declined_supply_failed.fetch_add(1, Ordering::Relaxed);
+                                let _ = tokio::time::timeout_at(
+                                    deadline_at,
+                                    write_response(
+                                        &mut write_half,
+                                        NarResponse::Declined(DeclineReason::SupplyFailed),
+                                        WireCodec::Raw,
+                                        codec_policy.level,
+                                        &content,
+                                    ),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    None => match plan.into_replayable_process() {
+                        Ok(source) => AdmittedServe::Process {
+                            gate,
+                            source,
+                            reservation,
+                        },
+                        Err(why) => {
+                            tracing::error!(%content, %why, "libp2p serve: admitted process plan was not replayable");
+                            return;
+                        }
+                    },
                 }
-            },
+            }
         },
     };
 
@@ -2044,7 +2209,10 @@ async fn serve_stream_with_process_pools<S>(
 /// The reason is cancellation-safety, not taste: a plain in-process
 /// file read can wedge uninterruptibly (D-state) on a broken FUSE/NFS mount, which no
 /// userspace shutdown deadline can defeat, whereas an owned process group is killed and
-/// reaped on shutdown.
+/// reaped on shutdown. The SMALL-STORE-PATH exception is [`NarSource::StorePath`]: the
+/// lan-share overhead goal (a small path serialised in process beats a WAN round trip) is
+/// worth a blocking worker, and the serialiser fails closed at the declared-size bound, so
+/// a wedged mount parks ONE bounded `spawn_blocking` worker - never the poll loop.
 #[derive(Clone)]
 enum NarSource {
     /// The raw NAR is already resident (test/inline supply).
@@ -2058,6 +2226,10 @@ enum NarSource {
         args: Vec<OsString>,
         environment: Vec<(OsString, OsString)>,
     },
+    /// Regenerate the raw NAR IN PROCESS by walking and serialising this store path
+    /// (the inert [`ProbedSource::StorePath`] plan). Produced only by the serve path,
+    /// on a `spawn_blocking` worker, only after admission.
+    StorePath { path: PathBuf },
 }
 
 /// An inert supply plan: the admission `declared_size` learned WITHOUT producing bytes,
@@ -2133,11 +2305,12 @@ impl NarSupplyPlan {
     /// Whether producing this plan REQUIRES the off-poll-loop supervised path
     /// rather than the inline [`Self::produce`]: true for a
     /// [`NarSource::Process`] (a `nix-store --dump` / raw-NAR helper that must ride in a
-    /// killable, reaped-on-shutdown process group), false for an already-resident
-    /// [`NarSource::Memory`]. The swarm serve loop routes Process sources OFF the poll
+    /// killable, reaped-on-shutdown process group) and for a [`NarSource::StorePath`]
+    /// (a blocking filesystem walk that must not run on the poll thread), false for an
+    /// already-resident [`NarSource::Memory`]. The swarm serve loop routes both off the poll
     /// thread on this (TASK-193).
     pub(crate) fn requires_supervised_production(&self) -> bool {
-        matches!(self.source, NarSource::Process { .. })
+        !matches!(self.source, NarSource::Memory(_))
     }
 
     fn into_replayable_process(self) -> Result<ReplayableProcessSource, String> {
@@ -2155,6 +2328,10 @@ impl NarSupplyPlan {
             NarSource::Memory(_) => {
                 Err("memory NAR cannot enter the two-pass process regeneration path".to_owned())
             }
+            NarSource::StorePath { .. } => Err(
+                "a store-path NAR is produced by the in-process serve path, not a process"
+                    .to_owned(),
+            ),
         }
     }
 
@@ -2180,6 +2357,11 @@ impl NarSupplyPlan {
                 "a Process/RegularFile NAR source ({}) cannot be produced on the synchronous \
                  swarm-worker path; it requires bounded two-pass /nar/4 regeneration",
                 program.display()
+            )),
+            NarSource::StorePath { path } => Err(format!(
+                "a store-path NAR source ({}) cannot be produced on the synchronous \
+                 swarm-worker path; it is dumped off the poll loop after admission",
+                path.display()
             )),
         }
     }
@@ -2305,6 +2487,16 @@ pub enum ProbedSource {
     },
     /// Dump this raw-NAR regular file verbatim (via the daemon's raw-NAR helper).
     RegularFile(PathBuf),
+    /// Regenerate the raw NAR IN PROCESS at serve time by walking and serialising this store
+    /// path (peer-fabric's shared NAR serialiser) on a `spawn_blocking` worker, strictly AFTER
+    /// the serve was admitted. The probe emits this variant only from INERT metadata - the
+    /// caller-named-digest catalog record's verified `NarSize` is at most
+    /// [`peer_fabric::nar_dump::IN_PROCESS_MAX_BYTES`] - so probing costs no filesystem
+    /// production, and a declined (Busy) request walks nothing. Like a `Process` source, a
+    /// serve is charged ONE regeneration pass against the amplify budget before the walk;
+    /// the dump is bounded by the declared size, so a tree that changed since verification
+    /// fails closed instead of producing unbounded bytes.
+    StorePath(PathBuf),
     /// The raw NAR is already in memory (test/inline supply).
     Memory(Arc<Vec<u8>>),
 }
@@ -2361,6 +2553,7 @@ impl Libp2pNarSupplier for CatalogNarSupplier {
                 args: vec![OsString::from(RAW_NAR_HELPER_ARG), path.into_os_string()],
                 environment: raw_nar_helper_environment(),
             },
+            ProbedSource::StorePath(path) => NarSource::StorePath { path },
             ProbedSource::Memory(bytes) => NarSource::Memory(bytes),
         };
         Some(NarSupplyPlan {
@@ -2469,9 +2662,11 @@ pub struct ServeObservation {
 /// serve whose regenerate the budget refuses.
 ///
 /// It is an ENFORCED CEILING, not a capacity hint: a `false` return means the serve MUST NOT
-/// regenerate (the request is declined with nothing produced). Only the expensive
-/// supervised-production (Process) source is charged, and ONLY at the SPAWN point (after `admit`
-/// accepted the known content, codec negotiation succeeded, and a Bao permit is held). A request that
+/// regenerate (the request is declined with nothing produced). Only the expensive production
+/// sources are charged - the supervised (Process) source and the in-process store-path walk
+/// (ONE pass, see [`ServeGate::serve_in_process_dump_charge`]) - and ONLY at the point the work
+/// becomes inevitable (the spawn for a Process source; the walk for a store path; both AFTER
+/// `admit` accepted the known content and codec negotiation succeeded). A request that
 /// does NO regenerate work - unknown key, over-size, no common codec, or a cancel before the spawn -
 /// is never consulted; a cheap in-memory (seed) serve is never consulted (mirroring how the responder
 /// ledger draws no budget on a warm answer).
@@ -2971,8 +3166,10 @@ impl ServeGate {
     /// Admit one inbound request on the swarm poll loop, deciding WHERE its bytes are
     /// produced (TASK-193). A [`NarSource::Memory`] is produced inline on the spot
     /// ([`Serve::Now`]); a [`NarSource::Process`] (store-dump / raw-NAR helper) is admitted
-    /// and its reservation HELD for OFF-loop supervised production ([`Serve::OffLoop`]), so
-    /// the poll loop is never blocked on a `nix-store --dump`. A non-admit (stopped /
+    /// and its reservation HELD for OFF-loop supervised production ([`Serve::OffLoop`]); a
+    /// [`NarSource::StorePath`] likewise goes [`Serve::OffLoop`], where the serve task
+    /// walks it on a `spawn_blocking` worker. In every non-Memory case the poll loop is
+    /// never blocked on production. A non-admit (stopped /
     /// unknown / over-budget) is an immediate [`Serve::Now`].
     pub(crate) fn admit(&self, content: &Blake3Digest) -> Serve {
         let (plan, reservation) = match self.admit_plan(content) {
@@ -3050,6 +3247,25 @@ impl ServeGate {
         }))
     }
 
+    /// The amplification charge for ONE in-process regeneration - the
+    /// [`NarSource::StorePath`] serve path's blocking dump. Same seam and same
+    /// charge-at-the-point-of-work rule as [`Self::serve_regenerate_pre_spawn_gate`], but the
+    /// walk serialises the NAR exactly ONCE (the bytes are reused for proof and body), so the
+    /// honest charge is `declared_size` bytes and ONE dump execution - never the two-pass
+    /// `SERVE_DUMP_PASSES` ceiling. `None` when no budget is wired: the dump runs uncharged,
+    /// exactly as an unwired budget lets a Process source spawn unconditionally.
+    pub(crate) fn serve_in_process_dump_charge(
+        &self,
+        peer: &PeerId,
+        declared_size: u64,
+    ) -> Option<PreSpawnGate> {
+        let admission = self.derive_admission.clone()?;
+        let peer = *peer;
+        Some(Box::new(move || {
+            admission.charge_regenerate(&peer, declared_size, 1)
+        }))
+    }
+
     /// The serve exchange deadline (`ServeBudget::max_serve_duration`): bounds both process
     /// passes AND the serve-side request read / response
     /// write ([`serve_stream`]), so no phase of an inbound serve can hang unbounded.
@@ -3071,8 +3287,10 @@ pub(crate) enum Serve {
         response: NarResponse,
         reservation: Option<InflightReservation>,
     },
-    /// An admitted process source to produce OFF the poll loop through v4's
-    /// two-pass path. Carries the [`InflightReservation`] guard that OWNS
+    /// An admitted plan whose production is BLOCKING and must run OFF the poll loop: a
+    /// [`NarSource::Process`] through v4's two-pass path, or a
+    /// [`NarSource::StorePath`] walk on a `spawn_blocking` worker (`serve_stream` picks
+    /// the branch). Carries the [`InflightReservation`] guard that OWNS
     /// the reserve's release: the swarm worker moves it into the production future, so
     /// dropping that future - at any point, including before its first poll - releases it.
     OffLoop {
@@ -3195,6 +3413,8 @@ mod tests {
         charges: std::sync::atomic::AtomicU64,
         /// The `dumps` count of the last charge (asserts the two-pass charge).
         last_dumps: std::sync::atomic::AtomicU32,
+        /// The `nar_bytes` of the last charge (asserts the byte charge).
+        last_bytes: std::sync::atomic::AtomicU64,
     }
 
     struct CountingAdmission {
@@ -3215,12 +3435,16 @@ mod tests {
         fn last_dumps(&self) -> u32 {
             self.log.last_dumps.load(Ordering::Relaxed)
         }
+        fn last_bytes(&self) -> u64 {
+            self.log.last_bytes.load(Ordering::Relaxed)
+        }
     }
 
     impl ServeDeriveAdmission for CountingAdmission {
-        fn charge_regenerate(&self, _peer: &PeerId, _nar_bytes: u64, dumps: u32) -> bool {
+        fn charge_regenerate(&self, _peer: &PeerId, nar_bytes: u64, dumps: u32) -> bool {
             self.log.charges.fetch_add(1, Ordering::Relaxed);
             self.log.last_dumps.store(dumps, Ordering::Relaxed);
+            self.log.last_bytes.store(nar_bytes, Ordering::Relaxed);
             self.admit
         }
     }
@@ -4815,6 +5039,235 @@ mod tests {
             "a spawned regenerate cancelled mid-dump is charged exactly once, at the spawn (never              refunded)"
         );
         assert_eq!(admission.last_dumps(), SERVE_DUMP_PASSES);
+    }
+
+    // -------------------------------------------------------------------------
+    // The IN-PROCESS store-path source: production is deferred to the admitted serve, and a
+    // declined serve performs ZERO filesystem production.
+    // -------------------------------------------------------------------------
+
+    /// Serialises the tests that observe [`STORE_PATH_DUMP_CALLS`]: it is a process-wide
+    /// counter, so equality assertions must not race a sibling test's concurrent serve.
+    static DUMP_COUNTER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Read this process's `rchar` (bytes returned by read() syscalls, from `/proc/self/io`):
+    /// the process-wide signal of "did anything read FILE CONTENTS", catching eager
+    /// production even at a call site the dump counter does not instrument.
+    fn read_rchar() -> Option<u64> {
+        let io = std::fs::read_to_string("/proc/self/io").ok()?;
+        io.lines()
+            .find_map(|line| line.strip_prefix("rchar:"))?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// A unique temp STORE TREE (one payload file) with its true in-process NAR, so a
+    /// store-path serve test gets a real filesystem walk and the exact declared size. The
+    /// payload is far larger than any incidental read, so production is unmistakable.
+    fn small_store_tree() -> (PathBuf, Vec<u8>) {
+        let root = unique_temp("store-path-serve");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("payload"), vec![7u8; 512 * 1024]).unwrap();
+        let nar = peer_fabric::nar_dump::dump(&root, peer_fabric::nar_dump::IN_PROCESS_MAX_BYTES)
+            .unwrap();
+        (root, nar)
+    }
+
+    /// A store-path supplier over a real temp tree: the probe is INERT (the path only),
+    /// matching the daemon bridge's small-path plan.
+    fn store_path_supplier(root: &std::path::Path, nar: &[u8]) -> CatalogNarSupplier {
+        let root = root.to_path_buf();
+        let probe = OneProbe {
+            content: Blake3Digest::from_raw_nar(nar),
+            declared_size: nar.len() as u64,
+            make: Box::new(move || ProbedSource::StorePath(root.to_path_buf())),
+        };
+        CatalogNarSupplier::new(probe, "unused-helper")
+    }
+
+    /// A DECLINED (Busy) store-path serve performs ZERO filesystem production: the in-flight
+    /// ceiling is below the declared size, so the very first request is declined at the CAS
+    /// reserve, and the store path is never walked. The dump counter pins the serve-branch
+    /// call site; the read-byte counter catches eager production ANYWHERE in-process (e.g. a
+    /// regression that moves the dump back into the plan).
+    ///
+    /// MUTATION: produce the dump in the probe, the plan, or anywhere before the admit gates
+    /// and either the dump counter or the read-byte delta reddens - exactly the eager-probe
+    /// bug this guards against.
+    #[tokio::test]
+    async fn a_busy_declined_store_path_serve_performs_zero_filesystem_production() {
+        let _guard = DUMP_COUNTER_LOCK.lock().await;
+        let (root, nar) = small_store_tree();
+        let content = Blake3Digest::from_raw_nar(&nar);
+        let gate = Arc::new(ServeGate::new(
+            budget(1 << 21, nar.len() as u64 - 1),
+            Arc::new(store_path_supplier(&root, &nar)),
+            TaskSupervisorHandle::disconnected(),
+        ));
+        let dumps_before = STORE_PATH_DUMP_CALLS.load(Ordering::Relaxed);
+        let rchar_before = read_rchar();
+
+        let request = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
+        let wire = Arc::clone(&request.written);
+        serve_stream(request, Some(Arc::clone(&gate)), test_peer()).await;
+        assert_eq!(
+            wire.lock().unwrap().as_slice(),
+            [STATUS_DECLINED, DeclineReason::Busy.wire()],
+            "a request whose declared size exceeds the in-flight ceiling is declined Busy"
+        );
+        assert_eq!(
+            STORE_PATH_DUMP_CALLS.load(Ordering::Relaxed),
+            dumps_before,
+            "a declined serve must perform zero filesystem production - the store path was \
+             walked for a request that received Busy"
+        );
+        if let Some((before, after)) = rchar_before.zip(read_rchar()) {
+            assert!(
+                after - before < 128 * 1024,
+                "a declined serve read {} B of file contents: production must happen only on \
+                 the admitted serve",
+                after - before
+            );
+        }
+        assert_eq!(gate.counters().declined_busy, 1);
+        assert_eq!(gate.inflight_bytes.load(Ordering::Acquire), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An admitted store-path serve dumps the store path EXACTLY ONCE, after admission, and
+    /// charges ONE regeneration pass of `declared_size` bytes (never the two-pass
+    /// [`SERVE_DUMP_PASSES`] ceiling of the process path - the walk's bytes are reused for
+    /// proof and body).
+    ///
+    /// MUTATION: skip the charge (the pre-fix behaviour, where the regenerated bytes skipped
+    /// the process-path derive charge) and `charges() == 1` reddens; charge two passes and
+    /// `last_dumps() == 1` reddens.
+    #[tokio::test]
+    async fn an_admitted_store_path_serve_dumps_once_and_charges_one_regeneration() {
+        let _guard = DUMP_COUNTER_LOCK.lock().await;
+        let (root, nar) = small_store_tree();
+        let content = Blake3Digest::from_raw_nar(&nar);
+        let admission = Arc::new(CountingAdmission::new(true));
+        let gate = Arc::new(
+            ServeGate::new(
+                budget(1 << 21, 1 << 30),
+                Arc::new(store_path_supplier(&root, &nar)),
+                TaskSupervisorHandle::disconnected(),
+            )
+            .with_derive_admission(admission.clone() as Arc<dyn ServeDeriveAdmission>),
+        );
+        let dumps_before = STORE_PATH_DUMP_CALLS.load(Ordering::Relaxed);
+
+        let request = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
+        let wire = Arc::clone(&request.written);
+        serve_stream(request, Some(Arc::clone(&gate)), test_peer()).await;
+        let wire = wire.lock().unwrap().clone();
+        assert_eq!(
+            wire[0], STATUS_NAR,
+            "an admitted store path is served, not declined"
+        );
+        assert_eq!(wire[1], WireCodec::Raw.wire());
+        assert_eq!(
+            u64::from_le_bytes(wire[2..10].try_into().unwrap()),
+            nar.len() as u64,
+            "the response declares the verified NAR size"
+        );
+        assert_eq!(
+            STORE_PATH_DUMP_CALLS.load(Ordering::Relaxed),
+            dumps_before + 1
+        );
+        assert_eq!(admission.charges(), 1);
+        assert_eq!(
+            admission.last_dumps(),
+            1,
+            "the in-process dump charges ONE regeneration pass, not the two-pass ceiling"
+        );
+        assert_eq!(admission.last_bytes(), nar.len() as u64);
+        assert_eq!(gate.counters().admitted, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A store-path serve whose store path no longer matches the DECLARED (index-verified)
+    /// size fails closed as `SupplyFailed`: the exactness check turns a changed tree into a
+    /// decline instead of wrong bytes on the wire. The walk ran (it was admitted and
+    /// charged), so this also pins that the charge precedes production and is never refunded.
+    #[tokio::test]
+    async fn a_store_path_that_outgrew_its_declared_size_declines_supply_failed() {
+        let _guard = DUMP_COUNTER_LOCK.lock().await;
+        let (root, nar) = small_store_tree();
+        let content = Blake3Digest::from_raw_nar(&nar);
+        // The probe LIES: it declares one byte more than the tree dumps to.
+        let lying_root = root.clone();
+        let probe = OneProbe {
+            content,
+            declared_size: nar.len() as u64 + 1,
+            make: Box::new(move || ProbedSource::StorePath(lying_root.clone())),
+        };
+        let admission = Arc::new(CountingAdmission::new(true));
+        let gate = Arc::new(
+            ServeGate::new(
+                budget(1 << 21, 1 << 30),
+                Arc::new(CatalogNarSupplier::new(probe, "unused-helper")),
+                TaskSupervisorHandle::disconnected(),
+            )
+            .with_derive_admission(admission.clone() as Arc<dyn ServeDeriveAdmission>),
+        );
+        let dumps_before = STORE_PATH_DUMP_CALLS.load(Ordering::Relaxed);
+
+        let request = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
+        let wire = Arc::clone(&request.written);
+        serve_stream(request, Some(Arc::clone(&gate)), test_peer()).await;
+        assert_eq!(
+            wire.lock().unwrap().as_slice(),
+            [STATUS_DECLINED, DeclineReason::SupplyFailed.wire()],
+            "a size disagreement is a supply failure, never wrong bytes on the wire"
+        );
+        assert_eq!(
+            STORE_PATH_DUMP_CALLS.load(Ordering::Relaxed),
+            dumps_before + 1
+        );
+        assert_eq!(
+            admission.charges(),
+            1,
+            "the walk was admitted and charged, never refunded"
+        );
+        assert_eq!(gate.counters().declined_supply_failed, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A store-path request with an EMPTY accept mask is declined at codec negotiation -
+    /// BEFORE the walk or the charge - so the cheap-33-byte-probe global-exhaustion vector
+    /// stays closed on the in-process path too.
+    ///
+    /// MUTATION: move the charge (or the dump) ahead of codec negotiation and the accept=0
+    /// request's `charges() == 0` reddens.
+    #[tokio::test]
+    async fn a_no_codec_store_path_request_charges_and_dumps_nothing() {
+        let _guard = DUMP_COUNTER_LOCK.lock().await;
+        let (root, nar) = small_store_tree();
+        let content = Blake3Digest::from_raw_nar(&nar);
+        let admission = Arc::new(CountingAdmission::new(true));
+        let gate = Arc::new(
+            ServeGate::new(
+                budget(1 << 21, 1 << 30),
+                Arc::new(store_path_supplier(&root, &nar)),
+                TaskSupervisorHandle::disconnected(),
+            )
+            .with_derive_admission(admission.clone() as Arc<dyn ServeDeriveAdmission>),
+        );
+        let dumps_before = STORE_PATH_DUMP_CALLS.load(Ordering::Relaxed);
+
+        let request = RequestThenCapture::new(&content, 0);
+        let wire = Arc::clone(&request.written);
+        serve_stream(request, Some(Arc::clone(&gate)), test_peer()).await;
+        assert_eq!(
+            wire.lock().unwrap().as_slice(),
+            [STATUS_DECLINED, DeclineReason::NoCommonCodec.wire()]
+        );
+        assert_eq!(admission.charges(), 0);
+        assert_eq!(STORE_PATH_DUMP_CALLS.load(Ordering::Relaxed), dumps_before);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Accept exactly `write_budget` response bytes, then model a live consumer whose socket
