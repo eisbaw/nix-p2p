@@ -665,6 +665,26 @@ impl PeerHoldings {
         peers.get(peer).map(|s| s.custom.contains(item))
     }
 
+    /// Is this path KNOWN CUSTOM from the pushed holdings: at least one peer names it,
+    /// and every peer that names it lists it custom? A peer that never pushed, or one
+    /// whose set does not name the path, has no say. The upstream has no copy of such a
+    /// path, so asking it is a pure round trip that also discloses the custom hash -
+    /// both narinfo and NAR consumers of this rule serve from the LAN only.
+    pub fn known_custom_store(&self, store_hash: &str) -> bool {
+        let item = store_fingerprint(store_hash);
+        let peers = self.peers.lock().expect("peer holdings poisoned");
+        let mut any_holder = false;
+        for state in peers.values() {
+            if state.store.contains(item) {
+                any_holder = true;
+                if !state.custom.contains(item) {
+                    return false;
+                }
+            }
+        }
+        any_holder
+    }
+
     /// `None`: `peer` never pushed holdings.
     pub fn may_hold_nar(&self, peer: &PeerId, nar_hash_sha256: &[u8; 32]) -> Option<bool> {
         let item = nar_fingerprint(nar_hash_sha256);
@@ -1523,6 +1543,28 @@ mod tests {
         receiver.apply(peer, HoldingsMessage::decode(&delta.encode()).unwrap());
         assert_eq!(receiver.may_be_custom(&peer, HELD), Some(true));
         assert_eq!(receiver.may_be_custom(&peer, LATER), Some(false));
+    }
+
+    /// Known custom from holdings: every pushed set that NAMES the path lists it custom.
+    /// One holder saying public (its copy is upstream-signed) vetoes, a path no set names
+    /// is unknown, and a peer that never pushed has no say.
+    #[test]
+    fn known_custom_requires_every_naming_holder_to_say_custom() {
+        let receiver = PeerHoldings::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        let mut custom_holder = local(&[HELD]);
+        custom_holder.custom.insert(store_fingerprint(HELD));
+        publisher.update(custom_holder);
+        receiver.apply(PeerId::random(), publisher.full());
+        assert!(receiver.known_custom_store(HELD));
+        assert!(!receiver.known_custom_store(LATER), "no set names it");
+        // A second holder with an upstream-signed (public) copy vetoes.
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(local(&[HELD]));
+        receiver.apply(PeerId::random(), publisher.full());
+        assert!(!receiver.known_custom_store(HELD));
+        // The never-pushed peer (None) has no say: the custom holder alone still counts.
+        assert_eq!(receiver.may_be_custom(&PeerId::random(), HELD), None);
     }
 
     /// store_quiet follows full sets, deltas and keepalives; a peer that never pushed

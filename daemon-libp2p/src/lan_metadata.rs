@@ -1559,10 +1559,17 @@ impl NarinfoSource for LanNarinfoSource {
         // TASK-309: the LAN lookup and the upstream fetch run CONCURRENTLY. A frozen or asleep
         // LAN peer keeps its connection open, so a serial "LAN first, then upstream" made every
         // cold narinfo wait out LAN_METADATA_TIMEOUT. Which answer is used:
-        //   * the LAN lookup gets a LAN_HEAD_START: upstream is not asked until it expires or
-        //     the LAN answers "not held". A LAN-held path (a custom build above all) is then
-        //     answered without its store hash ever reaching the upstream cache, as with the
-        //     old LAN-first order; only a LAN slower than the head start leaks it;
+        //   * a path KNOWN CUSTOM from holdings (every pushed set that names it lists it
+        //     custom) never races the upstream at all: the upstream has no copy, so its
+        //     request is a pure round trip that also discloses the custom hash to the
+        //     upstream cache (PRD: a custom path's hash stays in the pool). The LAN lookup
+        //     is the only source, under its own deadline, and a miss is the 404 Nix builds
+        //     from (see [`lan_only_lookup`]);
+        //   * otherwise the LAN lookup gets a LAN_HEAD_START: upstream is not asked until it
+        //     expires or the LAN answers "not held". A LAN-held path (a custom build the
+        //     holdings have not yet named) is then answered without its store hash ever
+        //     reaching the upstream cache, as with the old LAN-first order; only a LAN slower
+        //     than the head start leaks it;
         //   * a valid LAN answer that arrives first wins (it carries the LAN signature);
         //   * an upstream 200 that arrives first wins at once (the upstream signature). Both
         //     signatures are trusted, so for a public path the consumer may get either. The LAN
@@ -1621,6 +1628,11 @@ impl NarinfoSource for LanNarinfoSource {
                     .map(|peer| self.handle.lan_rtt_timeout(peer)),
             )
         };
+        // Known custom from holdings (the one rule lives in
+        // [`fabric_libp2p::holdings::PeerHoldings::known_custom_store`]): the upstream
+        // has no copy, so its request is pure cost that also discloses the hash. The
+        // LAN lookup below is the only source; it asks every candidate all the same.
+        let known_custom = self.handle.lan_holdings().known_custom_store(hash.as_str());
         let holders_asked = candidates.clone();
         let me = self.clone();
         let wanted = hash.clone();
@@ -1641,7 +1653,9 @@ impl NarinfoSource for LanNarinfoSource {
             );
             verdict
         };
-        let mut answer = race_lan_upstream(
+        let mut answer = narinfo_race(
+            known_custom,
+            limit,
             lan,
             self.upstream.fetch_within(hash, budget),
             head_start,
@@ -1681,6 +1695,7 @@ impl NarinfoSource for LanNarinfoSource {
                 .is_ok_and(|r| r.headers.is_empty() && r.status == 200),
             holders,
             head_start_ms = head_start.as_millis() as u64,
+            lan_only = known_custom,
             overruled,
             candidates_ms,
             "NARINFO-RACE"
@@ -1754,6 +1769,56 @@ fn lan_response(bytes: Vec<u8>) -> UpstreamResponse {
         body: Full::new(bytes::Bytes::from(bytes))
             .map_err(|never| match never {})
             .boxed(),
+    }
+}
+
+/// The LAN-only branch for a path KNOWN CUSTOM from holdings (see
+/// [`LanNarinfoSource::fetch_within`]): the upstream is never asked, so `lan` - the same
+/// lookup the race runs, over every candidate - is the only source, under its own
+/// `limit`. A valid answer is served (a PreferUpstream has no upstream to prefer), a
+/// Refuse (every holder below --lan-min-peer-bandwidth) is the 404 the race answers, and
+/// no answer in time is the delegated 404: like the proven-absent one it states the LAN's
+/// current silence, not the upstream's absence, so it is never negative-cached - a holder
+/// that recovers is picked up at the next ask. Over plain futures so it is testable
+/// without a swarm.
+async fn lan_only_lookup(
+    limit: Duration,
+    lan: impl std::future::Future<Output = Option<Vec<u8>>>,
+    verdict: impl Fn(&[u8]) -> LanVerdict,
+) -> Result<UpstreamResponse, SourceError> {
+    match tokio::time::timeout(limit, lan).await {
+        Ok(Some(bytes)) => match verdict(&bytes) {
+            LanVerdict::Refuse => Ok(not_found()),
+            LanVerdict::Use | LanVerdict::PreferUpstream => Ok(lan_response(bytes)),
+        },
+        // No answer in time (or a miss before it): 404, never negative-cached. The
+        // lagged-holdings retry in `fetch_within` may still serve a lagged holder.
+        _ => {
+            tracing::info!(
+                "custom path the LAN did not answer in time: 404, the upstream is not asked"
+            );
+            Ok(delegated_not_found())
+        }
+    }
+}
+
+/// The narinfo race dispatch: a path KNOWN CUSTOM from holdings takes the LAN-only
+/// branch ([`lan_only_lookup`]) - the `upstream` future is dropped unpolled, so no
+/// upstream request is made - and every other path races as before. Over
+/// plain futures so the privacy rule is testable without a swarm.
+async fn narinfo_race(
+    known_custom: bool,
+    limit: Duration,
+    lan: impl std::future::Future<Output = Option<Vec<u8>>>,
+    upstream: impl std::future::Future<Output = Result<UpstreamResponse, SourceError>>,
+    head_start: Duration,
+    verdict: impl Fn(&[u8]) -> LanVerdict,
+) -> Result<UpstreamResponse, SourceError> {
+    if known_custom {
+        drop(upstream);
+        lan_only_lookup(limit, lan, verdict).await
+    } else {
+        race_lan_upstream(lan, upstream, head_start, verdict).await
     }
 }
 
@@ -2310,6 +2375,111 @@ mod tests {
         let answer = race_lan_upstream(lan, upstream, LAN_HEAD_START, |_| LanVerdict::Use).await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
         assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Privacy, known custom from holdings: the LAN-only branch never asks the upstream,
+    /// however slow the LAN answer - this is the request the head-start timer used to race
+    /// once it fired (the answer below deliberately arrives AFTER the head start, so the
+    /// old race would have polled the upstream). The counting upstream future is the
+    /// origin request log: it records the moment it is polled, and must never be.
+    #[tokio::test]
+    async fn a_known_custom_path_never_asks_the_upstream() {
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        let lan = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Some(b"lan".to_vec())
+        };
+        let upstream = async move {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            upstream_status(200)
+        };
+        let answer = narinfo_race(
+            true,
+            Duration::from_secs(5),
+            lan,
+            upstream,
+            LAN_HEAD_START,
+            |_| LanVerdict::Use,
+        )
+        .await;
+        assert_eq!(body(answer).await, (200, b"lan".to_vec()));
+        assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// The LAN-only branch keeps the verdict: a Refuse (every holder below
+    /// --lan-min-peer-bandwidth) is the same 404 the race answers, served without the
+    /// upstream ever being asked.
+    #[tokio::test]
+    async fn a_refused_answer_on_the_lan_only_branch_is_a_404() {
+        let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        let upstream = async move {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            upstream_status(200)
+        };
+        let answer = narinfo_race(
+            true,
+            Duration::from_secs(2),
+            async { Some(b"lan".to_vec()) },
+            upstream,
+            LAN_HEAD_START,
+            |_| LanVerdict::Refuse,
+        )
+        .await;
+        assert_eq!(body(answer).await, (404, Vec::new()));
+        assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// AC#2: a custom holder that does not answer costs exactly the LAN-only deadline
+    /// and then the DELEGATED 404 (never negative-cached, so a recovering holder is
+    /// picked up at the next ask) - a bounded refusal, not a hang. The controlled clock
+    /// carries both claims: the outer timeout only fires in virtual time, so a branch
+    /// that ignored its deadline fails the test instead of stalling it.
+    #[tokio::test(start_paused = true)]
+    async fn a_non_answering_custom_holder_is_a_delegated_404_at_the_deadline() {
+        let started = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(30),
+            narinfo_race(
+                true,
+                Duration::from_millis(250),
+                std::future::pending(),
+                async { unreachable!("the upstream is never polled on a known-custom path") },
+                LAN_HEAD_START,
+                |_| LanVerdict::Use,
+            ),
+        )
+        .await
+        .expect("the LAN-only deadline answers, not a hang")
+        .expect("an answer");
+        assert_eq!(answer.status, 404);
+        assert!(
+            answer
+                .headers
+                .contains_key(daemon_core::narinfo_cache::DELEGATED_404),
+            "the LAN-only miss is a statement about the LAN, never negative-cached"
+        );
+        assert_eq!(started.elapsed(), Duration::from_millis(250));
+    }
+
+    /// AC#2, the other holder state: a custom holder slower than the deadline loses to it
+    /// - the 404 arrives at the deadline, before the late answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_custom_holder_slower_than_the_deadline_is_refused() {
+        let answer = narinfo_race(
+            true,
+            Duration::from_millis(250),
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Some(b"lan".to_vec())
+            },
+            async { unreachable!("the upstream is never polled on a known-custom path") },
+            LAN_HEAD_START,
+            |_| LanVerdict::Use,
+        )
+        .await;
+        assert_eq!(body(answer).await, (404, Vec::new()));
     }
 
     /// A LAN-only custom build: upstream 404s first, the LAN answer arrives later and wins.
