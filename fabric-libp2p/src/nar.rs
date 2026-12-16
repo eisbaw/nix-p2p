@@ -122,7 +122,12 @@ impl std::fmt::Display for DeclineReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             DeclineReason::TooLarge => "declared NAR exceeds the serve per-NAR budget",
-            DeclineReason::Busy => "serve in-flight budget is full",
+            // `Busy` is the wire-coalesced decline: the provider sends it for ANY of its serve
+            // budgets (in-flight uncompressed bytes, the egress-rate window, a regenerate
+            // amplification cap), and the reason byte does not say which. The name must not
+            // assert a bound the decliner did not name: which budget tripped is in the
+            // provider's serve_decline log, never on this wire.
+            DeclineReason::Busy => "declined Busy: a provider serve budget is full",
             DeclineReason::SupplyFailed => "supplier could not produce the NAR",
             DeclineReason::NoCommonCodec => "no common NAR codec in the fetcher's accept set",
         })
@@ -693,8 +698,13 @@ where
     match tokio::time::timeout(body_idle_timeout, reader.read_exact(&mut status)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
+            // A drop, not a decline: the provider never sent a status byte. The stream was
+            // reset or closed mid-header, which is the transport condition it is — it must
+            // never render with the decline name, which is reserved for a real `Declined`
+            // status frame read off the wire below.
             return Err(TransferError::Unavailable(format!(
-                "NAR stream for {content} closed before its status byte: {error}"
+                "stream dropped by the peer during the NAR header phase for {content} \
+                 (closed before its status byte): {error}"
             )));
         }
         Err(_elapsed) => {
@@ -724,8 +734,11 @@ where
             match tokio::time::timeout(body_idle_timeout, reader.read_exact(&mut header)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
+                    // Same drop-vs-decline rule as the status byte: a mid-header reset/close
+                    // is the transport condition it is, never a decline.
                     return Err(TransferError::Unavailable(format!(
-                        "NAR stream for {content} closed before its codec/size header: {error}"
+                        "stream dropped by the peer during the NAR header phase for {content} \
+                         (closed before its codec/size header): {error}"
                     )));
                 }
                 Err(_elapsed) => {
@@ -6173,6 +6186,72 @@ mod tests {
         match read_response_streamed(&mut declined, None, IDLE, &content).await {
             Err(TransferError::Unavailable(why)) => {
                 assert!(why.contains("declined"), "expected a decline, got: {why}")
+            }
+            other => panic!("expected Unavailable(declined), got {other:?}"),
+        }
+    }
+
+    /// Drop vs decline — the honest-classification bite: a provider that RESETS or closes the
+    /// stream mid-header delivered NO decline frame, so the failure must surface as the
+    /// transport condition it is (a DROP) and never render with the decline name or a
+    /// serve-budget bound the wire never named. MUTATION: wording either arm as the other
+    /// (the old "closed before its status byte" decline-coercion) reddens this.
+    #[tokio::test]
+    async fn a_mid_header_stream_drop_is_reported_as_a_drop_not_a_decline() {
+        let content = Blake3Digest::from_bytes([0x33; 32]);
+
+        // Dropped before ANY status byte (what a non-serving peer's fail-closed accept loop
+        // produces: the stream is reset, no frame is written): a drop, never a decline.
+        let mut dropped_at_status = futures::io::Cursor::new(Vec::<u8>::new());
+        match read_response_streamed(&mut dropped_at_status, None, IDLE, &content).await {
+            Err(TransferError::Unavailable(why)) => {
+                assert!(
+                    why.contains("dropped"),
+                    "a mid-header drop must say dropped: {why}"
+                );
+                assert!(
+                    !why.contains("declin"),
+                    "a drop must never render as a decline: {why}"
+                );
+            }
+            other => panic!("expected Unavailable(drop), got {other:?}"),
+        }
+
+        // Dropped after the status byte, before the codec/size header: still a drop.
+        let mut dropped_at_header = futures::io::Cursor::new(vec![STATUS_NAR]);
+        match read_response_streamed(&mut dropped_at_header, None, IDLE, &content).await {
+            Err(TransferError::Unavailable(why)) => {
+                assert!(
+                    why.contains("dropped"),
+                    "a mid-header drop must say dropped: {why}"
+                );
+                assert!(
+                    !why.contains("declin"),
+                    "a drop must never render as a decline: {why}"
+                );
+            }
+            other => panic!("expected Unavailable(drop), got {other:?}"),
+        }
+
+        // A REAL decline frame read off the wire still renders as a decline — the two stay
+        // distinguishable — and the Busy name asserts no bound the wire did not name (Busy is
+        // the coalesced decline for every provider serve budget).
+        let mut declined =
+            futures::io::Cursor::new(vec![STATUS_DECLINED, DeclineReason::Busy.wire()]);
+        match read_response_streamed(&mut declined, None, IDLE, &content).await {
+            Err(TransferError::Unavailable(why)) => {
+                assert!(
+                    why.contains("declined"),
+                    "a decline must say declined: {why}"
+                );
+                assert!(
+                    !why.contains("dropped"),
+                    "a decline must not say dropped: {why}"
+                );
+                assert!(
+                    !why.contains("in-flight"),
+                    "Busy names no specific bound: {why}"
+                );
             }
             other => panic!("expected Unavailable(declined), got {other:?}"),
         }

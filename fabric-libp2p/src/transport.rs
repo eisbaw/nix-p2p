@@ -33,6 +33,7 @@ use peer_fabric::{
 
 use crate::keys::peer_id_of_provider;
 use crate::locator::Libp2pNodeLocator;
+use crate::nar::MeteredNarStream;
 use crate::swarm::{
     AuthorizedConnection, FetchOutcome, NarFetchRequest, NarStreamOutcome, SwarmHandle,
 };
@@ -86,6 +87,7 @@ impl Libp2pTransport {
         relay_hints: RelayHints,
         peer: PeerId,
         dial_timeout: Duration,
+        reuse_existing: bool,
     ) -> Result<(AuthorizedConnection, Duration), TransferError> {
         match self.locator.locate_libp2p_offer(&node, relay_hints).await {
             Lookup::Found(plan) => {
@@ -112,11 +114,11 @@ impl Libp2pTransport {
                     dial_deadline.saturating_duration_since(tokio::time::Instant::now());
                 let connected = if plan.circuits.is_empty() {
                     self.handle
-                        .connect_direct(peer, plan.direct, connect_budget)
+                        .connect_direct(peer, plan.direct, connect_budget, reuse_existing)
                         .await
                 } else {
                     self.handle
-                        .connect_transient(peer, plan.circuits, connect_budget)
+                        .connect_transient(peer, plan.circuits, connect_budget, reuse_existing)
                         .await
                 };
                 let connection = match connected {
@@ -225,7 +227,7 @@ impl NarTransfer for Libp2pTransport {
             // there is no peer-wide random selection, auto-dial, or fallback to an ambient
             // wrong-relay connection.
             let (connection, stream_budget) = self
-                .establish_authorized_route(node, relay_hints, peer, dial_timeout)
+                .establish_authorized_route(node, relay_hints, peer, dial_timeout, true)
                 .await?;
             match self
                 .handle
@@ -325,61 +327,160 @@ impl NarTransfer for Libp2pTransport {
         // the RENEWABLE `body_idle_timeout`, letting a dribbling hostile peer hold the committed
         // response open past `total_timeout`.
         let transfer_deadline = tokio::time::Instant::now() + total_timeout;
-        let established = async {
-            let (connection, stream_budget) = self
-                .establish_authorized_route(node, relay_hints, peer, dial_timeout)
-                .await?;
-            match self
-                .handle
-                .open_nar_stream_attributed_on_connection(
-                    peer,
-                    connection.id,
-                    NarFetchRequest::new(
-                        content,
-                        expected_size,
-                        stream_budget,
-                        body_idle_timeout,
-                        offer_zstd(self.handle.lan_min_rtt(&peer)),
-                    ),
-                    Arc::clone(&meter),
-                    transfer_deadline,
-                )
-                .await
-            {
-                NarStreamOutcome::Ok(metered) => Ok(metered),
-                NarStreamOutcome::NotOpened(err) => {
-                    tracing::warn!(
-                        provider = %node, %peer, error = %err,
-                        "fabric-libp2p: NAR stream UNREACHABLE - the exact authorized NAR substream never opened"
-                    );
-                    Err(err)
-                }
-                NarStreamOutcome::ProtocolIncompatible(err) => {
-                    tracing::info!(
-                        provider = %node, %peer, error = %err,
-                        "fabric-libp2p: provider reached but required /nar/4 is unsupported; no /nar/3 downgrade"
-                    );
-                    Err(err)
-                }
-                NarStreamOutcome::OpenedThenFailed(err) => {
-                    tracing::info!(
-                        provider = %node, %peer, error = %err,
-                        "fabric-libp2p: NAR stream reached the provider but the header phase failed - NOT an unreachability"
-                    );
-                    Err(err)
-                }
-            }
+        // The immutable inputs of every attempt (the meter is shared: one high-water mark per
+        // TRANSFER, not per attempt).
+        let fetch = StreamFetch {
+            node,
+            relay_hints,
+            peer,
+            content,
+            expected_size,
+            meter: Arc::clone(&meter),
+            dial_timeout,
+            body_idle_timeout,
+            transfer_deadline,
         };
-        let metered = match tokio::time::timeout_at(transfer_deadline, established).await {
-            Ok(result) => result?,
-            Err(_elapsed) => {
-                return Err(TransferError::Unavailable(format!(
-                    "libp2p fetch_stream header phase exceeded the total timeout {total_timeout:?}"
-                )));
+        // First attempt: a pooled live connection is reused when one exists.
+        let metered = match self.attempt_stream_fetch(&fetch, true).await {
+            AttemptOutcome::Ok(metered) => metered,
+            // The provider never saw the request — typically a substream that opened on a
+            // pooled connection the remote had already closed, so only the request write
+            // failed. That is not a provider verdict: this holder is still the KNOWN holder,
+            // so the never-slower recovery is ONE fresh exact dial — no directory
+            // re-discovery, no provider re-ranking, no exit to the upstream fallback —
+            // bounded by the REMAINING transfer deadline so it can never be slower than
+            // the single attempt it replaces.
+            AttemptOutcome::NotReached(err) => {
+                let remaining =
+                    transfer_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                tracing::info!(
+                    provider = %node,
+                    %peer,
+                    error = %err,
+                    "fabric-libp2p: the NAR request never reached the provider - one fresh-dial \
+                     retry, no re-discovery"
+                );
+                let retry = StreamFetch {
+                    dial_timeout: remaining.min(fetch.dial_timeout),
+                    ..fetch
+                };
+                match self.attempt_stream_fetch(&retry, false).await {
+                    AttemptOutcome::Ok(metered) => metered,
+                    AttemptOutcome::NotReached(retry_err) | AttemptOutcome::Verdict(retry_err) => {
+                        return Err(retry_err);
+                    }
+                }
             }
+            // The provider ANSWERED (a mid-header drop, a decline frame, NotHeld, TooLarge,
+            // a size disagreement). A retry would only re-earn the same verdict; the
+            // caller's per-offer known-holder failover decides what happens next.
+            AttemptOutcome::Verdict(err) => return Err(err),
         };
         let declared_size = metered.declared_size;
         Ok(NarStream::new(declared_size, Box::new(metered)))
+    }
+}
+
+/// The outcome of ONE streamed fetch attempt, classified by whether the provider ever saw
+/// the request. [`AttemptOutcome::NotReached`] (no route, no substream, or a request that
+/// could not be delivered) is recoverable against the SAME holder over a fresh dial;
+/// [`AttemptOutcome::Verdict`] is the provider answering — retrying would only re-earn it.
+enum AttemptOutcome {
+    Ok(MeteredNarStream),
+    NotReached(TransferError),
+    Verdict(TransferError),
+}
+
+/// The inputs of one streamed fetch attempt over a KNOWN holder. Built once per
+/// [`NarTransfer::fetch_stream`] and reused by its one recovery attempt (only the dial
+/// budget shrinks, to the REMAINING transfer deadline, so the retry can never be slower
+/// than the single attempt it replaces).
+struct StreamFetch {
+    node: NodeId,
+    relay_hints: RelayHints,
+    peer: PeerId,
+    content: Blake3Digest,
+    expected_size: Option<u64>,
+    meter: Arc<InflightMeter>,
+    dial_timeout: Duration,
+    body_idle_timeout: Duration,
+    transfer_deadline: tokio::time::Instant,
+}
+
+impl Libp2pTransport {
+    /// One streamed fetch attempt: route establishment (reusing a pooled live connection iff
+    /// `reuse_existing`), exact substream open, request delivery, header phase. Bounded by the
+    /// caller's absolute `transfer_deadline` (TASK-62 HIGH-1), so a retry inside the same
+    /// deadline can never be slower than the single attempt it replaces.
+    async fn attempt_stream_fetch(
+        &self,
+        fetch: &StreamFetch,
+        reuse_existing: bool,
+    ) -> AttemptOutcome {
+        let established = async {
+            let (connection, stream_budget) = match self
+                .establish_authorized_route(
+                    fetch.node,
+                    fetch.relay_hints,
+                    fetch.peer,
+                    fetch.dial_timeout,
+                    reuse_existing,
+                )
+                .await
+            {
+                Ok(route) => route,
+                Err(err) => return AttemptOutcome::NotReached(err),
+            };
+            match self
+                .handle
+                .open_nar_stream_attributed_on_connection(
+                    fetch.peer,
+                    connection.id,
+                    NarFetchRequest::new(
+                        fetch.content,
+                        fetch.expected_size,
+                        stream_budget,
+                        fetch.body_idle_timeout,
+                        offer_zstd(self.handle.lan_min_rtt(&fetch.peer)),
+                    ),
+                    Arc::clone(&fetch.meter),
+                    fetch.transfer_deadline,
+                )
+                .await
+            {
+                NarStreamOutcome::Ok(metered) => AttemptOutcome::Ok(metered),
+                NarStreamOutcome::NotOpened(err) => {
+                    tracing::warn!(
+                        provider = %fetch.node, peer = %fetch.peer, error = %err,
+                        "fabric-libp2p: NAR stream UNREACHABLE - the exact authorized NAR substream never opened"
+                    );
+                    AttemptOutcome::NotReached(err)
+                }
+                NarStreamOutcome::ProtocolIncompatible(err) => {
+                    tracing::info!(
+                        provider = %fetch.node, peer = %fetch.peer, error = %err,
+                        "fabric-libp2p: provider reached but required /nar/4 is unsupported; no /nar/3 downgrade"
+                    );
+                    AttemptOutcome::Verdict(err)
+                }
+                NarStreamOutcome::OpenedThenFailed(err) => {
+                    tracing::info!(
+                        provider = %fetch.node, peer = %fetch.peer, error = %err,
+                        "fabric-libp2p: NAR stream reached the provider but the header phase failed - NOT an unreachability"
+                    );
+                    AttemptOutcome::Verdict(err)
+                }
+            }
+        };
+        match tokio::time::timeout_at(fetch.transfer_deadline, established).await {
+            Ok(outcome) => outcome,
+            Err(_elapsed) => AttemptOutcome::NotReached(TransferError::Unavailable(
+                "libp2p fetch_stream header phase exceeded the total timeout".to_string(),
+            )),
+        }
     }
 }
 

@@ -929,10 +929,12 @@ mod shipped_path_tests {
     }
 
     /// Serves by provider (the offer's node): `frozen` is reported down once asked and never
-    /// answers, `oversized` declares more than the size bound, any other serves `nar` and is
+    /// answers, `dropped` fails its stream open with the header-phase transport condition,
+    /// `oversized` declares more than the size bound, any other serves `nar` and is
     /// recorded in `served`.
     struct PerProviderTransfer {
         frozen: Option<NodeId>,
+        dropped: Option<NodeId>,
         oversized: Option<NodeId>,
         nar: &'static [u8],
         down: Arc<Mutex<Vec<NodeId>>>,
@@ -958,6 +960,13 @@ mod shipped_path_tests {
                 self.down.lock().unwrap().push(*node);
                 return std::future::pending().await;
             }
+            if Some(*node) == self.dropped {
+                // The header-phase transport condition a fail-closed non-serving peer produces:
+                // the stream was dropped, no decline frame was read.
+                return Err(peer_fabric::TransferError::Unavailable(
+                    "stream dropped by the peer during the NAR header phase".into(),
+                ));
+            }
             if Some(*node) == self.oversized {
                 let limit = expected_size.unwrap_or(4);
                 return Err(peer_fabric::TransferError::TooLarge {
@@ -976,13 +985,29 @@ mod shipped_path_tests {
         second: NodeId,
         transfer: PerProviderTransfer,
     ) -> PeerFabricNarSource {
+        two_holder_source_over(
+            first,
+            second,
+            transfer,
+            Arc::new(fake_directory(Lookup::Found(vec![
+                record_from(first),
+                record_from(second),
+            ]))),
+        )
+    }
+
+    /// [`two_holder_source`] over an explicit provider directory, so a test can observe
+    /// (and count) directory consultations.
+    fn two_holder_source_over(
+        first: NodeId,
+        second: NodeId,
+        transfer: PerProviderTransfer,
+        directory: Arc<dyn peer_fabric::ProviderDirectory>,
+    ) -> PeerFabricNarSource {
         let down = Arc::clone(&transfer.down);
         let fabric = HoldingsFabric {
             inner: FakeFabric::upstream_only(NodeId::from_bytes([0x01; 32]))
-                .with_provider_directory(Arc::new(fake_directory(Lookup::Found(vec![
-                    record_from(first),
-                    record_from(second),
-                ]))))
+                .with_provider_directory(directory)
                 .with_transfer(Arc::new(transfer)),
             holders: Some(vec![first, second]),
             listed: None,
@@ -1011,6 +1036,7 @@ mod shipped_path_tests {
             live,
             PerProviderTransfer {
                 frozen: Some(frozen),
+                dropped: None,
                 oversized: None,
                 nar: b"live nar",
                 down: Arc::default(),
@@ -1031,6 +1057,75 @@ mod shipped_path_tests {
             started.elapsed()
         );
         assert_eq!(body_of(resp).await, b"live nar");
+    }
+
+    /// A provider directory wrapper that counts `find_providers` consultations, so a test
+    /// can prove the recovery path never re-walks kad while a known holder is available.
+    struct CountingDirectory {
+        inner: FakeProviderDirectory,
+        consults: Arc<Mutex<u32>>,
+    }
+
+    #[async_trait::async_trait]
+    impl peer_fabric::ProviderDirectory for CountingDirectory {
+        async fn find_providers(
+            &self,
+            key: &peer_fabric::ContentKey,
+            budget: &DiscoveryBudget,
+        ) -> Lookup<Vec<peer_fabric::ProviderRecord>> {
+            *self.consults.lock().unwrap() += 1;
+            self.inner.find_providers(key, budget).await
+        }
+
+        fn capabilities(&self) -> peer_fabric::DirectoryCapabilities {
+            self.inner.capabilities()
+        }
+
+        fn declared_exposure(&self) -> peer_fabric::ExposureSurface {
+            self.inner.declared_exposure()
+        }
+    }
+
+    /// A header-phase stream failure from the FIRST known holder fails over to the second
+    /// known holder's offer AT ONCE: the directory is consulted exactly ONCE for the whole
+    /// resolve, so the recovery path pays no get_providers re-discovery while a known
+    /// holder is available. MUTATION: a recovery that re-walks the directory (or exits to
+    /// the upstream before the known holder is tried) reddens the `== 1` count.
+    #[tokio::test]
+    async fn a_header_phase_drop_fails_over_to_the_next_known_holder_without_re_discovery() {
+        let drops = NodeId::from_bytes([0x41; 32]);
+        let live = NodeId::from_bytes([0x42; 32]);
+        let consults = Arc::new(Mutex::new(0));
+        let served = Arc::new(Mutex::new(Vec::new()));
+        let directory = Arc::new(CountingDirectory {
+            inner: fake_directory(Lookup::Found(vec![record_from(drops), record_from(live)])),
+            consults: Arc::clone(&consults),
+        });
+        let source = two_holder_source_over(
+            drops,
+            live,
+            PerProviderTransfer {
+                frozen: None,
+                dropped: Some(drops),
+                oversized: None,
+                nar: b"live nar",
+                down: Arc::default(),
+                served: Arc::clone(&served),
+            },
+            directory,
+        );
+        let resp = source
+            .resolve(&signed_key(), Some(8))
+            .await
+            .expect("the second known holder serves after the first dropped the stream");
+        assert_eq!(body_of(resp).await, b"live nar");
+        assert_eq!(*served.lock().unwrap(), vec![live]);
+        assert_eq!(
+            *consults.lock().unwrap(),
+            1,
+            "the header-phase failure must fail over to the next KNOWN holder without a \
+             get_providers re-discovery"
+        );
     }
 
     /// A measured provider is tried before an unmeasured one: the old rule ranked a
@@ -1055,6 +1150,7 @@ mod shipped_path_tests {
             measured,
             PerProviderTransfer {
                 frozen: None,
+                dropped: None,
                 oversized: None,
                 nar: b"some nar",
                 down: Arc::default(),
@@ -1085,6 +1181,7 @@ mod shipped_path_tests {
                 NodeId::from_bytes([id + 1; 32]),
                 PerProviderTransfer {
                     frozen: None,
+                    dropped: None,
                     oversized: Some(liar),
                     nar: b"good nar",
                     down: Arc::default(),
