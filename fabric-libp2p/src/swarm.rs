@@ -1161,17 +1161,22 @@ impl SwarmHandle {
         rx.await.unwrap_or_else(|_| Err("worker gone".into()))
     }
 
-    /// Establish or reuse one exact DIRECT connection to `peer`.
+    /// Establish or reuse one exact DIRECT connection to `peer`. `reuse_existing == false`
+    /// forces a FRESH exact dial (no pooled-connection reuse): the recovery path for a
+    /// connection that looked live in the ledger but was closed by the remote — a substream
+    /// opens on such a connection and only the request write fails, so the holder is
+    /// re-dialled rather than re-failing on the same dead pooled connection.
     pub(crate) async fn connect_direct(
         &self,
         peer: PeerId,
         addresses: Vec<Multiaddr>,
         timeout: Duration,
+        reuse_existing: bool,
     ) -> Result<AuthorizedConnection, String> {
         if addresses.iter().any(is_circuit_address) {
             return Err("direct dial was given a /p2p-circuit address".to_string());
         }
-        self.connect_authorized(peer, addresses, BTreeSet::new(), timeout, true)
+        self.connect_authorized(peer, addresses, BTreeSet::new(), timeout, reuse_existing)
             .await
     }
 
@@ -1187,6 +1192,7 @@ impl SwarmHandle {
         peer: PeerId,
         addresses: Vec<Multiaddr>,
         timeout: Duration,
+        reuse_existing: bool,
     ) -> Result<AuthorizedConnection, String> {
         if addresses.is_empty() {
             return Err("transient dial requires at least one address".to_string());
@@ -1201,7 +1207,7 @@ impl SwarmHandle {
                     .to_string(),
             );
         }
-        self.connect_authorized(peer, addresses, permitted_relays, timeout, true)
+        self.connect_authorized(peer, addresses, permitted_relays, timeout, reuse_existing)
             .await
     }
 
@@ -1776,10 +1782,15 @@ impl SwarmHandle {
             peer_fabric::ACCEPT_RAW
         };
         let request_started = std::time::Instant::now();
-        // The substream is OPEN — the provider was REACHED. From here, failures are post-open.
+        // THE DELIVERY BOUNDARY: a substream can OPEN locally on a connection the remote has
+        // already closed (yamux opens it from pooled state), so the boundary between
+        // "unreachable" and "reached" is the REQUEST DELIVERED, not the substream object
+        // created. A write failure means the provider never saw the request — the same
+        // unreachable class as a failed open (it says nothing about the provider itself).
         if let Err(error) = nar::write_request(&mut stream, &content, accept).await {
-            return FetchOutcome::OpenedThenFailed(TransferError::Unavailable(format!(
-                "libp2p failed to send the NAR request to {peer}: {error}"
+            return FetchOutcome::NotOpened(TransferError::Unavailable(format!(
+                "libp2p could not deliver the NAR request to {peer}; the stream was dropped \
+                 before the provider saw it: {error}"
             )));
         }
         let request_complete_ns = request_started.elapsed().as_nanos();
@@ -1836,10 +1847,13 @@ impl SwarmHandle {
     /// [`nar::open_nar_response_stream`](crate::nar) spawns, which runs on THIS caller task (the
     /// `Control` is cloned per fetch, off the swarm poll loop), so first-byte overlaps transfer.
     ///
-    /// Attribution mirrors the collecting path: a dial/open failure is `NotOpened` (UNREACHABLE),
-    /// an unsupported protocol is `ProtocolIncompatible`, and every post-open header failure
-    /// (`NotHeld`/`Declined`/the risk-6 `TooLarge` abort/a size disagreement, all resolved inside
-    /// `open_nar_response_stream` BEFORE any body byte) is `OpenedThenFailed`.
+    /// Attribution mirrors the collecting path: a dial/open failure — OR a request that could
+    /// not be DELIVERED (a substream can open on a connection the remote already closed, so
+    /// "open" is not "reached") — is `NotOpened` (UNREACHABLE), an unsupported protocol is
+    /// `ProtocolIncompatible`, and every post-open header failure
+    /// (`NotHeld`/`Declined`/the risk-6 `TooLarge` abort/a size disagreement/a mid-header stream
+    /// DROP, all resolved inside `open_nar_response_stream` BEFORE any body byte, and each named
+    /// as the condition the wire delivered) is `OpenedThenFailed`.
     pub(crate) async fn open_nar_stream_attributed_on_connection(
         &self,
         peer: PeerId,
@@ -1860,8 +1874,9 @@ impl SwarmHandle {
         let mut control = self.control.clone();
         let protocol = self.nar_protocol.clone();
         let open = control.open_stream_on_connection(peer, connection, protocol);
-        // THE ATTRIBUTION BOUNDARY: a failure to open the substream means the provider was
-        // never reached (unreachable). Everything past this point is a post-open error.
+        // THE OPEN BOUNDARY: a failure to open the substream means the provider was
+        // never reached (unreachable). The DELIVERY boundary is the `write_request` below: only
+        // once the request was sent is everything past that a post-open header-phase verdict.
         let mut stream = match tokio::time::timeout(dial_timeout, open).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(protocol))) => {
@@ -1888,12 +1903,19 @@ impl SwarmHandle {
         } else {
             peer_fabric::ACCEPT_RAW
         };
-        // The substream is OPEN — the provider was REACHED. From here, failures are post-open.
+        // THE DELIVERY BOUNDARY: a substream can OPEN locally on a connection the remote has
+        // already closed (yamux opens it from pooled state), so "the substream is open" does
+        // NOT mean the provider was reached — a `write_request` failure means the request
+        // never left, which is `NotOpened` (unreachable), not a header-phase verdict.
         if let Err(error) = nar::write_request(&mut stream, &content, accept).await {
-            return NarStreamOutcome::OpenedThenFailed(TransferError::Unavailable(format!(
-                "libp2p failed to send the NAR request to {peer}: {error}"
+            return NarStreamOutcome::NotOpened(TransferError::Unavailable(format!(
+                "libp2p could not deliver the NAR request to {peer}; the stream was dropped \
+                 before the provider saw it: {error}"
             )));
         }
+        // The request WAS DELIVERED — the provider was REACHED. From here, failures are
+        // post-open header-phase verdicts (a drop surfaces as a drop, a real `Declined`
+        // status frame as a decline — never one as the other).
         // Hand the OWNED substream to the streaming reader. It runs the header phase
         // synchronously (NotHeld/Declined/TooLarge/size-mismatch return Err BEFORE any body
         // byte, hence before a 200 could be committed), then spawns a producer that pumps the
