@@ -1,0 +1,1751 @@
+{
+ "arms": {
+  "direct": {
+   "cold_median_ms": 3035,
+   "cold_runs": [
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 40,
+       "daemon_memory_bytes": 16056320,
+       "daemon_memory_peak_bytes": 16326656
+      },
+      "peer": {
+       "daemon_cpu_ms": 27,
+       "daemon_memory_bytes": 15896576,
+       "daemon_memory_peak_bytes": 16166912
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 3035,
+     "peer_reachable_wait_ms": null,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 356,
+      "nar_last_end_ms": 2635,
+      "nar_via_daemon": 0,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 270
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 50,
+       "daemon_memory_bytes": 16138240,
+       "daemon_memory_peak_bytes": 16326656
+      },
+      "peer": {
+       "daemon_cpu_ms": 34,
+       "daemon_memory_bytes": 15896576,
+       "daemon_memory_peak_bytes": 16166912
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 3115,
+     "peer_reachable_wait_ms": null,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 355,
+      "nar_last_end_ms": 2757,
+      "nar_via_daemon": 0,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 296
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 136,
+       "daemon_memory_bytes": 17723392,
+       "daemon_memory_peak_bytes": 22433792
+      },
+      "peer": {
+       "daemon_cpu_ms": 58,
+       "daemon_memory_bytes": 15896576,
+       "daemon_memory_peak_bytes": 16166912
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2645,
+     "peer_reachable_wait_ms": null,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 303,
+      "nar_last_end_ms": 2297,
+      "nar_via_daemon": 0,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 248
+     }
+    }
+   ],
+   "cold_vs_direct_pct": 100,
+   "warm_median_ms": 2644,
+   "warm_runs": [
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 36,
+       "daemon_memory_bytes": 17911808,
+       "daemon_memory_peak_bytes": 22433792
+      },
+      "peer": {
+       "daemon_cpu_ms": 22,
+       "daemon_memory_bytes": 15872000,
+       "daemon_memory_peak_bytes": 16166912
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2644,
+     "peer_reachable_wait_ms": null,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 2334,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 37,
+       "daemon_memory_bytes": 17887232,
+       "daemon_memory_peak_bytes": 22433792
+      },
+      "peer": {
+       "daemon_cpu_ms": 22,
+       "daemon_memory_bytes": 16130048,
+       "daemon_memory_peak_bytes": 16166912
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2604,
+     "peer_reachable_wait_ms": null,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 2092,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 42,
+       "daemon_memory_bytes": 17887232,
+       "daemon_memory_peak_bytes": 22433792
+      },
+      "peer": {
+       "daemon_cpu_ms": 28,
+       "daemon_memory_bytes": 16130048,
+       "daemon_memory_peak_bytes": 16166912
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 3008,
+     "peer_reachable_wait_ms": null,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 2624,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    }
+   ],
+   "warm_vs_direct_pct": 100
+  },
+  "frozen": {
+   "cold_median_ms": 3450,
+   "cold_runs": [
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 170,
+       "daemon_memory_bytes": 8409088,
+       "daemon_memory_peak_bytes": 11444224
+      },
+      "peer": {
+       "daemon_cpu_ms": 61,
+       "daemon_memory_bytes": 63574016,
+       "daemon_memory_peak_bytes": 75366400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 28,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 3354,
+     "peer_reachable_wait_ms": 2720,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 428,
+      "nar_last_end_ms": 2889,
+      "nar_via_daemon": 0,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 296
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 176,
+       "daemon_memory_bytes": 8114176,
+       "daemon_memory_peak_bytes": 11161600
+      },
+      "peer": {
+       "daemon_cpu_ms": 6,
+       "daemon_memory_bytes": 63561728,
+       "daemon_memory_peak_bytes": 75366400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 28,
+       "narinfo_lan_holder_known": 1,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 1,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 3450,
+     "peer_reachable_wait_ms": 1594,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 433,
+      "nar_last_end_ms": 3029,
+      "nar_via_daemon": 0,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 248
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 186,
+       "daemon_memory_bytes": 8679424,
+       "daemon_memory_peak_bytes": 11284480
+      },
+      "peer": {
+       "daemon_cpu_ms": 45,
+       "daemon_memory_bytes": 63373312,
+       "daemon_memory_peak_bytes": 75366400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 28,
+       "narinfo_lan_holder_known": 1,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 1,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 3482,
+     "peer_reachable_wait_ms": 380,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 491,
+      "nar_last_end_ms": 3034,
+      "nar_via_daemon": 0,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 253
+     }
+    }
+   ],
+   "cold_vs_direct_pct": 113,
+   "warm_median_ms": 2626,
+   "warm_runs": [
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 61,
+       "daemon_memory_bytes": 8552448,
+       "daemon_memory_peak_bytes": 14438400
+      },
+      "peer": {
+       "daemon_cpu_ms": 6,
+       "daemon_memory_bytes": 63434752,
+       "daemon_memory_peak_bytes": 75366400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2560,
+     "peer_reachable_wait_ms": 3922,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 2082,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 64,
+       "daemon_memory_bytes": 8814592,
+       "daemon_memory_peak_bytes": 14643200
+      },
+      "peer": {
+       "daemon_cpu_ms": 112,
+       "daemon_memory_bytes": 63414272,
+       "daemon_memory_peak_bytes": 75366400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 4,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2626,
+     "peer_reachable_wait_ms": 17666,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 2156,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 53,
+       "daemon_memory_bytes": 9269248,
+       "daemon_memory_peak_bytes": 15163392
+      },
+      "peer": {
+       "daemon_cpu_ms": 42,
+       "daemon_memory_bytes": 63344640,
+       "daemon_memory_peak_bytes": 75366400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2647,
+     "peer_reachable_wait_ms": 7293,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 2278,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    }
+   ],
+   "warm_vs_direct_pct": 99
+  },
+  "full": {
+   "cold_median_ms": 3116,
+   "cold_runs": [
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 578,
+       "daemon_memory_bytes": 12447744,
+       "daemon_memory_peak_bytes": 12972032
+      },
+      "peer": {
+       "daemon_cpu_ms": 595,
+       "daemon_memory_bytes": 57987072,
+       "daemon_memory_peak_bytes": 64913408
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 4,
+       "narinfo_from_upstream": 24,
+       "narinfo_lan_holder_known": 17,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 14,
+       "provider_discovered": 6,
+       "raw_from_upstream": 1,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 5,
+       "nar_served_process": 1
+      }
+     },
+     "ms": 3116,
+     "peer_reachable_wait_ms": 444,
+     "upstream_gets": {
+      "nar": 22,
+      "nar_bytes_by_nix": 9593462,
+      "nar_bytes_via_daemon": 202844,
+      "nar_first_start_ms": 406,
+      "nar_last_end_ms": 1911,
+      "nar_via_daemon": 1,
+      "narinfo": 27,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 360
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 607,
+       "daemon_memory_bytes": 12652544,
+       "daemon_memory_peak_bytes": 13254656
+      },
+      "peer": {
+       "daemon_cpu_ms": 646,
+       "daemon_memory_bytes": 59346944,
+       "daemon_memory_peak_bytes": 66236416
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 4,
+       "narinfo_from_upstream": 24,
+       "narinfo_lan_holder_known": 22,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 19,
+       "provider_discovered": 12,
+       "raw_from_upstream": 2,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 1,
+       "nar_served_memory": 11,
+       "nar_served_process": 1
+      }
+     },
+     "ms": 3215,
+     "peer_reachable_wait_ms": 1637,
+     "upstream_gets": {
+      "nar": 16,
+      "nar_bytes_by_nix": 7809608,
+      "nar_bytes_via_daemon": 237439,
+      "nar_first_start_ms": 304,
+      "nar_last_end_ms": 2020,
+      "nar_via_daemon": 2,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 257
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 885,
+       "daemon_memory_bytes": 12537856,
+       "daemon_memory_peak_bytes": 13910016
+      },
+      "peer": {
+       "daemon_cpu_ms": 1083,
+       "daemon_memory_bytes": 59961344,
+       "daemon_memory_peak_bytes": 66949120
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 4,
+       "narinfo_from_upstream": 24,
+       "narinfo_lan_holder_known": 21,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 17,
+       "provider_discovered": 21,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 3,
+       "nar_served_memory": 19,
+       "nar_served_process": 2
+      }
+     },
+     "ms": 2934,
+     "peer_reachable_wait_ms": 3979,
+     "upstream_gets": {
+      "nar": 7,
+      "nar_bytes_by_nix": 4034454,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 351,
+      "nar_last_end_ms": 1402,
+      "nar_via_daemon": 0,
+      "narinfo": 26,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 198
+     }
+    }
+   ],
+   "cold_vs_direct_pct": 102,
+   "warm_median_ms": 2413,
+   "warm_runs": [
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 723,
+       "daemon_memory_bytes": 12906496,
+       "daemon_memory_peak_bytes": 19083264
+      },
+      "peer": {
+       "daemon_cpu_ms": 1029,
+       "daemon_memory_bytes": 61739008,
+       "daemon_memory_peak_bytes": 68997120
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 21,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 4,
+       "nar_served_memory": 19,
+       "nar_served_process": 2
+      }
+     },
+     "ms": 2413,
+     "peer_reachable_wait_ms": 5192,
+     "upstream_gets": {
+      "nar": 7,
+      "nar_bytes_by_nix": 4034454,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 740,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 694,
+       "daemon_memory_bytes": 14049280,
+       "daemon_memory_peak_bytes": 19083264
+      },
+      "peer": {
+       "daemon_cpu_ms": 1025,
+       "daemon_memory_bytes": 63819776,
+       "daemon_memory_peak_bytes": 71012352
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 21,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 19,
+       "nar_served_process": 2
+      }
+     },
+     "ms": 2359,
+     "peer_reachable_wait_ms": 455,
+     "upstream_gets": {
+      "nar": 7,
+      "nar_bytes_by_nix": 4034454,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 765,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 776,
+       "daemon_memory_bytes": 14172160,
+       "daemon_memory_peak_bytes": 20336640
+      },
+      "peer": {
+       "daemon_cpu_ms": 1079,
+       "daemon_memory_bytes": 63348736,
+       "daemon_memory_peak_bytes": 75366400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 21,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 2,
+       "nar_served_memory": 19,
+       "nar_served_process": 2
+      }
+     },
+     "ms": 2419,
+     "peer_reachable_wait_ms": 2780,
+     "upstream_gets": {
+      "nar": 7,
+      "nar_bytes_by_nix": 4034454,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 666,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    }
+   ],
+   "warm_vs_direct_pct": 91
+  },
+  "half": {
+   "cold_median_ms": 4183,
+   "cold_runs": [
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 599,
+       "daemon_memory_bytes": 13590528,
+       "daemon_memory_peak_bytes": 15663104
+      },
+      "peer": {
+       "daemon_cpu_ms": 322,
+       "daemon_memory_bytes": 35180544,
+       "daemon_memory_peak_bytes": 36585472
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 1,
+       "narinfo_from_upstream": 20,
+       "narinfo_lan_holder_known": 6,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 5,
+       "provider_discovered": 1,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 1,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 7229,
+     "peer_reachable_wait_ms": 2492,
+     "upstream_gets": {
+      "nar": 27,
+      "nar_bytes_by_nix": 14357978,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 2459,
+      "nar_last_end_ms": 5848,
+      "nar_via_daemon": 0,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 2124
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 418,
+       "daemon_memory_bytes": 9502720,
+       "daemon_memory_peak_bytes": 11698176
+      },
+      "peer": {
+       "daemon_cpu_ms": 371,
+       "daemon_memory_bytes": 38608896,
+       "daemon_memory_peak_bytes": 44445696
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 8,
+       "narinfo_from_upstream": 8,
+       "narinfo_lan_holder_known": 12,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 5,
+       "provider_discovered": 8,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 12,
+       "nar_served_memory": 8,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2499,
+     "peer_reachable_wait_ms": 14306,
+     "upstream_gets": {
+      "nar": 20,
+      "nar_bytes_by_nix": 13142917,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 399,
+      "nar_last_end_ms": 1934,
+      "nar_via_daemon": 0,
+      "narinfo": 27,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 305
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 410,
+       "daemon_memory_bytes": 10010624,
+       "daemon_memory_peak_bytes": 12550144
+      },
+      "peer": {
+       "daemon_cpu_ms": 426,
+       "daemon_memory_bytes": 43814912,
+       "daemon_memory_peak_bytes": 45772800
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 2,
+       "narinfo_from_upstream": 16,
+       "narinfo_lan_holder_known": 10,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 7,
+       "provider_discovered": 2,
+       "raw_from_upstream": 3,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 2,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 4183,
+     "peer_reachable_wait_ms": 1655,
+     "upstream_gets": {
+      "nar": 26,
+      "nar_bytes_by_nix": 13161382,
+      "nar_bytes_via_daemon": 333808,
+      "nar_first_start_ms": 1273,
+      "nar_last_end_ms": 3348,
+      "nar_via_daemon": 3,
+      "narinfo": 31,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 1304
+     }
+    }
+   ],
+   "cold_vs_direct_pct": 137,
+   "warm_median_ms": 2105,
+   "warm_runs": [
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 200,
+       "daemon_memory_bytes": 10797056,
+       "daemon_memory_peak_bytes": 15880192
+      },
+      "peer": {
+       "daemon_cpu_ms": 256,
+       "daemon_memory_bytes": 43929600,
+       "daemon_memory_peak_bytes": 49840128
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 5,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 5,
+       "nar_served_memory": 5,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 3065,
+     "peer_reachable_wait_ms": 6176,
+     "upstream_gets": {
+      "nar": 23,
+      "nar_bytes_by_nix": 13161382,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 2506,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 172,
+       "daemon_memory_bytes": 11259904,
+       "daemon_memory_peak_bytes": 15880192
+      },
+      "peer": {
+       "daemon_cpu_ms": 182,
+       "daemon_memory_bytes": 44150784,
+       "daemon_memory_peak_bytes": 49954816
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 5,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 5,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 1984,
+     "peer_reachable_wait_ms": 466,
+     "upstream_gets": {
+      "nar": 23,
+      "nar_bytes_by_nix": 13161382,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 1549,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 198,
+       "daemon_memory_bytes": 11825152,
+       "daemon_memory_peak_bytes": 17084416
+      },
+      "peer": {
+       "daemon_cpu_ms": 249,
+       "daemon_memory_bytes": 44146688,
+       "daemon_memory_peak_bytes": 50176000
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 5,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 5,
+       "nar_served_memory": 5,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2105,
+     "peer_reachable_wait_ms": 6307,
+     "upstream_gets": {
+      "nar": 23,
+      "nar_bytes_by_nix": 13161382,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 1685,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    }
+   ],
+   "warm_vs_direct_pct": 79
+  },
+  "none": {
+   "cold_median_ms": 2807,
+   "cold_runs": [
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 218,
+       "daemon_memory_bytes": 7774208,
+       "daemon_memory_peak_bytes": 13209600
+      },
+      "peer": {
+       "daemon_cpu_ms": 426,
+       "daemon_memory_bytes": 17481728,
+       "daemon_memory_peak_bytes": 28930048
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 13,
+       "narinfo_lan_holder_known": 3,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 3,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 7,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 4412,
+     "peer_reachable_wait_ms": 9537,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 764,
+      "nar_last_end_ms": 3724,
+      "nar_via_daemon": 0,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 437
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 72,
+       "daemon_memory_bytes": 7208960,
+       "daemon_memory_peak_bytes": 11436032
+      },
+      "peer": {
+       "daemon_cpu_ms": 221,
+       "daemon_memory_bytes": 18255872,
+       "daemon_memory_peak_bytes": 31846400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 8,
+       "narinfo_lan_holder_known": 4,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 4,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 2,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2666,
+     "peer_reachable_wait_ms": 24112,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 382,
+      "nar_last_end_ms": 2244,
+      "nar_via_daemon": 0,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 316
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 102,
+       "daemon_memory_bytes": 7888896,
+       "daemon_memory_peak_bytes": 11423744
+      },
+      "peer": {
+       "daemon_cpu_ms": 197,
+       "daemon_memory_bytes": 18714624,
+       "daemon_memory_peak_bytes": 31846400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 12,
+       "narinfo_lan_holder_known": 4,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 4,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 1,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2807,
+     "peer_reachable_wait_ms": 1535,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 400,
+      "nar_last_end_ms": 2470,
+      "nar_via_daemon": 0,
+      "narinfo": 28,
+      "narinfo_first_start_ms": 0,
+      "narinfo_last_end_ms": 321
+     }
+    }
+   ],
+   "cold_vs_direct_pct": 92,
+   "warm_median_ms": 2925,
+   "warm_runs": [
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 36,
+       "daemon_memory_bytes": 8151040,
+       "daemon_memory_peak_bytes": 11423744
+      },
+      "peer": {
+       "daemon_cpu_ms": 52,
+       "daemon_memory_bytes": 18694144,
+       "daemon_memory_peak_bytes": 31846400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 0,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2682,
+     "peer_reachable_wait_ms": 382,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 2383,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 53,
+       "daemon_memory_bytes": 8208384,
+       "daemon_memory_peak_bytes": 14438400
+      },
+      "peer": {
+       "daemon_cpu_ms": 88,
+       "daemon_memory_bytes": 18604032,
+       "daemon_memory_peak_bytes": 31846400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 2,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2925,
+     "peer_reachable_wait_ms": 2706,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 2592,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    },
+    {
+     "daemon_usage": {
+      "consumer": {
+       "daemon_cpu_ms": 79,
+       "daemon_memory_bytes": 8822784,
+       "daemon_memory_peak_bytes": 14622720
+      },
+      "peer": {
+       "daemon_cpu_ms": 120,
+       "daemon_memory_bytes": 18980864,
+       "daemon_memory_peak_bytes": 31846400
+      }
+     },
+     "journal": {
+      "consumer": {
+       "miss_no_live_holder": 0,
+       "nar_404": 0,
+       "nar_unreachable": 0,
+       "narinfo_from_lan": 0,
+       "narinfo_from_upstream": 0,
+       "narinfo_lan_holder_known": 0,
+       "p2p_miss_fallback": 0,
+       "peer_marked_suspect": 0,
+       "provider_discovered": 0,
+       "raw_from_upstream": 0,
+       "raw_peer_body_continued": 0,
+       "raw_peer_no_headers": 0,
+       "raw_upstream_404": 0,
+       "substitution_aborted": 0
+      },
+      "peer": {
+       "declined_amplification": 0,
+       "declined_inflight_bytes": 0,
+       "declined_serve_count": 0,
+       "declined_upload_rate": 0,
+       "holdings_full_pushed": 0,
+       "lan_metadata_published": 6,
+       "nar_served_memory": 0,
+       "nar_served_process": 0
+      }
+     },
+     "ms": 2990,
+     "peer_reachable_wait_ms": 7487,
+     "upstream_gets": {
+      "nar": 28,
+      "nar_bytes_by_nix": 15979689,
+      "nar_bytes_via_daemon": 0,
+      "nar_first_start_ms": 0,
+      "nar_last_end_ms": 2623,
+      "nar_via_daemon": 0,
+      "narinfo": 0
+     }
+    }
+   ],
+   "warm_vs_direct_pct": 110
+  }
+ },
+ "closure": {
+  "attr": "graphviz",
+  "fetched_file_bytes": 15979689,
+  "fetched_nar_bytes": 48532232,
+  "half_file_bytes": 4434144,
+  "half_paths": 14,
+  "paths_fetched": 28,
+  "paths_total": 64,
+  "root": "/nix/store/kw0qr1jvkfxk9c67sbcvmm38kba7nziq-graphviz-12.2.1"
+ },
+ "lan_ping_summary": "rtt min/avg/max/mdev = 20.640/20.722/20.850/0.074 ms",
+ "link_probe": null,
+ "params": {
+  "arms": [
+   "direct",
+   "none",
+   "half",
+   "full",
+   "frozen"
+  ],
+  "cdn_link": {
+   "bandwidth_bytes_per_s": 9256653,
+   "bandwidth_nar_body_ms": 1608,
+   "bandwidth_nar_bytes": 14885151,
+   "bandwidth_nar_ttfb_ms": 47,
+   "bandwidth_nar_url": "nar/0wk944dqcnwq45b9jbrbm1agrjznb4702xip468apa1ayxfj3lj9.nar.zst",
+   "cdn": "https://cache.nixos.org",
+   "host": "nv-msd-x1c",
+   "measured_at_utc": "2026-12-04T11:38:01Z",
+   "method": "rtt_ms = median TTFB of 20 narinfo GETs on one kept-alive HTTPS/1.1 connection; bandwidth = body bytes / body time of one NAR GET",
+   "narinfo_ttfb_ms_samples": [
+    45,
+    47,
+    46,
+    51,
+    45,
+    44,
+    46,
+    47,
+    48,
+    50,
+    47,
+    45,
+    50,
+    44,
+    45,
+    48,
+    47,
+    46,
+    46,
+    45
+   ],
+   "rtt_ms": 46
+  },
+  "closure_attr": "graphviz",
+  "closure_locked_at_utc": "2026-12-04T13:09:53Z",
+  "closure_root": "/nix/store/kw0qr1jvkfxk9c67sbcvmm38kba7nziq-graphviz-12.2.1",
+  "holdings_encoding": null,
+  "lan_rtt_ms": 20,
+  "load_note": null,
+  "min_fetched": 15,
+  "paired_cold": false,
+  "probe_links": false,
+  "runs": 3,
+  "upstream_bandwidth_bytes_per_s": 9256653,
+  "upstream_rtt_ms": 46
+ },
+ "peer_settle_ms": {
+  "full": 3171,
+  "half": 6457
+ },
+ "shaping_check": {
+  "bandwidth_observed_bytes_per_s": 7032010,
+  "bandwidth_probe_bytes": 10245639,
+  "bandwidth_probe_ms": 1457,
+  "nix_cache_info_get_ms": 121
+ }
+}

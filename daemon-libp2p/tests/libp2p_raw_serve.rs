@@ -57,6 +57,7 @@ use daemon_core::{
     NullCorrelation, RawUpstream, SourceError, StoreHash, UpstreamResponse,
 };
 use daemon_libp2p::{Libp2pSourceConfig, build_libp2p_nar_source};
+use fabric_libp2p::holdings::{HoldingsEncoding, HoldingsSource, LocalHoldings, nar_fingerprint};
 use fabric_libp2p::{Libp2pFabric, MemoryNarSupplier, Multiaddr, NodeConfig, PeerId};
 use peer_fabric::{
     AnnounceBudget, Blake3Digest, ContentKey, DiscoveryBudget, Lookup, NodeId, PeerFabric,
@@ -73,6 +74,33 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
         .as_secs()
+}
+
+/// LAN-holdings sources for this test's nodes. The rewrite-to-raw decision answers from
+/// PUSHED HOLDINGS ONLY (never a kad record walk - a frozen kad-server peer would cost the
+/// walk's whole deadline per narinfo), so every LAN peer must PUSH: the provider its HIT
+/// NAR, the bootstrap an EMPTY set (known-absent, not unknown).
+struct FixedHoldings(LocalHoldings);
+
+impl HoldingsSource for FixedHoldings {
+    fn holdings(&self) -> Option<LocalHoldings> {
+        Some(self.0.clone())
+    }
+}
+
+/// A LAN peer holding exactly the HIT NAR.
+fn hit_holdings(nar_hash: [u8; 32]) -> FixedHoldings {
+    FixedHoldings(LocalHoldings {
+        store: Default::default(),
+        nar: std::collections::BTreeSet::from([nar_fingerprint(&nar_hash)]),
+        custom: Default::default(),
+        store_quiet: false,
+    })
+}
+
+/// A LAN peer holding NOTHING (an empty set: known-absent, not unknown).
+fn empty_holdings() -> FixedHoldings {
+    FixedHoldings(LocalHoldings::default())
 }
 
 async fn start_fabric(fabric: Libp2pFabric) -> (Arc<Libp2pFabric>, Multiaddr) {
@@ -320,8 +348,12 @@ async fn libp2p_hit_under_compressed_narinfo_is_rewritten_to_raw_and_a_nix_clien
 
     // ---- Stand up B (bootstrap) and P (serving provider) ----
     let (bootstrap, boot_addr) = start_fabric(
-        Libp2pFabric::start(NodeConfig::new([1u8; 32]).with_network_scope(scope))
-            .expect("bootstrap starts"),
+        Libp2pFabric::start(
+            NodeConfig::new([1u8; 32])
+                .with_network_scope(scope)
+                .with_lan_confinement(true),
+        )
+        .expect("bootstrap starts"),
     )
     .await;
     let boot_peer = bootstrap.peer_id();
@@ -331,6 +363,7 @@ async fn libp2p_hit_under_compressed_narinfo_is_rewritten_to_raw_and_a_nix_clien
         Libp2pFabric::start_with_supplier(
             NodeConfig::new(provider_seed)
                 .with_network_scope(scope)
+                .with_lan_confinement(true)
                 .with_admit_all_publication(),
             Arc::new(MemoryNarSupplier::new([nar.clone()])),
         )
@@ -340,6 +373,14 @@ async fn libp2p_hit_under_compressed_narinfo_is_rewritten_to_raw_and_a_nix_clien
     let provider_peer = provider.peer_id();
 
     join(&provider, boot_peer, boot_addr.clone(), 1).await;
+
+    // The bootstrap also pushes (an EMPTY set: a key-less peer with nothing to share -
+    // known-absent, not unknown; one never-pushing LAN peer would turn the whole
+    // holders view unknown).
+    let _bootstrap_holdings = bootstrap
+        .handle()
+        .run_lan_holdings(Some((HoldingsEncoding::Exact, Arc::new(empty_holdings()))))
+        .expect("bootstrap runs the holdings exchange");
 
     let record = signed_record(provider_seed, hit_nar_hash_bytes, content);
     assert_eq!(record.provider, provider.node_id(), "self-serve identity");
@@ -361,6 +402,17 @@ async fn libp2p_hit_under_compressed_narinfo_is_rewritten_to_raw_and_a_nix_clien
         .await
         .expect("announce admitted");
 
+    // The provider PUSHES its holdings over the LAN exchange (the verified source the
+    // rewrite decision requires - a kad record alone never rewrites). The task handle is
+    // abort-on-drop, so it must be held for the test's lifetime.
+    let _provider_holdings = provider
+        .handle()
+        .run_lan_holdings(Some((
+            HoldingsEncoding::Exact,
+            Arc::new(hit_holdings(hit_nar_hash_bytes)),
+        )))
+        .expect("provider runs the holdings exchange");
+
     // ---- Build C through the PRODUCTION builder; capture its Libp2pRawServe ----
     let cfg = Libp2pSourceConfig {
         identity_seed: [4u8; 32],
@@ -376,12 +428,29 @@ async fn libp2p_hit_under_compressed_narinfo_is_rewritten_to_raw_and_a_nix_clien
         relay_server_enabled: true,
         kad_server: true,
         mdns_enabled: false,
-        // TASK-280: not a lan-share isolation test; unconfined.
-        lan_confinement: false,
+        // LAN-confined: the consumer must run the LAN holdings exchange (loopback is a
+        // LAN literal), because the rewrite decision answers from pushed holdings.
+        lan_confinement: true,
     };
+    // Keep the provider's dial address: the consumer must be LAN-CONNECTED to the
+    // provider for the holdings push (kad discovery alone dials nobody).
+    let provider_join_addr = cfg.provider_addrs[0].1.clone();
     let (consumer, libp2p_source, libp2p_raw_serve) = build_libp2p_nar_source(cfg)
         .await
         .expect("production builder constructs a running libp2p NarSource + raw-serve");
+    let _consumer_holdings = consumer
+        .handle()
+        .run_lan_holdings(None)
+        .expect("consumer runs the holdings exchange");
+    consumer
+        .handle()
+        .add_address(provider_peer, provider_join_addr.clone())
+        .await;
+    consumer
+        .handle()
+        .dial(provider_join_addr)
+        .await
+        .expect("consumer dials the provider directly (LAN connect for the holdings push)");
 
     // ---- Readiness: wait until C can DISCOVER P purely through kad ----
     let discovery_budget = DiscoveryBudget::new(Duration::from_secs(10), 32);
@@ -404,6 +473,32 @@ async fn libp2p_hit_under_compressed_narinfo_is_rewritten_to_raw_and_a_nix_clien
                 tokio::time::sleep(Duration::from_millis(150)).await;
             }
         }
+    }
+
+    // ---- Readiness: wait until the provider's LAN holdings push has arrived ----
+    let deadline_push = Instant::now() + Duration::from_secs(25);
+    loop {
+        // BOTH LAN peers must have pushed: the provider holds it (Some(true)), the
+        // bootstrap an empty set (Some(false)); one un-pushed peer would leave the
+        // holders view UNKNOWN (no rewrite) - the readiness must pin both.
+        if consumer
+            .handle()
+            .lan_holdings()
+            .may_hold_nar(&provider_peer, &hit_nar_hash_bytes)
+            == Some(true)
+            && consumer
+                .handle()
+                .lan_holdings()
+                .may_hold_nar(&boot_peer, &hit_nar_hash_bytes)
+                == Some(false)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline_push,
+            "the provider's holdings push never arrived at the consumer"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     // ---- Build the real daemon serving stack, wiring the Libp2pRawServe ----

@@ -476,20 +476,17 @@ impl NarSource for PeerFabricNarSource {
 /// never a raw narinfo the daemon cannot back. A found-then-vanished provider (TOCTOU)
 /// leaves the rewrite-to-raw standing but the NAR fetch misses -> a fast clean fallback,
 /// never wrong bytes.
+/// A [`RawServeDecision`] that answers from PUSHED LAN holdings only. The narinfo
+/// rewrite is decided by the verified holdings exchange, never by a kad provider
+/// record (TASK-335): the fetch path owns directory discovery.
 pub struct PeerFabricRawServe {
     fabric: Arc<dyn PeerFabric>,
-    /// The bound on the narinfo-time `find_providers` probe. Same budget the paired
-    /// [`PeerFabricNarSource`] uses, so the decision and the fetch cannot drift.
-    discovery_budget: DiscoveryBudget,
 }
 
 impl PeerFabricRawServe {
-    /// A decision probing `fabric` under `discovery_budget`.
-    pub fn new(fabric: Arc<dyn PeerFabric>, discovery_budget: DiscoveryBudget) -> Self {
-        PeerFabricRawServe {
-            fabric,
-            discovery_budget,
-        }
+    /// A decision probing `fabric` (pushed holdings only).
+    pub fn new(fabric: Arc<dyn PeerFabric>) -> Self {
+        PeerFabricRawServe { fabric }
     }
 }
 
@@ -525,36 +522,22 @@ impl RawServeDecision for PeerFabricRawServe {
                     nar_size,
                 )
         };
-        // lan-share holdings exchange (TASK-335): a local memory probe, no kad query - but
-        // only when every live LAN peer has PUSHED its holdings. A peer that never pushed
-        // (a plain node with nothing published yet, a content-free router, an older node)
-        // makes the view UNKNOWN (`None`), and the decision asks kad as before: that peer
-        // may hold the path and have announced it, so treating unknown as absent would
-        // serve the verbatim COMPRESSED narinfo and never offload the peer's raw NAR. A
-        // stale or false-positive holder only costs the NAR fetch's clean fallback.
-        if let Some(holders) = self.fabric.known_holders(canonical.as_bytes()) {
-            return holders.iter().any(worth_asking);
-        }
-        let content_key = ContentKey::derive_from_signed_nar_hash(canonical.as_bytes());
-        // No directory axis: this fabric cannot answer, so do NOT rewrite (serve the
-        // verbatim compressed narinfo, which the HTTP path can still back).
-        let Some(directory) = self.fabric.provider_directory() else {
-            return false;
-        };
-        // The SAME probe the paired PeerFabricNarSource fetch uses, through the BOUND
-        // choke-point (AC#4): records for an un-asked key are dropped, so a hostile
-        // adapter cannot make us rewrite-to-raw on holdings of a different key. Only an
-        // authoritative, non-empty Found rewrites; a Miss/Unavailable leaves it verbatim.
-        match peer_fabric::find_providers_bound(
-            directory.as_ref(),
-            &content_key,
-            &self.discovery_budget,
-        )
-        .await
-        {
-            Lookup::Found(records) => records.iter().any(|r| worth_asking(&r.provider)),
-            Lookup::Miss | Lookup::Unavailable(_) => false,
-        }
+        // lan-share holdings exchange (TASK-335): a local memory probe, no kad query -
+        // and NEVER a kad walk. Only POSITIVE, PUSHED holdings rewrite to raw: a peer
+        // that never pushed (a plain node with nothing published yet, a content-free
+        // router, an older node) is UNKNOWN at the holdings seam, and the decision
+        // answers NO - because the kad walk this once allowed (364 first draft) ate its
+        // whole ~5 s discovery budget per narinfo against a just-frozen announced peer
+        // (lan-overhead unreachable arm, realise 5.7 s vs 0.7 s direct; the upstream 200
+        // wins the race at the head start but the answer waits out the walk). Kad
+        // provider records are UNVERIFIED claims; the holdings exchange is the verified
+        // source. A never-pushing holder that ANNOUNCED is still served through the
+        // NAR fetch path's own directory discovery (TASK-387's unknown -> ask there);
+        // only the narinfo REWRITE requires proof. A stale or false-positive holder only
+        // costs the NAR fetch's clean fallback.
+        self.fabric
+            .known_holders(canonical.as_bytes())
+            .is_some_and(|holders| holders.iter().any(worth_asking))
     }
 }
 
@@ -707,7 +690,7 @@ mod shipped_path_tests {
 
         // The raw-serve probe hits the SAME directory for the narinfo-rewrite decision; it must
         // record NOTHING (no metrics handle), so the counters are unchanged.
-        let probe = super::PeerFabricRawServe::new(fabric, DiscoveryBudget::default());
+        let probe = super::PeerFabricRawServe::new(fabric);
         let _ = probe
             .will_serve_raw(&NarHashKey::from_sha256_bytes([0x11; 32]).to_string())
             .await;
@@ -775,15 +758,16 @@ mod shipped_path_tests {
         };
         let nar_hash = NarHashKey::from_sha256_bytes([0x11; 32]).to_string();
 
-        let own = super::PeerFabricRawServe::new(fabric_with(local), DiscoveryBudget::default());
+        let own = super::PeerFabricRawServe::new(fabric_with(local));
         assert!(
             !own.will_serve_raw(&nar_hash).await,
             "own record must not rewrite to raw"
         );
-        let peer = super::PeerFabricRawServe::new(fabric_with(other), DiscoveryBudget::default());
+        let peer = super::PeerFabricRawServe::new(fabric_with(other));
         assert!(
-            peer.will_serve_raw(&nar_hash).await,
-            "another node's record still counts"
+            !peer.will_serve_raw(&nar_hash).await,
+            "a kad record alone never rewrites to raw: only pushed holdings do (the ~5 s \
+             just-frozen-peer kad walk is the TASK-335 regression this pins shut)"
         );
 
         let source = super::PeerFabricNarSource::new(
@@ -872,14 +856,12 @@ mod shipped_path_tests {
         };
         let nar_hash = NarHashKey::from_sha256_bytes([0x11; 32]).to_string();
         let holder = NodeId::from_bytes([0x07; 32]);
-        let yes =
-            super::PeerFabricRawServe::new(fabric(Some(vec![holder])), DiscoveryBudget::default());
+        let yes = super::PeerFabricRawServe::new(fabric(Some(vec![holder])));
         assert!(
             yes.will_serve_raw(&nar_hash).await,
             "a live listed holder serves raw"
         );
-        let no =
-            super::PeerFabricRawServe::new(fabric(Some(Vec::new())), DiscoveryBudget::default());
+        let no = super::PeerFabricRawServe::new(fabric(Some(Vec::new())));
         assert!(!no.will_serve_raw(&nar_hash).await);
         assert!(
             ledger.is_empty(),
@@ -912,25 +894,33 @@ mod shipped_path_tests {
         let _ = source.resolve(&signed_key(), None).await;
         assert_eq!(ledger.len(), 1, "a NAR nobody lists must ask the directory");
         // A LAN peer that never pushed holdings (the content-free bootstrap router of the
-        // lan-overhead lab) makes the view UNKNOWN; the raw-serve decision asks kad: that
-        // peer may hold the path and have announced it (a never-pushed plain peer), and a
-        // "no" would serve the verbatim compressed narinfo, never offloading its raw NAR.
-        let never_pushed = super::PeerFabricRawServe::new(fabric(None), DiscoveryBudget::default());
+        // lan-overhead lab) makes the view UNKNOWN; the raw-serve decision answers NO
+        // WITHOUT consulting kad: the kad walk this once allowed ate its whole ~5 s
+        // budget per narinfo against a just-frozen announced peer (the lan-overhead
+        // unreachable-arm regression). The NAR FETCH path still consults the directory
+        // (TASK-387); only the narinfo REWRITE requires pushed proof.
+        let never_pushed = super::PeerFabricRawServe::new(fabric(None));
         assert!(!never_pushed.will_serve_raw(&nar_hash).await);
-        assert_eq!(ledger.len(), 2, "the raw-serve decision consulted kad");
-        // No holdings exchange at all (public-share): the directory is asked as before.
-        let unknown = super::PeerFabricRawServe::new(fabric(None), DiscoveryBudget::default());
+        assert_eq!(
+            ledger.len(),
+            1,
+            "the raw-serve decision consulted NO directory (only the earlier fetch probe)"
+        );
+        // No holdings exchange at all (public-share): same rule, no rewrite, no consult.
+        let unknown = super::PeerFabricRawServe::new(fabric(None));
         let _ = unknown.will_serve_raw(&nar_hash).await;
-        assert_eq!(ledger.len(), 3);
+        assert_eq!(ledger.len(), 1);
     }
 
     /// A LAN peer that never pushed its holdings (a plain lan-share node with nothing to
     /// publish yet, a content-free router, an older node) is UNKNOWN, not known-absent:
-    /// `known_holders` answers `None` (ask the directory). The raw-serve decision must
-    /// follow the UNKNOWN reading and ask kad - the never-pushed peer may hold the path
-    /// and have announced it (a plain lan-share peer announces its fetched store paths
-    /// without ever publishing a nar set). Treating unknown as absent serves the verbatim
-    /// COMPRESSED narinfo, so the peer's raw NAR is never offloaded from the LAN.
+    /// `known_holders` answers `None` (the seam distinguishes it - TASK-387). But the
+    /// raw-serve REWRITE decision answers NO without a kad walk: a kad provider record
+    /// is an UNVERIFIED claim, and walking it cost ~5 s per narinfo against a
+    /// just-frozen announced peer. A never-pushed holder that ANNOUNCED is still served
+    /// through the NAR fetch path's own directory discovery; only the narinfo rewrite
+    /// requires pushed proof (a plain peer publishes its store with the key-less
+    /// publisher, so honest peers are not penalised).
     #[tokio::test]
     async fn a_never_pushed_peer_is_unknown_not_absent_on_the_raw_decision() {
         use crate::rewrite::RawServeDecision;
@@ -951,17 +941,17 @@ mod shipped_path_tests {
             holders: None,
             down: Arc::default(),
         });
-        let probe = super::PeerFabricRawServe::new(fabric, DiscoveryBudget::default());
+        let probe = super::PeerFabricRawServe::new(fabric);
         let nar_hash = NarHashKey::from_sha256_bytes([0x11; 32]).to_string();
         assert!(
-            probe.will_serve_raw(&nar_hash).await,
-            "the never-pushed peer is unknown: the decision asks kad and the announced \
-             holder rewrites to raw"
+            !probe.will_serve_raw(&nar_hash).await,
+            "the never-pushed peer is unknown: the rewrite requires PUSHED holdings, so the \
+             narinfo stays verbatim (the NAR fetch path still consults the directory)"
         );
         assert_eq!(
             ledger.len(),
-            1,
-            "the raw-serve decision consulted kad for the never-pushed peer"
+            0,
+            "the raw-serve decision never walks kad (the 5 s just-frozen-peer regression)"
         );
     }
 

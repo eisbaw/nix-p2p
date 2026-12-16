@@ -45,6 +45,7 @@ use daemon_libp2p::{
     build_libp2p_provider_source, provider_content_key, resolve_durable_identity_seed,
     spawn_seed_resign,
 };
+use fabric_libp2p::holdings::{HoldingsEncoding, HoldingsSource, LocalHoldings, nar_fingerprint};
 use fabric_libp2p::{Libp2pFabric, MemoryNarSupplier, Multiaddr, NodeConfig, PeerId};
 use http::HeaderMap;
 use http_body_util::{BodyExt, Full};
@@ -52,6 +53,7 @@ use peer_fabric::{
     AnnounceBudget, Axis, ContentKey, DiscoveryBudget, Lookup, NodeId, PeerFabric, SafetyEnvelope,
     ServeBudget, ServeHandle, TransportTag,
 };
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Poll `find_providers(key)` on `consumer` until it discovers a record for `provider_id` whose
@@ -142,7 +144,8 @@ fn durable_provider_cfg(
         relay_server_enabled: true,
         kad_server: true,
         mdns_enabled: false,
-        lan_confinement: false,
+        // LAN-confined: the rewrite decision answers from pushed holdings.
+        lan_confinement: true,
     }
 }
 
@@ -161,7 +164,8 @@ fn consumer_cfg(scope: &str, boot: (PeerId, Multiaddr)) -> Libp2pSourceConfig {
         relay_server_enabled: true,
         kad_server: true,
         mdns_enabled: false,
-        lan_confinement: false,
+        // LAN-confined: the rewrite decision answers from pushed holdings.
+        lan_confinement: true,
     }
 }
 
@@ -171,7 +175,12 @@ async fn start_provider(
     cfg: Libp2pSourceConfig,
     nar: &[u8],
     nar_hash: &NarHashKey,
-) -> (Arc<Libp2pFabric>, ProviderRelayReadiness, ServeHandle) {
+) -> (
+    Arc<Libp2pFabric>,
+    ProviderRelayReadiness,
+    ServeHandle,
+    fabric_libp2p::holdings::LanHoldingsTask,
+) {
     let seed = cfg.identity_seed;
     let supplier = Arc::new(MemoryNarSupplier::new([nar.to_vec()]));
     let (fabric, _source, _raw, readiness) =
@@ -196,7 +205,27 @@ async fn start_provider(
     .expect("shipped announce loop admitted (provider is DHT-joined)");
     let first = records.into_iter().next().expect("one announced record");
     assert_eq!(first.sequence, 1, "the initial announce is sequence 1");
-    (fabric, readiness, serve)
+
+    // LAN holdings: the provider PUSHES its NAR (the rewrite decision answers from
+    // pushed holdings only, never a kad record walk).
+    struct FixedHoldings(LocalHoldings);
+    impl HoldingsSource for FixedHoldings {
+        fn holdings(&self) -> Option<LocalHoldings> {
+            Some(self.0.clone())
+        }
+    }
+    let set = LocalHoldings {
+        nar: std::collections::BTreeSet::from([nar_fingerprint(&Sha256::digest(nar).into())]),
+        ..LocalHoldings::default()
+    };
+    let holdings_task = fabric
+        .handle()
+        .run_lan_holdings(Some((
+            HoldingsEncoding::Exact,
+            Arc::new(FixedHoldings(set)) as Arc<dyn HoldingsSource>,
+        )))
+        .expect("provider runs the holdings exchange");
+    (fabric, readiness, serve, holdings_task)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -214,13 +243,32 @@ async fn seed_stays_discoverable_and_fetchable_past_ttl_with_resign() {
     let content_key = provider_content_key(&nar_hash);
 
     let (bootstrap, boot_addr) = start_fabric(
-        Libp2pFabric::start(NodeConfig::new([1u8; 32]).with_network_scope(scope))
-            .expect("bootstrap starts"),
+        Libp2pFabric::start(
+            NodeConfig::new([1u8; 32])
+                .with_network_scope(scope)
+                .with_lan_confinement(true),
+        )
+        .expect("bootstrap starts"),
     )
     .await;
     let boot_peer = bootstrap.peer_id();
 
-    let (provider, readiness, _serve) = start_provider(
+    // The bootstrap also PUSHES an EMPTY set (known-absent, not unknown).
+    struct EmptyHoldings;
+    impl HoldingsSource for EmptyHoldings {
+        fn holdings(&self) -> Option<LocalHoldings> {
+            Some(LocalHoldings::default())
+        }
+    }
+    let _bootstrap_holdings = bootstrap
+        .handle()
+        .run_lan_holdings(Some((
+            HoldingsEncoding::Exact,
+            Arc::new(EmptyHoldings) as Arc<dyn HoldingsSource>,
+        )))
+        .expect("bootstrap runs the holdings exchange");
+
+    let (provider, readiness, _serve, _p_holdings) = start_provider(
         durable_provider_cfg(scope, (boot_peer, boot_addr.clone()), &state_dir),
         &nar,
         &nar_hash,
@@ -252,6 +300,45 @@ async fn seed_stays_discoverable_and_fetchable_past_ttl_with_resign() {
         build_libp2p_nar_source(consumer_cfg(scope, (boot_peer, boot_addr.clone())))
             .await
             .expect("production consumer builder constructs a running libp2p fabric");
+    let _consumer_holdings = consumer
+        .handle()
+        .run_lan_holdings(None)
+        .expect("consumer runs the holdings exchange");
+    // LAN-connect the consumer to the provider (kad discovery dials nobody; the
+    // holdings push needs a live connection).
+    let provider_addr = provider
+        .handle()
+        .listen_addrs()
+        .await
+        .into_iter()
+        .next()
+        .expect("provider has a listen address");
+    consumer
+        .handle()
+        .add_address(provider.peer_id(), provider_addr.clone())
+        .await;
+    consumer
+        .handle()
+        .dial(provider_addr)
+        .await
+        .expect("consumer dials the provider (LAN connect for the holdings push)");
+    {
+        let nar_hash_bytes: [u8; 32] = Sha256::digest(&nar).into();
+        let deadline_push = Instant::now() + Duration::from_secs(25);
+        loop {
+            let h = consumer.handle().lan_holdings();
+            if h.may_hold_nar(&provider.peer_id(), &nar_hash_bytes) == Some(true)
+                && h.may_hold_nar(&boot_peer, &nar_hash_bytes) == Some(false)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline_push,
+                "the LAN holdings pushes never arrived at the consumer"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
 
     // CONTINUOUS re-signing (not a one-shot refresh): the discovered sequence for S must STRICTLY
     // INCREASE across ≥2 further refresh cycles, ALL observed PAST the original TTL. A task that
@@ -359,13 +446,32 @@ async fn seed_goes_undiscoverable_past_ttl_without_resign() {
     let content_key = provider_content_key(&nar_hash);
 
     let (bootstrap, boot_addr) = start_fabric(
-        Libp2pFabric::start(NodeConfig::new([1u8; 32]).with_network_scope(scope))
-            .expect("bootstrap starts"),
+        Libp2pFabric::start(
+            NodeConfig::new([1u8; 32])
+                .with_network_scope(scope)
+                .with_lan_confinement(true),
+        )
+        .expect("bootstrap starts"),
     )
     .await;
     let boot_peer = bootstrap.peer_id();
 
-    let (provider, _readiness, _serve) = start_provider(
+    // The bootstrap also PUSHES an EMPTY set (known-absent, not unknown).
+    struct EmptyHoldings;
+    impl HoldingsSource for EmptyHoldings {
+        fn holdings(&self) -> Option<LocalHoldings> {
+            Some(LocalHoldings::default())
+        }
+    }
+    let _bootstrap_holdings = bootstrap
+        .handle()
+        .run_lan_holdings(Some((
+            HoldingsEncoding::Exact,
+            Arc::new(EmptyHoldings) as Arc<dyn HoldingsSource>,
+        )))
+        .expect("bootstrap runs the holdings exchange");
+
+    let (provider, _readiness, _serve, _p_holdings) = start_provider(
         durable_provider_cfg(scope, (boot_peer, boot_addr.clone()), &state_dir),
         &nar,
         &nar_hash,
@@ -385,6 +491,45 @@ async fn seed_goes_undiscoverable_past_ttl_without_resign() {
         build_libp2p_nar_source(consumer_cfg(scope, (boot_peer, boot_addr.clone())))
             .await
             .expect("production consumer builder constructs a running libp2p fabric");
+    let _consumer_holdings = consumer
+        .handle()
+        .run_lan_holdings(None)
+        .expect("consumer runs the holdings exchange");
+    // LAN-connect the consumer to the provider (kad discovery dials nobody; the
+    // holdings push needs a live connection).
+    let provider_addr = provider
+        .handle()
+        .listen_addrs()
+        .await
+        .into_iter()
+        .next()
+        .expect("provider has a listen address");
+    consumer
+        .handle()
+        .add_address(provider.peer_id(), provider_addr.clone())
+        .await;
+    consumer
+        .handle()
+        .dial(provider_addr)
+        .await
+        .expect("consumer dials the provider (LAN connect for the holdings push)");
+    {
+        let nar_hash_bytes: [u8; 32] = Sha256::digest(&nar).into();
+        let deadline_push = Instant::now() + Duration::from_secs(25);
+        loop {
+            let h = consumer.handle().lan_holdings();
+            if h.may_hold_nar(&provider.peer_id(), &nar_hash_bytes) == Some(true)
+                && h.may_hold_nar(&boot_peer, &nar_hash_bytes) == Some(false)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline_push,
+                "the LAN holdings pushes never arrived at the consumer"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
 
     // HIGH-5(a): attribute the failure to the EXPIRY boundary, not a generic "not Found". Discovery
     // of S must SETTLE to `Lookup::Miss` — the AUTHORITATIVE healthy-absence the directory returns

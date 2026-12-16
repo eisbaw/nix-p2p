@@ -200,13 +200,10 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
     }
     let nar: Arc<dyn NarSource> = Arc::new(fallback);
 
-    // The dynamic raw-serve decision probes the SAME directory the fetch uses, so
-    // serves-raw(h) <=> narinfo-rewritten-to-raw(h). OR in any static extras (e.g. a claim
+    // The dynamic raw-serve decision answers from PUSHED holdings only (never a kad
+    // walk - TASK-335's pin; see PeerFabricRawServe). OR in any static extras (e.g. a claim
     // allowlist) the binary supplied.
-    let dynamic_raw: Arc<dyn RawServeDecision> = Arc::new(PeerFabricRawServe::new(
-        fabric.clone(),
-        cfg.discovery_budget,
-    ));
+    let dynamic_raw: Arc<dyn RawServeDecision> = Arc::new(PeerFabricRawServe::new(fabric.clone()));
     let raw_serve: Arc<dyn RawServeDecision> = if cfg.extra_raw_serve.is_empty() {
         dynamic_raw
     } else {

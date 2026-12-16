@@ -36,6 +36,7 @@ use daemon_core::{
 };
 use daemon_libp2p::{Libp2pSourceConfig, build_libp2p_nar_source};
 use ed25519_dalek::SigningKey;
+use fabric_libp2p::holdings::{HoldingsEncoding, HoldingsSource, LocalHoldings, nar_fingerprint};
 use fabric_libp2p::{Libp2pFabric, MemoryNarSupplier, Multiaddr, NodeConfig, PeerId};
 use http::HeaderMap;
 use http_body_util::{BodyExt, Full};
@@ -275,9 +276,16 @@ async fn run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss() {
     let miss_nar_hash = nar_hash_string(miss_nar_hash_bytes);
 
     // ---- B (bootstrap) + P (serving provider) via the raw fabric API ----
+    // LAN-confined throughout: the rewrite decision answers from PUSHED holdings, so
+    // every node runs the holdings exchange (B pushes an EMPTY set - known-absent, not
+    // unknown; P pushes its HIT NAR).
     let (bootstrap, boot_addr) = start_fabric(
-        Libp2pFabric::start(NodeConfig::new([1u8; 32]).with_network_scope(scope))
-            .expect("bootstrap starts"),
+        Libp2pFabric::start(
+            NodeConfig::new([1u8; 32])
+                .with_network_scope(scope)
+                .with_lan_confinement(true),
+        )
+        .expect("bootstrap starts"),
     )
     .await;
     let boot_peer = bootstrap.peer_id();
@@ -287,6 +295,7 @@ async fn run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss() {
         Libp2pFabric::start_with_supplier(
             NodeConfig::new(provider_seed)
                 .with_network_scope(scope)
+                .with_lan_confinement(true)
                 .with_admit_all_publication(),
             Arc::new(MemoryNarSupplier::new([nar.clone()])),
         )
@@ -294,6 +303,32 @@ async fn run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss() {
     )
     .await;
     join(&provider, boot_peer, boot_addr.clone(), 1).await;
+
+    // Both LAN peers PUSH (abort-on-drop handles must be held for the test's lifetime).
+    struct FixedHoldings(LocalHoldings);
+    impl HoldingsSource for FixedHoldings {
+        fn holdings(&self) -> Option<LocalHoldings> {
+            Some(self.0.clone())
+        }
+    }
+    let push = |h: LocalHoldings| {
+        Some((
+            HoldingsEncoding::Exact,
+            Arc::new(FixedHoldings(h)) as Arc<dyn HoldingsSource>,
+        ))
+    };
+    let _bootstrap_holdings = bootstrap
+        .handle()
+        .run_lan_holdings(push(LocalHoldings::default()))
+        .expect("bootstrap runs the holdings exchange");
+    let hit_set = LocalHoldings {
+        nar: std::collections::BTreeSet::from([nar_fingerprint(&hit_nar_hash_bytes)]),
+        ..LocalHoldings::default()
+    };
+    let _provider_holdings = provider
+        .handle()
+        .run_lan_holdings(push(hit_set))
+        .expect("provider runs the holdings exchange");
 
     let record = signed_record(provider_seed, hit_nar_hash_bytes, content);
     assert_eq!(record.key, hit_content_key, "one NarHash -> one ContentKey");
@@ -329,12 +364,55 @@ async fn run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss() {
         relay_server_enabled: true,
         kad_server: true,
         mdns_enabled: false,
-        // TASK-280: not a lan-share isolation test; unconfined.
-        lan_confinement: false,
+        // LAN-confined: the consumer runs the holdings exchange; the rewrite decision
+        // answers from pushed holdings (loopback is a LAN literal).
+        lan_confinement: true,
     };
     let (consumer, _libp2p_source, _raw) = build_libp2p_nar_source(cfg)
         .await
         .expect("production builder constructs a running libp2p fabric from config");
+    let _consumer_holdings = consumer
+        .handle()
+        .run_lan_holdings(None)
+        .expect("consumer runs the holdings exchange");
+    // LAN-connect the consumer to BOTH peers (kad discovery alone dials nobody; the
+    // holdings push needs a live connection).
+    consumer
+        .handle()
+        .add_address(boot_peer, boot_addr.clone())
+        .await;
+    consumer
+        .handle()
+        .dial(boot_addr)
+        .await
+        .expect("consumer dials the bootstrap (LAN connect for the holdings push)");
+    consumer
+        .handle()
+        .add_address(provider.peer_id(), provider_listen_addr.clone())
+        .await;
+    consumer
+        .handle()
+        .dial(provider_listen_addr.clone())
+        .await
+        .expect("consumer dials the provider (LAN connect for the holdings push)");
+
+    // ---- Readiness: wait until BOTH LAN pushes have arrived ----
+    {
+        let deadline_push = Instant::now() + Duration::from_secs(25);
+        loop {
+            let h = consumer.handle().lan_holdings();
+            if h.may_hold_nar(&provider.peer_id(), &hit_nar_hash_bytes) == Some(true)
+                && h.may_hold_nar(&boot_peer, &hit_nar_hash_bytes) == Some(false)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline_push,
+                "the LAN holdings pushes never arrived at the consumer"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
 
     // ---- Readiness: wait until C can DISCOVER P purely through kad ----
     let deadline = Instant::now() + Duration::from_secs(25);

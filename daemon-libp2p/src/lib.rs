@@ -3253,9 +3253,10 @@ pub fn open_public_allowlist(
 }
 
 /// Wrap a running `fabric` in the consumer [`Libp2pNarSource`] + its paired
-/// [`Libp2pRawServe`], both holding the SAME fabric and discovery budget so the
-/// rewrite-to-raw decision and the fetch can never drift (TASK-164). Shared by the
-/// consumer and provider builders (single source of truth for the wrapping).
+/// [`Libp2pRawServe`], both holding the SAME fabric so the rewrite-to-raw decision
+/// and the fetch can never drift (TASK-164). Shared by the consumer and provider builders
+/// (single source of truth for the wrapping). The rewrite decision itself answers from
+/// PUSHED holdings only (no kad walk - TASK-335); the fetch path owns directory discovery.
 fn wrap_consumer_source(
     fabric: Arc<Libp2pFabric>,
     cfg: &Libp2pSourceConfig,
@@ -3264,10 +3265,8 @@ fn wrap_consumer_source(
     Arc<dyn NarSource>,
     Arc<dyn RawServeDecision>,
 ) {
-    let raw_serve: Arc<dyn RawServeDecision> = Arc::new(Libp2pRawServe::new(
-        fabric.clone() as Arc<dyn PeerFabric>,
-        cfg.discovery_budget,
-    ));
+    let raw_serve: Arc<dyn RawServeDecision> =
+        Arc::new(Libp2pRawServe::new(fabric.clone() as Arc<dyn PeerFabric>));
     let source: Arc<dyn NarSource> = Arc::new(Libp2pNarSource::new(
         fabric.clone() as Arc<dyn PeerFabric>,
         cfg.discovery_budget,
