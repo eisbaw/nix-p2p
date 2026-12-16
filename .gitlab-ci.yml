@@ -66,6 +66,13 @@ fmt-check:
   script:
     - nix develop -c just fmt-check
 
+fuzz-check:
+  stage: lint
+  needs: []
+  timeout: 60m
+  script:
+    - nix develop -c just fuzz-check
+
 ruff-check:
   stage: lint
   needs: []
@@ -235,6 +242,10 @@ fuzz-libfuzzer:
           - provider_record_decode
           - zstd_bounded_decode
           - multiaddr_lan_provenance
+          - fuzz_http_framing
+          - fuzz_narinfo_rewrite
+          - fuzz_lan_wire_codecs
+          - fuzz_lan_provenance
   script:
     - nix develop -c just fuzz "$FUZZ_TARGET"
 

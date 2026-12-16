@@ -468,6 +468,18 @@ impl Entry {
     }
 }
 
+#[cfg(feature = "fuzzing")]
+pub(crate) fn decode_and_roundtrip_entry(raw: &[u8]) -> Option<bool> {
+    let entry = Entry::decode(raw)?;
+    let wire = entry.encode();
+    let decoded = Entry::decode(&wire)?;
+    Some(
+        decoded.kind == entry.kind
+            && decoded.fetched_at == entry.fetched_at
+            && decoded.body == entry.body,
+    )
+}
+
 /// One tracked entry's eviction/correlation metadata. The bytes live in the
 /// `.nic` file; this is only what eviction and correlation need in memory.
 struct Record {

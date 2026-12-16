@@ -164,3 +164,30 @@ pub(crate) fn unix_now() -> u64 {
         }
     }
 }
+
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz_support {
+    use std::io;
+
+    use peer_fabric::{TransferError, WireCodec};
+
+    pub fn parse_nar_v4_header(
+        bytes: &[u8],
+        expected_size: Option<u64>,
+        accept: u8,
+    ) -> Result<(WireCodec, u64, usize), TransferError> {
+        crate::nar::parse_nar_header_bytes(bytes, expected_size, accept)
+    }
+
+    pub fn decode_nar_v4_bao(
+        bytes: &[u8],
+        root: [u8; 32],
+        raw_size: u64,
+        codec: WireCodec,
+    ) -> io::Result<u64> {
+        let mut cursor = io::Cursor::new(bytes);
+        let hash = bao_tree::blake3::Hash::from_bytes(root);
+        crate::nar_v4::decode_verified(&mut cursor, hash, raw_size, codec, |_| Ok(()))
+    }
+}

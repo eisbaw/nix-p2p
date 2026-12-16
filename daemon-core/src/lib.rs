@@ -143,3 +143,35 @@ pub use peer_fabric::TransportTag;
 // per-backend binaries can construct one (`TaskSupervisor::new`) and hand its handle to
 // [`server::serve`] / [`run`] without naming the leaf crate directly.
 pub use proc_supervisor::{SupervisedProcessOutput, TaskSupervisor, TaskSupervisorHandle};
+
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzz_support {
+    use std::collections::HashSet;
+
+    use http::HeaderMap;
+
+    pub fn connection_header_is_malformed(headers: &HeaderMap) -> bool {
+        crate::source::connection_header_is_malformed(headers)
+    }
+
+    pub fn has_unsupported_transfer_coding(headers: &HeaderMap) -> bool {
+        crate::source::has_unsupported_transfer_coding(headers)
+    }
+
+    pub fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
+        crate::source::has_ambiguous_framing(headers)
+    }
+
+    pub fn forward_headers(dst: &mut HeaderMap, src: &HeaderMap) {
+        crate::server::forward_headers(dst, src)
+    }
+
+    pub fn connection_listed_tokens(src: &HeaderMap) -> HashSet<Vec<u8>> {
+        crate::server::connection_listed_tokens(src)
+    }
+
+    pub fn decode_and_roundtrip_narinfo_cache_entry(raw: &[u8]) -> Option<bool> {
+        crate::narinfo_cache::decode_and_roundtrip_entry(raw)
+    }
+}
