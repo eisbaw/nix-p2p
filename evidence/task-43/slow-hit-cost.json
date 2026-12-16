@@ -2,12 +2,12 @@
   "scenario": "libp2p-peer-stall-mid-body",
   "cell": "slow-hit",
   "nar_size_bytes": 115343872,
-  "fault_off_baseline_s": 1.64,
-  "fault_on_s": 120.02,
-  "added_s": 118.38,
+  "fault_off_baseline_s": 4.73,
+  "fault_on_s": 4.08,
+  "added_s": -0.65,
   "pinned_added_bound_s": 60.0,
   "upstream_egress_bytes_fault_cell": 115344397,
   "wasted_peer_body_bytes_bound_bytes": 115343872,
-  "upstream_nar_refetch_count": 0,
-  "consumer_daemon_peak_rss_kb": 23060
+  "upstream_nar_refetch_count": 1,
+  "consumer_daemon_peak_rss_kb": 23712
 }
