@@ -152,3 +152,25 @@ CONCLUSION: cold no-peer = 102% [101-103] once per path per hour (warm 99-100%),
 ~0% is Nix's, ~2% is the per-hash probe that guarantees a freshly-built custom path is
 still found when its consumer asks during admission. Removing it needs a protocol change
 (batch asks / holdings-freshness signal) - filed as TASK-397 - not a shortcut.
+
+## 2026-12-16: the 2% is the per-hash stream ask itself - exception proposal for the owner
+After the stub experiment, two more levers were tried and measured NEUTRAL on the paired
+tournament (evidence/task-397b, still 102% [101,102,103,103,101]): a 250 ms snapshot of
+the metadata candidate list (saves 182 actor RPCs per cold burst) and metadata serve
+slots 4->32 (Nix fetches up to 25 narinfos at once). Both landed - mechanically sound,
+neutral on this benchmark. The measured residual is the 182 per-hash libp2p stream asks
+themselves, serialized through the swarm actors on both sides.
+
+PROPOSED EXCEPTION to the owner's never-slower rule, for acceptance:
+- cold no-peer (the ONLY remaining over-direct arm): 101-103% of direct, median 102%,
+  paid ONCE PER PATH PER HOUR (Nix negative-caches the delegated 404 for 3600 s; warm
+  no-peer measured 99-100%).
+- The 2% IS the holdings-lag recovery: the ask that finds a peer's freshly-built custom
+  path while its holdings push is still in flight. Proven load-bearing (the tournament's
+  own peer-only canary fails without it). Nix's own two-substituter floor is 100% (stub).
+- Removing it needs a protocol change (batch asks / holdings-freshness signal) - TASK-397.
+- Every other arm is at or below direct: full peer 57-62%, half 82-105%, warm 94-100%,
+  frozen 100-102% (graphviz, quiet).
+Alternative if the owner wants literal <=100% cold without protocol work: accept the batch
+ask protocol change as a task (est. a day: new wire op `metadata/2` with n hashes per
+stream, fall back to one-hash streams for older peers).
