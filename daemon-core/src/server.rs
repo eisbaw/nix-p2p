@@ -30,7 +30,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
 use crate::body::{empty, full};
@@ -93,6 +93,16 @@ pub struct App {
     pub post_fetch_announce: Option<Arc<dyn crate::post_fetch::PostFetchAnnounce>>,
 }
 
+/// The inbound header-read deadline: a client that connects and then dribbles
+/// a request head slowly - or never finishes it - holds one of the supervisor's
+/// bounded task slots for at most this long before the connection is closed.
+/// hyper arms it when a head read goes PENDING and drops it the moment the
+/// head is complete, so it bounds the header phase ONLY: a long NAR body (and
+/// an idle keep-alive gap after one) is never capped by it. `serve_connection`
+/// silently ignores the value without a `Timer`, so the timer is set right
+/// next to it and the two must not be separated.
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Serve on an already-bound listener until it errors. Binding is the caller's
 /// job so tests can grab an OS-assigned port (`127.0.0.1:0`) and read it back.
 pub async fn serve(
@@ -112,10 +122,17 @@ pub async fn serve(
                 let app = Arc::clone(&app);
                 async move { Ok::<_, Infallible>(handle(req, app).await) }
             });
-            if let Err(err) = http1::Builder::new().serve_connection(io, service).await {
+            // The header-read bound: without a Timer hyper ignores it, and a
+            // stalled head would hold this slot forever (shedding every NEW
+            // connection at the admission cap).
+            let mut http = http1::Builder::new();
+            http.timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT);
+            if let Err(err) = http.serve_connection(io, service).await {
                 // A client hanging up mid-response is normal traffic, not a
-                // fault; surface only unexpected server errors.
-                if !err.is_incomplete_message() {
+                // fault; a header-phase timeout close is the same class - the
+                // shed slow-head client, not a daemon error.
+                if !err.is_incomplete_message() && !err.is_timeout() {
                     eprintln!("daemon: connection error: {err}");
                 }
             }
