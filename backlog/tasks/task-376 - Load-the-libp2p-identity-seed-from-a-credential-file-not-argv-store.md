@@ -1,9 +1,10 @@
 ---
 id: TASK-376
 title: Load the libp2p identity seed from a credential file, not argv/store
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
+updated_date: '2026-12-16T06:45:00Z'
 labels:
   - security
   - nixos
@@ -20,7 +21,13 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 P0, DeepSeek V4
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Module accepts identitySeedFile via LoadCredential; daemon reads --libp2p-identity-seed-file
-- [ ] #2 Literal identitySeed option deprecated with a warning (rotate)
-- [ ] #3 Test: the generated unit text contains no seed material
+- [x] #1 Module accepts identitySeedFile via LoadCredential; daemon reads --libp2p-identity-seed-file
+- [x] #2 Literal identitySeed option deprecated with a warning (rotate)
+- [x] #3 Test: the generated unit text contains no seed material
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at bc0fff6 (commit f9decd6). identitySeedFile option -> LoadCredential -> --libp2p-identity-seed-file (one validation surface with the literal form; both flags refused; neither -> stateDir identity unchanged). Literal identitySeed deprecated with a rotation warning; both-set assertion. Eval check: the generated unit text carries no seed bytes with the file form.
+<!-- SECTION:FINAL_SUMMARY:END -->
