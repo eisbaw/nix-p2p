@@ -77,6 +77,8 @@ enum Behavior {
     Missing,
     /// Upstream 200 with these verbatim narinfo bytes (may be truncated).
     Body(Vec<u8>),
+    /// Upstream 404 carrying the lan-share DELEGATION header (no peer holds the path).
+    Delegated404,
 }
 
 struct FakeUpstream {
@@ -115,6 +117,18 @@ impl NarinfoSource for FakeUpstream {
                 headers: HeaderMap::new(),
                 body: full(b"not found\n".to_vec()),
             }),
+            Behavior::Delegated404 => {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    daemon_core::narinfo_cache::DELEGATED_404,
+                    "1".parse().unwrap(),
+                );
+                Ok(UpstreamResponse {
+                    status: 404,
+                    headers,
+                    body: full(b"not found\n".to_vec()),
+                })
+            }
             Behavior::Body(bytes) => {
                 let mut headers = HeaderMap::new();
                 headers.insert(
@@ -474,6 +488,40 @@ async fn ac3_verbatim_bytes_through_cache_and_across_restart() {
 
 fn entry_file(dir: &TempDir, hash: &str) -> PathBuf {
     dir.path().join(format!("{hash}.nic"))
+}
+
+/// A DELEGATED 404 (no peer holds the path) is never negative-cached: no entry is
+/// written and the next request asks the inner source again, so a peer that gains the
+/// path is picked up at once. A plain upstream 404 still caches (the control case).
+#[tokio::test]
+async fn a_delegated_404_is_never_negative_cached_but_a_plain_one_is() {
+    let hash = StoreHash::new("0123456789abcdfghijklmnpqrsvwxyz");
+    // Plain 404: cached; one upstream hit.
+    let dir = TempDir::new("plain404");
+    let upstream = FakeUpstream::new(Behavior::Missing);
+    let clock = Arc::new(ManualClock::new(1000));
+    let cache = NarinfoDiskCache::new(dir.path(), upstream.clone(), clock.clone()).unwrap();
+    assert_eq!(cache.fetch(&hash).await.unwrap().status, 404);
+    cache.settled().await;
+    assert!(
+        entry_file(&dir, hash.as_str()).exists(),
+        "a plain upstream 404 is cached"
+    );
+    assert_eq!(cache.fetch(&hash).await.unwrap().status, 404);
+    assert_eq!(upstream.hits.load(Ordering::SeqCst), 1, "served from disk");
+
+    // Delegated 404: no entry, and the source is asked again next time.
+    let dir = TempDir::new("delegated404");
+    let upstream = FakeUpstream::new(Behavior::Delegated404);
+    let cache = NarinfoDiskCache::new(dir.path(), upstream.clone(), clock).unwrap();
+    assert_eq!(cache.fetch(&hash).await.unwrap().status, 404);
+    cache.settled().await;
+    assert!(
+        !entry_file(&dir, hash.as_str()).exists(),
+        "a delegated 404 writes no entry"
+    );
+    assert_eq!(cache.fetch(&hash).await.unwrap().status, 404);
+    assert_eq!(upstream.hits.load(Ordering::SeqCst), 2, "asked again");
 }
 
 #[tokio::test]

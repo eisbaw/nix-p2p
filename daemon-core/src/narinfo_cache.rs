@@ -344,6 +344,13 @@ enum EntryKind {
     Negative,
 }
 
+/// Response header marking a 404 the DELEGATION produced (no LAN peer holds or is
+/// admitting the path; the daemon did not ask the upstream). Unlike an upstream 404 it is
+/// a statement about the LAN's CURRENT holdings, not about the upstream - so it is never
+/// negative-cached (this cache is an upstream cache), and a peer that gains the path is
+/// picked up on the next request. Set by daemon-libp2p's proven-absent delegation.
+pub const DELEGATED_404: &str = "x-nix-p2p-delegated";
+
 /// A parsed cache entry: the framed header fields plus the verbatim body.
 #[derive(Clone)]
 struct Entry {
@@ -1059,9 +1066,14 @@ impl NarinfoSource for NarinfoDiskCache {
         let read_ms = started.elapsed().as_millis() as u64;
         let resp = self.inner.fetch_within(store_hash, budget).await?;
         let status = resp.status;
+        let delegated = resp.headers.contains_key(DELEGATED_404);
         let inner_ms = started.elapsed().as_millis() as u64 - read_ms;
 
-        if status == 404 {
+        // A DELEGATED 404 (no peer holds the path, the upstream was never asked) is a
+        // statement about the LAN's current holdings, not about the upstream this cache
+        // fronts - it is never cached, so a peer that gains the path is picked up at once,
+        // and the cold narinfo burst pays no disk writes for it.
+        if status == 404 && !delegated {
             // Negative cache the absence off-worker (the install touches disk), then
             // return a fresh 404. The `fetched_at` stamp is read here (cheap, in
             // memory) BEFORE the blocking install so ordering is unchanged.
