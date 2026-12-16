@@ -87,6 +87,16 @@ What a node advertises is exactly its pre-signed, servable map in
 `LocalLanMetadata` (admitted aliases plus static supply), derived on each tick,
 never stored twice.
 
+A receiver bounds what it retains: one peer's stored sets at
+`MAX_HOLDINGS_BYTES_PER_PEER` (~128 KiB: 16k fingerprints, about 4x the honest
+4096-path announce budget whose worst-case full exact set is ~96 KiB) and all
+peers together at `MAX_HOLDINGS_BYTES_TOTAL` (~8 MiB at 64 peers). A push whose
+stored result would pass a ceiling is refused whole — nothing is applied and the
+ack is 0, the sender's existing "resend a full set" signal — so a peer cannot grow
+the receiver's memory without limit, and the receiver is never left with a
+half-applied delta. TASK-342 (raising the 4096-path announce budget) must raise
+the ceilings with the budget.
+
 ## Where the probe is used
 
 * `LanNarinfoSource`: only peers whose holdings contain the store hash are asked

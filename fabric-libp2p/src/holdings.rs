@@ -25,6 +25,12 @@
 //! narinfo is still LAN-signature verified, the NAR still Bao-verified against the peer's
 //! signed provider record, and a "not held" answer or a failed fetch falls back upstream.
 //!
+//! The receiver bounds what it retains: one peer's stored sets stay under
+//! [`MAX_HOLDINGS_BYTES_PER_PEER`] and all peers' together under
+//! [`MAX_HOLDINGS_BYTES_TOTAL`]. A push whose stored result would pass a ceiling is
+//! refused whole — nothing is applied and the ack is 0 — so a peer cannot grow the
+//! receiver's memory without limit; an honest sender answered 0 resends a full set.
+//!
 //! Wire (big endian), one message per stream, answered by an 8-byte ack:
 //!   message := version:u8=2 kind:u8 generation:u64 body
 //!   kind 0 (full)  body := set(store) set(nar) set(custom)
@@ -33,7 +39,8 @@
 //!   set  := 0:u8 list                      (exact)
 //!         | 1:u8 hashes:u8 words:u32 u64*  (bloom)
 //!   list := n:u32 u64*n
-//!   ack  := generation:u64 the receiver holds after applying (0: nothing; send full).
+//!   ack  := generation:u64 the receiver holds after applying (0: nothing held, or the
+//!          push was refused over a retained-set ceiling; send full).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -55,6 +62,16 @@ pub const BLOOM_BITS_PER_ITEM: usize = 10;
 pub const BLOOM_HASHES: u8 = 7;
 /// Most LAN peers whose holdings are kept; a push from one more is not stored (ack 0).
 pub const MAX_HOLDINGS_PEERS: usize = 64;
+/// Ceiling on the holdings ONE peer may leave stored, in set-payload bytes: ~16k
+/// fingerprints at 8 B each, about 4x the honest 4096-path announce budget (whose
+/// worst-case full exact set is ~12k fingerprints, ~96 KiB). Raising that path budget
+/// means raising this ceiling with it. A push whose stored result would exceed it is
+/// refused whole (nothing applied, ack 0).
+pub const MAX_HOLDINGS_BYTES_PER_PEER: usize = 16_384 * 8;
+/// Ceiling on the holdings of ALL peers together: [`MAX_HOLDINGS_BYTES_PER_PEER`] for
+/// each of at most [`MAX_HOLDINGS_PEERS`] peers. Unreachable while both of those hold;
+/// kept as the belt over them, so the total stays bounded if either is relaxed.
+pub const MAX_HOLDINGS_BYTES_TOTAL: usize = MAX_HOLDINGS_BYTES_PER_PEER * MAX_HOLDINGS_PEERS;
 
 const VERSION: u8 = 2;
 const KIND_FULL: u8 = 0;
@@ -412,20 +429,67 @@ struct PeerState {
     custom: HoldingsSet,
 }
 
+impl PeerState {
+    /// Payload bytes retained for this peer (all three sets).
+    fn bytes(&self) -> usize {
+        self.store.memory_bytes() + self.nar.memory_bytes() + self.custom.memory_bytes()
+    }
+}
+
 /// Consumer side: the latest holdings of every LAN peer that pushed one. Callers combine
 /// it with liveness and connection state; this only answers set membership.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PeerHoldings {
     peers: Mutex<HashMap<PeerId, PeerState>>,
+    /// Retained-set ceilings in payload bytes; the shipped defaults are the
+    /// [`MAX_HOLDINGS_BYTES_*`] constants.
+    per_peer: usize,
+    total: usize,
+}
+
+impl Default for PeerHoldings {
+    fn default() -> Self {
+        Self {
+            peers: Mutex::new(HashMap::new()),
+            per_peer: MAX_HOLDINGS_BYTES_PER_PEER,
+            total: MAX_HOLDINGS_BYTES_TOTAL,
+        }
+    }
 }
 
 impl PeerHoldings {
+    /// A receiver with explicit retained-set ceilings. Shipped nodes use [`Default`];
+    /// only the measurement bench probes sizes past the shipped ceiling.
+    pub fn with_ceilings(per_peer: usize, total: usize) -> Self {
+        Self {
+            peers: Mutex::new(HashMap::new()),
+            per_peer,
+            total,
+        }
+    }
+
     /// Apply a pushed message from `peer`; returns the generation now held (the ack).
+    ///
+    /// Refusal rule: a message is applied whole or not at all. If its stored result would
+    /// exceed a retained-set ceiling — this peer's sets, or every peer's together —
+    /// nothing is applied and the ack is 0, the sender's existing "resend a full set"
+    /// signal, so the receiver is never left with a half-applied delta. The receiver
+    /// keeps the peer's last accepted set; a sender whose full set is itself over the
+    /// ceiling is refused again on every push, at one bounded message per push.
     pub fn apply(&self, peer: PeerId, message: HoldingsMessage) -> u64 {
         let mut peers = self.peers.lock().expect("peer holdings poisoned");
         if peers.len() >= MAX_HOLDINGS_PEERS && !peers.contains_key(&peer) {
             return 0;
         }
+        // Bytes retained for every OTHER peer: the aggregate this push competes with.
+        let others = peers
+            .values()
+            .map(|state| state.bytes())
+            .sum::<usize>()
+            .saturating_sub(peers.get(&peer).map_or(0, |state| state.bytes()));
+        let within_ceilings = |peer_bytes: usize| {
+            peer_bytes <= self.per_peer && others.saturating_add(peer_bytes) <= self.total
+        };
         match message {
             HoldingsMessage::Full {
                 generation,
@@ -433,6 +497,11 @@ impl PeerHoldings {
                 nar,
                 custom,
             } => {
+                let bytes = store.memory_bytes() + nar.memory_bytes() + custom.memory_bytes();
+                if !within_ceilings(bytes) {
+                    tracing::warn!(%peer, bytes, "holdings refused: over a retained-set ceiling");
+                    return 0;
+                }
                 peers.insert(
                     peer,
                     PeerState {
@@ -455,12 +524,19 @@ impl PeerHoldings {
                 if state.generation != base || base == generation {
                     return state.generation;
                 }
-                state.store.apply(&delta.store_added, &delta.store_removed);
-                state.nar.apply(&delta.nar_added, &delta.nar_removed);
-                state
-                    .custom
+                // Transactional: merge into a copy and commit only if it fits the
+                // ceilings, so a refused delta never lands half-applied.
+                let mut next = state.clone();
+                next.store.apply(&delta.store_added, &delta.store_removed);
+                next.nar.apply(&delta.nar_added, &delta.nar_removed);
+                next.custom
                     .apply(&delta.custom_added, &delta.custom_removed);
-                state.generation = generation;
+                if !within_ceilings(next.bytes()) {
+                    tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
+                    return 0;
+                }
+                next.generation = generation;
+                *state = next;
                 generation
             }
         }
@@ -505,10 +581,7 @@ impl PeerHoldings {
     /// (peers, bytes of set payload held) for observability.
     pub fn footprint(&self) -> (usize, usize) {
         let peers = self.peers.lock().expect("peer holdings poisoned");
-        let bytes = peers
-            .values()
-            .map(|s| s.store.memory_bytes() + s.nar.memory_bytes() + s.custom.memory_bytes())
-            .sum();
+        let bytes = peers.values().map(|state| state.bytes()).sum();
         (peers.len(), bytes)
     }
 }
@@ -1287,5 +1360,187 @@ mod tests {
             assert_ne!(receiver.apply(PeerId::random(), publisher.full()), 0);
         }
         assert_eq!(receiver.apply(PeerId::random(), publisher.full()), 0);
+    }
+
+    fn full_with(store: Vec<u64>) -> HoldingsMessage {
+        HoldingsMessage::Full {
+            generation: 1,
+            store: HoldingsSet::Exact(store),
+            nar: HoldingsSet::Exact(Vec::new()),
+            custom: HoldingsSet::Exact(Vec::new()),
+        }
+    }
+
+    /// A sequence of individually valid full sets — each far under the message bound —
+    /// cannot park more than the per-peer ceiling in the receiver: past the ceiling the
+    /// push is refused whole (ack 0, nothing stored).
+    #[test]
+    fn full_sets_past_the_per_peer_ceiling_are_refused_whole() {
+        let receiver = PeerHoldings::default();
+        let peer = PeerId::random();
+        for generation in 1u64..=3 {
+            let message = HoldingsMessage::Full {
+                generation,
+                store: HoldingsSet::Exact(
+                    items(100_000 * generation..100_000 * (generation + 1))
+                        .into_iter()
+                        .collect(),
+                ),
+                nar: HoldingsSet::Exact(Vec::new()),
+                custom: HoldingsSet::Exact(Vec::new()),
+            };
+            assert!(message.encode().len() <= MAX_HOLDINGS_MESSAGE);
+            assert_eq!(receiver.apply(peer, message), 0);
+            assert!(receiver.footprint().1 <= MAX_HOLDINGS_BYTES_PER_PEER);
+        }
+        assert_eq!(receiver.footprint(), (0, 0));
+    }
+
+    /// Deltas merge transactionally: individually valid deltas whose merged result would
+    /// pass the per-peer ceiling are refused whole at that point, leaving the receiver at
+    /// its last accepted generation, under the ceiling, never half-applied.
+    #[test]
+    fn deltas_past_the_per_peer_ceiling_are_refused_whole() {
+        let receiver = PeerHoldings::default();
+        let peer = PeerId::random();
+        let mut live: BTreeSet<u64> = items(0..100);
+        let mut acked = receiver.apply(
+            peer,
+            HoldingsMessage::Full {
+                generation: 1,
+                store: HoldingsSet::Exact(live.iter().copied().collect()),
+                nar: HoldingsSet::Exact(Vec::new()),
+                custom: HoldingsSet::Exact(Vec::new()),
+            },
+        );
+        assert_eq!(acked, 1);
+        let mut next = 100u64;
+        let mut refused = false;
+        for generation in 2u64..10 {
+            let added: Vec<u64> = items(next..next + 5_000).into_iter().collect();
+            next += 5_000;
+            let ack = receiver.apply(
+                peer,
+                HoldingsMessage::Delta {
+                    base: acked,
+                    generation,
+                    delta: HoldingsDelta {
+                        store_added: added.clone(),
+                        ..Default::default()
+                    },
+                },
+            );
+            if ack == 0 {
+                refused = true;
+                // The receiver keeps exactly its last accepted set, not a partial merge.
+                let state = receiver.peers.lock().unwrap().get(&peer).cloned().unwrap();
+                assert_eq!(
+                    state.store,
+                    HoldingsSet::Exact(live.iter().copied().collect())
+                );
+                assert_eq!(state.generation, acked);
+                break;
+            }
+            live.extend(added);
+            acked = ack;
+        }
+        assert!(refused, "the per-peer ceiling must engage");
+        let (peers, bytes) = receiver.footprint();
+        assert_eq!(peers, 1);
+        assert_eq!(bytes, live.len() * 8);
+        assert!(bytes <= MAX_HOLDINGS_BYTES_PER_PEER);
+    }
+
+    /// Many peers each pushing a large set keep the receiver's aggregate footprint under
+    /// the total ceiling; sets past the per-peer ceiling are refused for each of them.
+    #[test]
+    fn the_aggregate_ceiling_binds_across_peers() {
+        let receiver = PeerHoldings::default();
+        // Just under the per-peer ceiling, so every peer is accepted.
+        let near: Vec<u64> = items(0..15_000).into_iter().collect();
+        let mut peers = Vec::new();
+        for _ in 0..MAX_HOLDINGS_PEERS {
+            let peer = PeerId::random();
+            assert_ne!(receiver.apply(peer, full_with(near.clone())), 0);
+            peers.push(peer);
+        }
+        let (count, bytes) = receiver.footprint();
+        assert_eq!(count, MAX_HOLDINGS_PEERS);
+        assert!(bytes <= MAX_HOLDINGS_BYTES_TOTAL, "{bytes}");
+        // A set past the per-peer ceiling is refused for each of them, so the aggregate
+        // cannot grow past it either.
+        let over: Vec<u64> = items(1_000_000..1_300_000).into_iter().collect();
+        for peer in &peers {
+            assert_eq!(receiver.apply(*peer, full_with(over.clone())), 0);
+            assert!(receiver.footprint().1 <= MAX_HOLDINGS_BYTES_TOTAL);
+        }
+    }
+
+    /// The aggregate ceiling itself refuses (belt over the per-peer bound): with a small
+    /// total, a second peer's push is refused once the first peer fills it.
+    #[test]
+    fn the_aggregate_ceiling_refuses_a_push_past_it() {
+        let receiver = PeerHoldings::with_ceilings(MAX_HOLDINGS_BYTES_PER_PEER, 16);
+        let first = PeerId::random();
+        assert_eq!(receiver.apply(first, full_with(vec![1])), 1);
+        let second = PeerId::random();
+        // 8 bytes are already retained: two more items (24 B total) do not fit the
+        // 16-byte total, one (16 B) does.
+        assert_eq!(receiver.apply(second, full_with(vec![2, 3])), 0);
+        assert_eq!(receiver.apply(second, full_with(vec![4])), 1);
+    }
+
+    /// A refused peer recovers: ack 0 is the "resend a full set" signal, not a ban, so a
+    /// later in-budget full set from the same peer is accepted and answers lookups again.
+    #[test]
+    fn a_refused_peer_recovers_with_an_in_budget_full_set() {
+        let receiver = PeerHoldings::default();
+        let peer = PeerId::random();
+        let over = full_with(items(0..40_000).into_iter().collect());
+        assert!(over.encode().len() <= MAX_HOLDINGS_MESSAGE);
+        assert_eq!(receiver.apply(peer, over), 0);
+        assert!(receiver.footprint().1 <= MAX_HOLDINGS_BYTES_PER_PEER);
+        assert_eq!(receiver.generation(&peer), None);
+        let within = HoldingsMessage::Full {
+            generation: 2,
+            store: HoldingsSet::Exact(vec![store_fingerprint(HELD)]),
+            nar: HoldingsSet::Exact(Vec::new()),
+            custom: HoldingsSet::Exact(Vec::new()),
+        };
+        assert_eq!(receiver.apply(peer, within), 2);
+        assert_eq!(receiver.may_hold_store(&peer, HELD), Some(true));
+    }
+
+    /// Request-path lookups keep answering from the last accepted set after a refusal:
+    /// an over-ceiling delta never leaves a half-applied set behind.
+    #[test]
+    fn lookups_answer_from_the_last_accepted_set_after_a_refusal() {
+        let receiver = PeerHoldings::default();
+        let peer = PeerId::random();
+        let full = HoldingsMessage::Full {
+            generation: 1,
+            store: HoldingsSet::Exact(vec![store_fingerprint(HELD), store_fingerprint(LATER)]),
+            nar: HoldingsSet::Exact(Vec::new()),
+            custom: HoldingsSet::Exact(Vec::new()),
+        };
+        assert_eq!(receiver.apply(peer, full), 1);
+        let flood: Vec<u64> = items(0..20_000).into_iter().collect();
+        assert_eq!(
+            receiver.apply(
+                peer,
+                HoldingsMessage::Delta {
+                    base: 1,
+                    generation: 2,
+                    delta: HoldingsDelta {
+                        store_added: flood,
+                        ..Default::default()
+                    },
+                }
+            ),
+            0
+        );
+        assert_eq!(receiver.may_hold_store(&peer, HELD), Some(true));
+        assert_eq!(receiver.may_hold_store(&peer, LATER), Some(true));
+        assert_eq!(receiver.generation(&peer), Some(1));
     }
 }

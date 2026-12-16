@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use fabric_libp2p::PeerId;
 use fabric_libp2p::holdings::{
-    HoldingsEncoding, HoldingsPublisher, LocalHoldings, PeerHoldings, nar_fingerprint,
-    store_fingerprint,
+    HoldingsEncoding, HoldingsPublisher, LocalHoldings, MAX_HOLDINGS_MESSAGE, MAX_HOLDINGS_PEERS,
+    PeerHoldings, nar_fingerprint, store_fingerprint,
 };
 
 fn store_hash(i: u64) -> String {
@@ -57,7 +57,12 @@ fn bench(encoding: HoldingsEncoding, n: u64) {
     let mut publisher = HoldingsPublisher::new(encoding);
     publisher.update(snapshot.clone());
     let _ = publisher.full();
-    let receiver = PeerHoldings::default();
+    let receiver = PeerHoldings::with_ceilings(
+        // The bench measures sizes up to the message bound; a shipped receiver refuses
+        // sets past its retained-set ceiling by design.
+        MAX_HOLDINGS_MESSAGE,
+        MAX_HOLDINGS_MESSAGE * MAX_HOLDINGS_PEERS,
+    );
     let started = Instant::now();
     let message = fabric_libp2p::holdings::HoldingsMessage::decode(&bytes).expect("decode");
     let acked = receiver.apply(peer, message);
