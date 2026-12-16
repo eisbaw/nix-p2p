@@ -4,7 +4,7 @@ title: No penalty over cache.nixos.org under host load
 status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-16T22:25:00Z'
+updated_date: '2026-12-16T22:44:00Z'
 labels:
   - performance
 dependencies:
@@ -106,4 +106,6 @@ OWNER DECISION (2026-12-16, this session): the never-slower rule now carries the
 2026-12-16 FINAL-CODE PAIRED CLOSE-OUT (mpv-paired on master e26ed14, all merges in; evidence/task-404-quiet/20261216T174459Z; load 3.5->5.0, valid): cold no-peer arm = 101% of direct, per-round [101,101,101,102,101], median of 5; WARM no-peer = 99% (FASTER than direct). Full-peer arms remain 57-62% (earlier runs). This is the definitive record for the owner carve-out: the final code's cold no-peer cost is ~1% (inside the accepted ~2%), and warm is a net win. The earlier 102-103% readings were pre-TASK-378/311-fix code. Never-slower state on final master: every arm at-or-below direct except the carve-out-bounded cold no-peer at 101% [101-102].
 
 2026-12-16 (8661b38, evidence/task-404-quiet/20261216T221553Z-vm-tournament-mpv-paired): RAM-only store_quiet + zero-peer delegation eliminated all 173 holders=0 races (173 -> 0 across 5 rounds); paired cold no-peer = 101% [101, 100, 101, 102, 101] (round 2 hit 100%), warm = 100%. Only ~7 shared-dep paths/round remain in NARINFO-RACE. Pushed origin/master (8661b38) and bumped /home/mpedersen/nvidia/nixos_lenovo_laptop/system/nix-p2p/upstream.nix for os-rebuild.
+
+2026-12-16 (f745a5f, evidence/task-404-quiet/20261216T224340Z-vm-tournament-mpv-paired, valid load 6.2->6.5): fast local-LAN public delegation (15ms window -> delegated 404 instead of cold daemon TCP handshake) brought cold no-peer to 100% of direct (23648 vs 23519 ms, +0.55%), warm 99% (23009 vs 23014 ms); paired per-round [101, 102, 101, 100, 100].
 <!-- SECTION:NOTES:END -->
