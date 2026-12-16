@@ -1469,8 +1469,24 @@ impl LanNarinfoSource {
         let mut requests = tokio::task::JoinSet::new();
         for peer in peers {
             let handle = self.handle.clone();
+            let watch = self.handle.clone();
             let hash = hash.as_str().to_owned();
-            requests.spawn(async move { handle.fetch_lan_metadata(peer, &hash).await });
+            requests.spawn(async move {
+                // An ask that is still unanswered when its peer turns suspect or down
+                // yields nothing: waiting out the request's own timeout for a peer
+                // that cannot answer any more was the unreachable-peer stall.
+                tokio::select! {
+                    answer = handle.fetch_lan_metadata(peer, &hash) => answer,
+                    () = async {
+                        loop {
+                            if watch.peer_unusable(&peer) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    } => None,
+                }
+            });
         }
         while let Some(result) = requests.join_next().await {
             if let Ok(Some(bytes)) = result
@@ -1547,8 +1563,6 @@ impl NarinfoSource for LanNarinfoSource {
         };
         let holders_asked = candidates.clone();
         let me = self.clone();
-        let candidates_watching = candidates.clone();
-        let skipped_watching = skipped.clone();
         let wanted = hash.clone();
         let task = tokio::spawn(async move {
             tokio::time::timeout(limit, me.lookup(&wanted, candidates))
@@ -1558,24 +1572,6 @@ impl NarinfoSource for LanNarinfoSource {
         });
         // Dropping this future drops the JoinHandle, which detaches (does not abort) the task.
         let lan = async move { task.await.ok().flatten() };
-        // A dead LAN can stop the wait for its answer: the race holds the upstream
-        // answer for a LAN-only path while a live peer might still answer (holdings
-        // lag), but once every askable peer is suspect or down no answer can come, and
-        // waiting out the full limit was the unreachable-peer stall (TASK-309's class).
-        let watch_handle = self.handle.clone();
-        let askable = candidates_watching
-            .iter()
-            .chain(skipped_watching.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        let lan_dead = async move {
-            loop {
-                if askable.iter().all(|p| watch_handle.peer_unusable(p)) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        };
         let overruled = std::sync::atomic::AtomicBool::new(false);
         let prefer_lan = |bytes: &[u8]| {
             let verdict = self.verdict(&holders_asked, bytes);
@@ -1590,7 +1586,6 @@ impl NarinfoSource for LanNarinfoSource {
             self.upstream.fetch_within(hash, budget),
             head_start,
             prefer_lan,
-            lan_dead,
         )
         .await;
         let overruled = overruled.load(std::sync::atomic::Ordering::Relaxed);
@@ -1756,12 +1751,8 @@ async fn race_lan_upstream(
     upstream: impl std::future::Future<Output = Result<UpstreamResponse, SourceError>>,
     head_start: Duration,
     verdict: impl Fn(&[u8]) -> LanVerdict,
-    // Resolves when no askable peer can answer any more (suspect/down): the wait for
-    // the LAN answer ends, because holding the upstream miss for a LAN that cannot
-    // deliver is the unreachable-peer stall.
-    lan_dead: impl std::future::Future<Output = ()>,
 ) -> Result<UpstreamResponse, SourceError> {
-    tokio::pin!(lan, upstream, lan_dead);
+    tokio::pin!(lan, upstream);
     let head_start = tokio::time::sleep(head_start);
     tokio::pin!(head_start);
     let mut lan_done = false;
@@ -1798,14 +1789,6 @@ async fn race_lan_upstream(
                     return lan_fallback.map_or(response, |bytes| Ok(lan_response(bytes)));
                 }
                 upstream_miss = Some(response);
-            }
-            () = &mut lan_dead, if upstream_miss.is_some() && !lan_done => {
-                // No askable peer is answering: the LAN answer cannot come. Fall back
-                // to a LAN answer that already arrived, else the upstream's own miss.
-                return lan_fallback.map_or_else(
-                    || upstream_miss.take().expect("checked: miss is some"),
-                    |bytes| Ok(lan_response(bytes)),
-                );
             }
         }
     }
@@ -1983,23 +1966,6 @@ mod tests {
         assert_eq!(body(answer).await, (200, b"lan narinfo".to_vec()));
     }
 
-    /// The TASK-309 stall class, cut short: with the upstream's own miss in hand and every
-    /// askable peer now suspect or down, the race returns the miss at once instead of
-    /// holding it out the full LAN limit for an answer that cannot come.
-    #[tokio::test]
-    async fn a_dead_lan_releases_the_upstream_miss_without_waiting_the_limit() {
-        let lan = std::future::pending::<Option<Vec<u8>>>();
-        let answer = race_lan_upstream(
-            lan,
-            async { upstream_status(404) },
-            Duration::ZERO,
-            |_| LanVerdict::Use,
-            async {}, // resolves at once: no askable peer can answer
-        )
-        .await;
-        assert_eq!(body(answer).await.0, 404);
-    }
-
     /// TASK-309: a LAN peer that never answers (frozen, asleep) must not delay a path the
     /// upstream has. The serial "LAN first" code waited out LAN_METADATA_TIMEOUT here.
     #[tokio::test]
@@ -2007,13 +1973,9 @@ mod tests {
         let lan = std::future::pending::<Option<Vec<u8>>>();
         let answer = tokio::time::timeout(
             Duration::from_secs(1),
-            race_lan_upstream(
-                lan,
-                async { upstream_status(200) },
-                LAN_HEAD_START,
-                |_| LanVerdict::Use,
-                std::future::pending::<()>(),
-            ),
+            race_lan_upstream(lan, async { upstream_status(200) }, LAN_HEAD_START, |_| {
+                LanVerdict::Use
+            }),
         )
         .await
         .expect("must not wait for the LAN peer");
@@ -2033,14 +1995,7 @@ mod tests {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
             upstream_status(200)
         };
-        let answer = race_lan_upstream(
-            lan,
-            upstream,
-            LAN_HEAD_START,
-            |_| LanVerdict::Use,
-            std::future::pending::<()>(),
-        )
-        .await;
+        let answer = race_lan_upstream(lan, upstream, LAN_HEAD_START, |_| LanVerdict::Use).await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
         assert!(!asked.load(std::sync::atomic::Ordering::Relaxed));
     }
@@ -2052,13 +2007,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             Some(b"lan".to_vec())
         };
-        let answer = race_lan_upstream(
-            lan,
-            async { upstream_status(404) },
-            LAN_HEAD_START,
-            |_| LanVerdict::Use,
-            std::future::pending::<()>(),
-        )
+        let answer = race_lan_upstream(lan, async { upstream_status(404) }, LAN_HEAD_START, |_| {
+            LanVerdict::Use
+        })
         .await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
     }
@@ -2074,7 +2025,6 @@ mod tests {
             upstream,
             LAN_HEAD_START,
             |_| LanVerdict::Use,
-            std::future::pending::<()>(),
         )
         .await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
@@ -2091,7 +2041,6 @@ mod tests {
             },
             LAN_HEAD_START,
             |_| LanVerdict::Use,
-            std::future::pending::<()>(),
         )
         .await;
         assert_eq!(body(early_lan).await.0, 404);
@@ -2103,7 +2052,6 @@ mod tests {
             async { upstream_status(404) },
             LAN_HEAD_START,
             |_| LanVerdict::Use,
-            std::future::pending::<()>(),
         )
         .await;
         assert_eq!(body(late_lan).await.0, 404);
@@ -2119,24 +2067,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             upstream_status(200)
         };
-        let answer = race_lan_upstream(
-            lan,
-            upstream,
-            LAN_HEAD_START,
-            slower,
-            std::future::pending::<()>(),
-        )
-        .await;
+        let answer = race_lan_upstream(lan, upstream, LAN_HEAD_START, slower).await;
         assert_eq!(body(answer).await, (200, b"upstream".to_vec()));
         let lan = async { Some(b"lan".to_vec()) };
-        let answer = race_lan_upstream(
-            lan,
-            async { upstream_status(404) },
-            LAN_HEAD_START,
-            slower,
-            std::future::pending::<()>(),
-        )
-        .await;
+        let answer =
+            race_lan_upstream(lan, async { upstream_status(404) }, LAN_HEAD_START, slower).await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
         let late_lan = async {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2147,7 +2082,6 @@ mod tests {
             async { upstream_status(404) },
             Duration::ZERO,
             slower,
-            std::future::pending::<()>(),
         )
         .await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
@@ -2168,13 +2102,9 @@ mod tests {
             *flag.lock().unwrap() = Some(started.elapsed());
             upstream_status(200)
         };
-        let answer = race_lan_upstream(
-            lan,
-            upstream,
-            LAN_HEAD_START,
-            |_| LanVerdict::PreferUpstream,
-            std::future::pending::<()>(),
-        )
+        let answer = race_lan_upstream(lan, upstream, LAN_HEAD_START, |_| {
+            LanVerdict::PreferUpstream
+        })
         .await;
         assert_eq!(body(answer).await, (200, b"upstream".to_vec()));
         assert!(asked_at.lock().unwrap().unwrap() >= Duration::from_millis(30));
@@ -2205,7 +2135,6 @@ mod tests {
             upstream,
             LAN_HEAD_START,
             |_| LanVerdict::Refuse,
-            std::future::pending::<()>(),
         )
         .await;
         assert_eq!(body(answer).await.0, 404);
@@ -2309,7 +2238,6 @@ mod tests {
             async { upstream_status(404) },
             Duration::from_millis(20),
             |_| LanVerdict::Use,
-            std::future::pending::<()>(),
         )
         .await;
         assert_eq!(body(answer).await, (200, b"lan".to_vec()));
