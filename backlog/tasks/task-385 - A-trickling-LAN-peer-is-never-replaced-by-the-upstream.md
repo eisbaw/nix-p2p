@@ -1,9 +1,10 @@
 ---
 id: TASK-385
 title: A trickling LAN peer is never replaced by the upstream
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-15T00:26:00Z'
+updated_date: '2026-12-16T12:00:00Z'
 labels:
   - performance
   - lan-share
@@ -24,3 +25,9 @@ Found by the cross-model review (GPT 6.1 Sol) of branch task-353 at ea88aaa (#6)
 - [ ] #2 A peer whose projected finish is later than the upstream estimate (measured upstream bandwidth) is continued from the upstream
 - [ ] #3 Test: 900 ms trickle -> continued from upstream within the estimate
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at 7e6f8ff (commit 9787536). Body progress is measured in bytes (empty frames count for nothing); a peer whose projected finish is later than the upstream's measured estimate is continued from the upstream at the same offset, judged only after the peer streamed as long as the upstream's whole estimate, and only with a measured upstream. Test: a 900 ms trickle is continued within the estimate (old code: never).
+<!-- SECTION:FINAL_SUMMARY:END -->

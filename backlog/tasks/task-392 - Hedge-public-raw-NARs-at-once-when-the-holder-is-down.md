@@ -1,9 +1,10 @@
 ---
 id: TASK-392
 title: Hedge public raw NARs at once when the holder is down
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-15T13:53:00Z'
+updated_date: '2026-12-16T12:00:00Z'
 labels:
   - performance
   - lan-share
@@ -21,3 +22,9 @@ From the 2026-12-15 model panel (Kimi K3.1 Pro, Gemini Carbon, GPT 6.2 Astra) on
 <!-- AC:BEGIN -->
 - [ ] #1 Freeze the holder after narinfo, before NAR: no +1 s; healthy peer serves without duplicate upstream bytes
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at 7e6f8ff (commit 228d2ec). BoundedRawPeer takes a UsableHolders closure (wired from known_holders + peer_usable): a raw NAR whose known holders are all down skips the 1 s headers grace and hedges the upstream at once (hedged() helper). Privacy kept: only when the LAN provably cannot serve.
+<!-- SECTION:FINAL_SUMMARY:END -->
