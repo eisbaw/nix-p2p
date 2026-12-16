@@ -464,6 +464,39 @@ async fn respond_narinfo(
     // once for whichever record branch runs below - it is what announce-after-fetch registers.
     let correlated_store_path = correlation.as_ref().and_then(|c| c.store_path.clone());
 
+    // The daemon is out of the narinfo path for a path the upstream answered itself (a
+    // race the CDN won, or no LAN candidate at all): relaying the body costs one hop
+    // more than Nix fetching it, so hand it to the upstream with a 302 - Nix re-fetches
+    // the narinfo there and the NAR by the URL it names. Only when the upstream is
+    // already Nix's own reachable fallback (nar_url_base, the same gate as the NAR
+    // redirect); never for a raw rewrite (those bytes are the daemon's to serve, and
+    // the rewrite below runs); never for a LAN answer (an empty header map is the LAN
+    // response signature, upstream answers carry headers).
+    if !rewrite_to_raw
+        && !is_head
+        && !headers.is_empty()
+        && let Some(base) = nar_url_base
+    {
+        tracing::debug!(
+            target: "request_timing",
+            hash = requested.as_str(),
+            "NARINFO-DELEGATED-UPSTREAM"
+        );
+        let mut builder = Response::builder().status(StatusCode::FOUND).header(
+            http::header::LOCATION,
+            format!("{base}/{}.narinfo", requested.as_str()),
+        );
+        if let Some(etag) = headers.get(http::header::ETAG) {
+            builder = builder.header(http::header::ETAG, etag.clone());
+        }
+        if let Some(lm) = headers.get(http::header::LAST_MODIFIED) {
+            builder = builder.header(http::header::LAST_MODIFIED, lm.clone());
+        }
+        return builder
+            .body(empty())
+            .expect("302 narinfo response is well-formed");
+    }
+
     let (out_bytes, rewrote) = if rewrite_to_raw {
         match rewrite::to_raw(&bytes) {
             Ok(rw) => {
