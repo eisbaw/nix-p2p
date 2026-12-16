@@ -242,60 +242,23 @@ async fn rewritten_narinfo_is_raw_signed_fields_preserved_and_raw_nar_served() {
     );
 }
 
-/// An upstream-won race (a path a peer might hold, the CDN answered first) is handed to
-/// the upstream with a 302 when the upstream is Nix's own reachable fallback: Nix fetches
-/// the narinfo itself instead of the daemon relaying it (one hop less per race-lost
-/// narinfo). A LAN answer (empty headers) and a raw rewrite are never redirected.
 #[tokio::test]
-async fn an_upstream_won_narinfo_hands_nix_the_upstream_url_with_a_302() {
-    // NeverRaw: the narinfo stays compressed, so the upstream-won race reaches the 302.
+async fn an_upstream_narinfo_gets_an_absolute_url_but_a_raw_one_does_not() {
+    // No peer serves raw, so the narinfo goes out as the upstream's own: with a base
+    // configured, Nix is pointed straight at the upstream file.
     let app = build_app_with_url_base(
         Arc::new(NeverRaw),
         Arc::new(FakeRawNar::default()),
-        Some("http://upstream.test"),
-    );
-    let (addr, _daemon) = common::spawn_app(app).await;
-    let narinfo = common::get(addr, "/l30jg5xg904s62jvw5znmr682xpr993c.narinfo").await;
-    assert_eq!(narinfo.status, Some(302));
-    assert!(
-        narinfo
-            .headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("location")
-                && v == "http://upstream.test/l30jg5xg904s62jvw5znmr682xpr993c.narinfo"),
-        "Nix is pointed at the upstream narinfo: {:?}",
-        narinfo.headers
-    );
-
-    // Without the guaranteed fallback (nar_url_base None) the relay stays: the daemon is
-    // the only substituter and must answer the body itself.
-    let app = build_app(Arc::new(NeverRaw), Arc::new(FakeRawNar::default()));
-    let (addr, _daemon) = common::spawn_app(app).await;
-    let narinfo = common::get(addr, "/l30jg5xg904s62jvw5znmr682xpr993c.narinfo").await;
-    assert_eq!(narinfo.status, Some(200));
-    assert!(
-        narinfo.body.starts_with(b"StorePath:"),
-        "the relay serves the upstream bytes"
-    );
-
-    // A raw rewrite keeps the daemon in the path (no 302): those bytes are its to serve.
-    let app = build_app_with_url_base(
-        Arc::new(AlwaysRaw),
-        Arc::new(FakeRawNar::default()),
-        Some("http://upstream.test"),
+        Some("http://127.0.0.1:9"),
     );
     let (addr, _daemon) = common::spawn_app(app).await;
     let narinfo = common::get(addr, "/l30jg5xg904s62jvw5znmr682xpr993c.narinfo").await;
     assert_eq!(narinfo.status, Some(200));
-    assert_eq!(field(&narinfo.body, "Compression").as_deref(), Some("none"));
-}
-
-#[tokio::test]
-async fn an_upstream_narinfo_gets_an_absolute_url_but_a_raw_one_does_not() {
-    // With a base configured, an upstream's own narinfo is now handed to the upstream
-    // with a 302 (superseding the in-body absolute NAR URL: Nix fetches the narinfo
-    // itself, and the URL it names resolves against the upstream, so the NAR too). The
-    // 302 case is covered by an_upstream_won_narinfo_hands_nix_the_upstream_url_with_a_302.
+    assert_eq!(
+        field(&narinfo.body, "URL").as_deref(),
+        Some("http://127.0.0.1:9/nar/15m2z8ar1r1jm5x7fqblq4s7438ghdmam396l5kwvc25jq8rzxb7.nar.xz"),
+        "the upstream's own narinfo points Nix at the upstream file"
+    );
     // A narinfo rewritten to raw keeps its RELATIVE url: the daemon, not the upstream,
     // serves those bytes.
     let app = build_app(Arc::new(AlwaysRaw), Arc::new(FakeRawNar::default()));
