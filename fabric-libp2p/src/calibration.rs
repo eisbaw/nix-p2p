@@ -14,7 +14,8 @@
 //! Wire: request `len:u32` (big endian, at most [`PROBE_BYTES`]); response `len` bytes.
 //!
 //! Cost: [`PROBE_BYTES`] per peer per [`INTERVAL`] in each direction a node calibrates
-//! (1 MiB / 60 s, about 17 KiB/s per peer pair and direction).
+//! (1 MiB / 60 s, about 17 KiB/s per peer pair and direction). Serving is bounded by the
+//! same allowance: at most one serve per peer per [`INTERVAL`], whatever it asks.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,6 +38,11 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(250);
 /// Calibrations served at once; one more request is refused (stream dropped).
 const SERVE_SLOTS: usize = 2;
+/// The per-peer serve allowance: at most one served calibration per [`INTERVAL`], the
+/// measure side's cadence. Each serve is up to [`PROBE_BYTES`] of filler egress for a
+/// ~5-byte request, so a peer looping requests must not turn the LAN into its pipe.
+/// Keyed on the peer alone: a reconnect earns no fresh allowance.
+const SERVE_ALLOWANCE: Duration = INTERVAL;
 /// Write size when serving.
 const CHUNK: usize = 64 * 1024;
 
@@ -127,6 +133,8 @@ impl SwarmHandle {
         Ok(LanCalibrationTask::new(tokio::spawn(async move {
             // Per peer: when the last calibration started (and on which connection).
             let mut last: HashMap<PeerId, (libp2p::swarm::ConnectionId, Instant)> = HashMap::new();
+            // Per peer: when the last calibration was SERVED (the egress allowance).
+            let mut served: HashMap<PeerId, Instant> = HashMap::new();
             let mut serving = tokio::task::JoinSet::new();
             let mut measuring: tokio::task::JoinSet<(PeerId, Result<Sample, String>)> =
                 tokio::task::JoinSet::new();
@@ -156,7 +164,17 @@ impl SwarmHandle {
                     item = incoming.next() => {
                         let Some((peer, connection, stream)) = item else { break };
                         if !handle.metadata_connection_permitted(peer, connection) { continue; }
-                        let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                        // The serve allowance: a second request from the same peer
+                        // within the interval is refused (the stream is dropped).
+                        let now = Instant::now();
+                        if !served
+                            .get(&peer)
+                            .is_none_or(|at| now.duration_since(*at) >= SERVE_ALLOWANCE)
+                        {
+                            continue;
+                        }
+                        served.insert(peer, now);
+                        let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
                         serving.spawn(async move {
                             let _permit = permit;
                             match tokio::time::timeout(TIMEOUT, serve(stream)).await {
@@ -170,6 +188,8 @@ impl SwarmHandle {
                         let connected = handle.lan_connected_peers();
                         last.retain(|peer, _| connected.iter().any(|(p, _)| p == peer));
                         let now = Instant::now();
+                        // The allowance map only needs the live interval's entries.
+                        served.retain(|_, at| now.duration_since(*at) < SERVE_ALLOWANCE);
                         for (peer, connection) in connected {
                             let due = match last.get(&peer) {
                                 None => true,
@@ -264,6 +284,66 @@ mod tests {
             .calibration(&b_key)
             .unwrap();
         assert!(s.bytes_per_s.median > 0);
+    }
+
+    /// A peer that loops calibration requests gets at most the serve allowance: one
+    /// serve per peer per INTERVAL (the measure side's cadence), so a ~5-byte request
+    /// cannot farm PROBE_BYTES of filler egress. Old code served every request - only
+    /// SERVE_SLOTS bounded concurrency, nothing bounded a serial loop.
+    #[tokio::test]
+    async fn a_looping_peer_gets_one_serve_per_interval() {
+        let (a, b) = (node(64), node(65));
+        let _tb = b.handle.run_lan_calibration().unwrap();
+        b.handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = b.handle.listen_addrs().await.remove(0);
+        a.handle.dial(address).await.unwrap();
+        let protocol = a.handle.lan_calibration_protocol().unwrap();
+        let connection = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some((_, c)) = a
+                    .handle
+                    .lan_connected_peers()
+                    .into_iter()
+                    .find(|(p, _)| p == &b.peer_id)
+                {
+                    return c;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("a connected to b");
+        let mut control = a.handle.metadata_control();
+        let mut buf = vec![0u8; CHUNK];
+        let mut served_ok = 0;
+        for _ in 0..4 {
+            let mut stream = match control
+                .open_stream_on_connection(b.peer_id, connection, protocol.clone())
+                .await
+            {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            let mut got = 0u64;
+            let complete = stream.write_all(&PROBE_BYTES.to_be_bytes()).await.is_ok()
+                && loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => break false,
+                        Ok(n) if got + n as u64 >= u64::from(PROBE_BYTES) => break true,
+                        Ok(n) => got += n as u64,
+                    }
+                };
+            if complete {
+                served_ok += 1;
+            }
+        }
+        assert_eq!(
+            served_ok, 1,
+            "the allowance is one serve per peer per interval"
+        );
     }
 
     #[test]
