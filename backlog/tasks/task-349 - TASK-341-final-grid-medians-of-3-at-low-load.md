@@ -4,7 +4,7 @@ title: 'TASK-341 final grid: medians of 3 at low load'
 status: To Do
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
-updated_date: '2026-12-16T15:10:00Z'
+updated_date: '2026-12-16T16:17:00Z'
 labels:
   - performance
 dependencies: []
@@ -27,4 +27,6 @@ TASK-341 ACs #2-#4 need a clean run of the final code (master at a289631 or late
 
 <!-- SECTION:NOTES:BEGIN -->
 2026-12-16 (partial, low load 2-6): the 1 ms leg of the final grid on the fully-merged master (evidence/task-349/20261215T150926Z, medians of 3, unpaired all-arms): direct 3014/3033; none 3601/3177 (119/104%); half 3410/2716 (113/89%); full 1976/1549 (65/51%); frozen 3436/2625 (114/86%). NOTE: the unpaired arm order + host-load drift inflates the no-peer arms (one none round had a 5 s peer-settle; rounds span 2938-3718); the PAIRED instrument (direct interleaved with each arm, AB/BA) is the controlling oracle and reads cold none 102% [101-103] (evidence/task-404-quiet) with the same code. The 20/100 ms legs and the 3x lan-overhead remain - disk was at 97% (27G) and each leg builds a new closure; queue for the next quiet+space window.
+
+2026-12-16 wg20 leg (evidence/task-349/20261216T161739Z): ran at start-load 3.0 but the host climbed to 10.5 during the run (user activity) - numbers noise-dominated (none cold 92/warm 110, half cold 137/warm 79, full cold 102/warm 91, frozen 113/99) and are RECORDED AS SUSPECT, not cited. The wg100 leg is deferred to the next quiet window per the load rule. The 1ms leg (low load) and the paired oracle (evidence/task-404-quiet: cold none 102% [101-103]) remain the citable numbers. Also note: the just variant names for this grid are small / small-wg / small-wg100 (the earlier small-lag20 attempt was a nonexistent attr).
 <!-- SECTION:NOTES:END -->
