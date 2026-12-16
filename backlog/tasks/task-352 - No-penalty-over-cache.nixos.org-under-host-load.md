@@ -4,7 +4,7 @@ title: No penalty over cache.nixos.org under host load
 status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-16T02:01:00Z'
+updated_date: '2026-12-16T06:23:00Z'
 labels:
   - performance
 dependencies:
@@ -94,4 +94,6 @@ Not addressed (out of scope here): RTT is not bandwidth (raw on slow low-RTT Wi-
 2026-12-16: cold none residual isolated to Nix's two-substituter processing (see evidence/task-347/RESULTS.md). Today: sampling retired + public head start off + absolute NAR URLs + in-flight narinfo sharing landed; paired cold none 122 -> 104% (mpv), 114 -> 102% (graphviz); daemon carries 0 NAR bytes and exactly 182 upstream narinfos on the no-peer path. Remaining lever: TASK-396 (trusted-absence delegation, needs the tri-state).
 
 2026-12-16 final: cold none 102% / warm 99% (mpv paired, TASK-396 landed). The residual is Nix-internal two-substituter cost; daemon-side levers are exhausted (0 NAR bytes, 182-not-more narinfos, delegation).
+
+OWNER DECISION (2026-12-16, this session): the never-slower rule now carries the ACCEPTED EXCEPTION recorded in PRD.md - cold no-peer up to ~2% over direct once per path per hour (the holdings-lag recovery ask; Nix's own two-substituter floor measured 100% by a stub substituter; warm no-peer 99-100%). This closes the cold-no-peer work; what remains open on THIS task: AC#4 (a loaded variant in the just lan-overhead gate) and AC#2 (daemon CPU attribution). AC#1's interleaved harness exists (pairedCold, AB/BA). AC#3's loaded no-penalty check is superseded by the exception wording (the ~2% margin applies; the loaded-variant gate should assert it holds under load).
 <!-- SECTION:NOTES:END -->

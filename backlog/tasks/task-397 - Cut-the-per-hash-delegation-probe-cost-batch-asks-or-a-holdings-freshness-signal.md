@@ -6,7 +6,7 @@ title: >-
 status: To Do
 assignee: []
 created_date: '2026-12-16T03:13:00Z'
-updated_date: '2026-12-16T03:34:00Z'
+updated_date: '2026-12-16T06:23:00Z'
 labels:
   - performance
   - lan-share
@@ -29,4 +29,6 @@ The cold no-peer residual is now fully isolated: a trivial nginx 404 first subst
 
 <!-- SECTION:NOTES:BEGIN -->
 2026-12-16: candidates snapshot cache (250ms) + serve slots 4->32 landed at 47ee6a1 - measured NEUTRAL on the paired tournament (102% [101,102,103,103,101], evidence/task-397b). The cost is the 182 per-hash libp2p stream asks themselves, serialized through the swarm actors on both sides. Remaining options: batch asks (one stream, many hashes - a wire change) or a per-peer holdings-freshness signal (skip the ask when the peer's last push provably covers its current store scan). Both are protocol changes.
+
+OWNER DECISION (2026-12-16): the exception was ACCEPTED (PRD.md) instead of funding this protocol change now; TASK-397 stays filed as the optional path to a literal 100% (batch asks or a holdings-freshness signal).
 <!-- SECTION:NOTES:END -->
