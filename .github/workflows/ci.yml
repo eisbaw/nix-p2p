@@ -193,6 +193,7 @@ jobs:
           - libp2p-mdns-scope-isolation
           - libp2p-lan-share-zeroconfig
           - libp2p-lan-share-cross-host-serve
+          - libp2p-lan-share-store-serve-compressed
           - libp2p-lan-share-isolation-bridge
     steps:
       - uses: actions/checkout@v4

@@ -332,6 +332,7 @@ e2e-address-plan:
           - libp2p-mdns-scope-isolation
           - libp2p-lan-share-zeroconfig
           - libp2p-lan-share-cross-host-serve
+          - libp2p-lan-share-store-serve-compressed
           - libp2p-lan-share-isolation-bridge
 
 # An instrument, not a gate: mDNS + kad discovery latency to evidence/task-272/
