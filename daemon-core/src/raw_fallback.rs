@@ -8,7 +8,9 @@
 //! * [`BoundedRawPeer`] bounds the peer: headers within [`RAW_PEER_HEADERS_WITHIN`], then no
 //!   body gap longer than [`RAW_PEER_BODY_IDLE`]. A peer over either bound is left for the
 //!   upstream; a body that stalls after bytes went to Nix is continued from the upstream at
-//!   the same offset.
+//!   the same offset. A NAR whose holders are all known down at request time (a holder that
+//!   died between its narinfo and the NAR request) skips the peer grace: the upstream is
+//!   hedged at once, beside the peer.
 //! * [`UpstreamRawNar`] produces the promised raw bytes from the upstream: it fetches the
 //!   upstream's narinfo for the same store path, requires the same NarHash and NarSize,
 //!   streams the file it names (uncompressed or zstd) and decompresses it, never past
@@ -27,6 +29,7 @@
 //! (the peer failed, was over its bound, or no live peer lists it), the same rule as the
 //! narinfo race. A NAR whose narinfo was not raw never reaches this module.
 
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -553,6 +556,9 @@ impl NarSource for UpstreamRawNar {
 pub struct BoundedRawPeer {
     peer: Arc<dyn NarSource>,
     upstream: Arc<UpstreamRawNar>,
+    /// Live LAN holders of a raw NAR ([`crate::nar_redirect::UsableHolders`]): `Some(0)`
+    /// means the holdings exchange lists holders and every one of them fails liveness.
+    usable_holders: Option<crate::nar_redirect::UsableHolders>,
     headers_within: Duration,
     body_idle: Duration,
 }
@@ -562,8 +568,49 @@ impl BoundedRawPeer {
         Self {
             peer,
             upstream,
+            usable_holders: None,
             headers_within: RAW_PEER_HEADERS_WITHIN,
             body_idle: RAW_PEER_BODY_IDLE,
+        }
+    }
+
+    /// Answer holder liveness at NAR time: a holder that died between its narinfo and this
+    /// NAR request gets no peer grace, the upstream is hedged at once (module docs).
+    pub fn with_usable_holders(mut self, holders: crate::nar_redirect::UsableHolders) -> Self {
+        self.usable_holders = Some(holders);
+        self
+    }
+
+    /// Ask the upstream beside the peer: whichever serves first wins, and a peer win goes
+    /// out under the bounds ([`Self::continued`]). An upstream miss (a custom path, which
+    /// only the LAN has) leaves the peer its own deadline.
+    async fn hedged(
+        &self,
+        key: &NarKey,
+        want: NarHashKey,
+        nar_size: u64,
+        expected_size: Option<u64>,
+        budget: Option<Duration>,
+        mut peer: Pin<&mut impl Future<Output = Result<UpstreamResponse, SourceError>>>,
+    ) -> Result<UpstreamResponse, SourceError> {
+        let upstream = self.upstream.resolve_within(key, expected_size, budget);
+        tokio::pin!(upstream);
+        tokio::select! {
+            answer = &mut peer => match answer {
+                Ok(response) if response.status == 200 => {
+                    Ok(self.continued(response, key.clone(), want, nar_size))
+                }
+                _ => upstream.await,
+            },
+            answer = &mut upstream => match answer {
+                Ok(response) if response.status == 200 => Ok(response),
+                miss => match peer.await {
+                    Ok(response) if response.status == 200 => {
+                        Ok(self.continued(response, key.clone(), want, nar_size))
+                    }
+                    _ => miss,
+                },
+            },
         }
     }
 
@@ -681,8 +728,24 @@ impl NarSource for BoundedRawPeer {
         };
         let want = promised_hash(hash)?;
         let started = Instant::now();
+        // A holder that died between its narinfo and this NAR request (liveness reports
+        // every known holder down) gets no headers grace: the upstream is hedged at once,
+        // beside the peer - a peer that still answers first keeps the NAR. The upstream is
+        // justified by the same rule as a failed peer: the LAN cannot serve acceptably.
+        let usable = self
+            .usable_holders
+            .as_deref()
+            .and_then(|holders| holders(want.as_bytes()));
         let peer = self.peer.resolve_within(key, expected_size, budget);
         tokio::pin!(peer);
+        if usable == Some(0) {
+            eprintln!(
+                "daemon: raw NAR {want}: every known holder is down; asking the upstream at once"
+            );
+            return self
+                .hedged(key, want, nar_size, expected_size, budget, peer)
+                .await;
+        }
         let peer_answer = match tokio::time::timeout(self.headers_within, &mut peer).await {
             Ok(answer) => answer,
             Err(_) => {
@@ -693,21 +756,9 @@ impl NarSource for BoundedRawPeer {
                     "daemon: peer sent no NAR headers within {:?}; asking the upstream too",
                     self.headers_within
                 );
-                let upstream = self.upstream.resolve_within(key, expected_size, budget);
-                tokio::pin!(upstream);
-                tokio::select! {
-                    answer = &mut peer => match answer {
-                        Ok(response) if response.status == 200 => Ok(response),
-                        _ => return upstream.await,
-                    },
-                    answer = &mut upstream => match answer {
-                        Ok(response) if response.status == 200 => return Ok(response),
-                        miss => match peer.await {
-                            Ok(response) if response.status == 200 => Ok(response),
-                            _ => return miss,
-                        },
-                    },
-                }
+                return self
+                    .hedged(key, want, nar_size, expected_size, budget, peer)
+                    .await;
             }
         };
         match peer_answer {
@@ -1412,6 +1463,80 @@ mod tests {
         assert!(
             narinfo.asked.lock().unwrap().is_empty(),
             "the upstream was asked although the client hung up"
+        );
+    }
+
+    /// A NAR whose every known holder fails liveness (it died between its narinfo and this
+    /// NAR request) skips the peer grace: the upstream serves at once, at t=0. Old code:
+    /// the frozen holder was given its full headers bound before the hedge started.
+    #[tokio::test]
+    async fn a_known_down_holder_is_hedged_to_the_upstream_at_once() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(&raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo,
+            Arc::new(files),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let bounded = BoundedRawPeer::new(Arc::new(Peer::Hangs), upstream)
+            .with_usable_holders(Arc::new(|_: &[u8; 32]| Some(0)));
+        let started = std::time::Instant::now();
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("served");
+        assert_eq!(response.status, 200);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "the known-down holder still cost its peer grace ({:?})",
+            started.elapsed()
+        );
+        assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    /// A live holder keeps the peer its grace: the peer serves and the upstream is never
+    /// asked (the privacy rule - the upstream only after the LAN could not serve).
+    #[tokio::test]
+    async fn a_live_holder_keeps_its_peer_grace() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(&raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo.clone(),
+            Arc::new(files),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let bounded = BoundedRawPeer::new(
+            Arc::new(Peer::SendsAfter(
+                RAW_PEER_HEADERS_WITHIN - Duration::from_millis(300),
+                chunks_of(&raw),
+            )),
+            upstream,
+        )
+        .with_usable_holders(Arc::new(|_: &[u8; 32]| Some(1)));
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("peer serves within its grace");
+        assert_eq!(body_of(response).await.unwrap(), raw);
+        assert!(
+            narinfo.asked.lock().unwrap().is_empty(),
+            "the upstream was asked although a live holder serves"
         );
     }
 
