@@ -56,7 +56,23 @@ pub struct FloorStore {
     cap: usize,
     /// The durable-floor file, or `None` for an in-memory (session-scoped) floor.
     path: Option<PathBuf>,
+    /// Whether the durable floor can be established at all. `false` ONLY ever in DURABLE
+    /// mode, when the required floor was unreadable at construction or a persist now
+    /// repeatedly fails; while `false` no record is surfaced (fail-closed - see [`Self::admit`]).
+    /// An in-memory floor is always available: session-fresh is its contract.
+    floor_available: bool,
+    /// Consecutive failed floor persists. A single transient write failure is tolerated
+    /// (the in-memory floor still guards this session); [`PERSIST_FAILURES_TO_DISABLE`]
+    /// in a row fail-close the store.
+    persist_failures: u32,
 }
+
+/// How many CONSECUTIVE floor-persist failures disable admission in durable mode. The
+/// first failure is treated as transient (the in-memory floor still holds this session,
+/// so the anti-rollback guarantee survives until restart); a second one right after means
+/// the floor is not being made durable and the durable claim must stop silently
+/// continuing.
+const PERSIST_FAILURES_TO_DISABLE: u32 = 2;
 
 impl FloorStore {
     /// A bounded, IN-MEMORY floor at [`DEFAULT_STORE_CAP`] (no cross-restart durability).
@@ -73,22 +89,37 @@ impl FloorStore {
             order: VecDeque::new(),
             cap: cap.max(1),
             path: None,
+            floor_available: true,
+            persist_failures: 0,
         }
     }
 
     /// A bounded floor DURABLY backed by `path`: any existing floor is loaded (so a
-    /// restart re-seeds its anti-rollback state), and every advance is re-flushed. Load
-    /// failures degrade to an empty (session-fresh) floor and are logged, never fatal.
+    /// restart re-seeds its anti-rollback state), and every advance is re-flushed. An
+    /// ABSENT file is first creation (an empty floor); a file that EXISTS but cannot be
+    /// read fails CLOSED - the whole floor is unknown, so the store refuses to admit any
+    /// record for the rest of the session rather than silently restarting from an empty
+    /// floor and accepting an older still-valid record (restart = the recovery path).
     pub fn durable(path: PathBuf, cap: usize) -> Self {
         let mut store = FloorStore {
             inner: ProviderRecordSet::new(),
             order: VecDeque::new(),
             cap: cap.max(1),
             path: Some(path.clone()),
+            floor_available: true,
+            persist_failures: 0,
         };
-        for (key, provider, floor) in persist::load_floors(&path) {
-            store.inner.restore_floor(key, provider, floor);
-            store.order.push_back((key, provider));
+        match persist::load_floors(&path) {
+            Ok(floors) => {
+                for (key, provider, floor) in floors {
+                    store.inner.restore_floor(key, provider, floor);
+                    store.order.push_back((key, provider));
+                }
+            }
+            Err(why) => {
+                tracing::error!(%why, path = %path.display(), "could not read the durable provider floor; refusing to admit records until restart");
+                store.floor_available = false;
+            }
         }
         store
     }
@@ -103,6 +134,15 @@ impl FloorStore {
         assertion: ProviderAssertion,
         now: u64,
     ) -> Option<ProviderRecord> {
+        // FAIL-CLOSED (durable mode only): while the required floor cannot be established
+        // (unreadable at restart, or a persist now repeatedly failing), the anti-rollback
+        // guarantee for every slot is unavailable, so no record is surfaced - resolving to
+        // this provider is disabled rather than serving from a floor that was silently
+        // empty when it should not have been. An in-memory floor is never marked
+        // unavailable; session-fresh is its contract.
+        if !self.floor_available {
+            return None;
+        }
         let key = *assertion.key();
         let provider = *assertion.provider();
 
@@ -162,10 +202,25 @@ impl FloorStore {
     }
 
     /// Flush the full (bounded) floor to disk atomically. Called only when a `path` is
-    /// set and the floor changed.
-    fn persist(&self) {
-        if let Some(path) = &self.path {
-            persist::save_floors(path, &self.inner.export_floors());
+    /// set and the floor changed. A failed flush is logged; one is tolerated as
+    /// transient, but `PERSIST_FAILURES_TO_DISABLE` in a row mark the floor unavailable
+    /// (the caller then refuses admission, above).
+    fn persist(&mut self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        match persist::save_floors(path, &self.inner.export_floors()) {
+            Ok(()) => self.persist_failures = 0,
+            Err(why) => {
+                self.persist_failures += 1;
+                tracing::error!(%why, path = %path.display(), consecutive = self.persist_failures, "could not persist the durable provider floor");
+                if self.persist_failures >= PERSIST_FAILURES_TO_DISABLE {
+                    tracing::error!(
+                        "the durable floor is not being made durable; refusing to admit records until restart"
+                    );
+                    self.floor_available = false;
+                }
+            }
         }
     }
 }
@@ -327,5 +382,104 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_durable_store_fails_closed_when_the_floor_file_cannot_be_read() {
+        // FAIL-CLOSED BITE: a floor file that EXISTS but cannot be read (here: non-UTF-8
+        // bytes, i.e. a corrupt file; a permissions/EIO failure behaves the same) must NOT
+        // be silently treated as an empty floor - that would restart the consumer from a
+        // floor it never established and let an older still-valid record back in. The
+        // store refuses to admit anything until restart. OLD CODE (load error -> Vec::new())
+        // admits the fresh record, so the first assertion fails on it. First creation
+        // (file ABSENT) stays admitted - the last assertions pin that distinction.
+        let dir = std::env::temp_dir().join(format!(
+            "nix-p2p-floor-closed-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("floor.txt");
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x01]).expect("corrupt floor file");
+
+        let sk = signer(7);
+        let peer = peer_of(&sk);
+        let mut store = FloorStore::durable(path.clone(), 64);
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 0, 5, 1_000_000), 0)
+                .is_none(),
+            "an unreadable durable floor must fail closed, not admit from an empty floor"
+        );
+
+        // First creation is NOT corruption: delete the file and the same path admits.
+        std::fs::remove_file(&path).expect("remove corrupt file");
+        let mut fresh = FloorStore::durable(path.clone(), 64);
+        assert!(
+            fresh
+                .admit(peer, signed_provide(&sk, 0, 5, 1_000_000), 0)
+                .is_some(),
+            "an ABSENT floor file is first creation, not a failure"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn a_durable_store_fails_closed_when_persists_repeatedly_fail() {
+        // FAIL-CLOSED BITE, the WRITE side: the floor advances but CANNOT be made durable
+        // (here: the floor file's parent stops being a directory). A single transient
+        // failure is tolerated; once failures repeat the store must stop admitting (its
+        // durable claim is hollow) instead of logging-and-continuing. OLD CODE (errors
+        // logged only) admits every record, so the final assertion fails on it.
+        let dir = std::env::temp_dir().join(format!(
+            "nix-p2p-floor-persist-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("sub dir");
+        let path = sub.join("floor.txt");
+
+        let sk = signer(8);
+        let peer = peer_of(&sk);
+        let mut store = FloorStore::durable(path.clone(), 64);
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 0, 1, 1_000_000), 0)
+                .is_some(),
+            "first admit persists fine"
+        );
+
+        // Break durability: the parent of the floor file becomes a regular file, so every
+        // subsequent persist (write-temp + rename) fails.
+        std::fs::remove_file(&path).expect("remove floor file");
+        std::fs::remove_dir(&sub).expect("remove sub dir");
+        std::fs::write(&sub, b"now a file").expect("block the dir");
+
+        // Distinct keys each advance the floor, so each admit triggers a persist.
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 1, 1, 1_000_000), 0)
+                .is_some(),
+            "a single transient persist failure is tolerated"
+        );
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 2, 1, 1_000_000), 0)
+                .is_some(),
+            "the record is surfaced; the failure that trips the limit is itself logged"
+        );
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 3, 1, 1_000_000), 0)
+                .is_none(),
+            "repeated persist failures must fail closed, not admit further records"
+        );
+
+        let _ = std::fs::remove_file(&sub);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

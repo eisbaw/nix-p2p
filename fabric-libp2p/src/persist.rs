@@ -10,10 +10,13 @@
 //! (write-temp + rename) so a crash mid-write never leaves a torn file.
 //!
 //! The floor is an OPTIMISATION/SECURITY cache, not authoritative state: a corrupt or
-//! unreadable line costs the anti-rollback guarantee for THAT slot (it degrades to
+//! unreadable LINE costs the anti-rollback guarantee for THAT slot (it degrades to
 //! session-fresh, exactly as a restart without persistence would), so a bad line is
 //! logged loudly and SKIPPED rather than aborting the load - one poisoned line must not
-//! deny a node its whole floor.
+//! deny a node its whole floor. A wholly unreadable FILE is different: that loses the
+//! ENTIRE floor, so [`load_floors`] FAILS (distinguishing first creation - file absent -
+//! from a read failure) and the durable caller ([`crate::floor_store::FloorStore`])
+//! fail-closes rather than silently restarting from an empty floor.
 
 use std::fs;
 use std::io::Write;
@@ -210,26 +213,26 @@ fn parse_floor_line(line: &str) -> Option<(ContentKey, NodeId, SlotFloor)> {
     }
 }
 
-/// Persist floors to `path` (atomic). Errors are logged, not propagated: a transient
-/// write failure costs durability (the in-memory floor still holds this session), and a
-/// resolve must not fail because the disk hiccuped.
-pub fn save_floors(path: &Path, floors: &[(ContentKey, NodeId, SlotFloor)]) {
-    let text = serialize_floors(floors);
-    if let Err(why) = write_atomic(path, &text) {
-        tracing::error!(%why, path = %path.display(), "could not persist provider floor");
-    }
+/// Persist floors to `path` (atomic), PROPAGATING any I/O error. The durable floor's
+/// anti-rollback claim is only as good as this write, so the CALLER (the
+/// [`crate::floor_store::FloorStore`]) fail-closes on repeated failures rather than
+/// logging-and-continuing (the announce path does the same via
+/// [`save_seqs_checked`]).
+pub fn save_floors(path: &Path, floors: &[(ContentKey, NodeId, SlotFloor)]) -> std::io::Result<()> {
+    write_atomic(path, &serialize_floors(floors))
 }
 
-/// Load floors from `path`; an absent file is an empty floor (first run), a read error is
-/// logged and treated as empty (degrade to session-fresh, never fail startup).
-pub fn load_floors(path: &Path) -> Vec<(ContentKey, NodeId, SlotFloor)> {
+/// Load floors from `path`. An ABSENT file is first creation - `Ok` with an empty floor
+/// (and a schema-version bump lands there too, via the unknown-header SKIP path, never a
+/// mis-parse). Any OTHER read failure (unreadable, or non-UTF-8 bytes on disk) is a floor
+/// the consumer CANNOT establish, so it is PROPAGATED: a durable caller must not silently
+/// accept an empty floor that reopens the restart rollback window this module exists to
+/// close.
+pub fn load_floors(path: &Path) -> std::io::Result<Vec<(ContentKey, NodeId, SlotFloor)>> {
     match fs::read_to_string(path) {
-        Ok(text) => deserialize_floors(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(why) => {
-            tracing::error!(%why, path = %path.display(), "could not read provider floor; starting fresh");
-            Vec::new()
-        }
+        Ok(text) => Ok(deserialize_floors(&text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(why) => Err(why),
     }
 }
 
