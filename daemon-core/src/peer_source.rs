@@ -336,7 +336,10 @@ impl NarSource for PeerFabricNarSource {
         );
 
         // TASK-337: skip providers the fabric knows are down, and try the one expected to be
-        // fastest first (a provider without samples counts as 0 ms, so it gets measured).
+        // fastest first. A provider without samples is not "fastest": it sorts LAST, after
+        // every measured one (it is still tried after them, and thereby becomes measured) -
+        // ranking an unmeasured provider ahead of a known-slow one made every first contact
+        // the directory's head.
         // Never this node itself: its own provider record outlives a path deleted from
         // the local store (Nix would not ask for a path it holds), and dialing ourselves is
         // a kad peer-routing miss that costs a failed attempt per NAR.
@@ -353,7 +356,7 @@ impl NarSource for PeerFabricNarSource {
         records.sort_by_key(|r| {
             stats
                 .estimate_ms(&r.provider.to_hex(), expected_size.unwrap_or(0))
-                .unwrap_or(0)
+                .unwrap_or(u64::MAX)
         });
 
         // Try each discovered provider's offers in order, returning the first gate-1
@@ -926,12 +929,14 @@ mod shipped_path_tests {
     }
 
     /// Serves by provider (the offer's node): `frozen` is reported down once asked and never
-    /// answers, `oversized` declares more than the size bound, any other serves `nar`.
+    /// answers, `oversized` declares more than the size bound, any other serves `nar` and is
+    /// recorded in `served`.
     struct PerProviderTransfer {
         frozen: Option<NodeId>,
         oversized: Option<NodeId>,
         nar: &'static [u8],
         down: Arc<Mutex<Vec<NodeId>>>,
+        served: Arc<Mutex<Vec<NodeId>>>,
     }
 
     #[async_trait::async_trait]
@@ -960,6 +965,7 @@ mod shipped_path_tests {
                     streamed: limit + 1,
                 });
             }
+            self.served.lock().unwrap().push(*node);
             Ok(self.nar.to_vec())
         }
     }
@@ -1008,6 +1014,7 @@ mod shipped_path_tests {
                 oversized: None,
                 nar: b"live nar",
                 down: Arc::default(),
+                served: Arc::default(),
             },
         );
         let started = tokio::time::Instant::now();
@@ -1026,6 +1033,46 @@ mod shipped_path_tests {
         assert_eq!(body_of(resp).await, b"live nar");
     }
 
+    /// A measured provider is tried before an unmeasured one: the old rule ranked a
+    /// provider without samples as 0 ms, ahead of every measured one, so a known-slow
+    /// peer lost to a fresh stranger. The unmeasured provider still sorts into the list
+    /// (last) and would be tried if the measured one failed.
+    #[tokio::test]
+    async fn a_measured_provider_is_tried_before_an_unmeasured_one() {
+        let measured = NodeId::from_bytes([0x51; 32]);
+        let unmeasured = NodeId::from_bytes([0x52; 32]);
+        peer_fabric::transfer_stats::global().record(
+            &measured.to_hex(),
+            peer_fabric::transfer_stats::Sample {
+                ttfb_ms: 10,
+                bytes: 1_000,
+                total_ms: 1_010,
+            },
+        );
+        let served = Arc::new(Mutex::new(Vec::new()));
+        let source = two_holder_source(
+            unmeasured,
+            measured,
+            PerProviderTransfer {
+                frozen: None,
+                oversized: None,
+                nar: b"some nar",
+                down: Arc::default(),
+                served: Arc::clone(&served),
+            },
+        );
+        let resp = source
+            .resolve(&signed_key(), Some(8))
+            .await
+            .expect("a holder serves");
+        assert_eq!(body_of(resp).await, b"some nar");
+        assert_eq!(
+            *served.lock().unwrap(),
+            vec![measured],
+            "the unmeasured provider must sort after the measured one"
+        );
+    }
+
     /// A provider declaring more than the signed NarSize is one bad offer: the next holder
     /// serves. Without a signed NarSize the bound is local policy and the abort propagates.
     #[tokio::test]
@@ -1041,6 +1088,7 @@ mod shipped_path_tests {
                     oversized: Some(liar),
                     nar: b"good nar",
                     down: Arc::default(),
+                    served: Arc::default(),
                 },
             )
         };
