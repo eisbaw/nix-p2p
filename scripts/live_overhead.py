@@ -274,20 +274,47 @@ def provenance(lines: list[str], nix_err: str) -> dict:
     }
 
 
+# A store-dir entry must have the /nix/store/<hash>-<name> shape; anything else
+# (`.lock`, `.links`, temp dirs) is not a store path and must never reach --delete.
+# Nix's name grammar allows dots, so a lock file has a path's shape and needs its
+# own exclusion.
+STORE_ENTRY = re.compile(r"[0-9a-z]{32}-[a-zA-Z0-9+._?=-]+")
+
+
 def store_entries(store: Path) -> list[str]:
     d = store / "nix/store"
-    return [e for e in os.listdir(d) if not e.startswith(".")] if d.is_dir() else []
+    if not d.is_dir():
+        return []
+    return [
+        e for e in os.listdir(d) if STORE_ENTRY.fullmatch(e) and not e.endswith(".lock")
+    ]
+
+
+def private_store(workdir: str, arm: str) -> Path:
+    """The arm's private store dir, resolved once: absolute and inside the resolved
+    workdir. A symlinked store-<arm> must never redirect --delete into another store,
+    so refuse it instead of following it."""
+    store = Path(workdir).resolve() / f"store-{arm}"
+    if store.is_symlink():
+        sys.exit(f"{store} is a symlink; refusing to delete through it")
+    return store
+
+
+def store_uri(store: Path) -> str:
+    """Explicit local-store URI for an absolute, resolved root."""
+    return f"local?root={store}"
 
 
 def realise_once(a: argparse.Namespace, arm: str, path: str, tag: str) -> dict:
     subs = PUBLIC if arm == "direct" else f"{a.daemon}?priority=10 {PUBLIC}?priority=50"
     work = Path(a.workdir)
-    store = work / f"store-{arm}"
+    store = private_store(a.workdir, arm)
+    uri = store_uri(store)
     live = store_entries(store)
     if live:
         # run_out: Nix's stderr stays visible if the delete fails.
         run_out(
-            ["nix-store", "--store", str(store), "--delete", "--ignore-liveness"]
+            ["nix-store", "--store", uri, "--delete", "--ignore-liveness"]
             + [f"/nix/store/{e}" for e in live]
         )
     if store_entries(store):
@@ -299,7 +326,7 @@ def realise_once(a: argparse.Namespace, arm: str, path: str, tag: str) -> dict:
         [
             "nix-store",
             "--store",
-            str(store),
+            uri,
             "--realise",
             path,
             "--option",
