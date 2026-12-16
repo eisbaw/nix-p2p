@@ -21,6 +21,22 @@
 //! at once for a held path NOT in it, and never for one in it. A Bloom false positive
 //! there only treats a public path as custom (the safe side).
 //!
+//! The `store` set is the FULL store index, not just the admitted paths: every
+//! `/nix/store` entry name the sender's index knows, admitted or not (the store hash is
+//! the 32-char filename prefix, so the fingerprint needs only the name). Together with
+//! `store_quiet` (below) this makes a "not held" trustworthy for ABSENCE, which is what
+//! lets a consumer answer a delegated 404 without asking anyone.
+//!
+//! `store_quiet`: the sender's `/nix/store` was UNCHANGED (one stat per push tick) since
+//! the scan the pushed `store` set reflects, so the set names every entry that exists
+//! right now. A quiet "not held" is provable absence: the sender's own rescan would stat
+//! the same unchanged store and find the same names. A not-quiet store (a build or fetch
+//! changed it <200 ms ago - the next push tick has not reported the change yet) keeps
+//! the consumer asking, the pre-store_quiet fallback. The bit travels on every message
+//! (a flip with an unchanged set is pushed as an empty delta, and the 10 s keepalive
+//! carries it too), so a receiver holds the sender's current freshness within one push
+//! tick.
+//!
 //! Correctness never rests on the set: a positive only selects which peer to ask. The
 //! narinfo is still LAN-signature verified, the NAR still Bao-verified against the peer's
 //! signed provider record, and a "not held" answer or a failed fetch falls back upstream.
@@ -36,7 +52,7 @@
 //! daemon's narinfo negative cache) can be dropped for exactly the gained paths.
 //!
 //! Wire (big endian), one message per stream, answered by an 8-byte ack:
-//!   message := version:u8=2 kind:u8 generation:u64 body
+//!   message := version:u8=3 kind:u8 generation:u64 store_quiet:u8 body
 //!   kind 0 (full)  body := set(store) set(nar) set(custom)
 //!   kind 1 (delta) body := base:u64 list(store+) list(store-) list(nar+) list(nar-)
 //!                          list(custom+) list(custom-)
@@ -45,6 +61,12 @@
 //!   list := n:u32 u64*n
 //!   ack  := generation:u64 the receiver holds after applying (0: nothing held, or the
 //!          push was refused over a retained-set ceiling; send full).
+//!
+//! Version 3 added `store_quiet`. A version 2 message (no byte, sent by a pre-store_quiet
+//! peer over the still-accepted `/lan-holdings/2` stream) decodes with `store_quiet`
+//! false, so an old peer's sets are used for positive routing only and never trusted for
+//! absence; a version 3 sender gets `Unsupported` from an old receiver and is retried as
+//! any peer that does not speak the protocol.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -66,18 +88,21 @@ pub const BLOOM_BITS_PER_ITEM: usize = 10;
 pub const BLOOM_HASHES: u8 = 7;
 /// Most LAN peers whose holdings are kept; a push from one more is not stored (ack 0).
 pub const MAX_HOLDINGS_PEERS: usize = 64;
-/// Ceiling on the holdings ONE peer may leave stored, in set-payload bytes: ~16k
-/// fingerprints at 8 B each, about 4x the honest 4096-path announce budget (whose
-/// worst-case full exact set is ~12k fingerprints, ~96 KiB). Raising that path budget
-/// means raising this ceiling with it. A push whose stored result would exceed it is
-/// refused whole (nothing applied, ack 0).
-pub const MAX_HOLDINGS_BYTES_PER_PEER: usize = 16_384 * 8;
+/// Ceiling on the holdings ONE peer may leave stored, in set-payload bytes. Sized for
+/// the FULL store index the `store` set now carries: ~130k store entries x 8 B = ~1 MiB,
+/// plus the admitted-only `nar` and `custom` sets (<= 4096 paths x 8 B = 32 KiB each),
+/// rounded up to 2 MiB = 262k fingerprints of headroom. A push whose stored result would
+/// exceed it is refused whole (nothing applied, ack 0).
+pub const MAX_HOLDINGS_BYTES_PER_PEER: usize = 2 * 1024 * 1024;
 /// Ceiling on the holdings of ALL peers together: [`MAX_HOLDINGS_BYTES_PER_PEER`] for
 /// each of at most [`MAX_HOLDINGS_PEERS`] peers. Unreachable while both of those hold;
 /// kept as the belt over them, so the total stays bounded if either is relaxed.
 pub const MAX_HOLDINGS_BYTES_TOTAL: usize = MAX_HOLDINGS_BYTES_PER_PEER * MAX_HOLDINGS_PEERS;
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
+/// Still accepted on decode only (the pre-store_quiet wire format): an old peer's push
+/// decodes with `store_quiet` false and is never trusted for absence.
+const LEGACY_VERSION: u8 = 2;
 const KIND_FULL: u8 = 0;
 const KIND_DELTA: u8 = 1;
 const SET_EXACT: u8 = 0;
@@ -242,6 +267,8 @@ impl HoldingsDelta {
 pub enum HoldingsMessage {
     Full {
         generation: u64,
+        /// The `store` set reflects an unchanged `/nix/store` (see the module doc).
+        store_quiet: bool,
         store: HoldingsSet,
         nar: HoldingsSet,
         custom: HoldingsSet,
@@ -249,6 +276,7 @@ pub enum HoldingsMessage {
     Delta {
         base: u64,
         generation: u64,
+        store_quiet: bool,
         delta: HoldingsDelta,
     },
 }
@@ -286,12 +314,14 @@ impl HoldingsMessage {
         match self {
             Self::Full {
                 generation,
+                store_quiet,
                 store,
                 nar,
                 custom,
             } => {
                 out.push(KIND_FULL);
                 out.extend_from_slice(&generation.to_be_bytes());
+                out.push(u8::from(*store_quiet));
                 put_set(&mut out, store);
                 put_set(&mut out, nar);
                 put_set(&mut out, custom);
@@ -299,10 +329,12 @@ impl HoldingsMessage {
             Self::Delta {
                 base,
                 generation,
+                store_quiet,
                 delta,
             } => {
                 out.push(KIND_DELTA);
                 out.extend_from_slice(&generation.to_be_bytes());
+                out.push(u8::from(*store_quiet));
                 out.extend_from_slice(&base.to_be_bytes());
                 for list in [
                     &delta.store_added,
@@ -319,14 +351,17 @@ impl HoldingsMessage {
         out
     }
 
-    /// Strict decode: unknown version/kind/set tag, an exact set that is not strictly
-    /// increasing, a malformed Bloom filter, or trailing bytes are all rejected.
+    /// Strict decode: unknown version (2 is the accepted pre-store_quiet legacy),
+    /// unknown kind/set tag, an exact set that is not strictly increasing, a malformed
+    /// Bloom filter, or trailing bytes are all rejected. A legacy version 2 message
+    /// decodes with `store_quiet` false.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_HOLDINGS_MESSAGE {
             return Err("holdings message too large".into());
         }
         let mut reader = Reader { bytes, at: 0 };
-        if reader.u8()? != VERSION {
+        let version = reader.u8()?;
+        if version != VERSION && version != LEGACY_VERSION {
             return Err("unknown holdings version".into());
         }
         let kind = reader.u8()?;
@@ -334,9 +369,11 @@ impl HoldingsMessage {
         if generation == 0 {
             return Err("holdings generation 0 is reserved".into());
         }
+        let store_quiet = version == VERSION && reader.u8()? != 0;
         let message = match kind {
             KIND_FULL => Self::Full {
                 generation,
+                store_quiet,
                 store: reader.set()?,
                 nar: reader.set()?,
                 custom: reader.set()?,
@@ -358,6 +395,7 @@ impl HoldingsMessage {
                 Self::Delta {
                     base,
                     generation,
+                    store_quiet,
                     delta,
                 }
             }
@@ -428,6 +466,8 @@ impl Reader<'_> {
 #[derive(Debug, Clone)]
 struct PeerState {
     generation: u64,
+    /// The sender's store was unchanged since the scan its pushed store set reflects.
+    store_quiet: bool,
     store: HoldingsSet,
     nar: HoldingsSet,
     custom: HoldingsSet,
@@ -521,6 +561,7 @@ impl PeerHoldings {
             match message {
                 HoldingsMessage::Full {
                     generation,
+                    store_quiet,
                     store,
                     nar,
                     custom,
@@ -535,6 +576,7 @@ impl PeerHoldings {
                         peer,
                         PeerState {
                             generation,
+                            store_quiet,
                             store,
                             nar,
                             custom,
@@ -545,12 +587,20 @@ impl PeerHoldings {
                 HoldingsMessage::Delta {
                     base,
                     generation,
+                    store_quiet,
                     delta,
                 } => {
                     let Some(state) = peers.get_mut(&peer) else {
                         return 0;
                     };
-                    if state.generation != base || base == generation {
+                    if state.generation != base {
+                        return state.generation;
+                    }
+                    if base == generation {
+                        // The empty in-sync probe still carries the sender's current
+                        // store_quiet: a quiet flip with an unchanged set reaches the
+                        // receiver through it.
+                        state.store_quiet = store_quiet;
                         return state.generation;
                     }
                     // Transactional: merge into a copy and commit only if it fits the
@@ -564,6 +614,7 @@ impl PeerHoldings {
                         tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
                         return 0;
                     }
+                    next.store_quiet = store_quiet;
                     next.generation = generation;
                     *state = next;
                     (generation, GainedStore::Items(delta.store_added))
@@ -589,6 +640,14 @@ impl PeerHoldings {
     pub fn generation(&self, peer: &PeerId) -> Option<u64> {
         let peers = self.peers.lock().expect("peer holdings poisoned");
         peers.get(peer).map(|s| s.generation)
+    }
+
+    /// Whether `peer`'s last pushed store set reflects an unchanged `/nix/store`: a
+    /// `Some(false)` (the store changed, or a pre-store_quiet legacy push) keeps the
+    /// caller asking; `None`: `peer` never pushed holdings.
+    pub fn store_quiet(&self, peer: &PeerId) -> Option<bool> {
+        let peers = self.peers.lock().expect("peer holdings poisoned");
+        peers.get(peer).map(|s| s.store_quiet)
     }
 
     /// `None`: `peer` never pushed holdings (an older node; ask it the old way).
@@ -636,6 +695,11 @@ pub struct LocalHoldings {
     pub nar: BTreeSet<u64>,
     /// Store fingerprints of held paths without an upstream signature.
     pub custom: BTreeSet<u64>,
+    /// The store was unchanged since the scan the `store` set reflects (one stat at
+    /// snapshot time): the set names every `/nix/store` entry that exists, so a "not
+    /// held" answer from a quiet snapshot is trustworthy for absence. The fallback
+    /// (`false`, also what a legacy push decodes to) keeps consumers asking.
+    pub store_quiet: bool,
 }
 
 impl LocalHoldings {
@@ -693,7 +757,10 @@ impl HoldingsPublisher {
         self.encoding
     }
 
-    /// Record a new snapshot; returns whether it changed anything.
+    /// Record a new snapshot; returns whether it changed anything. A `store_quiet` flip
+    /// counts as a change: it is pushed as an empty delta (the sets did not move), so a
+    /// receiver learns the sender's freshness within one push tick instead of at the
+    /// 10 s keepalive.
     pub fn update(&mut self, next: LocalHoldings) -> bool {
         let (store_added, store_removed) = diff(&self.current.store, &next.store);
         let (nar_added, nar_removed) = diff(&self.current.nar, &next.nar);
@@ -706,7 +773,8 @@ impl HoldingsPublisher {
             custom_added,
             custom_removed,
         };
-        if delta.is_empty() {
+        let quiet_changed = self.current.store_quiet != next.store_quiet;
+        if delta.is_empty() && !quiet_changed {
             return false;
         }
         self.removed_since_full +=
@@ -733,6 +801,7 @@ impl HoldingsPublisher {
         self.len_at_full = self.current.len();
         HoldingsMessage::Full {
             generation: self.generation,
+            store_quiet: self.current.store_quiet,
             store: HoldingsSet::build(self.encoding, &self.current.store),
             nar: HoldingsSet::build(self.encoding, &self.current.nar),
             custom: HoldingsSet::build(self.encoding, &self.current.custom),
@@ -776,6 +845,7 @@ impl HoldingsPublisher {
         Some(HoldingsMessage::Delta {
             base: acked,
             generation: self.generation,
+            store_quiet: self.current.store_quiet,
             delta: HoldingsDelta {
                 store_added: store.0.into_iter().collect(),
                 store_removed: store.1.into_iter().collect(),
@@ -793,6 +863,7 @@ impl HoldingsPublisher {
         HoldingsMessage::Delta {
             base: self.generation,
             generation: self.generation,
+            store_quiet: self.current.store_quiet,
             delta: HoldingsDelta::default(),
         }
     }
@@ -955,10 +1026,21 @@ impl SwarmHandle {
         source: Option<(HoldingsEncoding, Arc<dyn HoldingsSource>)>,
     ) -> Result<LanHoldingsTask, String> {
         let protocol = self.lan_holdings_protocol()?;
-        let mut incoming = self
-            .metadata_control()
-            .accept(protocol.clone())
-            .map_err(|e| e.to_string())?;
+        // The pre-store_quiet stream is still accepted: a legacy peer's pushes keep its
+        // positive routing alive here, and decode gives them store_quiet=false, so an
+        // old peer is never trusted for absence (the ask still runs).
+        let legacy = self.lan_holdings_protocol_v2()?;
+        let mut incoming = {
+            let current = self
+                .metadata_control()
+                .accept(protocol.clone())
+                .map_err(|e| e.to_string())?;
+            let old = self
+                .metadata_control()
+                .accept(legacy)
+                .map_err(|e| e.to_string())?;
+            futures::stream::select(current, old).fuse().boxed()
+        };
         let handle = self.clone();
         let slots = Arc::new(Semaphore::new(4));
         Ok(LanHoldingsTask::new(tokio::spawn(async move {
@@ -1093,6 +1175,7 @@ mod tests {
                 .map(|i| fingerprint(b'y', &i.to_be_bytes()))
                 .collect(),
             custom: items(range).into_iter().filter(|i| i % 3 == 0).collect(),
+            store_quiet: false,
         }
     }
 
@@ -1134,6 +1217,7 @@ mod tests {
         // An exact set out of order is rejected (a receiver relies on binary search).
         let unsorted = HoldingsMessage::Full {
             generation: 3,
+            store_quiet: true,
             store: HoldingsSet::Exact(vec![2, 1]),
             nar: HoldingsSet::Exact(vec![]),
             custom: HoldingsSet::Exact(vec![]),
@@ -1213,6 +1297,8 @@ mod tests {
                     store: live.clone(),
                     nar: live.iter().map(|i| i + 1000).collect(),
                     custom: live.iter().filter(|i| *i % 2 == 1).copied().collect(),
+                    // The fuzzed churn flips the store freshness too.
+                    store_quiet: next() % 2 == 0,
                 });
                 let Some(message) = publisher.message_for(acked) else {
                     continue;
@@ -1318,6 +1404,7 @@ mod tests {
                 .map(|h| nar_fingerprint(blake3::hash(h.as_bytes()).as_bytes()))
                 .collect(),
             custom: BTreeSet::new(),
+            store_quiet: false,
         }
     }
 
@@ -1436,6 +1523,102 @@ mod tests {
         receiver.apply(peer, HoldingsMessage::decode(&delta.encode()).unwrap());
         assert_eq!(receiver.may_be_custom(&peer, HELD), Some(true));
         assert_eq!(receiver.may_be_custom(&peer, LATER), Some(false));
+    }
+
+    /// store_quiet follows full sets, deltas and keepalives; a peer that never pushed
+    /// answers `None` (the caller asks, never trusting an unknown freshness).
+    #[test]
+    fn store_quiet_follows_full_delta_and_keepalive() {
+        let peer = PeerId::random();
+        let receiver = PeerHoldings::default();
+        assert_eq!(receiver.store_quiet(&peer), None);
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        let mut snapshot = local(&[HELD]);
+        snapshot.store_quiet = true;
+        publisher.update(snapshot.clone());
+        let ack = receiver.apply(peer, publisher.full());
+        assert_eq!(receiver.store_quiet(&peer), Some(true));
+        assert_eq!(receiver.may_hold_store(&peer, HELD), Some(true));
+        // The store changes (a build started): the flip travels on the next delta.
+        snapshot.store_quiet = false;
+        publisher.update(snapshot);
+        let delta = publisher.message_for(ack).unwrap();
+        receiver.apply(peer, HoldingsMessage::decode(&delta.encode()).unwrap());
+        assert_eq!(receiver.store_quiet(&peer), Some(false));
+        // A keepalive (the empty in-sync probe) still carries the current bit.
+        receiver.apply(peer, publisher.keepalive());
+        assert_eq!(receiver.store_quiet(&peer), Some(false));
+    }
+
+    /// A quiet flip with unchanged sets is pushed as an EMPTY delta, so a receiver
+    /// learns the sender's store freshness within one push tick instead of at the
+    /// 10 s keepalive: without it a store that just went quiet would keep every
+    /// consumer asking until the keepalive landed.
+    #[test]
+    fn a_store_quiet_flip_is_pushed_as_an_empty_delta() {
+        let peer = PeerId::random();
+        let receiver = PeerHoldings::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(local(&[HELD]));
+        let ack = receiver.apply(peer, publisher.full());
+        assert_eq!(receiver.store_quiet(&peer), Some(false));
+        let mut quiet = local(&[HELD]);
+        quiet.store_quiet = true;
+        assert!(publisher.update(quiet), "the flip must count as a change");
+        let message = publisher.message_for(ack).unwrap();
+        let HoldingsMessage::Delta {
+            delta,
+            store_quiet,
+            base,
+            generation,
+        } = &message
+        else {
+            panic!("a quiet flip pushes a delta, not a full set");
+        };
+        assert!(*store_quiet);
+        assert_eq!(*base, ack);
+        assert!(*generation > *base);
+        assert!(
+            delta.store_added.is_empty()
+                && delta.store_removed.is_empty()
+                && delta.nar_added.is_empty()
+                && delta.nar_removed.is_empty()
+                && delta.custom_added.is_empty()
+                && delta.custom_removed.is_empty(),
+            "the sets did not move"
+        );
+        receiver.apply(peer, HoldingsMessage::decode(&message.encode()).unwrap());
+        assert_eq!(receiver.store_quiet(&peer), Some(true));
+        // An unchanged quiet snapshot pushes nothing more: in sync.
+        assert!(publisher.message_for(publisher.generation()).is_none());
+    }
+
+    /// A pre-store_quiet version 2 push (no quiet byte) still decodes, with
+    /// store_quiet false: a legacy peer is routed by its sets but never trusted for
+    /// absence, and a version 3 byte stream stays rejectable only for truly unknown
+    /// versions.
+    #[test]
+    fn a_legacy_version_2_push_decodes_not_quiet() {
+        let full = HoldingsMessage::Full {
+            generation: 1,
+            store_quiet: true,
+            store: HoldingsSet::Exact(vec![store_fingerprint(HELD)]),
+            nar: HoldingsSet::Exact(Vec::new()),
+            custom: HoldingsSet::Exact(Vec::new()),
+        };
+        let v3 = full.encode();
+        // v3 := version kind generation quiet body; v2 is the same without the quiet byte.
+        let mut v2 = Vec::with_capacity(v3.len() - 1);
+        v2.push(2);
+        v2.extend_from_slice(&v3[1..10]);
+        v2.extend_from_slice(&v3[11..]);
+        let decoded = HoldingsMessage::decode(&v2).expect("version 2 is accepted");
+        assert_eq!(decoded.generation(), 1);
+        let peer = PeerId::random();
+        let receiver = PeerHoldings::default();
+        receiver.apply(peer, decoded);
+        assert_eq!(receiver.store_quiet(&peer), Some(false));
+        assert_eq!(receiver.may_hold_store(&peer, HELD), Some(true));
     }
 
     /// Two LAN-confined lan-share nodes: the publisher's full set and then its delta reach
@@ -1561,6 +1744,7 @@ mod tests {
     fn full_with(store: Vec<u64>) -> HoldingsMessage {
         HoldingsMessage::Full {
             generation: 1,
+            store_quiet: false,
             store: HoldingsSet::Exact(store),
             nar: HoldingsSet::Exact(Vec::new()),
             custom: HoldingsSet::Exact(Vec::new()),
@@ -1577,8 +1761,9 @@ mod tests {
         for generation in 1u64..=3 {
             let message = HoldingsMessage::Full {
                 generation,
+                store_quiet: false,
                 store: HoldingsSet::Exact(
-                    items(100_000 * generation..100_000 * (generation + 1))
+                    items(300_000 * generation..300_000 * (generation + 1))
                         .into_iter()
                         .collect(),
                 ),
@@ -1604,6 +1789,7 @@ mod tests {
             peer,
             HoldingsMessage::Full {
                 generation: 1,
+                store_quiet: false,
                 store: HoldingsSet::Exact(live.iter().copied().collect()),
                 nar: HoldingsSet::Exact(Vec::new()),
                 custom: HoldingsSet::Exact(Vec::new()),
@@ -1613,13 +1799,14 @@ mod tests {
         let mut next = 100u64;
         let mut refused = false;
         for generation in 2u64..10 {
-            let added: Vec<u64> = items(next..next + 5_000).into_iter().collect();
-            next += 5_000;
+            let added: Vec<u64> = items(next..next + 150_000).into_iter().collect();
+            next += 150_000;
             let ack = receiver.apply(
                 peer,
                 HoldingsMessage::Delta {
                     base: acked,
                     generation,
+                    store_quiet: false,
                     delta: HoldingsDelta {
                         store_added: added.clone(),
                         ..Default::default()
@@ -1649,9 +1836,12 @@ mod tests {
 
     /// Many peers each pushing a large set keep the receiver's aggregate footprint under
     /// the total ceiling; sets past the per-peer ceiling are refused for each of them.
+    /// Small explicit ceilings keep the test light; the shipped ones are
+    /// [`MAX_HOLDINGS_BYTES_PER_PEER`] and [`MAX_HOLDINGS_BYTES_TOTAL`].
     #[test]
     fn the_aggregate_ceiling_binds_across_peers() {
-        let receiver = PeerHoldings::default();
+        let per_peer = 16_384 * 8;
+        let receiver = PeerHoldings::with_ceilings(per_peer, per_peer * MAX_HOLDINGS_PEERS);
         // Just under the per-peer ceiling, so every peer is accepted.
         let near: Vec<u64> = items(0..15_000).into_iter().collect();
         let mut peers = Vec::new();
@@ -1665,7 +1855,7 @@ mod tests {
         assert!(bytes <= MAX_HOLDINGS_BYTES_TOTAL, "{bytes}");
         // A set past the per-peer ceiling is refused for each of them, so the aggregate
         // cannot grow past it either.
-        let over: Vec<u64> = items(1_000_000..1_300_000).into_iter().collect();
+        let over: Vec<u64> = items(1_000_000..1_020_000).into_iter().collect();
         for peer in &peers {
             assert_eq!(receiver.apply(*peer, full_with(over.clone())), 0);
             assert!(receiver.footprint().1 <= MAX_HOLDINGS_BYTES_TOTAL);
@@ -1692,13 +1882,14 @@ mod tests {
     fn a_refused_peer_recovers_with_an_in_budget_full_set() {
         let receiver = PeerHoldings::default();
         let peer = PeerId::random();
-        let over = full_with(items(0..40_000).into_iter().collect());
+        let over = full_with(items(0..300_000).into_iter().collect());
         assert!(over.encode().len() <= MAX_HOLDINGS_MESSAGE);
         assert_eq!(receiver.apply(peer, over), 0);
         assert!(receiver.footprint().1 <= MAX_HOLDINGS_BYTES_PER_PEER);
         assert_eq!(receiver.generation(&peer), None);
         let within = HoldingsMessage::Full {
             generation: 2,
+            store_quiet: false,
             store: HoldingsSet::Exact(vec![store_fingerprint(HELD)]),
             nar: HoldingsSet::Exact(Vec::new()),
             custom: HoldingsSet::Exact(Vec::new()),
@@ -1715,18 +1906,20 @@ mod tests {
         let peer = PeerId::random();
         let full = HoldingsMessage::Full {
             generation: 1,
+            store_quiet: false,
             store: HoldingsSet::Exact(vec![store_fingerprint(HELD), store_fingerprint(LATER)]),
             nar: HoldingsSet::Exact(Vec::new()),
             custom: HoldingsSet::Exact(Vec::new()),
         };
         assert_eq!(receiver.apply(peer, full), 1);
-        let flood: Vec<u64> = items(0..20_000).into_iter().collect();
+        let flood: Vec<u64> = items(0..300_000).into_iter().collect();
         assert_eq!(
             receiver.apply(
                 peer,
                 HoldingsMessage::Delta {
                     base: 1,
                     generation: 2,
+                    store_quiet: false,
                     delta: HoldingsDelta {
                         store_added: flood,
                         ..Default::default()

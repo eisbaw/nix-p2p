@@ -33,6 +33,8 @@ fn holdings(range: std::ops::Range<u64>) -> LocalHoldings {
         out.nar
             .insert(nar_fingerprint(blake3::hash(&i.to_le_bytes()).as_bytes()));
     }
+    // A quiet store: the bench measures the full-store shape, not a mid-build churn.
+    out.store_quiet = true;
     out
 }
 

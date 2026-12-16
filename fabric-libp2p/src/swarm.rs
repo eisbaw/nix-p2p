@@ -655,9 +655,13 @@ pub struct SwarmHandle {
     /// The Bao-authenticated NAR protocol name (`/nix-p2p/<scope>/nar/4`).
     nar_protocol: StreamProtocol,
     metadata_protocol: StreamProtocol,
-    /// The LAN holdings push protocol (`/nix-p2p/<scope>/lan-holdings/2`, TASK-335). Only
-    /// ever served or opened on a LAN-confined node (see [`crate::holdings`]).
+    /// The LAN holdings push protocol (`/nix-p2p/<scope>/lan-holdings/3`; version 3 added
+    /// the store_quiet freshness bit). Only ever served or opened on a LAN-confined
+    /// node (see [`crate::holdings`]).
     holdings_protocol: StreamProtocol,
+    /// The pre-store_quiet `/lan-holdings/2`, accepted (never dialled) so a legacy
+    /// peer's pushes keep landing and decode with store_quiet=false.
+    holdings_protocol_v2: StreamProtocol,
     /// LAN peer bandwidth calibration (`/nix-p2p/<scope>/lan-bandwidth/1`, TASK-341); LAN
     /// confined like the holdings exchange (see [`crate::calibration`]).
     calibration_protocol: StreamProtocol,
@@ -872,6 +876,14 @@ impl SwarmHandle {
             return Err("LAN holdings require LAN confinement".into());
         }
         Ok(self.holdings_protocol.clone())
+    }
+    /// The pre-store_quiet holdings stream, accepted for legacy peers (see
+    /// [`Self::lan_holdings_protocol`]).
+    pub(crate) fn lan_holdings_protocol_v2(&self) -> Result<StreamProtocol, String> {
+        if self.metadata_lan_conns.is_none() {
+            return Err("LAN holdings require LAN confinement".into());
+        }
+        Ok(self.holdings_protocol_v2.clone())
     }
     /// The calibration protocol, refused without LAN confinement.
     pub(crate) fn lan_calibration_protocol(&self) -> Result<StreamProtocol, String> {
@@ -4316,6 +4328,9 @@ impl Node {
             StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/narinfo/1"))
                 .map_err(|e| NodeError::Build(format!("invalid metadata protocol name: {e:?}")))?;
         let holdings_protocol =
+            StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/lan-holdings/3"))
+                .map_err(|e| NodeError::Build(format!("invalid holdings protocol name: {e:?}")))?;
+        let holdings_protocol_v2 =
             StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/lan-holdings/2"))
                 .map_err(|e| NodeError::Build(format!("invalid holdings protocol name: {e:?}")))?;
         let calibration_protocol = StreamProtocol::try_from_owned(format!(
@@ -4522,6 +4537,7 @@ impl Node {
                 nar_protocol,
                 metadata_protocol,
                 holdings_protocol,
+                holdings_protocol_v2,
                 calibration_protocol,
                 lan_holdings: Arc::default(),
                 metadata_lan_conns: lan_serve_conns,
