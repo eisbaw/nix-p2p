@@ -103,6 +103,15 @@ and custom fingerprints, derived on each tick from `LocalLanMetadata`'s index an
 answer map, never stored twice. Covering the whole store is what makes a peer's
 "not held" trustworthy for ABSENCE once its store is quiet.
 
+A lan-share peer with a serve-able store but NO custom signing key publishes too
+(`StoreBackedHoldings`): the same full store index plus the NAR fingerprints of the
+availability index's provisions — exactly the paths it verified, announced and
+serves — so its compressed PUBLIC NARs are offloaded from the LAN (the consumer
+verifies the bytes against the upstream-signed narinfo's NarHash; the custom key was
+only ever needed for custom-path narinfos). The publisher is gated on having a store
+to serve, not on the signing key; the `custom` set stays empty — a key-less peer never
+claims a custom path.
+
 A receiver bounds what it retains: one peer's stored sets at
 `MAX_HOLDINGS_BYTES_PER_PEER` (~2 MiB: ~130k store entries x 8 B = ~1 MiB for the full
 store index, plus the admitted-only `nar` and `custom` sets at <= 4096 paths x 8 B =
@@ -128,10 +137,14 @@ half-applied delta.
   the one ask per lookup (the burst barrier: a path built <200 ms before the ask is
   still found, because the builder's store is not quiet and its next push says so).
 * Which answer is used (TASK-341): see "Peer or upstream per NAR" below.
-* `PeerFabricRawServe::will_serve_raw_sized` decides from the pushed lists alone
-  (`PeerFabric::listed_holders`; a peer that never pushed, e.g. a content-free
-  router or an older node, counts as not holding): no kad query on the lan-share
-  narinfo path. A "no" is always safe (the verbatim narinfo and the upstream NAR).
+* `PeerFabricRawServe::will_serve_raw_sized` decides through the same
+  `PeerFabric::known_holders` view as the NAR fetch: while every live LAN peer has
+  pushed, the pushed lists answer locally (a NAR nobody lists is a known absence: no
+  kad query, and a "no" is always safe - the verbatim narinfo and the upstream NAR).
+  A peer that never pushed, e.g. a content-free router or an older node, is UNKNOWN,
+  not absent, so the decision asks kad as before: that peer may hold the path and have
+  announced it, and treating unknown as absent would serve the verbatim compressed
+  narinfo and never offload its raw NAR.
 * `PeerFabricNarSource::resolve`, through `PeerFabric::known_holders` (only when
   every live LAN peer has pushed): a NAR nobody lists falls back at once instead
   of waiting out the discovery deadline. The NAR

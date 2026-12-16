@@ -2996,13 +2996,26 @@ class Libp2pLanShareServeTopology:
     IP_A = "10.211.34.11"  # server: bare lan-share, seeds, AC#2 auto-resolves this IP
     IP_B = "10.211.34.10"  # consumer: bare lan-share, announce-after-fetch, AC#2 auto-resolves
 
-    def __init__(self, ctx, name, served_cache, seed_dir, provider_seeds, expect):
+    def __init__(
+        self,
+        ctx,
+        name,
+        served_cache,
+        seed_dir,
+        provider_seeds,
+        expect,
+        warm_target=None,
+    ):
         self.ctx = ctx
         self._pm = ctx.podman
         self.prefix = f"{POD_PREFIX}-{name}"
         self.served_cache = served_cache
         self.seed_dir = seed_dir
         self.provider_seeds = tuple(provider_seeds)
+        # None (default): A SEEDS the target (--libp2p-seed-nar). Set: A serves its STORE
+        # instead - no seeds, --libp2p-announce-after-fetch, and the scenario warms A's
+        # store with this path before B fetches (the plain store-serving lan-share leg).
+        self.warm_target = warm_target
         self._expect = expect
         self.NET = f"{self.prefix}-net"
         self.server_identity = None
@@ -3135,13 +3148,17 @@ class Libp2pLanShareServeTopology:
         )
         self._await_http_ready("lp-consumer", self.IP_B, timeout=READY_TIMEOUT_S + 45.0)
 
-        # SERVER A: lan-share that SEEDS the target, with an EXPLICIT private-LAN --libp2p-listen on
-        # its container IP (10.211.34.11); the guard ADMITS it (RFC1918) and serves cross-host. NO
-        # allowlist / prove-public-narinfo: the isolated-LAN door admits the seed (same-pin public
-        # nixpkgs; the consumer independently re-verifies the NAR against the upstream-signed narinfo).
+        # SERVER A: a lan-share that either SEEDS the target (--libp2p-seed-nar) or SERVES ITS
+        # STORE (warm_target: no seeds, --libp2p-announce-after-fetch; the scenario then
+        # realises the target in A's own container so it lands in A's /nix/store), with an
+        # EXPLICIT private-LAN --libp2p-listen on its container IP (10.211.34.11); the guard
+        # ADMITS it (RFC1918) and serves cross-host. NO allowlist / prove-public-narinfo:
+        # the isolated-LAN door admits the supply (same-pin public nixpkgs; the consumer
+        # independently re-verifies the NAR against the upstream-signed narinfo).
         seed_args = []
         for s in self.provider_seeds:
             seed_args += ["--libp2p-seed-nar", f"{s.nar_hash}=/srv/seed/{s.filename}"]
+        warm_args = ["--libp2p-announce-after-fetch"] if self.warm_target else []
         run(
             [
                 pm,
@@ -3169,12 +3186,30 @@ class Libp2pLanShareServeTopology:
                 "--libp2p-listen",
                 f"/ip4/{self.IP_A}/tcp/0",
                 "--libp2p-print-peer-address",
+                *warm_args,
                 *seed_args,
             ]
         )
-        self.server_identity = self._await_server_announce(
-            "lp-server", len(self.provider_seeds), READY_TIMEOUT_S + 45.0
-        )
+        if self.warm_target:
+            # No LIBP2P-SEED lines to wait for: A publishes from its store only after the
+            # scenario warms it. A key-less A must still publish holdings (the store-backed
+            # publisher) - that line is the warm scenario's wiring oracle.
+            self._await_http_ready("lp-server", self.IP_A, READY_TIMEOUT_S + 45.0)
+            alog = self.logs("lp-server")
+            m_publishing = re.search(
+                r"LAN holdings exchange enabled \(encoding \w+, publishing: (\w+)\)",
+                alog,
+            )
+            self._expect(
+                m_publishing is not None and m_publishing.group(1) == "true",
+                "store-serve: the key-less lan-share A publishes LAN holdings (the store-backed "
+                "publisher, gated on having a store to serve - not on a signing key)",
+                f"server log tail: {alog[-900:]!r}",
+            )
+        else:
+            self.server_identity = self._await_server_announce(
+                "lp-server", len(self.provider_seeds), READY_TIMEOUT_S + 45.0
+            )
 
     def _await_http_ready(self, role, ip, timeout=READY_TIMEOUT_S):
         port = (
@@ -3246,6 +3281,44 @@ class Libp2pLanShareServeTopology:
             if res.stdout or res.stderr:
                 print(f"--- logs {self._c(role)} ---", file=sys.stderr)
                 print(res.stdout, res.stderr, file=sys.stderr)
+
+    def warm_server_store(self, targets, keys, window_s=90.0):
+        """Realise `targets` INSIDE A's container, substituting ONLY from A's own daemon
+        (loopback), so the paths land in A's /nix/store. A's plain lan-share announce-after-
+        fetch then verifies + announces them (the LIBP2P-ANNOUNCE-AFTER-FETCH line is awaited)
+        and its store-backed holdings publisher pushes them to the LAN. A's own origin
+        egress does not matter (the scenario resets the counters before B fetches)."""
+        script = _CLIENT_SCRIPT.format(
+            subs=f"http://127.0.0.1:{DAEMON_PORT}",
+            keys=keys,
+            targets=" ".join(targets),
+            jobs=1,
+            conns=1,
+            start_at_ns=0,
+        )
+        res = run(
+            [self._pm, "exec", self._c("lp-server"), "bash", "-c", script],
+            check=False,
+            timeout=CLIENT_HANG_GUARD_S,
+        )
+        parsed = _parse_client(res)
+        if parsed.exit_code != 0:
+            self._dump_logs()
+            die(
+                f"store-serve: warming A's store failed (rc={parsed.exit_code}): "
+                f"{parsed.stderr[-800:]!r}"
+            )
+        deadline = time.time() + window_s
+        while time.time() < deadline:
+            log = self.logs("lp-server")
+            n_announced = len(re.findall(r"LIBP2P-ANNOUNCE-AFTER-FETCH ", log))
+            if n_announced >= len(targets):
+                return
+            time.sleep(0.5)
+        self._dump_logs()
+        die(
+            f"store-serve: A never announced the warmed target(s) within {window_s:.0f}s"
+        )
 
     def proxy_reset(self):
         self._post(self._c("proxy"), f"http://127.0.0.1:{PROXY_PORT}/__testproxy/reset")
@@ -8398,6 +8471,76 @@ def scenario_libp2p_lan_share_cross_host_serve(ctx: Ctx, expect) -> None:
         )
 
 
+def scenario_libp2p_lan_share_store_serve_compressed(ctx: Ctx, expect) -> None:
+    """The store-backed serve + holdings push WITHOUT a custom signing key.
+
+    A is a PLAIN `--profile lan-share` peer (no signing key, no seeds): it serves its STORE
+    via announce-after-fetch. The scenario first realises the zstd-compressed public target
+    inside A's container, substituting from A's own daemon, so the path lands in A's /nix/store
+    and A verifies + announces it and publishes its store-backed holdings (the key-less
+    publisher). Consumer B then fetches the SAME path from a FRESH store: its daemon receives
+    the upstream COMPRESSED narinfo (zstd), rewrites it to raw because the LAN holdings list A
+    as holder, and serves B the raw NAR fetched from A over libp2p - with ZERO origin NAR
+    bytes for B. A public path needs no custom signature: B verifies the bytes against the
+    upstream-signed narinfo's NarHash.
+
+    ORACLES: A's "LAN holdings exchange enabled (... publishing: true)" line (the publisher
+    is gated on having a store to serve, not on a signing key - it printed publishing: false
+    before), the zero-origin-NAR counter after B's fetch (with the publisher absent B's raw-
+    serve decision finds no holder and B downloads the compressed NAR from the origin), and
+    byte-identity against the signed upstream target.
+    """
+    fixtures = ctx.fixtures
+    target = "zstd"
+    target_sp = fixtures.store_path(target)
+    with Libp2pLanShareServeTopology(
+        ctx,
+        "lanserve-zstd",
+        fixtures.cache,
+        fixtures.cache,
+        (),
+        expect,
+        warm_target=target_sp,
+    ) as topo:
+        # A has no seeds; warm its store with the compressed public target (A's own origin
+        # fetch is expected and irrelevant - the counters are reset before B fetches).
+        topo.warm_server_store([target_sp], fixtures.public_key)
+        # Let A's holdings push reach B (the push tick) and the provider record propagate.
+        time.sleep(LIBP2P_MDNS_CONVERGE_S)
+
+        topo.proxy_reset()
+        res = topo.client_run([target_sp], fixtures.public_key)
+        expect(
+            res.exit_code == 0,
+            "store-serve positive: B's nix build completes with the raw NAR served by the "
+            "key-less lan-share peer A from its store",
+            res.stderr[-800:],
+        )
+        got = res.narhash(target_sp)
+        expect(
+            got == fixtures.nar_hash(target),
+            "store-serve byte-identity: NarHash matches the signed upstream target",
+            f"got={got} want={fixtures.nar_hash(target)}",
+        )
+        stats = topo.proxy_stats()
+        nar_up = stats["upstream"].get("nar", 0)
+        nar_seen = stats["received"].get("nar", 0)
+        expect(
+            nar_up == 0 and nar_seen == 0,
+            "store-serve ORACLE: 0 origin NAR bytes - B's compressed (zstd) narinfo was rewritten "
+            "to raw and the NAR peer-fetched from the PLAIN lan-share A, which holds it in its "
+            "store and pushed holdings WITHOUT a signing key (B's daemon never even asked the "
+            "proxy for the NAR)",
+            f"upstream.nar={nar_up} received.nar={nar_seen}",
+        )
+        expect(
+            stats["received"].get("narinfo", 0) >= 1,
+            "store-serve sanity: the zstd narinfo itself did come through the proxy (only the NAR "
+            "bytes were offloaded to the LAN); a proxy CACHE hit from A's warming counts here",
+            f"received.narinfo={stats['received'].get('narinfo', 0)}",
+        )
+
+
 def scenario_libp2p_lan_share_isolation_bridge(ctx: Ctx, expect) -> None:
     """TASK-280 AC#4 NEGATIVE CONTROL: the dual-homed-bridge egress-transitivity exploit (the leak
     codex found during TASK-276) as a biting e2e. A no-allowlist `--profile lan-share` provider P
@@ -9407,6 +9550,14 @@ SCENARIOS = [
     # wildcard/global --libp2p-listen fails loud (relax admits ONLY provably-private ranges). Heavy
     # tier (own multicast bridge topology). Complements the unit guard-mutation proofs.
     ("libp2p-lan-share-cross-host-serve", scenario_libp2p_lan_share_cross_host_serve),
+    # A PLAIN (no signing key) lan-share peer serves its STORE and pushes store-backed holdings:
+    # A warms its /nix/store with the zstd-compressed public target via announce-after-fetch,
+    # then B's compressed narinfo is rewritten to raw and the NAR comes from A with ZERO
+    # origin NAR bytes. Heavy tier (own multicast bridge topology).
+    (
+        "libp2p-lan-share-store-serve-compressed",
+        scenario_libp2p_lan_share_store_serve_compressed,
+    ),
     # TASK-280 AC#4: the dual-homed-bridge egress-transitivity NEGATIVE CONTROL. TWO podman nets
     # (LAN 10.211.34.0/24 + PUBLIC 203.0.113.0/24): P `--profile lan-share` seeds K on the LAN, X is
     # a dual-homed standard `v1` bridge P meets over mDNS, P_pub is a PUBLIC `v1` leech bootstrapped

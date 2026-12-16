@@ -1743,19 +1743,44 @@ async fn install_provider(
         );
     }
     let metadata_refresh = lan_metadata.as_ref().map(|source| source.start_refresh());
-    let store_index = lan_metadata
-        .as_ref()
-        .map(|source| source.start_store_index());
+    // The holdings publisher is gated on having a store to serve, NOT on the custom
+    // signing key: a plain lan-share peer whose store leg exists (announce-after-fetch or
+    // provide-store provisions) pushes the same store index plus the NAR fingerprints of
+    // its servable provisions, so its compressed PUBLIC NARs are offloaded from the LAN.
+    // Custom-path claims stay with the signing key (the key-less publisher never claims
+    // custom paths).
+    let store_holdings = if lan_metadata.is_none() {
+        index.clone().map(|index| {
+            daemon_libp2p::lan_metadata::StoreBackedHoldings::new(
+                index,
+                cfg.store_dir.clone().into(),
+            )
+        })
+    } else {
+        None
+    };
+    let store_index = match (&lan_metadata, &store_holdings) {
+        (Some(source), _) => Some(source.start_store_index()),
+        (None, Some(publisher)) => Some(publisher.start()),
+        (None, None) => None,
+    };
     // TASK-335: the holdings list exists ONLY inside the LAN-confined lan-share pool; a
     // public (allowlist) plan never runs it, and the swarm refuses it without confinement.
     let holdings = if matches!(plan, PublicationPlan::Lan(_)) {
         let encoding = cfg.lan_holdings_encoding;
-        let source = lan_metadata.as_ref().map(|source| {
-            (
+        let source = if let Some(source) = &lan_metadata {
+            Some((
                 encoding,
                 source.clone() as Arc<dyn fabric_libp2p::holdings::HoldingsSource>,
-            )
-        });
+            ))
+        } else {
+            store_holdings.as_ref().map(|publisher| {
+                (
+                    encoding,
+                    publisher.clone() as Arc<dyn fabric_libp2p::holdings::HoldingsSource>,
+                )
+            })
+        };
         println!(
             "LAN holdings exchange enabled (encoding {encoding:?}, publishing: {})",
             source.is_some()
