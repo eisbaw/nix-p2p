@@ -338,6 +338,30 @@ async fn transfer_encoding_with_conflicting_content_length_fails_closed() {
     );
 }
 
+/// CAP BEFORE STATUS: a >2 MiB non-200 upstream response must reach the CLIENT as
+/// its TRUE status (a 404 Nix retries correctly on), never as the size-cap error
+/// (a spurious 502). RED on the old code: the narinfo fetch buffered the body
+/// under the 2 MiB cap for EVERY status, so the cap fired first and the serving
+/// layer turned it into a 502.
+#[tokio::test]
+async fn huge_non_200_narinfo_keeps_its_true_status_not_a_502() {
+    let big = vec![b'x'; 3 * 1024 * 1024];
+    let upstream = MockUpstream::start(move |_m, _p| MockResponse {
+        status: 404,
+        headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+        body: big.clone(),
+    });
+    let (daemon, _h) = spawn_daemon(&upstream.base_url()).await;
+    let r = get(daemon, "/00000000000000000000000000000000.narinfo").await;
+    assert_eq!(
+        r.status,
+        Some(404),
+        "a large non-200 body must keep its true status, got {:?} body {:?}",
+        r.status,
+        r.body_string()
+    );
+}
+
 /// Bounded narinfo body (codex, task-13): an oversized narinfo must be rejected
 /// (502), not buffered into OOM. MAX_NARINFO_BYTES is 2 MiB; serve 3 MiB.
 #[tokio::test]

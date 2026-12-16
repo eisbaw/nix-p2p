@@ -103,6 +103,13 @@ use crate::source::{
 /// upstream read, the serving layer and the disk cache all cap at the same value.
 const MAX_BUFFERED_BODY: usize = MAX_NARINFO_BYTES;
 
+/// Upper bound on a buffered NON-200 body. A non-200 is answered to Nix by its
+/// STATUS (the serving layer forwards status verbatim); its body is human-readable
+/// text at most, so it is capped far below the narinfo bound. Reading every status
+/// under the narinfo bound made the size cap fire BEFORE status discrimination and
+/// turned a large error body into a spurious 502, discarding the true status.
+const MAX_ERROR_BODY: usize = 64 * 1024;
+
 // ---------------------------------------------------------------------------
 // TASK-33: the COMPOSING per-hop header budget.
 //
@@ -920,10 +927,12 @@ impl UpstreamHttp {
     }
 
     /// Fetch a small body in full (narinfo): needed so the rewrite allowlist can
-    /// be applied and byte-fidelity asserted. Bounded by [`MAX_BUFFERED_BODY`] in size
-    /// and by [`Self::body_idle_timeout`] in time for the WHOLE body: a narinfo is small,
-    /// so a body that has not completed by then is stalled or dripping, and the request
-    /// fails cleanly instead of hanging.
+    /// be applied and byte-fidelity asserted. A 200 body is bounded by
+    /// [`MAX_BUFFERED_BODY`] in size and by [`Self::body_idle_timeout`] in time for
+    /// the WHOLE body: a narinfo is small, so a body that has not completed by then
+    /// is stalled or dripping, and the request fails cleanly instead of hanging.
+    /// A non-200 is discriminated BEFORE any body read and capped at the short
+    /// [`MAX_ERROR_BODY`] instead (see the inline note).
     async fn fetch_buffered(
         &self,
         path: &str,
@@ -931,6 +940,15 @@ impl UpstreamHttp {
     ) -> Result<UpstreamResponse, SourceError> {
         let response = self.send(path, budget).await?;
         let status = response.status().as_u16();
+        // CAP BEFORE STATUS: only a 200 is a narinfo that must be read whole under
+        // MAX_BUFFERED_BODY. A non-200 is answered to Nix by its STATUS (the
+        // serving layer forwards status verbatim), so its body is capped at the
+        // much smaller MAX_ERROR_BODY: reading every status under the narinfo
+        // bound made the size cap fire FIRST and turned a large error body into a
+        // spurious 502, discarding the true status Nix retries on.
+        if status != 200 {
+            return self.read_error_body(path, status, response).await;
+        }
         let headers = response.headers().clone();
         let collected = tokio::time::timeout(
             self.body_idle_timeout,
@@ -949,6 +967,56 @@ impl UpstreamHttp {
             status,
             headers,
             body: crate::body::full(bytes),
+        })
+    }
+
+    /// Read a non-200's body up to the short [`MAX_ERROR_BODY`] bound, honouring
+    /// the same body-idle deadline as the buffered path. If the body is larger, the
+    /// bounded PREFIX is returned (the status is the whole machine answer) and the
+    /// upstream's own `Content-Length` is dropped - it now disagrees with the bytes
+    /// served, and the serving layer re-frames the known-size body honestly rather
+    /// than truncate-and-serve a stale length.
+    async fn read_error_body(
+        &self,
+        path: &str,
+        status: u16,
+        response: hyper::Response<hyper::body::Incoming>,
+    ) -> Result<UpstreamResponse, SourceError> {
+        let mut headers = response.headers().clone();
+        let mut body = std::pin::pin!(response.into_body());
+        let mut buf: Vec<u8> = Vec::new();
+        let oversize = loop {
+            let frame =
+                match tokio::time::timeout(self.body_idle_timeout, body.as_mut().frame()).await {
+                    Ok(frame) => frame,
+                    Err(_) => {
+                        return Err(SourceError::Upstream(format!(
+                            "reading body from {path}: not complete within {:?}",
+                            self.body_idle_timeout
+                        )));
+                    }
+                };
+            let Some(frame) = frame else {
+                break false;
+            };
+            let frame = frame
+                .map_err(|e| SourceError::Upstream(format!("reading body from {path}: {e}")))?;
+            if let Some(bytes) = frame.data_ref() {
+                let room = MAX_ERROR_BODY - buf.len();
+                if bytes.len() > room {
+                    buf.extend_from_slice(&bytes[..room]);
+                    break true;
+                }
+                buf.extend_from_slice(bytes);
+            }
+        };
+        if oversize {
+            headers.remove(http::header::CONTENT_LENGTH);
+        }
+        Ok(UpstreamResponse {
+            status,
+            headers,
+            body: crate::body::full(buf.into()),
         })
     }
 
@@ -3430,6 +3498,57 @@ mod streaming_bounds_tests {
             start.elapsed() < Duration::from_secs(2),
             "{:?}",
             start.elapsed()
+        );
+    }
+
+    /// A one-shot loopback upstream that answers 404 with a HUGE body: it writes
+    /// the whole response then shuts down (write errors ignored - the client stops
+    /// reading at the short error bound and drops the connection).
+    async fn spawn_huge_404(body: Vec<u8>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            read_request(&mut sock).await;
+            let head = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+            let _ = sock.flush().await;
+            let _ = sock.shutdown().await;
+        });
+        addr
+    }
+
+    /// CAP BEFORE STATUS: only a 200 is a narinfo that must be read whole under the
+    /// 2 MiB bound; a non-200 is answered by its status alone, so its body is capped
+    /// at the short error bound. A >2 MiB 404 body must surface as its TRUE 404 (the
+    /// serving layer forwards the status verbatim), never as the size-cap error
+    /// (a 502). RED on the old code: the cap fired before status discrimination and
+    /// the whole fetch failed with the size-cap SourceError.
+    #[tokio::test]
+    async fn a_huge_non_200_body_yields_its_true_status_not_a_502() {
+        let addr = spawn_huge_404(vec![b'x'; 3 * 1024 * 1024]).await;
+        let client = plain_client(addr, Duration::from_secs(30));
+        let hash = StoreHash::new("0123456789abcdfghijklmnpqrsvwxyz");
+        let resp = client
+            .fetch_within(&hash, None)
+            .await
+            .expect("a non-200 is answered by its status; its size must not fail the fetch");
+        assert_eq!(resp.status, 404);
+        // The forwarded body is the bounded short prefix, and the stale upstream
+        // Content-Length (3 MiB) is gone so the served response frames honestly.
+        assert!(resp.headers.get(http::header::CONTENT_LENGTH).is_none());
+        let total = drain(resp.body)
+            .await
+            .expect("the short error body collects");
+        assert!(
+            total <= MAX_ERROR_BODY,
+            "the non-200 body read must stay within the {MAX_ERROR_BODY} B bound, got {total}"
         );
     }
 
