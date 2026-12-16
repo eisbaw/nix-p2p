@@ -1180,7 +1180,7 @@ fn hash_n(i: usize) -> String {
 }
 
 /// The sidecar log's magic line (pinned here: a format change must bump it).
-const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t2";
+const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t3";
 
 /// Restart a cache over `dir` (which compacts the sidecar log to one install
 /// record per live entry) and return the sidecar text.
@@ -1544,7 +1544,10 @@ async fn ac2_restart_recovers_live_set_and_tokens_from_the_log_alone() {
     let mut expected = format!("{INDEX_MAGIC}\n");
     for i in 0..6 {
         let fetched_at = 1_000 + 10 * (i as u64 + 1);
-        expected.push_str(&format!("+\t{}\t{fetched_at}\ttok-{i}.nar.xz\n", hash_n(i)));
+        expected.push_str(&format!(
+            "+\t{}\t{fetched_at}\ttok-{i}.nar.xz\t200\n",
+            hash_n(i)
+        ));
     }
     assert_eq!(
         sidecar, expected,

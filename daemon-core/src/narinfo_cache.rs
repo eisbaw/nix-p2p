@@ -69,9 +69,19 @@
 //! a wrong serve: an evicted entry is simply a cache MISS that re-fetches upstream
 //! (which Nix re-verifies sig+NarHash regardless), never a stale/wrong narinfo.
 //!
+//! Negative-entry invalidation (holdings gain): a 404 is a statement about the
+//! UPSTREAM as of `fetched_at`, but the cache fronts the COMBINED LAN+upstream source
+//! in the daemon - a LAN peer can admit a path seconds after a miss was cached, and
+//! the 1 h negative would then hide it. So the daemon registers a holdings observer
+//! (see [`NarinfoDiskCache::invalidate_negatives`]): when a LAN peer's pushed holdings
+//! GAIN a store fingerprint, the matching negative entries are dropped - a dropped
+//! negative is just a refetch, which then consults the LAN again, so over-dropping is
+//! always safe and under-dropping never is. Positives are never touched: a cached
+//! 200 is the truth regardless of holdings.
+//!
 //! Restart warm-up (TASK-27 AC#2). Steady-state startup reads a single sidecar
 //! index file (`<root>/index`), an append-only log of install records
-//! (`+ \t store_hash \t fetched_at \t token`) and removal records
+//! (`+ \t store_hash \t fetched_at \t token \t status`) and removal records
 //! (`- \t store_hash`), and replays it into the in-memory bookkeeping from that ONE
 //! file read - it does NOT open, frame-decode and re-validate every `.nic` as the
 //! old `rebuild_index` did. Each mutation appends O(1) lines; the log is rewritten
@@ -145,7 +155,10 @@ const INDEX_FILE: &str = "index";
 
 /// Magic first line of the sidecar index; a version bump invalidates an old
 /// sidecar (it fails to parse -> a one-time full rescan rebuilds and rewrites it).
-const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t2";
+/// v3 adds the per-install `status` column, so a restart knows WHICH entries are
+/// negatives - the holdings-gain invalidation below must find them without a
+/// full `.nic` decode.
+const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t3";
 
 /// Records the sidecar log may carry beyond twice the live set before it is
 /// compacted, so a small cache does not rewrite its log every few installs.
@@ -269,11 +282,15 @@ pub const NARINFO_CACHE_FLAG_CONFLICT: &str =
 /// decides WHICH source to serve is here.
 pub enum NarinfoLayer {
     /// The cache is active. `narinfo` is disk-cache-over-upstream, `correlation` the
-    /// matching persistent store, `dir` the resolved directory (for the log line).
+    /// matching persistent store, `dir` the resolved directory (for the log line),
+    /// and `cache` the CONCRETE cache - the binary wires its holdings-gain
+    /// invalidation observer against it (a positive/negative trait object cannot
+    /// carry crate-specific methods).
     Cached {
         narinfo: std::sync::Arc<dyn NarinfoSource>,
         correlation: std::sync::Arc<dyn CorrelationStore>,
         dir: PathBuf,
+        cache: std::sync::Arc<NarinfoDiskCache>,
     },
     /// No cache: pure-upstream passthrough. `reason` records WHY so the caller logs
     /// the precise cause without re-deriving it.
@@ -326,8 +343,9 @@ pub fn build_narinfo_layer(
             let cache = std::sync::Arc::new(cache);
             NarinfoLayer::Cached {
                 narinfo: cache.clone(),
-                correlation: cache,
+                correlation: cache.clone(),
                 dir,
+                cache,
             }
         }
         Err(err) if is_default => pass_through(PassThroughReason::DefaultOpenFailed { dir, err }),
@@ -441,6 +459,9 @@ struct Record {
     /// The narinfo's NAR token, for positive entries whose body parsed a
     /// correlation; `None` for negatives and un-parseable positives.
     token: Option<String>,
+    /// Which kind of outcome this entry records - needed to enumerate the
+    /// negatives for the holdings-gain invalidation without decoding `.nic` files.
+    kind: EntryKind,
 }
 
 /// In-memory bookkeeping for the on-disk cache: the single source of truth for
@@ -479,14 +500,38 @@ impl Bookkeeping {
 
     /// Insert (or replace) `store_hash`'s record across all three views. Callers
     /// [`Bookkeeping::remove`] first when replacing so no stale LRU/token lingers.
-    fn insert(&mut self, store_hash: &str, fetched_at: u64, token: Option<String>) {
+    fn insert(
+        &mut self,
+        store_hash: &str,
+        fetched_at: u64,
+        token: Option<String>,
+        kind: EntryKind,
+    ) {
         self.lru.insert((fetched_at, store_hash.to_string()));
         if let Some(token) = &token {
             self.token_index
                 .insert(token.clone(), store_hash.to_string());
         }
+        self.records.insert(
+            store_hash.to_string(),
+            Record {
+                fetched_at,
+                token,
+                kind,
+            },
+        );
+    }
+
+    /// The store hashes of every live NEGATIVE entry, for the holdings-gain
+    /// invalidation. In-memory bookkeeping, so this is a cheap snapshot - no
+    /// `.nic` decode is needed to know which entries are negatives (the sidecar
+    /// carries the kind since index v3).
+    fn negative_store_hashes(&self) -> Vec<String> {
         self.records
-            .insert(store_hash.to_string(), Record { fetched_at, token });
+            .iter()
+            .filter(|(_, record)| record.kind == EntryKind::Negative)
+            .map(|(hash, _)| hash.clone())
+            .collect()
     }
 }
 
@@ -586,6 +631,26 @@ impl NarinfoDiskCache {
                 "NARINFO-CACHE-INSTALL"
             );
         });
+    }
+
+    /// Invalidate the NEGATIVE entries whose store hash `now_held` accepts: a LAN
+    /// peer just admitted the path (a holdings gain the caller names - the
+    /// fingerprint mapping stays with the caller, keeping this cache free of any
+    /// p2p knowledge), so the cached upstream-derived 404 must stop hiding it for
+    /// the rest of [`NEGATIVE_TTL`]. Returns how many negatives were dropped.
+    ///
+    /// Blocking disk (unlinks + a sidecar append), but NOT the per-request fetch
+    /// path TASK-28 keeps off the worker: it runs once per accepted holdings push
+    /// that gains store paths, over the few live negatives. A dropped negative is
+    /// only a refetch, so dropping too much is always safe.
+    pub fn invalidate_negatives(&self, now_held: impl Fn(&str) -> bool) -> usize {
+        self.shared.drop_negatives(&now_held)
+    }
+
+    /// Invalidate EVERY negative entry: a holdings gain whose additions cannot be
+    /// enumerated (a Bloom full set). Returns how many were dropped.
+    pub fn invalidate_all_negatives(&self) -> usize {
+        self.shared.drop_negatives(&|_| true)
     }
 
     /// Build a cache rooted at `root`, fronting `inner`, timed by `clock`, bounded
@@ -695,11 +760,10 @@ impl Shared {
         let mut out = String::from(INDEX_MAGIC);
         out.push('\n');
         for (fetched_at, store_hash) in &book.lru {
-            let token = book
-                .records
-                .get(store_hash)
-                .and_then(|r| r.token.as_deref());
-            push_install_record(&mut out, store_hash, *fetched_at, token);
+            let record = book.records.get(store_hash);
+            let token = record.and_then(|r| r.token.as_deref());
+            let status = record.map_or(404, |r| entry_status(r.kind));
+            push_install_record(&mut out, store_hash, *fetched_at, token, status);
         }
         out.into_bytes()
     }
@@ -873,7 +937,7 @@ impl Shared {
         } else {
             None
         };
-        self.record_and_evict(store_hash, entry.fetched_at, token);
+        self.record_and_evict(store_hash, entry.fetched_at, token, entry.kind);
     }
 
     /// Insert `store_hash` into bookkeeping, evict the oldest (coldest by
@@ -882,13 +946,25 @@ impl Shared {
     /// is never itself an eviction victim, so the cap is enforced by dropping COLD
     /// entries (AC#3). An evicted entry becomes a plain cache MISS on its next
     /// request and is re-fetched (never served stale).
-    fn record_and_evict(&self, store_hash: &str, fetched_at: u64, token: Option<String>) {
+    fn record_and_evict(
+        &self,
+        store_hash: &str,
+        fetched_at: u64,
+        token: Option<String>,
+        kind: EntryKind,
+    ) {
         let mut lines = String::new();
-        push_install_record(&mut lines, store_hash, fetched_at, token.as_deref());
+        push_install_record(
+            &mut lines,
+            store_hash,
+            fetched_at,
+            token.as_deref(),
+            entry_status(kind),
+        );
         let (victims, live, mut log) = {
             let mut book = self.book.write().expect("book poisoned");
             book.remove(store_hash);
-            book.insert(store_hash, fetched_at, token);
+            book.insert(store_hash, fetched_at, token, kind);
             // Spare the just-installed hash so the cap is met by dropping COLD
             // entries (AC#3) - the newest always survives.
             let victims = evict_over_cap(&mut book, self.max_entries.get(), Some(store_hash));
@@ -936,6 +1012,54 @@ impl Shared {
         }
     }
 
+    /// Drop every NEGATIVE entry whose store hash `now_held` accepts, together
+    /// with its `.nic` file, its bookkeeping record and its sidecar removal record,
+    /// so a later fetch is a MISS that re-consults the inner (LAN+upstream) source
+    /// instead of a negative HIT. Positives are never touched - a cached 200 is
+    /// the truth regardless of holdings. Returns how many negatives were dropped.
+    ///
+    /// Serving reads the `.nic` file directly, so the delete must land before the
+    /// bookkeeping removal ends to keep `book` the derived view it claims to be;
+    /// the file delete therefore runs under the same call (after the locks). A
+    /// negative still being written (a miss fetched a push-tick ago, whose install
+    /// has not landed yet) is dropped from `pending` too - the gain always arrives
+    /// at least one holdings push (\~200 ms) after the fetch that cached the miss,
+    /// so an install racing the drop is a pathological window, and dropping the
+    /// pending copy already covers its in-memory half.
+    fn drop_negatives(&self, now_held: &dyn Fn(&str) -> bool) -> usize {
+        // The in-memory half of a not-yet-written negative must not outlive the
+        // on-disk one: a repeat request would otherwise be served from `pending`.
+        self.pending
+            .lock()
+            .expect("narinfo pending poisoned")
+            .retain(|hash, entry| !(entry.kind == EntryKind::Negative && now_held(hash)));
+        let victims = {
+            let mut book = self.book.write().expect("book poisoned");
+            let victims: Vec<String> = book
+                .negative_store_hashes()
+                .into_iter()
+                .filter(|hash| now_held(hash))
+                .collect();
+            if victims.is_empty() {
+                return 0;
+            }
+            for victim in &victims {
+                book.remove(victim);
+            }
+            let mut lines = String::new();
+            for victim in &victims {
+                push_removal_record(&mut lines, victim);
+            }
+            // Lock order `book` before `index_log`, exactly like `record_and_evict`.
+            let mut log = self.index_log.lock().expect("index log poisoned");
+            self.append_index(&mut log, &lines, victims.len());
+            victims
+        };
+        let dropped = victims.len();
+        self.delete_entry_files(victims);
+        dropped
+    }
+
     /// Rebuild bookkeeping from a full scan of every `.nic` (the cold/legacy path,
     /// used ONLY when the sidecar is absent or corrupt). O(entries) - the very cost
     /// the sidecar exists to spare a normal restart. Records positive AND negative
@@ -969,7 +1093,7 @@ impl Shared {
                 None
             };
             book.remove(store_hash);
-            book.insert(store_hash, decoded.fetched_at, token);
+            book.insert(store_hash, decoded.fetched_at, token, decoded.kind);
         }
     }
 
@@ -1270,15 +1394,34 @@ fn index_is_bloated(records: usize, live: usize) -> bool {
     records > 2 * live + INDEX_COMPACT_SLACK
 }
 
-/// Append the sidecar install record for `store_hash` to `out`. The token is the
-/// last column, so a token containing a tab still round-trips.
-fn push_install_record(out: &mut String, store_hash: &str, fetched_at: u64, token: Option<&str>) {
+/// The HTTP status a cache entry kind records on the wire and in the sidecar
+/// (the framing and the index agree on 200/404).
+fn entry_status(kind: EntryKind) -> u16 {
+    match kind {
+        EntryKind::Positive => 200,
+        EntryKind::Negative => 404,
+    }
+}
+
+/// Append the sidecar install record for `store_hash` to `out`. Layout:
+/// `+\t<hash>\t<fetched_at>\t<token>\t<status>` - `status` is the LAST column so
+/// a token containing a tab still round-trips (the reader splits the tail from the
+/// right), and the entry kind survives a restart without re-decoding every `.nic`.
+fn push_install_record(
+    out: &mut String,
+    store_hash: &str,
+    fetched_at: u64,
+    token: Option<&str>,
+    status: u16,
+) {
     out.push_str("+\t");
     out.push_str(store_hash);
     out.push('\t');
     out.push_str(&fetched_at.to_string());
     out.push('\t');
     out.push_str(token.unwrap_or(""));
+    out.push('\t');
+    out.push_str(&status.to_string());
     out.push('\n');
 }
 
@@ -1311,10 +1454,17 @@ fn replay_index(raw: &[u8]) -> Option<Bookkeeping> {
                 let mut cols = rest.splitn(3, '\t');
                 let store_hash = safe_key(cols.next()?)?;
                 let fetched_at = cols.next()?.parse::<u64>().ok()?;
-                let token = cols.next()?;
+                // The tail is `<token>\t<status>`: split from the RIGHT so a token
+                // containing a tab survives, exactly as the writer intended.
+                let (token, status) = cols.next()?.rsplit_once('\t')?;
+                let kind = match status {
+                    "200" => EntryKind::Positive,
+                    "404" => EntryKind::Negative,
+                    _ => return None,
+                };
                 let token = (!token.is_empty()).then(|| token.to_string());
                 book.remove(&store_hash);
-                book.insert(&store_hash, fetched_at, token);
+                book.insert(&store_hash, fetched_at, token, kind);
             }
             "-" => book.remove(&safe_key(rest)?),
             _ => return None,
@@ -1954,6 +2104,198 @@ NarSize: 40";
         }
     }
 
+    /// Answers a plain 404 while the hash is still in `not_yet`, and [`GOOD`] once it
+    /// is removed: models a LAN peer that admits a path some time after a first miss
+    /// (the cache cannot tell a LAN answer from an upstream one - it only sees one
+    /// `NarinfoSource`). Counts asks, so a test can prove a fetch consulted the
+    /// source instead of a cached entry.
+    struct LaterGoodSource {
+        not_yet: Mutex<BTreeSet<String>>,
+        asked: AtomicU64,
+    }
+    impl LaterGoodSource {
+        fn new(not_yet: &[&str]) -> Self {
+            Self {
+                not_yet: Mutex::new(not_yet.iter().map(|h| h.to_string()).collect()),
+                asked: AtomicU64::new(0),
+            }
+        }
+        fn asked(&self) -> u64 {
+            self.asked.load(Ordering::Relaxed)
+        }
+        /// The peer publishes the path (a holdings gain naming it arrives).
+        fn publish(&self, hash: &str) {
+            self.not_yet.lock().unwrap().remove(hash);
+        }
+    }
+    #[async_trait]
+    impl NarinfoSource for LaterGoodSource {
+        async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+            let held = self.not_yet.lock().unwrap().contains(hash.as_str());
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            if held {
+                Ok(UpstreamResponse {
+                    status: 404,
+                    headers: http::HeaderMap::new(),
+                    body: crate::body::empty(),
+                })
+            } else {
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: crate::body::full(bytes::Bytes::from_static(GOOD)),
+                })
+            }
+        }
+    }
+
+    fn fresh_root(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "nixp2p-nic-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    async fn body_bytes(response: UpstreamResponse) -> Vec<u8> {
+        use http_body_util::BodyExt;
+        response
+            .body
+            .collect()
+            .await
+            .expect("body collects")
+            .to_bytes()
+            .to_vec()
+    }
+
+    /// THE HOLDINGS-GAIN BITE. A non-delegated 404 (the upstream had no answer while
+    /// no peer held the path) is negative-cached; the peer then admits the path (a
+    /// holdings gain), the daemon invalidates the matching negative, and the SAME
+    /// running consumer's next fetch consults the source and is served - instead of
+    /// answering from the negative entry for the rest of NEGATIVE_TTL. A second,
+    /// not-gained hash keeps its negative (precision: only the LAN-relevant absence
+    /// is dropped). RED on the old code: the second fetch of the gained hash is a
+    /// negative HIT that never asks the source, so `asked` stays at 2 and the status
+    /// stays 404.
+    #[tokio::test]
+    async fn a_holdings_gain_invalidates_the_matching_negative_entry() {
+        let root = fresh_root("gain");
+        let gained = "0123456789abcdfghijklmnpqrsvwxyz"; // HELD: a valid base32 hash
+        let still_absent = "zyxwvsrqpnmlkjihgfdcba9876543210"; // distinct, valid
+        let source = std::sync::Arc::new(LaterGoodSource::new(&[gained, still_absent]));
+        let cache =
+            NarinfoDiskCache::new(&root, source.clone(), std::sync::Arc::new(SystemClock)).unwrap();
+        // The miss: both hashes 404 and are negative-cached.
+        let r1 = cache.fetch(&StoreHash::new(gained)).await.unwrap();
+        assert_eq!(r1.status, 404);
+        let r2 = cache.fetch(&StoreHash::new(still_absent)).await.unwrap();
+        assert_eq!(r2.status, 404);
+        assert_eq!(source.asked(), 2);
+        cache.settled().await;
+        // The peer publishes only `gained`: the invalidation drops exactly that
+        // negative (the daemon maps the gained fingerprint to the store hash).
+        let dropped = cache.invalidate_negatives(|hash| hash == gained);
+        assert_eq!(dropped, 1, "only the gained hash's negative is dropped");
+        source.publish(gained);
+        // The same running consumer asks again and is served.
+        let served = cache.fetch(&StoreHash::new(gained)).await.unwrap();
+        assert_eq!(
+            served.status, 200,
+            "the gain must not be hidden by the negative"
+        );
+        assert_eq!(body_bytes(served).await, GOOD);
+        assert_eq!(
+            source.asked(),
+            3,
+            "the fetch consulted the source, not the cache"
+        );
+        // The not-gained hash is still negative-cached: no refetch.
+        let still = cache.fetch(&StoreHash::new(still_absent)).await.unwrap();
+        assert_eq!(still.status, 404);
+        assert_eq!(source.asked(), 3, "an unrelated negative must survive");
+        cache.settled().await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The invalidation still finds the negatives after a RESTART: the sidecar's
+    /// status column (index v3) carries the entry kind, so a restarted daemon does
+    /// not need to re-decode every `.nic` to know which entries are negatives.
+    #[tokio::test]
+    async fn negatives_remain_invalidatable_after_a_restart() {
+        let root = fresh_root("restart-gain");
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let source = std::sync::Arc::new(LaterGoodSource::new(&[hash]));
+        let first =
+            NarinfoDiskCache::new(&root, source.clone(), std::sync::Arc::new(SystemClock)).unwrap();
+        assert_eq!(
+            first.fetch(&StoreHash::new(hash)).await.unwrap().status,
+            404
+        );
+        assert_eq!(source.asked(), 1);
+        first.settled().await;
+        drop(first);
+        // Restart over the same directory (a new cache, warm from the sidecar).
+        let restarted =
+            NarinfoDiskCache::new(&root, source.clone(), std::sync::Arc::new(SystemClock)).unwrap();
+        let dropped = restarted.invalidate_negatives(|h| h == hash);
+        assert_eq!(
+            dropped, 1,
+            "the restarted cache must find the on-disk negative"
+        );
+        source.publish(hash);
+        assert_eq!(
+            restarted.fetch(&StoreHash::new(hash)).await.unwrap().status,
+            200
+        );
+        assert_eq!(source.asked(), 2);
+        restarted.settled().await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `invalidate_all_negatives` (a Bloom full set's gain) drops ONLY negatives: a
+    /// positive entry is the truth regardless of holdings and must stay a disk hit
+    /// (no refetch), while a negative becomes a miss that asks the source again.
+    #[tokio::test]
+    async fn invalidate_all_negatives_leaves_positives_alone() {
+        let root = fresh_root("gain-all");
+        let positive = "0123456789abcdfghijklmnpqrsvwxyz";
+        let negative = "zyxwvsrqpnmlkjihgfdcba9876543210";
+        let source = std::sync::Arc::new(LaterGoodSource::new(&[negative]));
+        let cache =
+            NarinfoDiskCache::new(&root, source.clone(), std::sync::Arc::new(SystemClock)).unwrap();
+        assert_eq!(
+            cache.fetch(&StoreHash::new(positive)).await.unwrap().status,
+            200
+        );
+        assert_eq!(
+            cache.fetch(&StoreHash::new(negative)).await.unwrap().status,
+            404
+        );
+        cache.settled().await;
+        assert_eq!(source.asked(), 2);
+        assert_eq!(cache.invalidate_all_negatives(), 1);
+        assert_eq!(
+            cache.fetch(&StoreHash::new(positive)).await.unwrap().status,
+            200,
+            "the positive stays cached"
+        );
+        assert_eq!(
+            source.asked(),
+            2,
+            "a positive must NOT be dropped to a refetch"
+        );
+        assert_eq!(
+            cache.fetch(&StoreHash::new(negative)).await.unwrap().status,
+            404
+        );
+        assert_eq!(source.asked(), 3, "the negative was dropped and refetched");
+        cache.settled().await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A cold narinfo is answered without waiting for its disk write (held up here by
     /// the bookkeeping lock the write needs), and a repeat before the write lands is a
     /// hit from memory, not a second upstream fetch.
@@ -2012,10 +2354,12 @@ NarSize: 40";
         std::fs::create_dir_all(&root).unwrap();
 
         // A positive entry (with a token) and a negative entry (empty token), and
-        // NO `.nic` files at all.
+        // NO `.nic` files at all. The status column is what lets a restart find the
+        // negatives without re-decoding every `.nic`.
         let key_a = VALID_KEY;
         let key_b = "1a0lslqb6gbqnj6xqjlaljjqg6kgb3wz"; // distinct, still valid base32
-        let sidecar = format!("{INDEX_MAGIC}\n+\t{key_a}\t100\ttok-a.nar.xz\n+\t{key_b}\t200\t\n");
+        let sidecar =
+            format!("{INDEX_MAGIC}\n+\t{key_a}\t100\ttok-a.nar.xz\t200\n+\t{key_b}\t200\t\t404\n");
         std::fs::write(root.join(INDEX_FILE), sidecar).unwrap();
 
         let cache = NarinfoDiskCache::with_max_entries(
@@ -2042,6 +2386,11 @@ NarSize: 40";
             assert!(
                 !book.token_index.contains_key(""),
                 "the negative entry's empty token is not indexed"
+            );
+            assert_eq!(
+                book.negative_store_hashes(),
+                vec![key_b.to_string()],
+                "the sidecar's status column tells a restart which entry is negative"
             );
         }
 
@@ -2070,7 +2419,9 @@ NarSize: 40";
             NonZeroUsize::new(10).unwrap(),
         )
         .unwrap();
-        let dup = format!("{INDEX_MAGIC}\n+\t{VALID_KEY}\t100\ttok-old\n+\t{VALID_KEY}\t200\t\n");
+        let dup = format!(
+            "{INDEX_MAGIC}\n+\t{VALID_KEY}\t100\ttok-old\t200\n+\t{VALID_KEY}\t200\t\t404\n"
+        );
         std::fs::write(root.join(INDEX_FILE), dup).unwrap();
         let book = cache
             .shared
@@ -2126,7 +2477,12 @@ NarSize: 40";
         {
             let mut book = cache.shared.book.write().unwrap();
             for i in 0..n {
-                book.insert(&key_n(i), 1_000 + i as u64, Some(format!("tok-{i}.nar.xz")));
+                book.insert(
+                    &key_n(i),
+                    1_000 + i as u64,
+                    Some(format!("tok-{i}.nar.xz")),
+                    EntryKind::Positive,
+                );
             }
         }
         cache.shared.compact_index(true);
@@ -2190,8 +2546,9 @@ NarSize: 40";
         let root = unique_tmp("index-torn");
         std::fs::create_dir_all(&root).unwrap();
         let (a, b, c) = (key_n(1), key_n(2), key_n(3));
-        let log =
-            format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok-a\n+\t{b}\t200\ttok-b\n-\t{a}\n+\t{c}\t30");
+        let log = format!(
+            "{INDEX_MAGIC}\n+\t{a}\t100\ttok-a\t200\n+\t{b}\t200\ttok-b\t200\n-\t{a}\n+\t{c}\t30"
+        );
         std::fs::write(root.join(INDEX_FILE), log).unwrap();
         let cache = cache_with_cap(&root, 10);
         {
@@ -2201,7 +2558,10 @@ NarSize: 40";
             assert_eq!(book.token_index.get("tok-b"), Some(&b));
         }
         let compacted = std::fs::read_to_string(root.join(INDEX_FILE)).unwrap();
-        assert_eq!(compacted, format!("{INDEX_MAGIC}\n+\t{b}\t200\ttok-b\n"));
+        assert_eq!(
+            compacted,
+            format!("{INDEX_MAGIC}\n+\t{b}\t200\ttok-b\t200\n")
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2211,21 +2571,27 @@ NarSize: 40";
     fn replay_rejects_a_malformed_line_and_the_v1_format() {
         let a = key_n(1);
         for bad in [
-            format!("{INDEX_MAGIC}\n+\t{a}\tnot-a-number\t\n"),
+            format!("{INDEX_MAGIC}\n+\t{a}\tnot-a-number\t\t200\n"),
             format!("{INDEX_MAGIC}\n+\t{a}\t100\n"),
+            // The pre-v3 (status-less) install line: rejected, so an old log forces
+            // the one-time rescan rather than half-loading.
+            format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\n"),
+            format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\t999\n"),
             format!("{INDEX_MAGIC}\n-\t../etc\n"),
             format!("{INDEX_MAGIC}\n*\t{a}\n"),
             format!("{INDEX_MAGIC}\n\n"),
             format!("NIXP2P-NARINFO-INDEX\t1\n{a}\t100\t\n"),
+            format!("NIXP2P-NARINFO-INDEX\t2\n+\t{a}\t100\ttok\n"),
         ] {
             assert!(
                 replay_index(bad.as_bytes()).is_none(),
                 "must reject {bad:?}"
             );
         }
-        let good = format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\twith-tab\n");
+        let good = format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\twith-tab\t404\n");
         let book = replay_index(good.as_bytes()).expect("a tab inside the token is fine");
         assert_eq!(book.records[&a].token.as_deref(), Some("tok\twith-tab"));
+        assert_eq!(book.records[&a].kind, EntryKind::Negative);
     }
 
     /// Before/after number for the per-install index cost. Run with

@@ -1972,6 +1972,40 @@ fn lan_upstream_keys(configured: &[String]) -> TrustedNarKeys {
     }
 }
 
+/// The bridge from a LAN holdings gain to the narinfo negative cache (the fix for the
+/// "404 for an hour hides a path a peer admits seconds later"): when an accepted push
+/// GAINS store fingerprints, the matching negative entries (an upstream-derived 404
+/// cached for the negative TTL) are dropped, so the next fetch re-consults the combined
+/// LAN+upstream source and is served from the LAN. The fingerprint recipe stays in ONE
+/// place - `fabric_libp2p::holdings::store_fingerprint`, which minted the fingerprints
+/// the gain arrives in - and the cache only decides "is this store hash negative-cached"
+/// and forgets it, so daemon-core never learns a p2p concept.
+struct NarinfoNegativeInvalidator {
+    cache: Arc<daemon_core::narinfo_cache::NarinfoDiskCache>,
+}
+
+impl fabric_libp2p::holdings::StoreGainObserver for NarinfoNegativeInvalidator {
+    fn store_gained(&self, added: &[u64]) {
+        let added: std::collections::BTreeSet<u64> = added.iter().copied().collect();
+        let dropped = self.cache.invalidate_negatives(|hash| {
+            added.contains(&fabric_libp2p::holdings::store_fingerprint(hash))
+        });
+        if dropped > 0 {
+            tracing::debug!(dropped, "holdings gain invalidated narinfo negatives");
+        }
+    }
+
+    fn store_gained_unknown(&self) {
+        let dropped = self.cache.invalidate_all_negatives();
+        if dropped > 0 {
+            tracing::debug!(
+                dropped,
+                "holdings gain (unenumerable) invalidated narinfo negatives"
+            );
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     // Internal process-isolation boundary for raw-file supply, handled before configuration:
@@ -2543,8 +2577,20 @@ async fn main() -> ExitCode {
             narinfo,
             correlation,
             dir,
+            cache,
         } => {
             println!("daemon-libp2p: narinfo disk cache at {}", dir.display());
+            // A holdings gain must not stay hidden behind a cached upstream-404: wire
+            // the fabric's store-gain observer to the cache's negative invalidation.
+            // Only the LAN-combined narinfo source can hide a LAN path (a pure
+            // upstream source has no holdings to gain), and it exists exactly when
+            // the LAN metadata keys do.
+            if !cfg.lan_trusted_public_keys.is_empty() {
+                let handle = swarm_handle.clone().expect("validated LAN swarm");
+                handle
+                    .lan_holdings()
+                    .set_store_gain_observer(Arc::new(NarinfoNegativeInvalidator { cache }));
+            }
             (narinfo, correlation, true)
         }
         NarinfoLayer::PassThrough {
@@ -4755,5 +4801,163 @@ mod lan_custom_config_tests {
             .is_err()
         );
         assert!(config(&["--profile", "lan-share", "--lan-trusted-public-key", key]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod holdings_negative_invalidation_tests {
+    //! The wiring bite for the "404 for an hour hides a path a peer admits seconds
+    //! later": the daemon's NarinfoNegativeInvalidator (the StoreGainObserver the
+    //! binary registers on the fabric's PeerHoldings) must make a holdings gain
+    //! drop the negative entry the SAME running consumer cached moments before, so
+    //! the next fetch consults the LAN again and is served.
+
+    use super::NarinfoNegativeInvalidator;
+    use daemon_core::narinfo_cache::{NarinfoDiskCache, SystemClock};
+    use daemon_core::{NarinfoSource, StoreHash, UpstreamResponse};
+    use fabric_libp2p::holdings::{HoldingsMessage, HoldingsSet, PeerHoldings, store_fingerprint};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+
+    /// A full body carrying `bytes` (the shape every fake source here builds).
+    fn full_body(bytes: &'static [u8]) -> daemon_core::source::NarBody {
+        http_body_util::Full::new(bytes::Bytes::from_static(bytes))
+            .map_err(|never| match never {})
+            .boxed()
+    }
+
+    const GOOD: &[u8] = b"StorePath: /nix/store/0123456789abcdfghijklmnpqrsvwxyz-x\n\
+URL: nar/1abc.nar.xz\n\
+Compression: xz\n\
+FileHash: sha256:0000\n\
+FileSize: 100\n\
+NarHash: sha256:1b2c3d\n\
+NarSize: 4096\n\
+References: \n\
+Sig: k:AAAA==\n";
+    const GAINED: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+    const ABSENT: &str = "zyxwvsrqpnmlkjihgfdcba9876543210";
+
+    /// Answers 404 until `publish` removes the hash, then serves GOOD - the LAN
+    /// peer's answer standing in behind the combined source the cache fronts (the
+    /// cache cannot tell a LAN narinfo from an upstream one). Counts asks so the
+    /// test can prove a fetch consulted the source, not a cached entry.
+    struct LaterGoodSource {
+        not_yet: std::sync::Mutex<std::collections::BTreeSet<String>>,
+        asked: std::sync::atomic::AtomicU64,
+    }
+    #[async_trait::async_trait]
+    impl NarinfoSource for LaterGoodSource {
+        async fn fetch(
+            &self,
+            hash: &StoreHash,
+        ) -> Result<UpstreamResponse, daemon_core::SourceError> {
+            let held = self.not_yet.lock().unwrap().contains(hash.as_str());
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(if held {
+                UpstreamResponse {
+                    status: 404,
+                    headers: http::HeaderMap::new(),
+                    body: full_body(b""),
+                }
+            } else {
+                UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: full_body(GOOD),
+                }
+            })
+        }
+    }
+    impl LaterGoodSource {
+        fn publish(&self, hash: &str) {
+            self.not_yet.lock().unwrap().remove(hash);
+        }
+        fn asked(&self) -> u64 {
+            self.asked.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    /// A full exact-set push from one LAN peer listing exactly `hashes`, sorted as
+    /// the wire encoding demands (an exact set is only valid sorted).
+    fn full_set(hashes: &[&str]) -> HoldingsMessage {
+        let mut fingerprints: Vec<u64> = hashes.iter().map(|h| store_fingerprint(h)).collect();
+        fingerprints.sort_unstable();
+        HoldingsMessage::Full {
+            generation: 1,
+            store: HoldingsSet::Exact(fingerprints),
+            nar: HoldingsSet::Exact(vec![]),
+            custom: HoldingsSet::Exact(vec![]),
+        }
+    }
+
+    /// AC: a negative entry does not hide a path a LAN peer lists in its holdings -
+    /// miss, the provider publishes (a holdings push naming the hash reaches the
+    /// running consumer), and the SAME hash on the SAME running consumer is served.
+    /// RED before the fix: the holdings gain reached no cache, so the second fetch is
+    /// a negative HIT that never asks the source and stays 404 for the negative TTL.
+    #[tokio::test]
+    async fn a_holdings_gain_serves_a_previously_negative_cached_path() {
+        let root = std::env::temp_dir().join(format!(
+            "nixp2p-neg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = Arc::new(LaterGoodSource {
+            not_yet: std::sync::Mutex::new(
+                [GAINED, ABSENT].iter().map(|h| h.to_string()).collect(),
+            ),
+            asked: std::sync::atomic::AtomicU64::new(0),
+        });
+        let cache =
+            Arc::new(NarinfoDiskCache::new(&root, source.clone(), Arc::new(SystemClock)).unwrap());
+        // The wiring under test: the observer the binary registers in production.
+        let holdings = PeerHoldings::default();
+        holdings.set_store_gain_observer(Arc::new(NarinfoNegativeInvalidator {
+            cache: cache.clone(),
+        }));
+
+        // The miss: no peer holds the path, the upstream has no answer -> a plain
+        // (non-delegated) 404, negative-cached for the negative TTL.
+        assert_eq!(
+            cache.fetch(&StoreHash::new(GAINED)).await.unwrap().status,
+            404
+        );
+        assert_eq!(
+            cache.fetch(&StoreHash::new(ABSENT)).await.unwrap().status,
+            404
+        );
+        assert_eq!(source.asked(), 2);
+        cache.settled().await;
+
+        // The peer finishes its custom build and pushes holdings naming the path (a
+        // set that does NOT name the other hash: only the gained negative goes).
+        holdings.apply(fabric_libp2p::PeerId::random(), full_set(&[GAINED]));
+        source.publish(GAINED);
+
+        // The same running consumer asks again: served, not hidden by the negative.
+        let served = cache.fetch(&StoreHash::new(GAINED)).await.unwrap();
+        assert_eq!(served.status, 200, "the holdings gain must not stay hidden");
+        assert_eq!(
+            source.asked(),
+            3,
+            "the fetch consulted the source, not the cache"
+        );
+        assert_eq!(
+            cache.fetch(&StoreHash::new(ABSENT)).await.unwrap().status,
+            404,
+            "a path the peer did not gain keeps its negative"
+        );
+        assert_eq!(
+            source.asked(),
+            3,
+            "the unrelated negative was never dropped"
+        );
+        cache.settled().await;
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
