@@ -791,10 +791,65 @@ pub(crate) struct MeteredNarStream {
     /// The provider-declared uncompressed RawNarV1 size (the Content-Length source on the
     /// correlated path in inc2; the daemon frames chunked on the cold-start `None` path).
     pub(crate) declared_size: u64,
-    out: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, io::Error>>,
+    out: tokio::sync::mpsc::Receiver<Result<MeteredLeaf, io::Error>>,
     driver: Option<tokio::task::JoinHandle<()>>,
-    meter: Arc<InflightMeter>,
     finished: bool,
+}
+
+/// One CHARGED verified leaf in flight through the bounded fetch->HTTP handoff.
+///
+/// The leaf's meter charge is OWNED by this guard from the instant the producer charges it
+/// (the leaf ENTERS the in-flight window) until the consumer DEQUEUES it: [`Drop`] releases
+/// the charge unless the guard was disarmed at dequeue ([`MeteredLeaf::dequeue`]). So every
+/// path that destroys the stream or the handoff releases each still-charged leaf exactly
+/// once - a consumer hang-up dropping the receiver (HEAD / downstream disconnect /
+/// cancellation) reclaims the queued leaves and their guards fire; an ABORTED driver future
+/// is dropped at its await point and the guard on the leaf it holds parked in `send` fires
+/// there. Without the guard the aborted task would simply vanish with its charge, and
+/// `meter.current()` would never return to zero after a teardown - the leak that kept the
+/// in-flight budget occupied after consumers hung up.
+struct MeteredLeaf {
+    bytes: bytes::Bytes,
+    meter: Arc<InflightMeter>,
+    charged: u64,
+    armed: bool,
+}
+
+impl MeteredLeaf {
+    /// Charge `bytes.len()` to `meter` and arm the guard - the leaf ENTERS the in-flight
+    /// window. This is the ONLY place a charge is created. The caller then hands the value
+    /// to the bounded channel (the charge rides queued until dequeue) or lets it drop (send
+    /// failure or driver abort - the guard releases it).
+    fn new(bytes: bytes::Bytes, meter: Arc<InflightMeter>) -> Self {
+        let charged = bytes.len() as u64;
+        meter.charge(charged);
+        Self {
+            bytes,
+            meter,
+            charged,
+            armed: true,
+        }
+    }
+
+    /// Dequeue: DISARM the guard and release the charge - the leaf LEAVES the in-flight
+    /// window - then hand the verified bytes out. Exactly one of this release and the
+    /// `Drop` release runs per charge, never both.
+    fn dequeue(mut self) -> bytes::Bytes {
+        self.armed = false;
+        self.meter.release(self.charged);
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+impl Drop for MeteredLeaf {
+    fn drop(&mut self) {
+        // Teardown release: the leaf was charged but never dequeued (the channel was dropped
+        // under it, or the aborted driver was dropped holding it). Reclaiming the memory is
+        // not enough - the meter charge must go too, or `current()` lies after teardown.
+        if self.armed {
+            self.meter.release(self.charged);
+        }
+    }
 }
 
 impl MeteredNarStream {
@@ -802,17 +857,15 @@ impl MeteredNarStream {
     /// `Some(Err(_))` is the TERMINAL mid-stream failure (the client sees a truncated NAR and
     /// Nix retries the next substituter - the PRD additive invariant, AC#3); `None` is clean EOF.
     /// The meter is released HERE, at DEQUEUE (when this leaf leaves the bounded handoff) - NOT
-    /// when the HTTP client has consumed the bytes. So `meter.current()` reaches 0 only after a
-    /// CLEAN drain; a teardown abort (see `Drop`) reclaims queued memory without releasing.
+    /// when the HTTP client has consumed the bytes. So `meter.current()` reaches 0 after a clean
+    /// drain AND after teardown: a leaf that is never dequeued is released by its own
+    /// [`MeteredLeaf`] guard when the stream (or the aborted driver) is destroyed.
     pub(crate) async fn next_chunk(&mut self) -> Option<Result<bytes::Bytes, io::Error>> {
         if self.finished {
             return None;
         }
         match self.out.recv().await {
-            Some(Ok(bytes)) => {
-                self.meter.release(bytes.len() as u64);
-                Some(Ok(bytes))
-            }
+            Some(Ok(leaf)) => Some(Ok(leaf.dequeue())),
             Some(Err(error)) => {
                 self.finished = true;
                 Some(Err(error))
@@ -840,10 +893,11 @@ impl Drop for MeteredNarStream {
     fn drop(&mut self) {
         // Teardown: dropping the consumer aborts the producer task, so a client disconnect / HEAD
         // / cancellation stops the peer transfer promptly (task-cancellation latency) rather than
-        // waiting for the next leaf boundary. This ABORTS - it does NOT drain: any leaves still
-        // queued in the bounded handoff are reclaimed by dropping the channel, WITHOUT calling
-        // `meter.release`, so `meter.current()` is not driven to 0 on this path (the memory is
-        // freed either way; the biting HEAD/disconnect meter-release oracle is a TASK-62 follow-up).
+        // waiting for the next leaf boundary. This ABORTS - it does NOT drain. The queued leaves
+        // are reclaimed by dropping the channel, and each queued leaf's [`MeteredLeaf`] guard
+        // RELEASES its charge on that drop, so `meter.current()` returns to 0 on teardown as well
+        // as after a clean drain; the one leaf the driver may hold parked in `send` is released
+        // by its own guard when the aborted driver future is dropped.
         if let Some(driver) = self.driver.take() {
             driver.abort();
         }
@@ -856,8 +910,10 @@ impl Drop for MeteredNarStream {
 /// mismatch are returned as `Err` BEFORE any body byte, hence before a 200 could be committed
 /// to the client - then spawns a producer that pumps the wire, verifies each leaf against
 /// `content` (gate 1), COPIES it into an independently-owned `Bytes`, charges the shared
-/// `meter`, and forwards it into a depth-bounded channel. The channel depth bounds resident
-/// fetch-side bytes to [`peer_fabric::MAX_INFLIGHT_FETCH_BYTES_RAM`] independent of NAR size.
+/// `meter` by wrapping it in a [`MeteredLeaf`] guard, and forwards it into a depth-bounded
+/// channel. The channel depth bounds resident fetch-side bytes to
+/// [`peer_fabric::MAX_INFLIGHT_FETCH_BYTES_RAM`] independent of NAR size, and the per-leaf
+/// guard guarantees the charge is released on every teardown path (see `MeteredLeaf`).
 ///
 /// The per-leaf copy is deliberate and NOT extra O(N) work versus the collector: the old
 /// collector already copied every leaf via `extend_from_slice`. Copying decouples the
@@ -889,7 +945,7 @@ where
 
     let (wire_sink, mut verified) = verified_nar_stream(content, raw_size, codec).await;
     let (out_tx, out_rx) =
-        tokio::sync::mpsc::channel::<Result<bytes::Bytes, io::Error>>(FETCH_OUT_CHANNEL_DEPTH);
+        tokio::sync::mpsc::channel::<Result<MeteredLeaf, io::Error>>(FETCH_OUT_CHANNEL_DEPTH);
     let producer_meter = Arc::clone(&meter);
     let driver = tokio::spawn(async move {
         // A CLONE of the out-sender kept OUTSIDE the deadline-bounded `work`, so the driver can
@@ -897,21 +953,23 @@ where
         let deadline_tx = out_tx.clone();
         let work = async move {
             // Pump the wire into the verifier and forward verified leaves concurrently (the same
-            // join the collector uses). The forward loop charges the meter as each verified leaf
-            // enters the bounded handoff and, the instant the consumer is gone (send error),
-            // releases the one leaf it just charged but could not hand off, then stops. Already-
-            // queued leaves are reclaimed by the channel drop WITHOUT a meter decrement (see
-            // `MeteredNarStream::drop`); halting here also aborts the peer transfer (AC#7 teardown).
+            // join the collector uses). The forward loop hands each verified leaf to the
+            // bounded handoff as a [`MeteredLeaf`] guard, which charges the meter as the leaf
+            // enters and releases it at dequeue - or on ANY teardown path (consumer drop,
+            // driver abort), so the charge can never outlive the bytes. The instant the
+            // consumer is gone (send error), the un-handed leaf's own guard releases it and
+            // the loop stops; halting here also aborts the peer transfer promptly.
             let pump = pump_bao_wire(&mut reader, wire_sink, body_idle_timeout, &content);
             let forward = async {
                 while let Some(leaf) = verified.next_leaf().await {
-                    let owned = bytes::Bytes::copy_from_slice(&leaf);
-                    let n = owned.len() as u64;
-                    producer_meter.charge(n);
-                    if out_tx.send(Ok(owned)).await.is_err() {
-                        // Consumer dropped: release what we charged and stop. Dropping `verified`
-                        // and the pump future aborts the peer transfer.
-                        producer_meter.release(n);
+                    let charged = MeteredLeaf::new(
+                        bytes::Bytes::copy_from_slice(&leaf),
+                        Arc::clone(&producer_meter),
+                    );
+                    if out_tx.send(Ok(charged)).await.is_err() {
+                        // Consumer dropped: the `MeteredLeaf` guard releases the leaf we charged
+                        // but could not hand off. Dropping `verified` and the pump future
+                        // aborts the peer transfer.
                         return false; // did not complete cleanly
                     }
                 }
@@ -968,7 +1026,6 @@ where
         declared_size: raw_size,
         out: out_rx,
         driver: Some(driver),
-        meter,
         finished: false,
     })
 }
@@ -6076,13 +6133,13 @@ mod tests {
     /// Wait until the stream's producer can make no more progress without the reader: the
     /// bounded handoff is full and the meter holds a charged leaf beyond the queued ones (the
     /// producer is parked in `send`), or the producer task has finished.
-    async fn wait_for_parked_producer(stream: &MeteredNarStream) {
+    async fn wait_for_parked_producer(stream: &MeteredNarStream, meter: &Arc<InflightMeter>) {
         let leaf = peer_fabric::STREAM_CHUNK_BYTES as u64;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let queued = stream.out.len() as u64;
                 let parked = stream.out.len() == stream.out.max_capacity()
-                    && stream.meter.current() > queued * leaf;
+                    && meter.current() > queued * leaf;
                 let finished = stream
                     .driver
                     .as_ref()
@@ -6120,7 +6177,7 @@ mod tests {
                 // the full handoff holding one more charged leaf, or has nothing left to send.
                 // A fast reader never fills the channel, so the hwm would be meaningless, and a
                 // timed sleep let a CPU-starved Bao verifier thread fall behind the reader.
-                wait_for_parked_producer(&stream).await;
+                wait_for_parked_producer(&stream, &meter).await;
                 let Some(chunk) = stream.next_chunk().await else {
                     break;
                 };
@@ -6148,6 +6205,242 @@ mod tests {
         assert!(
             hwm_large * 4 <= hwm_small * 5,
             "in-flight hwm must NOT scale with NAR size: small={hwm_small} large={hwm_large}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // The deferred TEARDOWN oracles: destroying the stream - the one shape a HEAD
+    // (the head is committed, the body never polled), a downstream disconnect mid-body and
+    // a client cancellation all share - must release EVERY in-flight charge: `current()`
+    // back to 0 (not just after a clean drain) AND every meter reference the transfer held
+    // dropped (the queued handoff memory is RECLAIMED, not merely uncounted).
+    // -------------------------------------------------------------------------
+
+    /// Poll until a torn-down stream has released every charge AND dropped every meter
+    /// reference the transfer held: `current()` back to 0 and the test's Arc the only one
+    /// left (the stream's and the aborted driver's clones are gone). Bounded so a regression
+    /// FAILS with a message instead of hanging the suite.
+    async fn wait_for_full_reclamation(meter: &Arc<InflightMeter>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if meter.current() == 0 && Arc::strong_count(meter) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("teardown must release every in-flight charge and drop every meter reference");
+    }
+
+    /// Teardown oracle: a DROPPED STREAM (the generic hang-up shape) - the consumer drops
+    /// the stream while the bounded handoff is full and the producer is parked holding one
+    /// more charged leaf. Every charge must be released and the handoff memory reclaimed.
+    ///
+    /// BITE: revert the release-on-teardown guard (drop the channel without releasing):
+    /// the queued leaves stay charged forever and `wait_for_full_reclamation` times out.
+    #[tokio::test]
+    async fn a_dropped_stream_releases_its_inflight_charge() {
+        // More leaves than the depth-3 handoff plus the one parked in `send`, so the
+        // producer is parked with bytes charged and queued at the moment of the drop.
+        let raw: Vec<u8> = (0..((5 * 64 * 1024) + 123)).map(|i| i as u8).collect();
+        let content = Blake3Digest::from_raw_nar(&raw);
+        let meter = Arc::new(InflightMeter::new());
+        let stream = open_nar_response_stream(
+            cursor(wire_nar(&raw)),
+            Some(raw.len() as u64),
+            IDLE,
+            content,
+            ACCEPT_RAW_AND_ZSTD,
+            Arc::clone(&meter),
+            far_deadline(),
+        )
+        .await
+        .expect("a valid /nar/4 response opens a stream");
+        wait_for_parked_producer(&stream, &meter).await;
+        assert!(
+            meter.current() > 0,
+            "non-vacuous: the handoff holds charged bytes at the drop"
+        );
+        drop(stream);
+        wait_for_full_reclamation(&meter).await;
+        assert_eq!(
+            meter.current(),
+            0,
+            "every in-flight permit is released on teardown, not only after a clean drain"
+        );
+        assert!(
+            meter.hwm() <= peer_fabric::MAX_INFLIGHT_FETCH_BYTES_RAM,
+            "teardown release must not raise the peak (hwm is monotone and stays bounded)"
+        );
+    }
+
+    /// Teardown oracle: a HEAD REQUEST - the server commits the head and never polls the
+    /// body, so the body (and with it the stream) is dropped WITHOUT a single dequeue. The
+    /// producer has charged the bounded handoff; every charge must still be released.
+    ///
+    /// BITE: sharper than the dropped-stream oracle - NOT ONE chunk was ever dequeued, so
+    /// the pre-guard code releases nothing on this path at all and reclamation times out.
+    #[tokio::test]
+    async fn a_head_request_releases_the_inflight_charge_without_pulling_the_body() {
+        let raw: Vec<u8> = (0..((5 * 64 * 1024) + 123)).map(|i| i as u8).collect();
+        let content = Blake3Digest::from_raw_nar(&raw);
+        let meter = Arc::new(InflightMeter::new());
+        let stream = open_nar_response_stream(
+            cursor(wire_nar(&raw)),
+            Some(raw.len() as u64),
+            IDLE,
+            content,
+            ACCEPT_RAW_AND_ZSTD,
+            Arc::clone(&meter),
+            far_deadline(),
+        )
+        .await
+        .expect("a valid /nar/4 response opens a stream");
+        // A HEAD never polls the body: no `next_chunk` call at all. The producer still
+        // charges the bounded handoff, so the park proves charges are outstanding.
+        wait_for_parked_producer(&stream, &meter).await;
+        assert!(
+            meter.current() > 0,
+            "non-vacuous: the handoff holds charged bytes although no body byte was pulled"
+        );
+        drop(stream);
+        wait_for_full_reclamation(&meter).await;
+        assert_eq!(
+            meter.current(),
+            0,
+            "a HEAD must release every in-flight permit although no body byte was pulled"
+        );
+    }
+
+    /// Teardown oracle: a DOWNSTREAM DISCONNECT MID-BODY - the consumer has been pulling
+    /// verified leaves (the body is mid-stream) and then hangs up with the handoff charged.
+    ///
+    /// BITE: the pre-guard code releases only at dequeue; the leaves still queued at the
+    /// disconnect stay charged forever and reclamation times out.
+    #[tokio::test]
+    async fn a_downstream_disconnect_mid_body_releases_the_inflight_charge() {
+        let raw: Vec<u8> = (0..((5 * 64 * 1024) + 123)).map(|i| i as u8).collect();
+        let content = Blake3Digest::from_raw_nar(&raw);
+        let meter = Arc::new(InflightMeter::new());
+        let mut stream = open_nar_response_stream(
+            cursor(wire_nar(&raw)),
+            Some(raw.len() as u64),
+            IDLE,
+            content,
+            ACCEPT_RAW_AND_ZSTD,
+            Arc::clone(&meter),
+            far_deadline(),
+        )
+        .await
+        .expect("a valid /nar/4 response opens a stream");
+        // Mid-body: some honest leaves delivered (and released at dequeue) ...
+        let first = stream
+            .next_chunk()
+            .await
+            .expect("a first chunk")
+            .expect("a verified leaf, not an error");
+        let second = stream
+            .next_chunk()
+            .await
+            .expect("a second chunk")
+            .expect("a verified leaf, not an error");
+        assert!(!first.is_empty() && !second.is_empty());
+        // ... then the consumer disconnects while the handoff is charged again.
+        wait_for_parked_producer(&stream, &meter).await;
+        assert!(
+            meter.current() > 0,
+            "non-vacuous: the handoff holds charged bytes at the disconnect"
+        );
+        drop(stream);
+        wait_for_full_reclamation(&meter).await;
+        assert_eq!(
+            meter.current(),
+            0,
+            "a mid-body disconnect must release every still-charged permit"
+        );
+    }
+
+    /// A reader that yields `data` then fails with a transport error - a peer whose
+    /// connection aborted mid-body (a reset, not a clean EOF).
+    struct AbortingReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl futures::io::AsyncRead for AbortingReader {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.pos < self.data.len() {
+                let n = (self.data.len() - self.pos).min(buf.len());
+                let start = self.pos;
+                buf[..n].copy_from_slice(&self.data[start..start + n]);
+                self.pos += n;
+                std::task::Poll::Ready(Ok(n))
+            } else {
+                // The connection RESET mid-body: an error, never a clean EOF (which is the
+                // truncation shape the terminal-contract oracle already covers).
+                std::task::Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "peer aborted mid-body",
+                )))
+            }
+        }
+    }
+
+    /// Teardown oracle: a PEER ABORT MID-BODY - the provider's connection dies with leaves
+    /// charged and queued, and the consumer then hangs up (the daemon-side driver drops the
+    /// stream when its own body is gone). The aborted transfer must not pin charges: the
+    /// handoff memory reclaimed and `current()` back to 0.
+    ///
+    /// BITE: the pre-guard code releases only at dequeue and on the send-error branch; the
+    /// leaves queued when the wire died stay charged and reclamation times out.
+    #[tokio::test]
+    async fn a_peer_abort_mid_body_releases_the_inflight_charge() {
+        let raw: Vec<u8> = (0..((5 * 64 * 1024) + 123)).map(|i| i as u8).collect();
+        let content = Blake3Digest::from_raw_nar(&raw);
+        let full = wire_nar(&raw);
+        // A valid header plus ~55% of the body, then the connection aborts: several leaves
+        // authenticate and queue, the terminal contract then fails (transport error).
+        let aborted = full[..(full.len() * 55 / 100)].to_vec();
+        let meter = Arc::new(InflightMeter::new());
+        let mut stream = open_nar_response_stream(
+            AbortingReader {
+                data: aborted,
+                pos: 0,
+            },
+            Some(raw.len() as u64),
+            IDLE,
+            content,
+            ACCEPT_RAW_AND_ZSTD,
+            Arc::clone(&meter),
+            far_deadline(),
+        )
+        .await
+        .expect("the header is intact, so the stream opens; the body then aborts");
+        // Mid-body: at least one honest verified leaf pulled before the hang-up.
+        let first = stream
+            .next_chunk()
+            .await
+            .expect("an honest prefix leaf")
+            .expect("a verified leaf, not an error");
+        assert!(!first.is_empty());
+        // Let the aborted transfer settle (leaves queued / driver finished) before the
+        // hang-up, so the outstanding-charge claim is not a scheduler race.
+        wait_for_parked_producer(&stream, &meter).await;
+        assert!(
+            meter.current() > 0,
+            "non-vacuous: leaves are still charged when the consumer hangs up on the abort"
+        );
+        drop(stream);
+        wait_for_full_reclamation(&meter).await;
+        assert_eq!(
+            meter.current(),
+            0,
+            "a peer abort must not pin in-flight charges past the teardown"
         );
     }
 

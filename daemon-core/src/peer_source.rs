@@ -147,10 +147,10 @@ const DAEMON_BODY_FORWARD_DEPTH: usize = 1;
 ///
 /// Teardown (AC#7): dropping this body - a HEAD (the server never polls the body), a client
 /// disconnect, a cancellation - drops the receiver; the driver's next `send` then fails, it
-/// stops pulling and drops the `NarStream`, whose backend `Drop` aborts the peer producer and
-/// RECLAIMS the queued bytes by dropping the channel - WITHOUT decrementing the meter, so
-/// `meter.current()` need not reach 0 on a teardown abort (the memory is freed either way; a
-/// biting HEAD/disconnect meter-release oracle is a TASK-62 follow-up).
+/// stops pulling and drops the `NarStream`, whose backend `Drop` aborts the peer producer.
+/// Every leaf still charged in the fabric's in-flight meter is released by its per-leaf drop
+/// guard on that teardown, so `meter.current()` returns to 0 (the release oracle for
+/// HEAD/disconnect/abort lives with the fabric-libp2p streaming oracles).
 struct NarStreamBody {
     rx: tokio::sync::mpsc::Receiver<Result<Bytes, io::Error>>,
 }
