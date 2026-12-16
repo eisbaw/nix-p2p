@@ -107,6 +107,8 @@ lint-script:
           - check-public-dht-isolation
           - check-mainline-client-only --self-test
           - check-mainline-client-only
+          - check-vendored-libp2p-stream --self-test
+          - check-vendored-libp2p-stream
           - check-streaming-manifest --self-test
           - check-streaming-manifest
           - check-nixos-os-limits --self-test
