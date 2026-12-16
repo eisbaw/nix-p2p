@@ -14,10 +14,10 @@
 //!   the upstream is hedged at once, beside the peer.
 //! * [`UpstreamRawNar`] produces the promised raw bytes from the upstream: it fetches the
 //!   upstream's narinfo for the same store path, requires the same NarHash and NarSize,
-//!   streams the file it names (uncompressed or zstd) and decompresses it, never past
+//!   streams the file it names (uncompressed, zstd or xz) and decompresses it, never past
 //!   NarSize. The upstream answering 404 (a custom path) is passed on as 404, which Nix
-//!   falls back on at once; so is an upstream file in any other compression (xz decoders
-//!   buffer the whole NAR).
+//!   falls back on at once; so is an upstream file in any compression the daemon does not
+//!   decode (bzip2 and friends: no streaming decoder with a memory bound in the tree).
 //! * Every raw response goes out through [`VerifiedRawBody`]: the bytes Nix receives (peer
 //!   prefix and upstream continuation alike) must be exactly NarSize bytes hashing to
 //!   NarHash, else the body ends with an error, never a clean EOF. The response body owns
@@ -61,6 +61,13 @@ pub const RAW_PEER_HEADERS_WITHIN: Duration = Duration::from_secs(1);
 pub const RAW_PEER_BODY_IDLE: Duration = Duration::from_secs(1);
 /// Decompressed chunks buffered between the decoder thread and the HTTP body.
 const CHANNEL_DEPTH: usize = 4;
+
+/// The dictionary-memory bound for xz decoding: liblzma refuses - a clean body error Nix
+/// falls back from - any file whose decode would need more than this, whatever its
+/// headers say. xz's largest preset (-9, a 64 MiB dictionary) needs ~83 MiB, so this
+/// accepts every preset-compressed NAR while capping a hostile file at this much memory;
+/// the decoded BYTES are capped at NarSize by the sink, so the window is the whole bound.
+const XZ_MEMLIMIT: u64 = 128 * 1024 * 1024;
 
 type Chunk = Result<Bytes, io::Error>;
 
@@ -113,6 +120,7 @@ pub struct UpstreamFile {
 pub enum Codec {
     None,
     Zstd,
+    Xz,
 }
 
 /// Why the upstream cannot back a raw NAR.
@@ -145,6 +153,7 @@ pub fn upstream_file(
     let codec = match compression.as_str() {
         "none" => Codec::None,
         "zstd" => Codec::Zstd,
+        "xz" => Codec::Xz,
         other => return Err(NoUpstreamFile::Unsupported(other.to_owned())),
     };
     Ok(UpstreamFile {
@@ -266,6 +275,13 @@ fn decode(codec: Codec, input: ChannelReader, mut sink: SkippingSink) -> io::Res
             io::copy(&mut input, &mut sink)?;
         }
         Codec::Zstd => zstd::stream::copy_decode(&mut input, &mut sink)?,
+        Codec::Xz => {
+            // Streaming liblzma with the explicit dictionary bound; a file over it fails
+            // the body (Nix falls back), never an unbounded allocation.
+            let stream = xz2::stream::Stream::new_stream_decoder(XZ_MEMLIMIT, 0)?;
+            let mut decoder = xz2::read::XzDecoder::new_stream(input, stream);
+            io::copy(&mut decoder, &mut sink)?;
+        }
     }
     Ok(())
 }
@@ -1130,6 +1146,14 @@ mod tests {
         zstd::encode_all(raw, 3).unwrap()
     }
 
+    fn xz_of(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = xz2::write::XzEncoder::new(&mut out, 6);
+        encoder.write_all(raw).unwrap();
+        encoder.finish().unwrap();
+        out
+    }
+
     #[test]
     fn upstream_file_requires_the_promised_nar() {
         let raw = nar();
@@ -1150,7 +1174,15 @@ mod tests {
             upstream_file(&narinfo, &nar_hash(b"other"), raw.len() as u64),
             Err(NoUpstreamFile::OtherNar)
         );
-        for compression in ["bzip2", "xz"] {
+        let xz = upstream_narinfo(&raw, "nar/f.nar.xz", "xz");
+        assert_eq!(
+            upstream_file(&xz, &want, raw.len() as u64),
+            Ok(UpstreamFile {
+                token: NarPathToken::new("f.nar.xz"),
+                codec: Codec::Xz
+            })
+        );
+        for compression in ["bzip2", "brotli"] {
             let other = upstream_narinfo(&raw, "nar/f.nar.other", compression);
             assert_eq!(
                 upstream_file(&other, &want, raw.len() as u64),
@@ -1261,10 +1293,11 @@ mod tests {
         assert_eq!(body_of(response).await.unwrap(), raw);
     }
 
-    /// An xz upstream file is not decoded (the decoder would buffer the whole NAR): Nix
-    /// gets the 404 it falls back on at once.
+    /// An xz upstream file is decoded by the same bounded pipeline: the raw URL is
+    /// backed with the decompressed bytes (previously a 404, so a LAN-signed narinfo for
+    /// a NAR the upstream holds as xz could not be served after a peer failure at all).
     #[tokio::test]
-    async fn an_xz_upstream_file_is_a_404() {
+    async fn an_xz_upstream_file_backs_a_raw_url() {
         let raw = nar();
         let narinfo = Arc::new(Narinfos {
             body: Some(upstream_narinfo(&raw, "nar/f.nar.xz", "xz")),
@@ -1272,13 +1305,14 @@ mod tests {
         });
         let files = Files {
             token: "f.nar.xz".into(),
-            file: b"xz bytes".to_vec(),
+            file: xz_of(&raw),
         };
         let response = chain(Peer::Fails, narinfo, files, &raw)
             .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
             .await
-            .expect("answered");
-        assert_eq!(response.status, 404);
+            .expect("served");
+        assert_eq!(response.status, 200);
+        assert_eq!(body_of(response).await.unwrap(), raw);
     }
 
     /// A custom path: the upstream has no narinfo, so Nix gets a 404 it falls back on.
@@ -1406,6 +1440,40 @@ mod tests {
         let files = Files {
             token: "f.nar.zst".into(),
             file: zstd_of(&raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo,
+            Arc::new(files),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let mut bounded = BoundedRawPeer::new(
+            Arc::new(Peer::StallsAfter(vec![raw[..70_001].to_vec()])),
+            upstream,
+        );
+        bounded.body_idle = Duration::from_millis(50);
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("headers");
+        assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    /// A peer freezing mid-body on an NAR the upstream holds as .nar.xz is continued from
+    /// the upstream at the byte offset: the xz file is streamed and decoded with the first
+    /// `sent` decompressed bytes dropped, so Nix receives the whole NAR once. Previously
+    /// the xz path was refused before the peer started (a 404), and had a peer stalled
+    /// on it the continuation would have aborted Nix's HTTP stream.
+    #[tokio::test]
+    async fn a_stalled_peer_body_is_continued_from_an_xz_upstream() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.xz", "xz")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.xz".into(),
+            file: xz_of(&raw),
         };
         let upstream = Arc::new(UpstreamRawNar::new(
             narinfo,

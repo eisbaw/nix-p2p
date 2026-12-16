@@ -84,6 +84,10 @@ tracing = "0.1"
 # cache.nixos.org default) is already in the tree via peer-fabric. No default features:
 # `legacy` would let the workspace decode pre-v1 zstd frames, which peer-fabric refuses.
 zstd = { version = "0.13", default-features = false }
+# xz (a large fraction of cache.nixos.org's NARs are .nar.xz): the liblzma binding, a
+# STREAMING decoder with an explicit memory limit. lzma-rs (pure Rust) is deliberately
+# NOT used: it buffers the whole NAR, which is why xz support was dropped before.
+xz2 = "0.1"
 
 [features]
 # Opt-in heap profiling for the `claim_wire_load` example (TASK-253 `just profile-ram`).
