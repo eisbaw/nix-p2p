@@ -59,18 +59,26 @@ whole mpv closure (182 paths) served 31-62 of them.
 
 ## Protocol
 
-`/nix-p2p/<scope>/lan-holdings/2` (version 2 added the custom set, TASK-341), installed only on a LAN-confined node and
+`/nix-p2p/<scope>/lan-holdings/3` (version 3 added the `store_quiet` freshness bit;
+version 2 added the custom set, TASK-341), installed only on a LAN-confined node and
 accepted only on a LAN-provenance connection (the same gate as the LAN metadata
 protocol). The publisher pushes one message per stream; the receiver answers with
 the generation it now holds:
 
 ```
-message := version:u8=2 kind:u8 generation:u64 body
+message := version:u8=3 kind:u8 generation:u64 store_quiet:u8 body
   full  := set(store hashes) set(NarHashes) set(custom store hashes)
   delta := base:u64 list(store+) list(store-) list(nar+) list(nar-) list(custom+) list(custom-)
 set     := exact (sorted u64 fingerprints) | bloom (hashes:u8, u64 words)
 ack     := generation:u64   (0: nothing held, send a full set)
 ```
+
+Mixed versions: the receive side still accepts `/lan-holdings/2`, and a version 2
+message (no quiet byte) decodes with `store_quiet` false, so a legacy peer's sets are
+used for positive routing but never trusted for absence — the ask still runs. A
+version 3 sender gets `Unsupported` from an old receiver and is retried as any peer
+that does not speak the protocol (60 s); the old receiver keeps working with its own
+logic until it upgrades.
 
 Items are 64-bit fingerprints, `blake3(domain || item)[..8]` with domain `s` for
 the 32-character store hash and `n` for the 32 raw NarHash bytes. The custom set
@@ -83,19 +91,27 @@ with an empty delta. A receiver drops a peer's holdings when it is no longer
 LAN-connected. Code: `fabric-libp2p/src/holdings.rs` (pure encodings, publisher
 and receiver state, then the stream IO).
 
-What a node advertises is exactly its pre-signed, servable map in
-`LocalLanMetadata` (admitted aliases plus static supply), derived on each tick,
-never stored twice.
+`store_quiet` is true iff the sender's `/nix/store` was unchanged (one stat per push
+tick) since the scan the pushed store set reflects. A quiet flip with unchanged sets is
+pushed as an empty delta, and the 10 s keepalive carries the current bit too, so a
+receiver holds the sender's freshness within one push tick (~200 ms).
+
+What a node advertises: its FULL store index — every `/nix/store` entry name the
+index knows, admitted or not (the store hash is the filename's 32-char prefix, so the
+fingerprint needs only the name; no `nix path-info`) — plus the admitted paths' NarHash
+and custom fingerprints, derived on each tick from `LocalLanMetadata`'s index and
+answer map, never stored twice. Covering the whole store is what makes a peer's
+"not held" trustworthy for ABSENCE once its store is quiet.
 
 A receiver bounds what it retains: one peer's stored sets at
-`MAX_HOLDINGS_BYTES_PER_PEER` (~128 KiB: 16k fingerprints, about 4x the honest
-4096-path announce budget whose worst-case full exact set is ~96 KiB) and all
-peers together at `MAX_HOLDINGS_BYTES_TOTAL` (~8 MiB at 64 peers). A push whose
+`MAX_HOLDINGS_BYTES_PER_PEER` (~2 MiB: ~130k store entries x 8 B = ~1 MiB for the full
+store index, plus the admitted-only `nar` and `custom` sets at <= 4096 paths x 8 B =
+32 KiB each, rounded up to 262k fingerprints of headroom) and all peers together at
+`MAX_HOLDINGS_BYTES_TOTAL` (~128 MiB at 64 peers). A push whose
 stored result would pass a ceiling is refused whole — nothing is applied and the
 ack is 0, the sender's existing "resend a full set" signal — so a peer cannot grow
 the receiver's memory without limit, and the receiver is never left with a
-half-applied delta. TASK-342 (raising the 4096-path announce budget) must raise
-the ceilings with the budget.
+half-applied delta.
 
 ## Where the probe is used
 
@@ -105,6 +121,12 @@ the ceilings with the budget.
   ping RTT)` (250 ms for an unmeasured peer, 0 with no candidate). The LAN request
   itself keeps running to its 20 s limit, so a 20-100 ms WireGuard peer or a busy
   one is never cut off or backed off by the RTT timeout; it races the upstream.
+* Proven-absent delegation, from memory: when no candidate holds the hash and every
+  peer the holdings ruled out pushed a store-quiet set that does not name it, the
+  delegated 404 is answered at once — nobody is asked (the peer's own rescan would
+  stat the same unchanged store and find the same names). Any not-quiet peer keeps
+  the one ask per lookup (the burst barrier: a path built <200 ms before the ask is
+  still found, because the builder's store is not quiet and its next push says so).
 * Which answer is used (TASK-341): see "Peer or upstream per NAR" below.
 * `PeerFabricRawServe::will_serve_raw_sized` decides from the pushed lists alone
   (`PeerFabric::listed_holders`; a peer that never pushed, e.g. a content-free

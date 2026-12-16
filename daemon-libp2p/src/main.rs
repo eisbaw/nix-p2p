@@ -4888,6 +4888,7 @@ Sig: k:AAAA==\n";
         fingerprints.sort_unstable();
         HoldingsMessage::Full {
             generation: 1,
+            store_quiet: false,
             store: HoldingsSet::Exact(fingerprints),
             nar: HoldingsSet::Exact(vec![]),
             custom: HoldingsSet::Exact(vec![]),

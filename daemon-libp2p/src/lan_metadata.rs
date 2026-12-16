@@ -441,6 +441,9 @@ struct StoreScan {
 struct StoreEntry {
     name: String,
     ino: u64,
+    /// Holdings fingerprint of the store hash (the 32-char name prefix), computed once
+    /// at scan so the push tick copies the index into fingerprints without rehashing.
+    fingerprint: u64,
 }
 
 /// A servable path's pre-signed narinfo and its holdings fingerprints.
@@ -693,6 +696,22 @@ impl LocalLanMetadata {
             .map(|entry| entry.name.clone())
     }
 
+    /// True iff `/nix/store`'s mtime is unchanged since the scan the pushed store index
+    /// reflects (one stat per push tick): the index then names every entry that exists,
+    /// so a "not held" from this snapshot is provable absence. A rescan in flight
+    /// (`try_lock` refused) or a failed stat answers false - the safe direction keeps
+    /// peers asking.
+    fn store_is_quiet(&self) -> bool {
+        let Ok(scan) = self.store_scan.try_lock() else {
+            return false;
+        };
+        scan.mtime.is_some_and(|scanned| {
+            std::fs::metadata(&self.store_dir)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| mtime == scanned)
+        })
+    }
+
     /// Record a path the daemon just fetched, ahead of the next store rescan.
     fn index_path(&self, name: &str) {
         let Some(hash) = indexable_name(name) else {
@@ -713,6 +732,7 @@ impl LocalLanMetadata {
                 StoreEntry {
                     name: name.to_owned(),
                     ino: meta.ino(),
+                    fingerprint: fabric_libp2p::holdings::store_fingerprint(hash),
                 },
             );
         }
@@ -976,6 +996,7 @@ impl LocalLanMetadata {
                     StoreEntry {
                         name: name.to_owned(),
                         ino: entry.ino(),
+                        fingerprint: fabric_libp2p::holdings::store_fingerprint(hash),
                     },
                 );
             }
@@ -1241,8 +1262,38 @@ impl LocalLanMetadata {
     }
 }
 
-/// What this node advertises in the LAN holdings exchange: exactly the pre-signed,
-/// servable paths (derived from the answer map, never stored twice).
+/// The pushed holdings snapshot: every `/nix/store` entry the index knows, admitted or
+/// not (the store hash is the filename's 32-char prefix, so the fingerprint needs only
+/// the name), plus the admitted paths' nar and custom fingerprints and the store
+/// freshness bit. Covering the whole store is what makes a peer's "not held"
+/// trustworthy for absence once its store is quiet.
+fn local_holdings(
+    answers: &HashMap<String, Signed>,
+    store_names: Option<&HashMap<String, StoreEntry>>,
+    store_quiet: bool,
+) -> fabric_libp2p::holdings::LocalHoldings {
+    let mut holdings = fabric_libp2p::holdings::LocalHoldings {
+        store_quiet,
+        ..Default::default()
+    };
+    if let Some(names) = store_names {
+        for entry in names.values() {
+            holdings.store.insert(entry.fingerprint);
+        }
+    }
+    for signed in answers.values() {
+        holdings.store.insert(signed.store_fingerprint);
+        holdings.nar.insert(signed.nar_fingerprint);
+        if signed.custom {
+            holdings.custom.insert(signed.store_fingerprint);
+        }
+    }
+    holdings
+}
+
+/// What this node advertises in the LAN holdings exchange: the whole store index
+/// (admitted or not) with the admitted paths' nar and custom fingerprints, derived on
+/// each tick, never stored twice.
 impl fabric_libp2p::holdings::HoldingsSource for LocalLanMetadata {
     fn holdings(&self) -> Option<fabric_libp2p::holdings::LocalHoldings> {
         if !self
@@ -1251,16 +1302,11 @@ impl fabric_libp2p::holdings::HoldingsSource for LocalLanMetadata {
         {
             return None;
         }
+        let store_quiet = self.store_is_quiet();
+        // Same lock order as `rescan_store`: the index, then the answers.
+        let names = self.store_names.lock().expect("store index poisoned");
         let answers = self.answers.lock().expect("LAN answer cache poisoned");
-        let mut holdings = fabric_libp2p::holdings::LocalHoldings::default();
-        for signed in answers.values() {
-            holdings.store.insert(signed.store_fingerprint);
-            holdings.nar.insert(signed.nar_fingerprint);
-            if signed.custom {
-                holdings.custom.insert(signed.store_fingerprint);
-            }
-        }
-        Some(holdings)
+        Some(local_holdings(&answers, names.as_ref(), store_quiet))
     }
 }
 
@@ -1547,6 +1593,17 @@ impl NarinfoSource for LanNarinfoSource {
             &skipped,
             |peer| !self.handle.peer_unusable(peer),
         ) {
+            // Store-quiet proof: every skipped peer pushed a set that names its WHOLE
+            // (unchanged) store and not this hash. The 404 is answered from memory;
+            // `ask_peers` is not even called. Any not-quiet peer (its store changed
+            // <200 ms ago, or a legacy push) keeps the ask below.
+            if provably_absent(&skipped, self.handle.lan_holdings(), hash.as_str()) {
+                tracing::debug!(
+                    hash = hash.as_str(),
+                    "no peer holds this path and every store is quiet; 404 without the ask"
+                );
+                return Ok(delegated_not_found());
+            }
             let asked = skipped.clone();
             let validate = move |bytes: &[u8]| self.validate(bytes, hash);
             let verdict = move |bytes: &[u8]| self.verdict(&asked, bytes);
@@ -1718,6 +1775,38 @@ fn delegation_applies(
     delegate && no_candidates && !skipped.is_empty() && skipped.iter().all(&mut alive)
 }
 
+/// The delegated 404: answered without asking the upstream, and marked with
+/// [`daemon_core::narinfo_cache::DELEGATED_404`] because it is a statement about current
+/// LAN holdings, not about the upstream - never negative-cached.
+fn delegated_not_found() -> UpstreamResponse {
+    let mut response = not_found();
+    response.headers.insert(
+        daemon_core::narinfo_cache::DELEGATED_404,
+        http::HeaderValue::from_static("1"),
+    );
+    response
+}
+
+/// Proven absence, no ask needed: every peer the holdings ruled out pushed a
+/// store-quiet set (its `/nix/store` was unchanged since the scan the set reflects) that
+/// does not name `hash`. The pushed store set covers every store entry, admitted or
+/// not, so such a peer's own `produce()` would stat the same unchanged store, rescan
+/// nothing and find the same names - the ask could only reconfirm the miss. A peer
+/// that is not quiet (its store changed <200 ms ago and the next push tick has not
+/// reported it, or a pre-store_quiet legacy push answers `false`) keeps the ask: the
+/// burst barrier that still finds a path built while its consumer asks.
+fn provably_absent(
+    skipped: &[PeerId],
+    holdings: &fabric_libp2p::holdings::PeerHoldings,
+    hash: &str,
+) -> bool {
+    !skipped.is_empty()
+        && skipped.iter().all(|peer| {
+            holdings.store_quiet(peer) == Some(true)
+                && holdings.may_hold_store(peer, hash) == Some(false)
+        })
+}
+
 /// The proven-absent delegation: ask the skipped peers once (holdings lag admission, so
 /// a path the peer is admitting right now answers HERE - the same retry an upstream miss
 /// runs, without paying that miss first). A valid answer is served from the LAN; none
@@ -1748,12 +1837,7 @@ async fn delegate_absent_probe(
             tracing::debug!(
                 "no peer holds or is admitting this path; Nix's upstream substituter answers it"
             );
-            let mut response = not_found();
-            response.headers.insert(
-                daemon_core::narinfo_cache::DELEGATED_404,
-                http::HeaderValue::from_static("1"),
-            );
-            Ok(response)
+            Ok(delegated_not_found())
         }
     }
 }
@@ -1970,6 +2054,136 @@ mod tests {
         assert!(!delegation_applies(true, true, &[], |_| true));
         // A frozen peer (unusable) must not be asked; the race handles it.
         assert!(!delegation_applies(true, true, &peers(), |_| false));
+    }
+
+    /// Hashes the fabric holdings tests also use: two well-formed 32-char store hashes.
+    const HELD: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+    const LATER: &str = "zyxwvsrqpnmlkjihgfdcba9876543210";
+
+    /// The pushed holdings set covers EVERY indexed store entry, admitted or not: a
+    /// never-admitted name (the store index knows it, admission has not run) is in the
+    /// set, so a peer's "not held" covers the whole store. The answers-only export
+    /// missed it, which is what made absence unprovable.
+    #[test]
+    fn the_pushed_holdings_cover_every_indexed_store_entry_admitted_or_not() {
+        let answers = HashMap::from([(
+            HELD.to_owned(),
+            Signed {
+                path: PathBuf::from(format!("/nix/store/{HELD}-admitted")),
+                nar_hash: NarHashKey::from_sha256_bytes([7; 32]),
+                bytes: Arc::from(&b"narinfo"[..]),
+                store_fingerprint: fabric_libp2p::holdings::store_fingerprint(HELD),
+                nar_fingerprint: 7,
+                custom: true,
+            },
+        )]);
+        let index = HashMap::from([(
+            LATER.to_owned(),
+            StoreEntry {
+                name: format!("{LATER}-never-admitted"),
+                ino: 1,
+                fingerprint: fabric_libp2p::holdings::store_fingerprint(LATER),
+            },
+        )]);
+        let holdings = local_holdings(&answers, Some(&index), true);
+        assert!(
+            holdings
+                .store
+                .contains(&fabric_libp2p::holdings::store_fingerprint(LATER)),
+            "a never-admitted store entry must be pushed"
+        );
+        assert!(
+            holdings
+                .store
+                .contains(&fabric_libp2p::holdings::store_fingerprint(HELD))
+        );
+        assert!(holdings.nar.contains(&7));
+        assert!(
+            holdings
+                .custom
+                .contains(&fabric_libp2p::holdings::store_fingerprint(HELD))
+        );
+        assert!(holdings.store_quiet);
+        // Without the store index the set is the servable map alone - the old,
+        // absence-untrustworthy announce.
+        assert!(
+            !local_holdings(&answers, None, true)
+                .store
+                .contains(&fabric_libp2p::holdings::store_fingerprint(LATER))
+        );
+    }
+
+    /// Store-quiet proven absence: a skipped peer whose pushed set names its whole
+    /// (unchanged) store but not the hash proves the 404, and `fetch_within` returns
+    /// before `ask_peers` is even called. A peer that is not quiet (its store changed
+    /// <200 ms ago and the next push tick has not reported it, or a pre-store_quiet
+    /// legacy push) keeps today's ask - the burst barrier that still finds a path built
+    /// while its consumer asks.
+    #[test]
+    fn a_quiet_absent_peer_proves_the_404_a_not_quiet_peer_keeps_the_ask() {
+        let holdings = fabric_libp2p::holdings::PeerHoldings::default();
+        let peer = PeerId::random();
+        let full = |generation: u64, quiet: bool| fabric_libp2p::holdings::HoldingsMessage::Full {
+            generation,
+            store_quiet: quiet,
+            store: fabric_libp2p::holdings::HoldingsSet::Exact(vec![
+                fabric_libp2p::holdings::store_fingerprint(HELD),
+            ]),
+            nar: fabric_libp2p::holdings::HoldingsSet::Exact(Vec::new()),
+            custom: fabric_libp2p::holdings::HoldingsSet::Exact(Vec::new()),
+        };
+        assert_eq!(holdings.apply(peer, full(1, true)), 1);
+        let skipped = vec![peer];
+        assert_eq!(holdings.may_hold_store(&peer, LATER), Some(false));
+        assert!(
+            provably_absent(&skipped, &holdings, LATER),
+            "a quiet peer's complete set not naming the hash is proven absence"
+        );
+        // The store changed under the pushed set: the ask still runs.
+        assert_eq!(holdings.apply(peer, full(2, false)), 2);
+        assert!(!provably_absent(&skipped, &holdings, LATER));
+        // A peer that never pushed, or no skipped peer at all: nothing is proven.
+        assert!(!provably_absent(&[PeerId::random()], &holdings, LATER));
+        assert!(!provably_absent(&[], &holdings, LATER));
+    }
+
+    /// The 404 answered from memory (and the probe's miss) carries the DELEGATED_404
+    /// mark: it states current LAN holdings, not the upstream, so it is never
+    /// negative-cached.
+    #[test]
+    fn the_proven_absent_404_is_marked_delegated() {
+        let response = delegated_not_found();
+        assert_eq!(response.status, 404);
+        assert_eq!(
+            response
+                .headers
+                .get(daemon_core::narinfo_cache::DELEGATED_404),
+            Some(&http::HeaderValue::from_static("1"))
+        );
+    }
+
+    /// The not-quiet fallback IS today's ask: the skipped peers are asked (the counter
+    /// moves), so a path a peer is admitting right now - the <200 ms lag window - still
+    /// answers through the probe.
+    #[tokio::test]
+    async fn a_not_quiet_peer_is_still_asked() {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let answer = delegate_absent_probe(
+            Duration::from_secs(2),
+            async {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            },
+            |_| None,
+            |_| LanVerdict::Use,
+        )
+        .await;
+        assert_eq!(body(answer).await, (404, Vec::new()));
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the ask future must be polled on the not-quiet path"
+        );
     }
 
     /// The delegation: a peer that does not hold the path is answered 404 at once,
