@@ -18,7 +18,7 @@
 //! with NO in-process shortcut for the byte path.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -31,7 +31,7 @@ use fabric_libp2p::{
 use peer_fabric::{
     Blake3Digest, CODEC_ZSTD, ExposureLedger, Lookup, NarServer, NarTransfer, NodeLocator,
     ResolutionPolicy, SafetyEnvelope, ServeBudget, ServeCodecPolicy, TransferError, TransportOffer,
-    TransportTag, compress_zstd,
+    TransportTag, compress_zstd, nar_dump,
 };
 use proc_supervisor::{TaskSupervisor, TaskSupervisorHandle};
 
@@ -709,6 +709,99 @@ async fn process_source_is_served_across_two_nodes() {
         content,
         "the served bytes hash to the announced content"
     );
+}
+
+/// A unique-per-run temp STORE TREE (a nested directory, an executable, a symlink - the shapes
+/// the in-process serialiser must reproduce byte for byte) and its true in-process NAR.
+fn small_store_tree() -> (PathBuf, Vec<u8>) {
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(format!("nix-p2p-store-path-serve-{suffix}"));
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(
+        root.join("payload"),
+        b"a small store tree served in process",
+    )
+    .unwrap();
+    std::fs::write(root.join("sub").join("nested"), b"nested").unwrap();
+    let exe = root.join("run");
+    std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("payload", root.join("link")).unwrap();
+    let nar = nar_dump::dump(&root, nar_dump::IN_PROCESS_MAX_BYTES).unwrap();
+    (root, nar)
+}
+
+/// The small-store-path analogue of [`process_supplier`]: an INERT [`ProbedSource::StorePath`]
+/// plan (path + verified size only - the daemon bridge's shape), so the serve path walks a
+/// real tree on a blocking worker only after admission.
+fn store_path_supplier(
+    content: Blake3Digest,
+    root: &Path,
+    declared_size: u64,
+) -> CatalogNarSupplier {
+    let root = root.to_path_buf();
+    let probe = OneProbe {
+        content,
+        declared_size,
+        make: Box::new(move || ProbedSource::StorePath(root.clone())),
+    };
+    CatalogNarSupplier::new(probe, "unused-helper")
+}
+
+/// The small-store-path analogue of [`process_source_is_served_across_two_nodes`]: a node whose
+/// supplier answers with the INERT path/size plan still serves BYTE-IDENTICAL, BLAKE3-verified
+/// bytes across a real two-node `/nar/4` fetch - the in-process dump on the blocking worker
+/// re-enters the Memory write path, so the wire contract is unchanged.
+#[tokio::test]
+async fn store_path_source_is_served_across_two_nodes() {
+    let scope = "nar-store-path";
+    let (root, body) = small_store_tree();
+    let content = Blake3Digest::from_raw_nar(&body);
+
+    let (boot, boot_addr) = start_bootstrap(scope).await;
+    let boot_peer = boot.peer_id;
+
+    // Node A serves from the inert store-path plan. The store-path production never spawns a
+    // process, but the gate still requires a supervisor handle like any serving fabric.
+    let (node_a, _addr_a) = start_listening([23u8; 32], scope).await;
+    let supervisor = TaskSupervisor::new();
+    let server = Libp2pServer::new(
+        node_a.handle.clone(),
+        Arc::new(store_path_supplier(content, &root, body.len() as u64)),
+        supervisor.handle(),
+    );
+    let _serve = server
+        .serve(ServeBudget::default())
+        .await
+        .expect("serve starts");
+    join(&node_a, boot_peer, boot_addr.clone()).await;
+
+    let (node_b, _addr_b) = start_listening([24u8; 32], scope).await;
+    let transport = wire_consumer(&node_b, &node_a, boot_peer, boot_addr.clone()).await;
+    let offer = TransportOffer::libp2p(node_a.node_id);
+
+    let bytes = transport
+        .fetch(&content, &offer, Some(body.len() as u64), &envelope())
+        .await
+        .expect("an admitted store path is dumped in process and served");
+    assert_eq!(
+        bytes, body,
+        "the served bytes are the store tree's in-process NAR"
+    );
+    assert_eq!(
+        Blake3Digest::from_raw_nar(&bytes),
+        content,
+        "the served bytes hash to the announced content"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 // -------------------------------------------------------------------------

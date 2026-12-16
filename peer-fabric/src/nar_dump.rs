@@ -1,9 +1,14 @@
-//! In-process NAR serialisation for small store paths (lan-share overhead goal, 2026-12-03).
+//! In-process NAR serialisation for small store paths (the lan-share overhead goal).
 //!
-//! Serving a store path to a LAN peer used to spawn `nix-store --dump` twice per serve (Bao
-//! outboard pass, then the streaming pass). For a small path the two process startups cost
-//! ~70-100 ms, more than a WAN round trip to cache.nixos.org, so a LAN peer was slower than
-//! the CDN. Paths up to [`IN_PROCESS_MAX_BYTES`] are now serialised here, in memory, once.
+//! Serving a store path to a LAN peer would otherwise spawn `nix-store --dump` twice per
+//! serve (Bao outboard pass, then the streaming pass). For a small path the two process
+//! startups cost more than a WAN round trip to cache.nixos.org, so a LAN peer was slower
+//! than the CDN. Paths up to [`IN_PROCESS_MAX_BYTES`] are serialised here, in memory, once.
+//! This is implementation code shared BELOW the peer-fabric seam (the `codec` precedent) so
+//! that BOTH consumers run one serialiser: the daemon's verify pass
+//! (`daemon-core::CommandNarDumper`) and a backend's serve-time production
+//! (`fabric-libp2p`'s in-process store-path source, which calls [`dump`] on a
+//! `spawn_blocking` worker only after the serve was admitted).
 //!
 //! The format is Nix's NAR ("nix-archive-1"): every token is a u64 little-endian length, the
 //! bytes, then zero padding to 8 bytes; directory entries are sorted by name bytes; a regular

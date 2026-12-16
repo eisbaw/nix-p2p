@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use daemon_core::content_id::Blake3Digest;
 use daemon_core::{
-    AvailabilityIndex, NarDumper, NarHashKey, NodeId, NullAnnounce, NullStore,
+    AvailabilityIndex, CommandNarDumper, NarDumper, NarHashKey, NodeId, NullAnnounce, NullStore,
     RegularFileNarDumper, StorePath,
 };
 use daemon_libp2p::{
@@ -22,7 +22,8 @@ use daemon_libp2p::{
     announce_store_provisions, build_libp2p_provider_source, verify_store_provisions,
 };
 use fabric_libp2p::{
-    CatalogNarSupplier, Libp2pFabric, Libp2pNarSupplier, MemoryNarSupplier, Multiaddr, NodeConfig,
+    CatalogNarSupplier, CatalogProbe, Libp2pFabric, Libp2pNarSupplier, MemoryNarSupplier,
+    Multiaddr, NodeConfig, ProbedSource,
 };
 use peer_fabric::{AnnounceBudget, DiscoveryBudget, PeerFabric, SafetyEnvelope, ServeBudget};
 
@@ -114,6 +115,82 @@ fn verify_store_provisions_accepts_verified_and_refuses_quarantined() {
 
     let _ = std::fs::remove_file(&nar_path);
     let _ = std::fs::remove_file(&mismatch_path);
+}
+
+/// Read this process's `rchar` (bytes returned by read() syscalls, from `/proc/self/io`):
+/// the observable signal of "did anything read FILE CONTENTS". `None` when the procfs
+/// counter is unavailable (the assertion that uses it then skips, mirroring the
+/// nix-store-unavailable skip).
+fn read_rchar() -> Option<u64> {
+    let io = std::fs::read_to_string("/proc/self/io").ok()?;
+    io.lines()
+        .find_map(|line| line.strip_prefix("rchar:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// INERT PROBE: planning a SMALL verified store path performs NO filesystem production - no
+/// file contents are read, and the plan is the inert path/size shape
+/// (`ProbedSource::StorePath`), not resident bytes. The dump itself runs on the SERVE path,
+/// on a blocking worker, only after admission - so a request that will be declined costs
+/// nothing.
+///
+/// MUTATION: restore the eager probe (dump at plan time) and BOTH assertions redden - the
+/// plan becomes `Memory` bytes and the `rchar` delta jumps by the payload (the payload is
+/// far larger than any incidental read, so the signal is unmistakable).
+#[test]
+fn a_small_store_path_plan_reads_no_file_contents() {
+    // A tree whose payload (1 MiB) dwarfs incidental reads, so "production happened" is
+    // unmistakable in the read-byte counter.
+    let root = unique_temp("inert-probe-tree");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("payload"), vec![7u8; 1024 * 1024]).unwrap();
+    let body =
+        daemon_core::nar_dump::dump(&root, daemon_core::nar_dump::IN_PROCESS_MAX_BYTES).unwrap();
+    let key = NarHashKey::from_raw_nar(&body);
+    let content = Blake3Digest::from_raw_nar(&body);
+
+    let index = AvailabilityIndex::open(
+        NodeId::from_bytes([0u8; 32]),
+        Arc::new(CommandNarDumper::from_path()) as Arc<dyn NarDumper>,
+        Arc::new(NullStore),
+        Arc::new(NullAnnounce),
+    )
+    .expect("index opens");
+    index
+        .register(key, StorePath::new(&root))
+        .expect("register");
+    // Verification (dump + sha256 == NarHash + reverse-map publish) runs HERE, once - the
+    // startup cost - BEFORE the probe is measured.
+    let provisions = verify_store_provisions(&index, &[key]).expect("verifies");
+    assert_eq!(provisions[0].content(), content);
+
+    let probe = Libp2pCatalogProbe::new(index.supply_catalog());
+    let baseline = read_rchar();
+    let supply = probe
+        .probe(&content)
+        .expect("the verified small store path is servable");
+    let delta = read_rchar()
+        .zip(baseline)
+        .map(|(after, before)| after - before);
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(supply.declared_size, body.len() as u64);
+    assert!(
+        matches!(supply.source, ProbedSource::StorePath(_)),
+        "a small --dump source plans as an INERT path/size plan, not resident bytes"
+    );
+    match delta {
+        None => {
+            eprintln!("/proc/self.io unavailable, skipping the file-read assertion");
+        }
+        Some(delta) => assert!(
+            delta < 128 * 1024,
+            "planning read {delta} B of file contents: the probe must be inert - production \
+             belongs to the admitted serve, so a declined request costs nothing"
+        ),
+    }
 }
 
 /// AC#1 (store path served BY the supplier, nothing at rest): once a store path is registered +

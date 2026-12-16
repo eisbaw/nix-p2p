@@ -30,7 +30,6 @@ pub mod claim;
 pub mod content_id;
 pub mod derive_ledger;
 pub mod discovery;
-pub mod nar_dump;
 pub mod nar_redirect;
 pub mod narinfo_cache;
 mod nixbase32;
@@ -68,6 +67,10 @@ pub use availability::{
 };
 pub use cacheinfo::CacheInfo;
 pub use catalog::{CorrelationStore, NarCatalog, NarMeta, NullCorrelation};
+// The in-process small-store-path NAR serialiser lives in peer-fabric (shared BELOW the
+// seam, the `codec` precedent) so a backend's serve path can run the same serialiser on a
+// blocking worker; re-exported so the historical `daemon_core::nar_dump` paths keep
+// resolving (CommandNarDumper's verify pass and the backend probe both use it).
 pub use claim::{
     BatchHoldAnswer, BatchHoldQuery, BatchHoldResponse, CLAIM_SCHEMA_VERSION, Claim,
     ClaimCodecError, ClaimSignature, HoldAnswer, HoldQuery, HoldResponse, KnownPayload,
@@ -98,6 +101,7 @@ pub use operator::{
     MechanismState, MetricLabel, OperatorContract, PeerPath, PrivacyPolicy, ResourceCaps,
     SharingProfile, StatusInputs,
 };
+pub use peer_fabric::nar_dump;
 pub use profile_budget::{
     BudgetError, ENVELOPE_MAX_INFLIGHT_NAR_BYTES, ENVELOPE_MAX_SERVE_DURATION_NS,
     ENVELOPE_MAX_SINGLE_NAR_BYTES, EXPECTED_PROFILE_BUDGET_HASH, PROFILE_BUDGET_ARTIFACT_MISSING,

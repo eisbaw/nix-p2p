@@ -18,6 +18,15 @@
 //! same type `fabric_libp2p::CatalogProbe::probe` names, so the bridge type-checks with no
 //! conversion.
 //!
+//! ## The probe is INERT
+//!
+//! A probe answers with METADATA ONLY - the verified declared size and where to regenerate
+//! from. It never produces bytes: a small store path becomes an inert
+//! [`fabric_libp2p::ProbedSource::StorePath`] plan, and the in-process dump runs on the SERVE
+//! path, on a blocking worker, only after the request was admitted and charged one
+//! regeneration - so a request that will be declined (Busy/TooLarge/unknown) costs no
+//! filesystem production.
+//!
 //! ## NO ENUMERATION preserved (PRD privacy invariant)
 //!
 //! `probe_record` is a single caller-named-digest lookup with no `list` / `iter` / `len`, and
@@ -47,8 +56,8 @@ impl CatalogProbe for Libp2pCatalogProbe {
             declared_size: record.declared_size,
             source: match record.source {
                 NarProductionSource::Process { program, args } => {
-                    match small_store_path_nar(&args, record.declared_size) {
-                        Some(bytes) => ProbedSource::Memory(std::sync::Arc::new(bytes)),
+                    match small_store_path(&args, record.declared_size) {
+                        Some(path) => ProbedSource::StorePath(path),
                         None => ProbedSource::Process { program, args },
                     }
                 }
@@ -59,18 +68,65 @@ impl CatalogProbe for Libp2pCatalogProbe {
     }
 }
 
-/// A small store path's NAR serialised in process (daemon_core::nar_dump), for a
-/// `nix-store --dump <path>` source of at most `IN_PROCESS_MAX_BYTES`. Spawning the dump
-/// twice per serve cost more than a WAN round trip for small paths. `None` keeps the process
-/// path: other programs or args, a larger NAR, an I/O error, or a size that disagrees with
-/// the declared NarSize (the declared size is what the serve gate and consumer bound on).
-fn small_store_path_nar(args: &[std::ffi::OsString], declared_size: u64) -> Option<Vec<u8>> {
+/// The store path of a SMALL `nix-store --dump <path>` source, decided from METADATA ONLY
+/// (the args shape and the declared size): the probe produces no bytes and touches no file
+/// contents, so a request that will be declined costs nothing. The serve path performs the
+/// in-process dump (the shared serialiser behind `daemon_core::nar_dump`) on a blocking
+/// worker, only after admission and one regeneration charge. `None` keeps the process path:
+/// other args, or a NAR over the in-process size bound.
+fn small_store_path(args: &[std::ffi::OsString], declared_size: u64) -> Option<std::path::PathBuf> {
     let [flag, path] = args else {
         return None;
     };
     if flag != "--dump" || declared_size > daemon_core::nar_dump::IN_PROCESS_MAX_BYTES {
         return None;
     }
-    let bytes = daemon_core::nar_dump::dump(std::path::Path::new(path), declared_size).ok()?;
-    (bytes.len() as u64 == declared_size).then_some(bytes)
+    Some(std::path::PathBuf::from(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::small_store_path;
+    use std::ffi::OsString;
+
+    /// Only the stock `--dump <path>` shape is in-process-dumpable; the decision is METADATA
+    /// ONLY, so these assert the arg/size edges WITHOUT touching any filesystem.
+    #[test]
+    fn small_store_path_is_decided_from_metadata_only() {
+        let dump = |path: &str| vec![OsString::from("--dump"), OsString::from(path)];
+        assert_eq!(
+            small_store_path(&dump("/nix/store/x"), 1),
+            Some(std::path::PathBuf::from("/nix/store/x")),
+            "a small --dump source names its store path"
+        );
+        assert_eq!(
+            small_store_path(
+                &dump("/nix/store/x"),
+                daemon_core::nar_dump::IN_PROCESS_MAX_BYTES
+            ),
+            Some(std::path::PathBuf::from("/nix/store/x")),
+            "the bound is inclusive: a NAR at exactly the in-process maximum is dumpable"
+        );
+        assert_eq!(
+            small_store_path(
+                &dump("/nix/store/x"),
+                daemon_core::nar_dump::IN_PROCESS_MAX_BYTES + 1
+            ),
+            None,
+            "a NAR over the in-process bound keeps the process path"
+        );
+        assert_eq!(
+            small_store_path(
+                &[OsString::from("--other"), OsString::from("/nix/store/x")],
+                1
+            ),
+            None,
+            "a non-dump invocation keeps the process path"
+        );
+        assert_eq!(
+            small_store_path(&[OsString::from("--dump")], 1),
+            None,
+            "a malformed invocation keeps the process path"
+        );
+    }
 }
