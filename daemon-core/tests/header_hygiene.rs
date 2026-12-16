@@ -201,11 +201,14 @@ fn raw_origin(response: &'static [u8]) -> SocketAddr {
     addr
 }
 
-/// Malformed Connection header (codex re-gate #1): a `Connection` value with an
-/// obs-text/control byte in a token - whether next to a comma OR fused into the
-/// token with no comma - is un-parseable, so the daemon FAILS CLOSED (502) rather
-/// than forward-verbatim on a parse anomaly (which leaked `X-Hop`). Both shapes
-/// must 502, and X-Hop must never be forwarded.
+/// Malformed Connection header (codex re-gate #1): a `Connection` value that is
+/// not a clean comma-separated list of TOKENS - an obs-text/control byte in a
+/// token, whether next to a comma OR fused into the token with no comma, or
+/// INTERNAL WHITESPACE inside one member (an obs-fold the parser unfolded into a
+/// space, or a whitespace-separated multi-token smuggle: `X-Hop X-Other` names no
+/// field, so a real `X-Hop` was forwarded) - is un-parseable, so the daemon FAILS
+/// CLOSED (502) rather than forward-verbatim on a parse anomaly (which leaked
+/// `X-Hop`). All shapes must 502, and X-Hop must never be forwarded.
 #[tokio::test]
 async fn malformed_connection_value_fails_closed() {
     // (a) obs-text as its own token after a comma.
@@ -218,7 +221,18 @@ async fn malformed_connection_value_fails_closed() {
         Content-Length: 2\r\n\
         Connection: X-Hop\xff\r\n\
         X-Hop: leak\r\n\r\nok";
-    for (label, response) in [("comma", comma), ("fused", fused)] {
+    // (c) INTERNAL WHITESPACE inside one comma member: two tokens fused into one
+    // (obs-fold unfolded into SP, or a plain whitespace smuggle). The member
+    // `X-Hop X-Other` names no header, so a real X-Hop survived and was forwarded.
+    let whitespace: &[u8] = b"HTTP/1.1 200 OK\r\n\
+        Content-Length: 2\r\n\
+        Connection: X-Hop X-Other\r\n\
+        X-Hop: leak\r\n\r\nok";
+    for (label, response) in [
+        ("comma", comma),
+        ("fused", fused),
+        ("whitespace", whitespace),
+    ] {
         let addr = raw_origin(response);
         let (daemon, _h) = spawn_daemon(&format!("http://{addr}")).await;
         let r = get(daemon, "/log/x").await;
@@ -270,6 +284,32 @@ async fn multi_coding_transfer_encoding_fails_closed() {
     }
 }
 
+/// An EMPTY member in the coding list (`chunked,`) is a MALFORMED list (RFC 7230
+/// §7 #rule: a sender MUST NOT generate an empty list element), not a lone
+/// `chunked`: trimming the emptiness away accepted a body whose declared framing
+/// disagrees with the list actually sent. The daemon must FAIL CLOSED (502) and
+/// never forward the body.
+#[tokio::test]
+async fn empty_transfer_encoding_member_fails_closed() {
+    let response: &[u8] = b"HTTP/1.1 200 OK\r\n\
+        Transfer-Encoding: chunked,\r\n\
+        \r\n5\r\nhello\r\n0\r\n\r\n";
+    let addr = raw_origin(response);
+    let (daemon, _h) = spawn_daemon(&format!("http://{addr}")).await;
+    let r = get(daemon, "/log/x").await;
+    assert_eq!(
+        r.status,
+        Some(502),
+        "an empty Transfer-Encoding member must fail closed, got {:?}",
+        r.status
+    );
+    assert_ne!(
+        r.body_string().trim(),
+        "hello",
+        "the daemon must NOT forward the body of a malformed coding list"
+    );
+}
+
 /// Transfer-Encoding + conflicting Content-Length (codex re-gate, RFC 7230
 /// §3.3.3): a response carrying BOTH is an ambiguous, smuggling-risk framing that
 /// hyper does not reliably de-chunk, and forwarding the upstream `Content-Length:
@@ -295,6 +335,30 @@ async fn transfer_encoding_with_conflicting_content_length_fails_closed() {
         r.body_string(),
         "he",
         "must NEVER emit the body truncated to the bogus Content-Length"
+    );
+}
+
+/// CAP BEFORE STATUS: a >2 MiB non-200 upstream response must reach the CLIENT as
+/// its TRUE status (a 404 Nix retries correctly on), never as the size-cap error
+/// (a spurious 502). RED on the old code: the narinfo fetch buffered the body
+/// under the 2 MiB cap for EVERY status, so the cap fired first and the serving
+/// layer turned it into a 502.
+#[tokio::test]
+async fn huge_non_200_narinfo_keeps_its_true_status_not_a_502() {
+    let big = vec![b'x'; 3 * 1024 * 1024];
+    let upstream = MockUpstream::start(move |_m, _p| MockResponse {
+        status: 404,
+        headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+        body: big.clone(),
+    });
+    let (daemon, _h) = spawn_daemon(&upstream.base_url()).await;
+    let r = get(daemon, "/00000000000000000000000000000000.narinfo").await;
+    assert_eq!(
+        r.status,
+        Some(404),
+        "a large non-200 body must keep its true status, got {:?} body {:?}",
+        r.status,
+        r.body_string()
     );
 }
 

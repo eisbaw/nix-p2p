@@ -164,6 +164,18 @@ const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t3";
 /// compacted, so a small cache does not rewrite its log every few installs.
 const INDEX_COMPACT_SLACK: usize = 64;
 
+/// Upper bound on ONE sidecar record's bytes: the op, separators, the 32-char
+/// store hash, a Unix-seconds stamp, a 3-char status, and a narinfo URL token
+/// (which embeds a store-path NAME, a few hundred chars at the extreme).
+const MAX_INDEX_RECORD_BYTES: usize = 512;
+
+/// Upper bound on one entry FILE's bytes: the verbatim narinfo body (bounded at
+/// [`crate::source::MAX_NARINFO_BYTES`] on every network write path) plus the
+/// frame's fixed text header. A larger `.nic` is corrupt or hostile by
+/// construction - no path this cache offers can produce one - so the read treats
+/// it as invalid rather than reading it whole.
+const MAX_ENTRY_FILE_BYTES: usize = crate::source::MAX_NARINFO_BYTES + 512;
+
 /// Injected time source, so TTL expiry is deterministic under test.
 ///
 /// A trait (not a hardcoded `SystemTime::now()`) because AC#2 requires driving a
@@ -380,6 +392,11 @@ struct Entry {
 
 /// Magic line identifying our framed entry format; a version bump invalidates
 /// old entries (they fail to parse -> treated as a miss -> refetched).
+/// The version deliberately STAYS at `1`: the one defect a bump could purge
+/// (entries installed before the framing write-time gates) is already
+/// revalidated ON READ - `Entry::decode` re-runs `is_well_formed_narinfo`, and
+/// only the BODY is ever stored, never the upstream response headers, so a
+/// cached entry cannot smuggle framing or a poisoned header set either way.
 const ENTRY_MAGIC: &str = "NIXP2P-NARINFO-CACHE\t1";
 
 impl Entry {
@@ -746,11 +763,27 @@ impl Shared {
     }
 
     /// Read + replay the sidecar log. Returns `None` (fall back to a full scan)
-    /// for ANY problem: absent file, bad magic, or a malformed line. A `None` here
+    /// for ANY problem: absent file, bad magic, a malformed line, or a file OVER
+    /// the record-count bound (which no write path can produce). A `None` here
     /// is never a wrong serve - it only forces the one-time rescan path.
     fn read_sidecar(&self) -> Option<Bookkeeping> {
-        let raw = std::fs::read(self.index_path()).ok()?;
+        let raw = match read_bounded(&self.index_path(), self.index_byte_bound()) {
+            Ok(Some(raw)) => raw,
+            _ => return None,
+        };
         replay_index(&raw)
+    }
+
+    /// The sidecar's byte bound: one record per live entry plus the compaction
+    /// slack, each at most [`MAX_INDEX_RECORD_BYTES`], plus the magic line. The
+    /// bound is derived from the RECORD format, not the narinfo bound: a sidecar
+    /// holds one short record per entry, not a narinfo, so the narinfo bound
+    /// would falsely "corrupt" a legitimately large index and force a rescan on
+    /// every start.
+    fn index_byte_bound(&self) -> usize {
+        (self.max_entries.get() + INDEX_COMPACT_SLACK) * MAX_INDEX_RECORD_BYTES
+            + INDEX_MAGIC.len()
+            + 1
     }
 
     /// Serialise the current bookkeeping as a compact log: the magic line, then one
@@ -858,8 +891,19 @@ impl Shared {
     /// file so it is refetched cleanly. Never returns a stale or partial entry.
     fn read_fresh(&self, store_hash: &str) -> Option<Entry> {
         let path = self.entry_path(store_hash)?;
-        let raw = match std::fs::read(&path) {
-            Ok(raw) => raw,
+        let raw = match read_bounded(&path, MAX_ENTRY_FILE_BYTES) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                // Larger than any entry a write path can produce: corrupt or
+                // hostile, so discard it like any corrupt entry (the next fetch
+                // repopulates cleanly) - never read it whole.
+                eprintln!(
+                    "narinfo-cache: discarding oversized entry {path:?} (> {} B); will refetch",
+                    MAX_ENTRY_FILE_BYTES
+                );
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
             Err(err) => {
                 // A missing file is a normal cache miss (silent). Any OTHER error
                 // (permissions, I/O fault on an existing file) is a real problem
@@ -1080,7 +1124,9 @@ impl Shared {
             if safe_key(store_hash).is_none() {
                 continue;
             }
-            let Ok(raw) = std::fs::read(&path) else {
+            let Ok(Some(raw)) = read_bounded(&path, MAX_ENTRY_FILE_BYTES) else {
+                // Unreadable or over the bound: an oversized entry cannot be a
+                // file the write path produced, so skip it like a corrupt one.
                 continue;
             };
             let Some(decoded) = Entry::decode(&raw) else {
@@ -1100,7 +1146,7 @@ impl Shared {
     /// Blocking core of [`CorrelationStore::meta_for_token`]: the `token -> hash`
     /// index gives a candidate store_hash, and the authoritative answer is
     /// re-parsed from the actual `.nic` on disk so it cannot drift from the bytes.
-    /// The `std::fs::read` + decode here is the disk I/O the async trait impl runs
+    /// The bounded read + decode here is the disk I/O the async trait impl runs
     /// off-worker (TASK-28).
     fn meta_for_token(&self, token: &str) -> Option<NarMeta> {
         // TTL ASYMMETRY (intentional): unlike `fetch`, correlation does NOT honour
@@ -1118,7 +1164,8 @@ impl Shared {
             .get(token)
             .cloned()?;
         let path = self.entry_path(&store_hash)?;
-        let raw = std::fs::read(&path).ok()?;
+        // Over the bound = corrupt/invalid (treated as absent), same as unreadable.
+        let raw = read_bounded(&path, MAX_ENTRY_FILE_BYTES).ok()??;
         let entry = Entry::decode(&raw)?;
         if entry.kind != EntryKind::Positive {
             return None;
@@ -1355,6 +1402,24 @@ fn safe_key(store_hash: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Read a persistent-cache file WHOLE, but never more than `bound` bytes: the
+/// file's on-disk size is checked BEFORE any read, so an oversized (corrupt or
+/// hostile) file is rejected without being read into memory at all - no
+/// unbounded `std::fs::read` on a disk-cache path. Returns `Ok(None)` for a size
+/// over the bound (the caller treats the file as absent/invalid: a miss, a
+/// rescan, a refetch - never a wrong serve), and `Err` only for real I/O
+/// problems, so the caller's existing missing/unreadable split is preserved.
+fn read_bounded(path: &Path, bound: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > bound as u64 {
+        return Ok(None);
+    }
+    let mut raw = Vec::with_capacity(len as usize);
+    std::io::Read::read_to_end(&mut file, &mut raw)?;
+    Ok(Some(raw))
 }
 
 /// Write `bytes` to a fresh tmp `path` for a following atomic rename. No fsync: a torn
@@ -2169,6 +2234,101 @@ NarSize: 40";
             .expect("body collects")
             .to_bytes()
             .to_vec()
+    }
+
+    /// Bounded cache reads: an on-disk entry file LARGER than the entry bound is
+    /// corrupt-or-hostile by construction (no write path can produce one - bodies are
+    /// capped at the narinfo bound before install), so the read treats it as ABSENT:
+    /// the fetch refetches from the inner source and the file is discarded, never
+    /// read whole. RED on the old code: the unbounded `std::fs::read` swallowed the
+    /// oversized frame and SERVED it - a >2 MiB "narinfo" padded with junk lines is
+    /// still "well-formed" (the check is size-blind), so the fetch was a poisoned
+    /// cache hit.
+    #[tokio::test]
+    async fn an_entry_file_over_the_bound_is_treated_as_absent_not_read_whole() {
+        let root = fresh_root("oversize-entry");
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let source = std::sync::Arc::new(GoodSource);
+        let cache =
+            NarinfoDiskCache::new(&root, source.clone(), std::sync::Arc::new(SystemClock)).unwrap();
+        // Warm: the real narinfo is cached on disk.
+        assert_eq!(
+            cache.fetch(&StoreHash::new(hash)).await.unwrap().status,
+            200
+        );
+        cache.settled().await;
+        let entry = root.join(format!("{hash}.nic"));
+        assert!(entry.exists());
+        // Corrupt-on-disk: replace it with a well-formed but OVERSIZED frame.
+        let mut huge = GOOD.to_vec();
+        huge.extend(std::iter::repeat_n(b'x', 3 * 1024 * 1024));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs();
+        let frame = format!(
+            "NIXP2P-NARINFO-CACHE\t1\nfetched_at\t{now}\nstatus\t200\nbody_len\t{}\n\n",
+            huge.len()
+        );
+        let mut raw = frame.into_bytes();
+        raw.extend_from_slice(&huge);
+        std::fs::write(&entry, &raw).unwrap();
+        // The next fetch must MISS (treated as absent) and serve the inner bytes,
+        // never the oversized frame; the refetch repopulates the file with the
+        // real, in-bound entry.
+        let served = cache.fetch(&StoreHash::new(hash)).await.unwrap();
+        assert_eq!(served.status, 200);
+        assert_eq!(
+            body_bytes(served).await,
+            GOOD,
+            "an over-bound entry file must be a miss served from the source"
+        );
+        cache.settled().await;
+        let size = std::fs::metadata(&entry).unwrap().len() as usize;
+        assert!(
+            size <= MAX_ENTRY_FILE_BYTES,
+            "the refetch must repopulate an in-bound entry, got {size} B"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Bounded sidecar reads: a sidecar larger than its record-count bound cannot be
+    /// a file this cache wrote, so startup UNTRUSTS it (treats it as invalid) and
+    /// rebuilds bookkeeping from the bounded `.nic` scan. RED on the old code: the
+    /// unbounded read replayed the oversized log, and the restarted cache answered
+    /// from it - here, a phantom negative whose entry file does not exist.
+    #[test]
+    fn an_oversized_sidecar_is_untrusted_and_rebuilt_from_scan() {
+        let root = fresh_root("oversize-sidecar");
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        // A hand-written sidecar whose single record pads the token column far past
+        // the byte bound. The `.nic` it names does not exist: only the sidecar claims
+        // the entry.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs();
+        let pad = "t".repeat(3 * 1024 * 1024);
+        let record = format!("+\t{hash}\t{now}\t{pad}\t404\n");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(INDEX_FILE), format!("{INDEX_MAGIC}\n{record}")).unwrap();
+        let source = std::sync::Arc::new(NoopSource);
+        let cache = NarinfoDiskCache::with_max_entries(
+            &root,
+            source,
+            std::sync::Arc::new(SystemClock),
+            NonZeroUsize::new(1).expect("cap is nonzero"),
+        )
+        .unwrap();
+        // Startup ignored the oversized sidecar: the scan found no entries, so the
+        // phantom negative does not exist (the old code replayed the oversized log
+        // and "found" it).
+        assert_eq!(
+            cache.invalidate_negatives(|h| h == hash),
+            0,
+            "an over-bound sidecar must be untrusted, not replayed"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// THE HOLDINGS-GAIN BITE. A non-delegated 404 (the upstream had no answer while
