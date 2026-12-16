@@ -2654,6 +2654,14 @@ async fn main() -> ExitCode {
                 .with_upstream_sampling(peer_fabric::transfer_stats::global(), usable_holders),
             )
         };
+    // TASK-353: a raw NAR URL whose peer fails is served from the upstream's own file.
+    // A store hash the LAN holdings prove CUSTOM has no upstream copy, so the raw-NAR
+    // upstream hedge refuses it at once (the same rule the narinfo race applies).
+    let known_custom = (!cfg.lan_trusted_public_keys.is_empty()).then(|| {
+        let handle = swarm_handle.clone().expect("validated LAN swarm");
+        Arc::new(move |hash: &str| handle.lan_holdings().known_custom_store(hash))
+            as daemon_core::raw_fallback::KnownCustom
+    });
     let run_cfg = RunConfig {
         listener,
         upstream: nar_upstream,
@@ -2685,10 +2693,10 @@ async fn main() -> ExitCode {
         // TASK-240: the observability bundle + the OPT-IN admin listener.
         observability: Some(observability),
         admin_listener,
-        // TASK-353: a raw NAR URL whose peer fails is served from the upstream's own file.
         upstream_files: Some(daemon_core::raw_fallback::UpstreamFiles {
             narinfo: upstream.clone() as Arc<dyn NarinfoSource>,
             nar: upstream.clone() as Arc<dyn NarSource>,
+            known_custom,
         }),
     };
 

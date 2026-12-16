@@ -440,7 +440,16 @@ pub struct UpstreamFiles {
     pub narinfo: Arc<dyn NarinfoSource>,
     /// Proxies the file (a redirect would hand Nix the compressed bytes).
     pub nar: Arc<dyn NarSource>,
+    /// Whether the LAN holdings prove a store hash KNOWN CUSTOM (no upstream copy):
+    /// wired by the libp2p daemon, `None` without the holdings exchange. See
+    /// [`UpstreamRawNar::with_known_custom`].
+    pub known_custom: Option<KnownCustom>,
 }
+
+/// Whether a store hash is KNOWN CUSTOM from the LAN holdings exchange: every pushed set
+/// that names it lists it custom, so the upstream has no copy (PRD: a custom path's hash
+/// stays in the pool). `None`-wired daemons (tests, no holdings exchange) never refuse.
+pub type KnownCustom = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// The raw NAR from the upstream's compressed file (module docs). As a [`NarSource`] it is the
 /// fallback behind the p2p source: a raw key is served here, any other key by `other` (the
@@ -456,6 +465,9 @@ pub struct UpstreamRawNar {
     /// Where the compressed file body's wire-rate sample is recorded (a private table in
     /// tests, so concurrent tests recording into the global one cannot bleed in).
     stats: &'static peer_fabric::transfer_stats::TransferStats,
+    /// The holdings rule that proves a store hash custom: such a path has no upstream
+    /// copy, so the upstream narinfo fetch is refused at once (a 502).
+    known_custom: Option<KnownCustom>,
 }
 
 impl UpstreamRawNar {
@@ -471,7 +483,16 @@ impl UpstreamRawNar {
             catalog,
             other,
             stats: peer_fabric::transfer_stats::global(),
+            known_custom: None,
         }
+    }
+
+    /// Refuse the upstream for a store hash the LAN holdings prove custom: it has no
+    /// upstream copy, so the request would be a pure round trip that also discloses the
+    /// custom hash. A `None` predicate (no holdings exchange) keeps the upstream hedge.
+    pub fn with_known_custom(mut self, known_custom: KnownCustom) -> Self {
+        self.known_custom = Some(known_custom);
+        self
     }
 
     /// Record the compressed file body's sample into `stats` instead of the global table
@@ -517,6 +538,24 @@ impl UpstreamRawNar {
         skip: u64,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
+        // Known custom from holdings: the upstream has no copy, so its narinfo fetch is a
+        // pure round trip that also discloses the custom hash. Refuse at once (the
+        // serving layer's 502); the LAN peer is this NAR's only source, and Nix builds
+        // the path when it cannot serve.
+        if self
+            .known_custom
+            .as_ref()
+            .is_some_and(|known| known(store_hash.as_str()))
+        {
+            eprintln!(
+                "daemon: raw NAR {want}: {} is a LAN-only custom build; \
+                 the upstream is not asked",
+                store_hash.as_str()
+            );
+            return Err(SourceError::Unreachable(
+                "custom path: no upstream copy exists (LAN holdings)".to_owned(),
+            ));
+        }
         let narinfo = self.narinfo.fetch_within(store_hash, budget).await?;
         if narinfo.status != 200 {
             eprintln!(
@@ -1150,6 +1189,47 @@ mod tests {
             Arc::new(BoundedRawPeer::new(Arc::new(peer), upstream.clone())),
             upstream,
         )
+    }
+
+    /// A raw NAR whose store path the LAN holdings prove custom never reaches the
+    /// upstream: no copy exists there, so the narinfo fetch would be a pure round trip
+    /// that also discloses the custom hash. The hedge refuses at once (the 502 Nix falls
+    /// back from), with the upstream's narinfo endpoint never asked.
+    #[tokio::test]
+    async fn a_known_custom_raw_nar_never_asks_the_upstream() {
+        let raw = b"raw nar bytes";
+        let narinfos = Arc::new(Narinfos {
+            body: None,
+            asked: Mutex::new(Vec::new()),
+        });
+        let upstream = Arc::new(
+            UpstreamRawNar::new(
+                narinfos.clone(),
+                Arc::new(Files {
+                    token: "file.nar.xz".into(),
+                    file: raw.to_vec(),
+                }),
+                catalog_for(raw),
+                Arc::new(Peer::Fails),
+            )
+            .with_known_custom(Arc::new(|hash| hash == "0123456789abcdfghijklmnpqrsvwxyz")),
+        );
+        match upstream
+            .resolve(&raw_key_for(raw), Some(raw.len() as u64))
+            .await
+        {
+            Err(SourceError::Unreachable(why)) => {
+                assert!(why.contains("custom path"), "why: {why}")
+            }
+            other => panic!(
+                "expected the custom refusal, got status {}",
+                other.map(|r| r.status).unwrap_or(0)
+            ),
+        }
+        assert!(
+            narinfos.asked.lock().unwrap().is_empty(),
+            "the upstream narinfo endpoint was never asked"
+        );
     }
 
     async fn body_of(response: UpstreamResponse) -> Result<Vec<u8>, io::Error> {

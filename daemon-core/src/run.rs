@@ -145,12 +145,18 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
     // is over its bound (TASK-353); the peer is bounded only when that fallback exists.
     let (primary, secondary): (Arc<dyn NarSource>, Arc<dyn NarSource>) = match cfg.upstream_files {
         Some(files) => {
-            let raw = Arc::new(crate::raw_fallback::UpstreamRawNar::new(
+            let mut raw = crate::raw_fallback::UpstreamRawNar::new(
                 files.narinfo,
                 files.nar,
                 catalog.clone(),
                 cfg.upstream.clone(),
-            ));
+            );
+            // The holdings rule that keeps a known-custom store hash off the upstream
+            // (PRD: a custom path's hash stays in the pool): wired by the libp2p daemon.
+            if let Some(known_custom) = files.known_custom {
+                raw = raw.with_known_custom(known_custom);
+            }
+            let raw = Arc::new(raw);
             // Holder liveness at NAR time: a holder that died between its narinfo and the
             // NAR request skips the peer grace (the upstream is hedged at once). The same
             // holdings + liveness probes the p2p source itself consults on resolve.
