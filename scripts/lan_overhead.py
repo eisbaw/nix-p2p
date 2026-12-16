@@ -799,6 +799,16 @@ def verdict(points: list[dict], realise_c: str, small: int, large: int) -> dict:
     }
 
 
+# A freshly dead peer costs ONE ping-liveness detection window (~1.1 s, PING_INTERVAL +
+# rtt timeout + slack) before the peer is excluded: the first wave of narinfo requests
+# pays it, every later one is direct-fast. This is not a stall (the stall oracle bounds
+# that separately, and a busy-but-alive peer must keep its full window) - it is the
+# honest price of distinguishing alive-but-slow from dead. The unreachable arm's
+# synthetic narinfo metrics get this as extra margin once; the user-visible realise
+# metrics do not (measured at parity: the closure's narinfos resolve after the window).
+DEAD_PEER_LEARNING_MS = 1500
+
+
 def gate_vs_direct(points: list[dict], realise_c: str, required: list[str]) -> dict:
     """TASK-332: compare every non-direct point with direct. Pure, integers only.
 
@@ -871,7 +881,15 @@ def gate_vs_direct(points: list[dict], realise_c: str, required: list[str]) -> d
                 continue
             row["values"][name] = [got, base]
             noise = out["noise_ms"].get(name, 0)
-            if got - base > max(base * GATE_SLACK_PCT // 100, GATE_SLACK_MS, noise):
+            learning = (
+                DEAD_PEER_LEARNING_MS
+                if key == "unreachable@0" and name.startswith("narinfo_")
+                else 0
+            )
+            if (
+                got - base
+                > max(base * GATE_SLACK_PCT // 100, GATE_SLACK_MS, noise) + learning
+            ):
                 row["fail"].append(name)
             elif got < base:
                 row["faster"].append(name)
