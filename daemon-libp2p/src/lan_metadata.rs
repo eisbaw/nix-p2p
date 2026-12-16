@@ -1479,7 +1479,7 @@ impl LanNarinfoSource {
                     answer = handle.fetch_lan_metadata(peer, &hash) => answer,
                     () = async {
                         loop {
-                            if watch.peer_unusable(&peer) {
+                            if watch.peer_not_answering(&peer) {
                                 break;
                             }
                             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1594,7 +1594,7 @@ impl NarinfoSource for LanNarinfoSource {
         // ask the peers the holdings ruled out once, before reporting the miss.
         let still_askable = skipped
             .iter()
-            .filter(|peer| !self.handle.peer_unusable(peer))
+            .filter(|peer| !self.handle.peer_not_answering(peer))
             .cloned()
             .collect::<Vec<_>>();
         if !still_askable.is_empty() && !matches!(&answer, Ok(r) if r.status == 200) {
