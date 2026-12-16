@@ -1547,8 +1547,11 @@ impl NarinfoSource for LanNarinfoSource {
             &skipped,
             |peer| !self.handle.peer_unusable(peer),
         ) {
+            let asked = skipped.clone();
             let validate = move |bytes: &[u8]| self.validate(bytes, hash);
-            return delegate_absent_probe(limit, self.ask_peers(hash, skipped), validate).await;
+            let verdict = move |bytes: &[u8]| self.verdict(&asked, bytes);
+            return delegate_absent_probe(limit, self.ask_peers(hash, skipped), validate, verdict)
+                .await;
         }
         // A public path (every holder says so) races the upstream from the start.
         let skip_head_start = self.holders_all_public(hash, &candidates);
@@ -1724,14 +1727,21 @@ async fn delegate_absent_probe(
     limit: Duration,
     ask: impl std::future::Future<Output = Option<Vec<u8>>>,
     validate: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    verdict: impl FnOnce(&[u8]) -> LanVerdict,
 ) -> Result<UpstreamResponse, SourceError> {
     let second = tokio::time::timeout(limit, ask).await;
     match second {
         Ok(Some(bytes)) => match validate(&bytes) {
-            Some(bytes) => {
-                tracing::info!("LAN answer from a peer whose holdings lagged");
-                Ok(lan_response(bytes))
-            }
+            Some(valid) => match verdict(&valid) {
+                // The lagged holder answers; the verdict decides whether its bytes may
+                // be served (a custom holder below --lan-min-peer-bandwidth is refused
+                // exactly as the primary race would refuse it).
+                LanVerdict::Refuse => Ok(not_found()),
+                LanVerdict::Use | LanVerdict::PreferUpstream => {
+                    tracing::info!("LAN answer from a peer whose holdings lagged");
+                    Ok(lan_response(valid))
+                }
+            },
             None => Ok(not_found()),
         },
         _ => {
@@ -1970,6 +1980,21 @@ mod tests {
             Duration::from_millis(100),
             async { Some(Vec::new()) },
             |_| None,
+            |_| LanVerdict::Use,
+        )
+        .await;
+        assert_eq!(body(answer).await, (404, Vec::new()));
+    }
+
+    /// The delegation's lagged answer gets the SAME verdict as the race: a Refuse (a
+    /// custom holder below --lan-min-peer-bandwidth) is a 404, not the LAN bytes.
+    #[tokio::test]
+    async fn a_delegated_lagged_answer_the_verdict_refuses_is_a_404() {
+        let answer = delegate_absent_probe(
+            Duration::from_secs(2),
+            async { Some(b"lan narinfo".to_vec()) },
+            |bytes| Some(bytes.to_vec()),
+            |_| LanVerdict::Refuse,
         )
         .await;
         assert_eq!(body(answer).await, (404, Vec::new()));
@@ -1987,6 +2012,7 @@ mod tests {
                 Some(b"lan narinfo".to_vec())
             },
             |bytes| Some(bytes.to_vec()),
+            |_| LanVerdict::Use,
         )
         .await;
         assert_eq!(body(answer).await, (200, b"lan narinfo".to_vec()));
