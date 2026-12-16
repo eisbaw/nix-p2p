@@ -10,7 +10,10 @@
 # daemon never starts must still boot and substitute via the fallback. That is
 # why the daemon carries an explicit `?priority=10` URL param and the upstream
 # `?priority=50` - client-side ordering that is deterministic regardless of the
-# priority a cache advertises in its nix-cache-info (ref: bmcgee.ie TIL).
+# priority a cache advertises in its nix-cache-info (ref: bmcgee.ie TIL). The
+# one exception is an upstream that IS the NixOS-default cache.nixos.org: the
+# default substituter set already names it, so the module must not add a second
+# entry (see `upstreamIsDefaultCache`).
 #
 # It consumes the flake's `packages.<system>.daemon` (= `daemon-libp2p`, crane
 # single binary, meta.mainProgram = "daemon-libp2p"); it never rebuilds the daemon. `package` is a
@@ -62,6 +65,16 @@ let
   # skips it (connection refused) and substitutes here instead. Without this an
   # additive-invariant boot would have nowhere to fall back to.
   fallbackSubstituter = "${cfg.upstream}?priority=50";
+  # EXCEPT when the upstream IS cache.nixos.org (exact HOST match, any scheme or
+  # trailing path/query): NixOS's own nix.settings default already provides that
+  # cache (priority 40), so adding our ?priority=50 copy would give Nix TWO
+  # substituters naming the SAME cache - an extra nix-cache-info fetch plus a
+  # duplicate fallback 404 on every miss. There the NixOS default IS the fallback
+  # (its advertised priority 40 still orders behind the daemon's explicit 10), so
+  # the module adds ONLY the daemon. Every other upstream keeps the explicit
+  # fallback above - the daemon-off boot invariant must not lose it.
+  upstreamIsDefaultCache =
+    builtins.match "https?://cache[.]nixos[.]org([/?#].*)?" cfg.upstream != null;
   upstreamRelayUrl = "http://127.0.0.1:${toString cfg.upstreamRelay.port}";
   daemonUpstream = if cfg.upstreamRelay.enable then upstreamRelayUrl else cfg.upstream;
   # Reject an obvious local loop before either service starts. Hostname aliases
@@ -746,10 +759,12 @@ in
     # ADDITIVE substituter wiring. These merge with the system default
     # (cache.nixos.org, priority 40); the explicit ?priority params make the
     # final ordering deterministic: daemon (10) first, fallback (50) last.
-    nix.settings.substituters = [
-      daemonSubstituter
-      fallbackSubstituter
-    ];
+    # When the upstream IS the default cache, `upstreamIsDefaultCache` drops the
+    # fallback entry (the NixOS default already names that cache exactly once),
+    # so the daemon (10) stays first and the default (40) remains the fallback.
+    nix.settings.substituters =
+      [ daemonSubstituter ]
+      ++ lib.optionals (!upstreamIsDefaultCache) [ fallbackSubstituter ];
     # Nix 2.31 otherwise aborts on a preferred cache's narinfo 5xx before
     # trying the healthy second cache. This also permits source builds after
     # substitution failures; operators may explicitly set fallback = false.

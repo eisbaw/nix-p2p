@@ -111,6 +111,8 @@ lint-script:
           - check-streaming-manifest
           - check-nixos-os-limits --self-test
           - check-nixos-os-limits
+          - check-nixos-substituters --self-test
+          - check-nixos-substituters
           - check-ci-scenarios --self-test
           - check-ci-scenarios
           - check-ci-fuzz --self-test
