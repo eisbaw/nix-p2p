@@ -4,7 +4,7 @@ title: No penalty over cache.nixos.org under host load
 status: In Progress
 assignee: []
 created_date: '2026-12-05T07:43:00Z'
-updated_date: '2026-12-16T01:41:00Z'
+updated_date: '2026-12-16T02:01:00Z'
 labels:
   - performance
 dependencies:
@@ -92,4 +92,6 @@ Quick tournaments on b0c94cd (one repeat, load 28-46): graphviz 20 ms all arms <
 Not addressed (out of scope here): RTT is not bandwidth (raw on slow low-RTT Wi-Fi); serve caps not exposed as flags; uncorrelated .nar tokens still go upstream (predates); redirect with upstreamRelay goes to the loopback relay; 302 counted by record_upstream_serve; owner rule "never slower under load" still unmet (AC#1 interleaved harness, TASK-310/353 raw-miss 404s).
 
 2026-12-16: cold none residual isolated to Nix's two-substituter processing (see evidence/task-347/RESULTS.md). Today: sampling retired + public head start off + absolute NAR URLs + in-flight narinfo sharing landed; paired cold none 122 -> 104% (mpv), 114 -> 102% (graphviz); daemon carries 0 NAR bytes and exactly 182 upstream narinfos on the no-peer path. Remaining lever: TASK-396 (trusted-absence delegation, needs the tri-state).
+
+2026-12-16 final: cold none 102% / warm 99% (mpv paired, TASK-396 landed). The residual is Nix-internal two-substituter cost; daemon-side levers are exhausted (0 NAR bytes, 182-not-more narinfos, delegation).
 <!-- SECTION:NOTES:END -->

@@ -1,9 +1,10 @@
 ---
 id: TASK-396
 title: 'Trusted-absence narinfo delegation: 404 when no holder CAN hold the path'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-16T01:41:00Z'
+updated_date: '2026-12-16T02:01:00Z'
 labels:
   - performance
   - lan-share
@@ -19,7 +20,13 @@ The last cold no-peer residual (mpv 103-105% of direct, tight rounds): Nix waits
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A path proven absent (trustworthy signal) is 404d at once; Nix's whole path then goes through the direct upstream substituter
-- [ ] #2 The holdings-lag custom case still recovers (e2e libp2p-lan-custom-build 37/37)
+- [x] #1 A path proven absent (trustworthy signal) is 404d at once; Nix's whole path then goes through the direct upstream substituter
+- [x] #2 The holdings-lag custom case still recovers (e2e libp2p-lan-custom-build 37/37)
 - [ ] #3 Paired cold mpv none at or below 100% of direct
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Landed e875b6d (5e2cc4d). AC#3 partially: paired cold mpv none 104 -> 102% [102,102,103,102,103] (load 5-7); warm none 99% (Nix's negative cache takes the daemon out of warm entirely). The remaining ~2% cold is Nix's own two-substituter bookkeeping: 182 loopback 404s + its per-path second-substituter fetch and sqlite negative inserts - not reachable from the daemon. Gates: fmt-check, clippy, cargo-test 90 suites 1265 passed 0 failed. Custom-lag semantics preserved (ask the skipped peers once, then 404); frozen peers fall back to the race (never asked); the relay profile (Nix's only substituter) keeps the race - gate is nar_redirect_allowed.
+<!-- SECTION:NOTES:END -->
