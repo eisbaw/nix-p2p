@@ -17,7 +17,11 @@
 //!   buffer the whole NAR).
 //! * Every raw response goes out through [`VerifiedRawBody`]: the bytes Nix receives (peer
 //!   prefix and upstream continuation alike) must be exactly NarSize bytes hashing to
-//!   NarHash, else the body ends with an error, never a clean EOF.
+//!   NarHash, else the body ends with an error, never a clean EOF. The response body owns
+//!   cancellation: a client hang-up drops the body channel, and every await in the
+//!   pipeline selects on that closure - the input task stops pulling its source, the
+//!   decoder's input channel closes so the blocked decoder thread ends, and no upstream
+//!   continuation is opened for a client that is gone.
 //!
 //! Privacy: the upstream is asked for the store path only after the LAN could not serve it
 //! (the peer failed, was over its bound, or no live peer lists it), the same rule as the
@@ -468,8 +472,18 @@ impl UpstreamRawNar {
     ) -> UpstreamResponse {
         let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Chunk>(CHANNEL_DEPTH);
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Chunk>(CHANNEL_DEPTH);
+        // The response body owns cancellation: the client hanging up drops `out_rx`, so
+        // `gone.closed()` fires. The input task stops pulling the upstream body and drops
+        // the decoder's input channel - a decoder blocked on its input ends at its next
+        // read instead of waiting for a send that never comes.
+        let gone = out_tx.clone();
         tokio::spawn(async move {
-            while let Some(frame) = compressed.frame().await {
+            loop {
+                let frame = tokio::select! {
+                    _ = gone.closed() => return,
+                    frame = compressed.frame() => frame,
+                };
+                let Some(frame) = frame else { return };
                 let chunk = match frame {
                     Ok(frame) => match frame.into_data() {
                         Ok(data) => Ok(data),
@@ -479,7 +493,7 @@ impl UpstreamRawNar {
                 };
                 let terminal = chunk.is_err();
                 if in_tx.send(chunk).await.is_err() || terminal {
-                    break;
+                    return;
                 }
             }
         });
@@ -572,9 +586,19 @@ impl BoundedRawPeer {
         tokio::spawn(async move {
             let mut sent: u64 = 0;
             let why = loop {
-                match tokio::time::timeout(idle, peer_body.frame()).await {
-                    Ok(None) => return,
-                    Ok(Some(Ok(frame))) => {
+                // The response body owns cancellation: the client hanging up drops the
+                // receiving end of `tx`, and the peer read selects on that closure, so a
+                // hang-up stops the body at once instead of waiting out the peer's bound.
+                let frame = tokio::select! {
+                    _ = tx.closed() => return,
+                    frame = tokio::time::timeout(idle, peer_body.frame()) => match frame {
+                        Ok(frame) => frame,
+                        Err(_) => break format!("no body bytes for {idle:?}"),
+                    },
+                };
+                match frame {
+                    None => return,
+                    Some(Ok(frame)) => {
                         if let Ok(data) = frame.into_data() {
                             sent += data.len() as u64;
                             // Past NarSize the verified body has already failed.
@@ -583,8 +607,7 @@ impl BoundedRawPeer {
                             }
                         }
                     }
-                    Ok(Some(Err(error))) => break error.to_string(),
-                    Err(_) => break format!("no body bytes for {idle:?}"),
+                    Some(Err(error)) => break error.to_string(),
                 }
             };
             drop(peer_body);
@@ -592,7 +615,12 @@ impl BoundedRawPeer {
                 "daemon: peer NAR body stopped after {sent} of {nar_size} bytes ({why}); \
                  continuing from the upstream"
             );
-            let opened = upstream.open(&key, want, nar_size, sent, None).await;
+            // A hang-up while the peer stalled opens no upstream request: the continuation
+            // too selects against the client's receiver closure.
+            let opened = tokio::select! {
+                _ = tx.closed() => return,
+                opened = upstream.open(&key, want, nar_size, sent, None) => opened,
+            };
             match opened {
                 Some(Ok(mut rest)) if rest.status == 200 => {
                     while let Some(frame) = rest.body.frame().await {
@@ -794,6 +822,36 @@ mod tests {
                 }
             } else {
                 status_only(404)
+            })
+        }
+    }
+
+    /// The upstream's file served as a channel the test feeds chunk by chunk (a transfer
+    /// held mid-flight while the test withholds the rest).
+    struct FeedingFile {
+        token: String,
+        body: Mutex<Option<tokio::sync::mpsc::Receiver<Chunk>>>,
+    }
+
+    #[async_trait]
+    impl NarSource for FeedingFile {
+        async fn resolve(
+            &self,
+            key: &NarKey,
+            _: Option<u64>,
+        ) -> Result<UpstreamResponse, SourceError> {
+            let token = match key {
+                NarKey::SignedNarHash { upstream_hint, .. } => upstream_hint.as_str(),
+                NarKey::UpstreamPath(t) => t.as_str(),
+            };
+            let body = match self.body.lock().unwrap().take() {
+                Some(rx) if token == self.token => channel_body(rx),
+                _ => return Ok(status_only(404)),
+            };
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: http::HeaderMap::new(),
+                body,
             })
         }
     }
@@ -1244,6 +1302,117 @@ mod tests {
             "{error}"
         );
         assert!(got.len() <= raw.len(), "{} bytes delivered", got.len());
+    }
+
+    /// A client hang-up mid-transfer is owned by the response body: dropping it stops the
+    /// input task (the upstream feed loses its reader) and ends the blocking decoder
+    /// thread at its next input read - both within the bound, with the upstream stalled.
+    /// Old code: the input task kept awaiting the upstream body and the decoder its input
+    /// channel until the next send, which a stalled upstream never makes (the decoder
+    /// thread then holds the runtime's blocking pool open past any bound).
+    #[test]
+    fn a_client_hang_up_ends_the_input_task_and_the_decoder() {
+        let raw = nar();
+        let (feed_tx, feed_rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar", "none")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo,
+            Arc::new(FeedingFile {
+                token: "f.nar".into(),
+                body: Mutex::new(Some(feed_rx)),
+            }),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let input_task_ended = rt.block_on(async {
+            let response = upstream
+                .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+                .await
+                .expect("served from the upstream");
+            assert_eq!(response.status, 200);
+            let mut body = response.body;
+            // Two small chunks: the decoder emits output (one verified frame reaches the
+            // client), then blocks reading its input channel while the upstream goes quiet.
+            feed_tx
+                .send(Ok(Bytes::copy_from_slice(&raw[..100])))
+                .await
+                .unwrap();
+            feed_tx
+                .send(Ok(Bytes::copy_from_slice(&raw[100..200])))
+                .await
+                .unwrap();
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .expect("a frame mid-transfer")
+                .expect("verified body")
+                .expect("data");
+            assert!(frame.data_ref().is_some_and(|d| !d.is_empty()));
+            drop(body); // the client hangs up mid-transfer
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !feed_tx.is_closed() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            true
+        });
+        // The decoder thread is the only user of the runtime's blocking pool: it ends iff
+        // the pool shuts down at once instead of waiting out the bound.
+        let shutting_down = std::time::Instant::now();
+        rt.shutdown_timeout(Duration::from_secs(2));
+        let decoder_ended = shutting_down.elapsed();
+        assert!(
+            input_task_ended,
+            "the input task kept awaiting the upstream body after the client hung up"
+        );
+        assert!(
+            decoder_ended < Duration::from_secs(1),
+            "the decoder thread did not end after the client hung up \
+             (the blocking pool waited {decoder_ended:?})"
+        );
+    }
+
+    /// A hang-up while the peer body stalls opens no upstream request: the continuation
+    /// selects against the client's receiver closure and ends the driver at once. Old code:
+    /// the stalled peer still hit its body-idle bound and the upstream was asked after the
+    /// client was gone.
+    #[tokio::test]
+    async fn a_client_hang_up_while_the_peer_stalls_opens_no_upstream_request() {
+        let raw = nar();
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(&raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo.clone(),
+            Arc::new(files),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let mut bounded = BoundedRawPeer::new(Arc::new(Peer::StallsAfter(Vec::new())), upstream);
+        bounded.body_idle = Duration::from_millis(50);
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("peer headers");
+        drop(response.body); // the client hangs up before any body byte
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            narinfo.asked.lock().unwrap().is_empty(),
+            "the upstream was asked although the client hung up"
+        );
     }
 
     #[tokio::test]
