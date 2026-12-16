@@ -250,6 +250,15 @@ impl Body for VerifiedRawBody {
     type Data = Bytes;
     type Error = io::Error;
 
+    /// Authoritative once the final verified chunk has been yielded (or the body
+    /// failed). A client that has received exactly the promised bytes may close
+    /// without one more poll; without this, hyper cancels the body before the EOF
+    /// frame and the transfer is narrated as an abort after all bytes were
+    /// delivered - a false `substitution-aborted` and a lost `substituted` line.
+    fn is_end_stream(&self) -> bool {
+        self.done && self.held.is_none()
+    }
+
     fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1153,6 +1162,35 @@ mod tests {
             raw.len().to_string().as_str()
         );
         assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    /// A client that has received exactly the promised bytes may close without one more
+    /// poll: the body is authoritatively ended at the final chunk (is_end_stream), so the
+    /// transfer completes instead of being cancelled mid-accounting (the false
+    /// `substitution-aborted` that lost the `substituted` line).
+    #[tokio::test]
+    async fn the_body_is_authoritatively_ended_at_the_final_verified_chunk() {
+        let raw = nar();
+        let response = bounded(Peer::Sends(chunks_of(&raw)), &raw)
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("headers");
+        let mut body = response.body;
+        let mut got = 0usize;
+        while let Some(frame) = body.frame().await {
+            let data = frame.expect("verified body").into_data().expect("data");
+            got += data.len();
+            if got == raw.len() {
+                assert!(
+                    body.is_end_stream(),
+                    "the final chunk ends the body authoritatively"
+                );
+            } else {
+                assert!(!body.is_end_stream(), "{got} of {} bytes", raw.len());
+            }
+        }
+        assert_eq!(got, raw.len());
+        drop(body); // the client closes after the last byte: no abort
     }
 
     /// A peer that sends exactly NarSize bytes with the wrong hash: the body ends with an
