@@ -90,3 +90,30 @@ numbers; the mpv sampling A/B and the frozen/none baselines must be re-run quiet
 Panel experiments still queued: upstream bandwidth sampling off (branch a724b04),
 no public head start (TASK-391, 13df355, gates green under load: 90 suites except
 one restart test fixed by settling the background write, a3dd362).
+
+## 2026-12-16: the cold no-peer residual, isolated experiment by experiment
+Paired cold (direct realised beside each nix-p2p run, AB/BA alternation), mpv 182 paths /
+188 MiB, upstream 46 ms / 9.3 MB/s. Each experiment below changed ONE thing on master.
+
+| experiment | upstream narinfos | paired cold none | load |
+|---|---|---|---|
+| master (sampling on, 302 NARs) | 274-306 | 114-136, median 122 | 13-18 |
+| master + sampling retired + no public head start + absolute NAR URLs (933bf94) | 230-307 | 106-121, median 107 | 6-17 |
+| + background admission off (23b9630) | 274-306 | 105-110, median 107 | 8-13 |
+| + daemon narinfo disk cache + prefetch off (934f55a) | 182 | 101-104, median 103 | 1.6-4 |
+| + prefetch off, cache on (04fdd43) | 182 | 102-106, median 104 | 2.6-7.8 |
+| + in-flight shared both directions, cache+prefetch ON (TASK-395, 5df8b33) | **182** | **103-105, median 104** | 3.7-6.2 |
+
+Mechanism checks (load-independent): nar_via_daemon = 0 bytes in every none/frozen cold run
+on 933bf94+ (the daemon carries NO NAR bytes when no peer serves); upstream narinfo fetches
+182 = exactly one per path after TASK-395 (was 274-306: the prefetcher double-fetched).
+
+What remains: Nix itself waits 0.1-1.0 s between its last narinfo and its first NAR in the
+daemon arm (direct: ~60 ms), with no requests in flight anywhere - from -vv logs and
+tcpdump this is inside Nix (queryMissing bookkeeping with TWO substituters: the daemon at
+priority 10 plus the upstream at 50; Nix opens both, per-path processing and per-cache
+sqlite rows). The narinfo phase through the daemon is at PARITY (0.6 s vs 0.58-0.6 s
+direct, from the daemon journal's NARINFO-SERVE spans). The delegation idea (404 the
+narinfo when holdings prove no holder) would remove this but is UNSAFE for the custom-lag
+case (TASK-387's holdings-lag recovery) - needs a trusted-absence tri-state first.
+Invalid runs at load >= 12 are recorded above and in the 2026-12-15 evening section.
