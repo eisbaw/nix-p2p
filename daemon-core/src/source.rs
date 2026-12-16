@@ -224,17 +224,24 @@ pub(crate) fn ascii_lower_trim(bytes: &[u8]) -> Vec<u8> {
 /// `chunked`/`identity` token (codex re-gate #2b). hyper strips only ONE final
 /// `chunked` framing, so ANY additional coding - a non-chunked token like `gzip`,
 /// OR a duplicate `chunked, chunked` - leaves a body hyper did not fully decode.
-/// The daemon fails closed on such a response (never emits a body whose declared
-/// coding disagrees with its bytes), and it must NEVER be cached (see
-/// `narinfo_cache`). Absent TE, or a lone `chunked`/`identity`, is fine.
+/// An EMPTY list member (`chunked,`) is equally rejected: it is a malformed list
+/// (RFC 7230 §7 #rule: a sender MUST NOT generate an empty element), and trimming
+/// the emptiness away would accept a body whose declared coding disagrees with
+/// the list actually sent. The daemon fails closed on such a response (never
+/// emits a body whose declared coding disagrees with its bytes), and it must
+/// NEVER be cached (see `narinfo_cache`). Absent TE, or a lone
+/// `chunked`/`identity`, is fine.
 pub(crate) fn has_unsupported_transfer_coding(headers: &HeaderMap) -> bool {
     let mut tokens = Vec::new();
     for value in headers.get_all(http::header::TRANSFER_ENCODING) {
         for tok in value.as_bytes().split(|&b| b == b',') {
             let t = ascii_lower_trim(tok);
-            if !t.is_empty() {
-                tokens.push(t);
+            if t.is_empty() {
+                // An empty member is a malformed coding list, never a lone
+                // `chunked` with trailing noise: fail closed on it.
+                return true;
             }
+            tokens.push(t);
         }
     }
     match tokens.as_slice() {
@@ -256,19 +263,24 @@ pub(crate) fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
         && headers.contains_key(http::header::CONTENT_LENGTH)
 }
 
-/// True if any `Connection` header value contains a MALFORMED token - a byte
-/// that is not a valid HTTP token char, comma, or whitespace (obs-text, control,
-/// etc.), whether or not it sits next to a comma (codex re-gate #1). We cannot
-/// know which fields such a value names, so the daemon FAILS CLOSED on it rather
-/// than forward-verbatim on a parse anomaly. A well-formed `Connection` (all
-/// token chars) is parsed normally and its listed fields stripped.
+/// True if any `Connection` header value is not a clean comma-separated list of
+/// TOKENS (RFC 7230 §6.1): split on commas, each member may carry surrounding
+/// whitespace, but a member with INTERNAL whitespace is not one token - it is two
+/// tokens fused (an obs-fold hyper already unfolded into a space, or a
+/// whitespace-separated smuggle: `X-Hop X-Other` names no field, so a real
+/// `X-Hop` would be forwarded instead of stripped). Also true for any byte that
+/// is not a token char (obs-text, control, etc.). We cannot know which fields
+/// such a value names, so the daemon FAILS CLOSED on it rather than
+/// forward-verbatim on a parse anomaly. A well-formed `Connection` (all token
+/// chars) is parsed normally and its listed fields stripped.
 pub(crate) fn connection_header_is_malformed(headers: &HeaderMap) -> bool {
     for value in headers.get_all(http::header::CONNECTION) {
-        for &b in value.as_bytes() {
-            if b == b',' || b.is_ascii_whitespace() || is_http_token_char(b) {
-                continue;
+        for member in value.as_bytes().split(|&b| b == b',') {
+            for b in ascii_lower_trim(member) {
+                if !is_http_token_char(b) {
+                    return true;
+                }
             }
-            return true;
         }
     }
     false
