@@ -174,3 +174,21 @@ PROPOSED EXCEPTION to the owner's never-slower rule, for acceptance:
 Alternative if the owner wants literal <=100% cold without protocol work: accept the batch
 ask protocol change as a task (est. a day: new wire op `metadata/2` with n hashes per
 stream, fall back to one-hash streams for older peers).
+
+## 2026-12-16: REAL-HOST live-overhead (the deployed daemon on THIS host, real cache.nixos.org)
+`just live-overhead narinfo` (texliveSmall, 40 never-requested paths) and `hitrate`, against
+the DEPLOYED nix-p2p-daemon (unit up 19 h, binary /nix/store/98fmsjf2...-daemon-libp2p-0.0.1,
+started 2026-12-15 15:02 - i.e. BEFORE every cold-path fix of this session):
+
+  narinfo, sequential: direct p50 206 ms | control 259 ms | DEPLOYED DAEMON p50 713 ms (3.5x)
+  concurrency 24:     direct p50 173 ms | control 216 ms | DEPLOYED DAEMON p50 2898 ms (17x)
+  hitrate (7d): 0 peer NARs served; 180 directory misses, 6 lookups, 6 unreachable.
+
+CONCLUSION: the deployed binary predates the session's cold-path overhaul (no delegation, no
+public-head-start removal, in-flight double-fetching, upstream sampling proxy, and the
+20 s unreachable stall). The VM/lab numbers after the fixes (parity to 102% on the worst arm)
+do NOT describe this deployment until it is rebuilt. DEPLOYMENT UPDATE IS AN OWNER ACTION:
+the unit is NixOS-generated (no sudo for the agent). Rebuild the host's nixos config with
+this flake's current master and `nixos-rebuild switch`, then re-run `just live-overhead
+narinfo` (the walk) - expected: daemon arm near the control arm. Raw logs:
+evidence/task-347/live/.

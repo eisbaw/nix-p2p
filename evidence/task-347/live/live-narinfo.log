@@ -1,0 +1,21 @@
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+"${NIX_P2P_PYTHON}/bin/python3" scripts/live_overhead.py narinfo
+warning: '--json' without '--json-format' is deprecated; please specify '--json-format 1' or '--json-format 2'. This will become an error in a future release.
+# seed=1797413482 daemon=http://127.0.0.1:18082 control-upstream=http://127.0.0.1:8083
+# texliveSmall -> /nix/store/8zbimqclwg5llq9as55g3gi8fndw2lgd-texlive-2025-r78234-final-env
+narinfo, 40 never-requested paths, sequential (ms, 200s only):
+  direct   n=40 p50=206 p90=279 max=426 sum=8601 non200=0
+  control  n=40 p50=259 p90=325 max=441 sum=10813 non200=0
+  daemon   n=40 p50=713 p90=904 max=1281 sum=30210 non200=0
+concurrency sweep (ms, 200s only):
+  daemon   P=1   reqs=8 wall=6071 ok_per_s=1 n=8 p50=780 p90=900 max=900 sum=6070 non200=0
+  control  P=1   reqs=8 wall=2113 ok_per_s=3 n=8 p50=261 p90=281 max=281 sum=2111 non200=0
+  direct   P=1   reqs=8 wall=1630 ok_per_s=4 n=8 p50=209 p90=241 max=241 sum=1627 non200=0
+  daemon   P=8   reqs=16 wall=2490 ok_per_s=6 n=16 p50=995 p90=1303 max=1490 sum=16596 non200=0
+  control  P=8   reqs=16 wall=504 ok_per_s=31 n=16 p50=227 p90=282 max=283 sum=3868 non200=0
+  direct   P=8   reqs=16 wall=431 ok_per_s=37 n=16 p50=172 p90=215 max=259 sum=2976 non200=0
+  daemon   P=24  reqs=48 wall=6770 ok_per_s=7 n=48 p50=2898 p90=3240 max=3515 sum=121388 non200=0
+  control  P=24  reqs=48 wall=582 ok_per_s=82 n=48 p50=216 p90=228 max=345 sum=10486 non200=0
+  direct   P=24  reqs=48 wall=385 ok_per_s=124 n=48 p50=173 p90=192 max=205 sum=8436 non200=0

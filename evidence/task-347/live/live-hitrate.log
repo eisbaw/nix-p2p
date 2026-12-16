@@ -1,0 +1,11 @@
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+evaluation warning: buildDepsOnly will ignore `src` when `dummySrc` is specified
+"${NIX_P2P_PYTHON}/bin/python3" scripts/live_overhead.py hitrate
+journal of nix-p2p-daemon since -7d
+  NAR fetches completed or aborted : 0
+  served by a peer (.nar, TASK-308.7 label): 0
+  provider found by lookup          : 6
+  no provider (directory miss)      : 180
+  provider found but unreachable    : 6
+  provider declined (busy)          : 0
