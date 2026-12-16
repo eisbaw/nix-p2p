@@ -188,9 +188,15 @@ fn status_only(status: u16) -> UpstreamResponse {
     }
 }
 
-/// An HTTP body fed by a channel; a terminal `Err` is delivered as a body error.
+/// An HTTP body fed by a channel. The producer ends it with the end marker
+/// ([`end_marker`]) once the final chunk is in the channel, so the body ends
+/// authoritatively at that chunk instead of at the channel's close - which a producer
+/// stuck waiting on its own source would delay (the held-back final chunk then never
+/// reaches the client, and a completed transfer is narrated as an abort). A terminal
+/// `Err` is delivered as a body error.
 struct ChannelBody {
     rx: tokio::sync::mpsc::Receiver<Chunk>,
+    ended: bool,
 }
 
 impl Body for ChannelBody {
@@ -201,15 +207,44 @@ impl Body for ChannelBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        self.get_mut()
-            .rx
-            .poll_recv(cx)
-            .map(|chunk| chunk.map(|c| c.map(Frame::data)))
+        let this = self.get_mut();
+        if this.ended {
+            return Poll::Ready(None);
+        }
+        match ready!(this.rx.poll_recv(cx)) {
+            Some(Ok(bytes)) if bytes.is_empty() => {
+                this.ended = true;
+                Poll::Ready(None)
+            }
+            Some(Ok(bytes)) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+            Some(Err(error)) => {
+                this.ended = true;
+                Poll::Ready(Some(Err(error)))
+            }
+            None => {
+                this.ended = true;
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    /// Authoritative once the end marker has been yielded (or the channel closed,
+    /// or a terminal error delivered) - a client that has received exactly the
+    /// promised bytes may close without one more poll for the EOF frame.
+    fn is_end_stream(&self) -> bool {
+        self.ended
     }
 }
 
 fn channel_body(rx: tokio::sync::mpsc::Receiver<Chunk>) -> NarBody {
-    ChannelBody { rx }.boxed()
+    ChannelBody { rx, ended: false }.boxed()
+}
+
+/// The end marker a channel-body producer sends after the final chunk (data chunks are
+/// never empty: the peer forward loop and the decode sink both skip empty frames, so an
+/// empty `Ok` is unambiguous).
+fn end_marker() -> Chunk {
+    Ok(Bytes::new())
 }
 
 /// Blocking `Read` over the compressed body chunks.
@@ -752,8 +787,16 @@ impl BoundedRawPeer {
                             }
                             sent += data.len() as u64;
                             since_bytes = tokio::time::Instant::now();
-                            // Past NarSize the verified body has already failed.
-                            if tx.send(Ok(data)).await.is_err() || sent > nar_size {
+                            // Past NarSize the verified body has already failed. At
+                            // NarSize the body is whole: mark the channel's end at the
+                            // final chunk and stop pulling the peer - a peer frozen after
+                            // its last byte would otherwise hold the final chunk hostage
+                            // to an EOF frame it never sends (and a continuation fetch
+                            // could not add anything).
+                            if tx.send(Ok(data)).await.is_err() || sent >= nar_size {
+                                if sent == nar_size {
+                                    let _ = tx.send(end_marker()).await;
+                                }
                                 return;
                             }
                         }
@@ -776,16 +819,26 @@ impl BoundedRawPeer {
             match opened {
                 Some(Ok(mut rest)) if rest.status == 200 => {
                     while let Some(frame) = rest.body.frame().await {
-                        let chunk = match frame {
+                        match frame {
                             Ok(frame) => match frame.into_data() {
-                                Ok(data) => Ok(data),
+                                Ok(data) => {
+                                    sent += data.len() as u64;
+                                    // The same rule as the peer prefix: the chunk that
+                                    // completes the promised bytes ends the body.
+                                    let whole = sent == nar_size;
+                                    if tx.send(Ok(data)).await.is_err() || whole {
+                                        if whole {
+                                            let _ = tx.send(end_marker()).await;
+                                        }
+                                        return;
+                                    }
+                                }
                                 Err(_) => continue,
                             },
-                            Err(error) => Err(error),
-                        };
-                        let terminal = chunk.is_err();
-                        if tx.send(chunk).await.is_err() || terminal {
-                            return;
+                            Err(error) => {
+                                let _ = tx.send(Err(error)).await;
+                                return;
+                            }
                         }
                     }
                 }
@@ -1571,8 +1624,12 @@ mod tests {
         assert!(got.len() < raw.len(), "{} bytes delivered", got.len());
     }
 
+    /// A peer that sends more than NarSize: the chunk completing the promised bytes is
+    /// the last one forwarded (the body ends authoritatively there), so Nix receives
+    /// exactly the promised bytes - hash-verified - and the peer's bytes past the
+    /// promise are dropped, not forwarded into a body that has already ended.
     #[tokio::test]
-    async fn a_peer_sending_more_than_nar_size_ends_in_an_error() {
+    async fn a_peer_sending_more_than_nar_size_completes_at_the_promised_bytes() {
         let raw = nar();
         let mut chunks = chunks_of(&raw);
         chunks.push(b"one byte too many".to_vec());
@@ -1580,13 +1637,59 @@ mod tests {
             .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
             .await
             .expect("headers");
-        let (got, end) = delivered(response).await;
-        let error = end.expect_err("too long");
+        assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    /// A peer that freezes after sending its last byte still ends the body there: the
+    /// channel producer marks the final chunk, so the body is authoritatively ended at
+    /// it without the EOF frame the frozen peer never sends. Old code held the final
+    /// chunk for that frame, then tried to continue from an upstream that cannot back
+    /// the NAR - a false abort after every promised byte had arrived, losing the
+    /// `substituted` line.
+    #[tokio::test]
+    async fn a_frozen_peer_who_sent_everything_still_ends_the_body() {
+        let raw = nar();
+        // The upstream cannot continue the NAR (its narinfo is a 404), so a
+        // continuation fetch can never synthesize the missing EOF frame.
+        let narinfo = Arc::new(Narinfos {
+            body: None,
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Files {
+            token: "f.nar.zst".into(),
+            file: zstd_of(&raw),
+        };
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo.clone(),
+            Arc::new(files),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let mut bounded =
+            BoundedRawPeer::new(Arc::new(Peer::StallsAfter(chunks_of(&raw))), upstream);
+        bounded.body_idle = Duration::from_millis(50);
+        let response = bounded
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("peer headers");
+        let mut body = response.body;
+        let mut got = 0usize;
+        while let Some(frame) = body.frame().await {
+            let data = frame.expect("verified body").into_data().expect("data");
+            got += data.len();
+            if got == raw.len() {
+                assert!(
+                    body.is_end_stream(),
+                    "the final chunk ends the body authoritatively"
+                );
+            }
+        }
+        assert_eq!(got, raw.len());
+        drop(body); // the client closes after the last byte: no abort
         assert!(
-            error.to_string().contains("longer than its NarSize"),
-            "{error}"
+            narinfo.asked.lock().unwrap().is_empty(),
+            "the upstream was asked although the peer sent the whole NAR"
         );
-        assert!(got.len() <= raw.len(), "{} bytes delivered", got.len());
     }
 
     /// A client hang-up mid-transfer is owned by the response body: dropping it stops the
