@@ -4,7 +4,7 @@ title: 'TASK-341 final grid: medians of 3 at low load'
 status: To Do
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
-updated_date: '2026-12-16T16:17:00Z'
+updated_date: '2026-12-16T16:38:00Z'
 labels:
   - performance
 dependencies: []
@@ -29,4 +29,6 @@ TASK-341 ACs #2-#4 need a clean run of the final code (master at a289631 or late
 2026-12-16 (partial, low load 2-6): the 1 ms leg of the final grid on the fully-merged master (evidence/task-349/20261215T150926Z, medians of 3, unpaired all-arms): direct 3014/3033; none 3601/3177 (119/104%); half 3410/2716 (113/89%); full 1976/1549 (65/51%); frozen 3436/2625 (114/86%). NOTE: the unpaired arm order + host-load drift inflates the no-peer arms (one none round had a 5 s peer-settle; rounds span 2938-3718); the PAIRED instrument (direct interleaved with each arm, AB/BA) is the controlling oracle and reads cold none 102% [101-103] (evidence/task-404-quiet) with the same code. The 20/100 ms legs and the 3x lan-overhead remain - disk was at 97% (27G) and each leg builds a new closure; queue for the next quiet+space window.
 
 2026-12-16 wg20 leg (evidence/task-349/20261216T161739Z): ran at start-load 3.0 but the host climbed to 10.5 during the run (user activity) - numbers noise-dominated (none cold 92/warm 110, half cold 137/warm 79, full cold 102/warm 91, frozen 113/99) and are RECORDED AS SUSPECT, not cited. The wg100 leg is deferred to the next quiet window per the load rule. The 1ms leg (low load) and the paired oracle (evidence/task-404-quiet: cold none 102% [101-103]) remain the citable numbers. Also note: the just variant names for this grid are small / small-wg / small-wg100 (the earlier small-lag20 attempt was a nonexistent attr).
+
+2026-12-16 wg100 leg (VALID, load 1.9->1.4; evidence/task-349/20261216T163737Z): direct 3472/2695; none 102%/94%; half 106%/136%; full 261%/322%; frozen 105%/133%. Reading: at a 100 ms shaped LAN RTT the shaped peer link is SLOWER than the 46 ms CDN, so peer chances are a net loss on this axis (full arm 261%) - this is a WAN-like remote peer, outside the local-LAN focus the goal scopes to; the no-peer arm holds the floor (102/94) even here. The frozen warm 133% is a genuine open signal: the RTT-scaled narinfo head start toward a dead-at-100ms peer costs more before the liveness cut; queue as a possible tail item if the remote-LAN lane is ever funded. Remaining for TASK-349: 3x lan-overhead (needs the rebuild first for live arms anyway) and the mpv-at-1ms paired confirmation.
 <!-- SECTION:NOTES:END -->
