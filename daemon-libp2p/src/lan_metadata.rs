@@ -1715,7 +1715,12 @@ async fn delegate_absent_probe(
             tracing::debug!(
                 "no peer holds or is admitting this path; Nix's upstream substituter answers it"
             );
-            Ok(not_found())
+            let mut response = not_found();
+            response.headers.insert(
+                daemon_core::narinfo_cache::DELEGATED_404,
+                http::HeaderValue::from_static("1"),
+            );
+            Ok(response)
         }
     }
 }
