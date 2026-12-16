@@ -16,16 +16,24 @@
 //! ## The placement obligation (frozen manifest `ac2_ac7_backpressure_inflight`)
 //!
 //! The meter charges a chunk the instant the backend hands a verified leaf into the bounded
-//! fetch->HTTP handoff, and releases it when the consumer DEQUEUES that leaf from the handoff
+//! fetch->HTTP handoff, and releases it when the consumer DEQUEUES it from the handoff
+//! (`MeteredNarStream::next_chunk`) - NOT when the HTTP client has finished consuming the bytes.
+//!
+//! ## The placement obligation (frozen manifest `ac2_ac7_backpressure_inflight`)
+//!
+//! The meter charges a chunk the instant the backend hands a verified leaf into the bounded
+//! fetch->HTTP handoff, and releases it when the consumer DEQUEUES it from the handoff
 //! (`MeteredNarStream::next_chunk`) - NOT when the HTTP client has finished consuming the bytes.
 //! Release-at-dequeue is honest for the SIZE bound this meter enforces: the handoff is a
 //! depth-bounded channel (`fabric_libp2p::nar::FETCH_OUT_CHANNEL_DEPTH`), so the charged-minus-
 //! released count is O(1 leaf) regardless of NarSize. It is NOT a claim about total resident
 //! RSS: the daemon-side `peer_source::NarStreamBody` adds one more bounded hop the meter does
-//! not see, and TEARDOWN does not release queued charges (dropping the driver aborts it and
-//! drops the channel, reclaiming the memory, without decrementing the meter). The exact
-//! meter-observed AC#2/AC#7 bound and its HEAD/disconnect release oracle are TASK-62 follow-ups;
-//! today's guarantee is size-INDEPENDENCE of the fetch->HTTP handoff, proven at clean EOF.
+//! not see. A leaf that is NEVER dequeued is released by the per-leaf DROP GUARD the libp2p
+//! backend owns (`fabric_libp2p::nar::MeteredLeaf`): destroying the stream (a HEAD that never
+//! polls the body, a downstream disconnect, a client cancellation, an aborted driver) drops
+//! the channel and the guards release their charges, so `current()` returns to 0 on teardown
+//! as well - without the guard an aborted driver would vanish with its charge and the
+//! in-flight budget would stay occupied after consumers hung up.
 //!
 //! ## What the oracle asserts (integers only - owner no-float rule)
 //!
@@ -54,11 +62,11 @@ pub const MAX_INFLIGHT_FETCH_BYTES_RAM: u64 = 4 * STREAM_CHUNK_BYTES as u64;
 /// Live count + high-water mark of raw NAR bytes held in the fetch->HTTP handoff.
 ///
 /// `charge` when a verified leaf enters the bounded handoff; `release` when the consumer
-/// DEQUEUES it (`MeteredNarStream::next_chunk`), not when the HTTP client finishes consuming.
-/// `hwm` is monotone and is the size-bound decision input; `current` returns to 0 after a
-/// CLEAN drain (every leaf dequeued). Teardown (a dropped driver) does NOT call `release` - it
-/// reclaims the queued memory by dropping the channel - so `current` need not reach 0 on a
-/// HEAD/disconnect abort; a biting HEAD/disconnect release oracle is a TASK-62 follow-up.
+/// DEQUEUES it (`MeteredNarStream::next_chunk`) or when a still-charged leaf's drop guard is
+/// destroyed at teardown, not when the HTTP client finishes consuming. `hwm` is monotone and
+/// is the size-bound decision input; `current` returns to 0 after a CLEAN drain (every leaf
+/// dequeued) AND after teardown (every charge is owned by a per-leaf drop guard in the
+/// charging backend, so a destroyed stream cannot leave bytes charged).
 ///
 /// All counters are integers (bytes). No float ever participates (owner rule).
 #[derive(Debug, Default)]
@@ -81,17 +89,19 @@ impl InflightMeter {
         self.hwm.fetch_max(now, Ordering::AcqRel);
     }
 
-    /// Record that `n` raw bytes were DEQUEUED from the in-flight handoff (the consumer pulled
-    /// the chunk via `MeteredNarStream::next_chunk`) - NOT that the HTTP client finished
-    /// consuming them, and NOT teardown (dropping the driver reclaims memory without calling
-    /// this). `current` drops; `hwm` never drops (it is the peak the size bound watches).
+    /// Record that `n` raw bytes LEFT the in-flight window: the consumer DEQUEUED the chunk
+    /// (`MeteredNarStream::next_chunk`) or the leaf's drop guard fired at teardown (the
+    /// charging backend owns every charge in a guard, so a destroyed stream releases too).
+    /// NOT a claim that the HTTP client finished consuming them. `current` drops; `hwm` never
+    /// drops (it is the peak the size bound watches).
     pub fn release(&self, n: u64) {
         self.current.fetch_sub(n, Ordering::AcqRel);
     }
 
-    /// Bytes CURRENTLY in the handoff (charged minus dequeued). Returns to 0 after a CLEAN drain
-    /// (every leaf pulled). On a teardown abort the driver is dropped WITHOUT releasing queued
-    /// charges (the channel drop reclaims the memory), so `current` need not reach 0 there.
+    /// Bytes CURRENTLY in the handoff (charged minus released). Returns to 0 after a CLEAN
+    /// drain (every leaf pulled) AND after teardown: every charge is owned by a per-leaf drop
+    /// guard in the charging backend, so destroying the stream (HEAD, disconnect, abort)
+    /// releases what it still holds.
     pub fn current(&self) -> u64 {
         self.current.load(Ordering::Acquire)
     }
