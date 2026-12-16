@@ -128,7 +128,6 @@ pub(crate) fn ensure_child_subreaper() -> Result<(), ProcessJobError> {
 #[derive(Default)]
 struct LaunchState {
     cancelled: bool,
-    pgid: Option<Pid>,
 }
 
 struct CompletionState {
@@ -147,16 +146,17 @@ struct ProcessJobControl {
 
 impl ProcessJobControl {
     fn cancel(&self) {
-        let pgid = {
-            let mut launch = match self.launch.lock() {
-                Ok(launch) => launch,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            launch.cancelled = true;
-            launch.pgid
-        };
-        if let Some(pgid) = pgid {
-            let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+        // REQUEST, never signal. Only the OWNING worker thread signals the process
+        // group, via the `OwnedProcessGroup` it owns - its PGID never crosses to
+        // another thread. Signalling a PGID copied out here raced the worker's reap:
+        // the worker could reap the group and the OS could reuse the ID for an
+        // unrelated process group before this kill ran. The worker's supervision
+        // loop polls this flag at most every ~1 ms and performs the kill itself, so a
+        // cancelled job is killed promptly by its owner - and a ticket dropped after
+        // the worker retired the group can signal nothing at all.
+        match self.launch.lock() {
+            Ok(mut launch) => launch.cancelled = true,
+            Err(poisoned) => poisoned.into_inner().cancelled = true,
         }
         self.completion_changed.notify_all();
     }
@@ -638,6 +638,65 @@ fn maybe_panic_after_spawn(label: &str) {
     panic!("deterministic panic after process-group publication");
 }
 
+/// A one-shot barrier a test arms for a specific job label; the worker parks at
+/// [`maybe_park_after_spawn`] - the instant it has taken SOLE ownership of the fresh
+/// process group but is not yet running its supervision loop (the only legal
+/// signaller). This gives a test a deterministic window in which a cancel is
+/// requested while the owner provably cannot act on it yet.
+#[cfg(test)]
+struct PostSpawnPark {
+    label: String,
+    reached: std::sync::mpsc::SyncSender<()>,
+    proceed: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static POST_SPAWN_PARK: Mutex<Option<PostSpawnPark>> = Mutex::new(None);
+
+/// Arm the post-spawn park for `label`. Returns `(reached_rx, proceed_tx)`: the worker
+/// sends on `reached` when it parks; the test then does its work (e.g. cancels) and
+/// sends on `proceed` to release the worker.
+#[cfg(test)]
+fn arm_post_spawn_park(
+    label: impl Into<String>,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::sync_channel(1);
+    let mut park = match POST_SPAWN_PARK.lock() {
+        Ok(park) => park,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    assert!(park.is_none(), "post-spawn park already armed");
+    *park = Some(PostSpawnPark {
+        label: label.into(),
+        reached: reached_tx,
+        proceed: proceed_rx,
+    });
+    (reached_rx, proceed_tx)
+}
+
+#[cfg(test)]
+fn maybe_park_after_spawn(label: &str) {
+    let parked = {
+        let mut park = match POST_SPAWN_PARK.lock() {
+            Ok(park) => park,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match park.as_ref() {
+            Some(armed) if armed.label == label => park.take(),
+            _ => None,
+        }
+    };
+    if let Some(armed) = parked {
+        // Announce sole ownership of the fresh group, then block until released.
+        let _ = armed.reached.send(());
+        let _ = armed.proceed.recv();
+    }
+}
+
 fn run_worker(
     control: Arc<ProcessJobControl>,
     spec: ProcessJobSpec,
@@ -655,13 +714,9 @@ fn run_worker(
             control.label
         )))
     });
-    // Clear the published PGID before making completion observable. A result
-    // ticket is dropped by its waiter; leaving the numeric PGID behind would
-    // let that harmless Drop signal an unrelated, newly-reused process group.
-    match control.launch.lock() {
-        Ok(mut launch) => launch.pgid = None,
-        Err(poisoned) => poisoned.into_inner().pgid = None,
-    }
+    // The PGID was never published to another thread (the worker is the sole
+    // signaller), so there is nothing to retire here: nothing a dropped result
+    // ticket could signal, not even a reused process-group ID.
     if let Some(registry) = registry.as_ref()
         && let Err(error) = &result
         && error.report_to_registry
@@ -712,10 +767,11 @@ fn run_worker_inner(
     #[cfg(test)]
     maybe_block_before_launch(&control.label);
 
-    // Serializes cancel-vs-spawn publication. A cancel before this lock prevents
-    // spawn; a cancel after it observes the published PGID and sends SIGKILL.
+    // Serializes cancel-vs-spawn. A cancel before this lock prevents spawn; a cancel
+    // after it is turned into a group SIGKILL by the OWNER's supervision loop (the
+    // worker is the only thread that signals a process group - see [`ProcessJobControl::cancel`]).
     let mut owned = {
-        let mut launch = control
+        let launch = control
             .launch
             .lock()
             .map_err(|_| ProcessJobError::operational("process-job launch mutex poisoned"))?;
@@ -756,18 +812,17 @@ fn run_worker_inner(
                 control.label
             ))
         })?;
-        // Construct the owner before publishing the PGID. `from_child` is
+        // Construct the owner the instant the child exists. `from_child` is
         // infallible for an OS-spawned child, leaving no post-spawn error path
-        // on which bare `Child::drop` could detach it.
-        let owned = OwnedProcessGroup::new(child);
-        launch.pgid = Some(owned.pgid);
-        owned
+        // on which bare `Child::drop` could detach it, and keeping the group's
+        // PGID worker-private for the whole lifecycle.
+        OwnedProcessGroup::new(child)
     };
 
     // The live Child + PGID owner intentionally lives OUTSIDE this closure.
-    // Any panic after publication returns here while the sole waiter is still
-    // available for explicit cleanup; only then may run_worker clear the PGID,
-    // publish completion, or remove the registry entry.
+    // Any panic after spawn returns here while the sole waiter is still
+    // available for explicit cleanup; only then may run_worker publish
+    // completion or remove the registry entry.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         #[cfg(test)]
         maybe_panic_after_spawn(&control.label);
@@ -795,6 +850,8 @@ fn supervise_owned_process_group(
     owned: &mut OwnedProcessGroup,
 ) -> Result<ProcessJobOutput, ProcessJobError> {
     let pgid = owned.pgid;
+    #[cfg(test)]
+    maybe_park_after_spawn(&control.label);
     let mut failures = FailureLatch::default();
     let mut stdout = owned.child.stdout.take();
     let mut stderr = owned.child.stderr.take();
@@ -1206,6 +1263,89 @@ mod tests {
             !marker.exists(),
             "a declined pre-spawn gate must prevent the subprocess spawn entirely"
         );
+    }
+
+    /// The stale-PGID race closer: `cancel()` must only REQUEST termination - the owning
+    /// worker thread is the sole signaller, and no bare PGID ever crosses to the cancelling
+    /// thread. Deterministic interleave: the worker parks the instant it owns the fresh
+    /// process group (its supervision loop provably cannot run), the test waits for the
+    /// group leader to publish its PID, cancels, and proves the group is STILL ALIVE - no
+    /// out-of-band signal raced the parked owner. Releasing the worker then proves the
+    /// request IS honoured: the loop kills the group and the job completes. OLD SHAPE
+    /// (cancel() copied `launch.pgid` and signalled it outside the lock) reddens the first
+    /// assertion: the cancel kills the live group even though its owner is parked - and
+    /// that same out-of-band signal, interleaved with the owner's reap instead of a park,
+    /// can land on a REUSED process-group ID.
+    #[test]
+    fn a_cancel_only_requests_the_owner_worker_is_the_sole_signaller() {
+        let label = "cancel-only-requests-owner-signals";
+        let (reached_rx, proceed_tx) = arm_post_spawn_park(label);
+        let pidfile = unique_marker("sole-signaller-leader-pid");
+        let _ = std::fs::remove_file(&pidfile);
+
+        let registry = ProcessJobRegistry::default();
+        let job = registry
+            .start(
+                label,
+                ProcessJobSpec {
+                    program: PathBuf::from("sh"),
+                    args: vec![
+                        OsString::from("-c"),
+                        OsString::from(format!("echo $$ > {}; sleep 60", pidfile.display())),
+                    ],
+                    environment: Vec::new(),
+                    stdout_limit: Some(1024),
+                    stderr_limit: 1024,
+                },
+            )
+            .expect("start job");
+
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker parked owning the fresh process group");
+        let leader = loop {
+            match std::fs::read_to_string(&pidfile) {
+                Ok(raw) if !raw.trim().is_empty() => break raw.trim().to_string(),
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        // The spawned shell IS the process-group leader (spawn uses process_group(0)).
+        // A killed-but-unreaped leader is a ZOMBIE whose /proc entry still exists, so
+        // "alive" means: present AND not in state Z.
+        let leader_alive = || {
+            std::fs::read_to_string(format!("/proc/{leader}/stat"))
+                .ok()
+                // The comm field may contain spaces/parens; the state char follows the last ')'.
+                .and_then(|stat| stat.rsplit(')').next().map(|fields| fields.to_string()))
+                .and_then(|fields| fields.split(' ').nth(1).map(|state| state != "Z"))
+                .unwrap_or(false)
+        };
+        assert!(
+            leader_alive(),
+            "the group leader is running while its owner is parked"
+        );
+
+        // THE BITE: cancel while the sole signaller provably cannot act. The group must
+        // survive - no other thread may signal the group's ID out of band.
+        job.cancel();
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            leader_alive(),
+            "cancel() must only request; the parked owner worker is the sole signaller"
+        );
+
+        // The request IS honoured once the owner runs: kill, reap, completion.
+        let _ = proceed_tx.send(());
+        let output = job
+            .wait()
+            .expect("job completes after the owner acts on the cancel");
+        assert!(!output.status.success());
+        assert!(
+            !leader_alive(),
+            "the owner worker kills the group once it observes the cancel"
+        );
+
+        let _ = std::fs::remove_file(&pidfile);
     }
 
     /// TASK-297 HIGH-A (positive control): an ADMITTING pre-spawn gate is consulted EXACTLY once and
