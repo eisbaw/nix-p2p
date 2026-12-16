@@ -4,6 +4,7 @@ title: 'TASK-341 final grid: medians of 3 at low load'
 status: To Do
 assignee: []
 created_date: '2026-12-05T02:16:00Z'
+updated_date: '2026-12-16T15:10:00Z'
 labels:
   - performance
 dependencies: []
@@ -21,3 +22,9 @@ TASK-341 ACs #2-#4 need a clean run of the final code (master at a289631 or late
 - [ ] #1 Grid recorded with host load per run
 - [ ] #2 TASK-341 ACs ticked or the failing ones named with numbers
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-16 (partial, low load 2-6): the 1 ms leg of the final grid on the fully-merged master (evidence/task-349/20261215T150926Z, medians of 3, unpaired all-arms): direct 3014/3033; none 3601/3177 (119/104%); half 3410/2716 (113/89%); full 1976/1549 (65/51%); frozen 3436/2625 (114/86%). NOTE: the unpaired arm order + host-load drift inflates the no-peer arms (one none round had a 5 s peer-settle; rounds span 2938-3718); the PAIRED instrument (direct interleaved with each arm, AB/BA) is the controlling oracle and reads cold none 102% [101-103] (evidence/task-404-quiet) with the same code. The 20/100 ms legs and the 3x lan-overhead remain - disk was at 97% (27G) and each leg builds a new closure; queue for the next quiet+space window.
+<!-- SECTION:NOTES:END -->
