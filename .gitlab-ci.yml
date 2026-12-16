@@ -126,6 +126,8 @@ lint-script:
           - check-ci-scenarios
           - check-ci-fuzz --self-test
           - check-ci-fuzz
+          - check-proptest-cases --self-test
+          - check-proptest-cases
   script:
     # Unquoted on purpose: an entry is a script name plus its arguments.
     - nix develop -c just script $SCRIPT
@@ -258,6 +260,7 @@ prop:
       - PROP_CRATE:
           - daemon-core
           - peer-fabric
+          - fabric-libp2p
   script:
     - nix develop -c just prop "$PROP_CRATE"
 

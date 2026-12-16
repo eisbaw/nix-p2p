@@ -2897,4 +2897,444 @@ NarSize: 40";
 
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    // ---- Stateful / sequence property tests (honour PROPTEST_CASES) ---------
+
+    struct TempCacheDir(PathBuf);
+
+    impl TempCacheDir {
+        fn new(tag: &str) -> Self {
+            Self(fresh_root(tag))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempCacheDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct StepClock(AtomicU64);
+
+    impl StepClock {
+        fn new(start: u64) -> Self {
+            Self(AtomicU64::new(start))
+        }
+        fn tick(&self) -> u64 {
+            self.0.fetch_add(1, Ordering::Relaxed) + 1
+        }
+    }
+
+    impl Clock for StepClock {
+        fn now_unix_secs(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    struct ScriptedNarinfoSource {
+        responses: Mutex<HashMap<String, Option<Vec<u8>>>>,
+        asks: AtomicU64,
+    }
+
+    impl ScriptedNarinfoSource {
+        fn new() -> Self {
+            Self {
+                responses: Mutex::new(HashMap::new()),
+                asks: AtomicU64::new(0),
+            }
+        }
+        fn set(&self, hash: &str, body: Option<Vec<u8>>) {
+            self.responses
+                .lock()
+                .unwrap()
+                .insert(hash.to_string(), body);
+        }
+        fn asks(&self) -> u64 {
+            self.asks.load(Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait]
+    impl NarinfoSource for ScriptedNarinfoSource {
+        async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+            self.asks.fetch_add(1, Ordering::Relaxed);
+            let answer = self
+                .responses
+                .lock()
+                .unwrap()
+                .get(hash.as_str())
+                .cloned()
+                .flatten();
+            match answer {
+                Some(body) => Ok(UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: crate::body::full(bytes::Bytes::from(body)),
+                }),
+                None => Ok(UpstreamResponse {
+                    status: 404,
+                    headers: http::HeaderMap::new(),
+                    body: crate::body::empty(),
+                }),
+            }
+        }
+    }
+
+    fn narinfo_body_for(hash: &str, rev: u64) -> Vec<u8> {
+        format!(
+            "StorePath: /nix/store/{hash}-pkg-{rev}\n\
+URL: nar/{hash}-{rev}.nar.xz\n\
+Compression: xz\n\
+FileHash: sha256:0000{rev:04x}\n\
+FileSize: {}\n\
+NarHash: sha256:1b2c3d{rev:04x}\n\
+NarSize: {}\n\
+References: \n\
+Sig: k:AAAA{rev}==\n",
+            100 + rev,
+            4096 + rev
+        )
+        .into_bytes()
+    }
+
+    #[derive(Debug, Clone)]
+    enum SidecarFault {
+        Clean,
+        Missing,
+        TruncatePercent(u8),
+        CorruptBytes(Vec<u8>),
+    }
+
+    #[derive(Debug, Clone)]
+    enum CacheOp {
+        InstallPositive(usize),
+        InstallNegative(usize),
+        Lookup(usize),
+        InvalidateNegative(usize),
+        InvalidateAllNegatives,
+        Restart(SidecarFault),
+        PlantOversized(usize, u64),
+    }
+
+    fn cache_op_strategy() -> impl proptest::strategy::Strategy<Value = CacheOp> {
+        use proptest::prelude::*;
+        let fault = prop_oneof![
+            2 => Just(SidecarFault::Clean),
+            2 => Just(SidecarFault::Missing),
+            3 => (0u8..=100).prop_map(SidecarFault::TruncatePercent),
+            3 => prop::collection::vec(any::<u8>(), 0..64).prop_map(SidecarFault::CorruptBytes),
+        ];
+        prop_oneof![
+            4 => (0usize..6).prop_map(CacheOp::InstallPositive),
+            4 => (0usize..6).prop_map(CacheOp::InstallNegative),
+            3 => (0usize..6).prop_map(CacheOp::Lookup),
+            3 => (0usize..6).prop_map(CacheOp::InvalidateNegative),
+            1 => Just(CacheOp::InvalidateAllNegatives),
+            3 => fault.prop_map(CacheOp::Restart),
+            2 => (0usize..6, 1u64..=10_000_000).prop_map(|(i, extra)| CacheOp::PlantOversized(i, extra)),
+        ]
+    }
+
+    #[test]
+    fn prop_read_bounded_enforces_exact_bound_and_skips_oversized() {
+        use proptest::prelude::*;
+        let strategy = (
+            0usize..=2048,
+            prop::collection::vec(any::<u8>(), 0..=2500),
+            1u64..=100_000_000,
+        );
+        crate::prop_support::runner()
+            .run(&strategy, |(bound, payload, sparse_extra)| {
+                let dir = TempCacheDir::new("prop-bounded");
+                std::fs::create_dir_all(dir.path()).unwrap();
+
+                let exact = dir.path().join("exact.nic");
+                std::fs::write(&exact, &payload).unwrap();
+                let got = read_bounded(&exact, bound).unwrap();
+                if payload.len() <= bound {
+                    prop_assert_eq!(got, Some(payload));
+                } else {
+                    prop_assert_eq!(got, None);
+                }
+
+                // A sparse file past MAX_ENTRY_FILE_BYTES is rejected by metadata length
+                // before any byte is read into memory.
+                let huge = dir.path().join("huge.nic");
+                let file = std::fs::File::create(&huge).unwrap();
+                file.set_len(MAX_ENTRY_FILE_BYTES as u64 + sparse_extra)
+                    .unwrap();
+                drop(file);
+                prop_assert_eq!(read_bounded(&huge, MAX_ENTRY_FILE_BYTES).unwrap(), None);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_narinfo_cache_stateful_sequences_and_restart() {
+        use proptest::prelude::*;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let strategy = (
+            2usize..=6,
+            prop::collection::vec(cache_op_strategy(), 1..=25),
+        );
+        crate::prop_support::runner()
+            .run(&strategy, |(cap, ops)| {
+                let dir = TempCacheDir::new("prop-stateful");
+                let keys: Vec<String> = (0..6).map(key_n).collect();
+                let source = std::sync::Arc::new(ScriptedNarinfoSource::new());
+                let clock = std::sync::Arc::new(StepClock::new(10_000));
+                let mut cache = NarinfoDiskCache::with_max_entries(
+                    dir.path(),
+                    source.clone(),
+                    clock.clone(),
+                    NonZeroUsize::new(cap).unwrap(),
+                )
+                .unwrap();
+
+                // Track live positive bodies on disk and hashes whose negative was
+                // explicitly invalidated (and not yet re-cached as 404).
+                let mut live_positives: HashMap<String, Vec<u8>> = HashMap::new();
+                let mut invalidated_negatives: BTreeSet<String> = BTreeSet::new();
+                let mut live_negatives: BTreeSet<String> = BTreeSet::new();
+                let mut rev = 1u64;
+
+                rt.block_on(async {
+                    for op in ops {
+                        match op {
+                            CacheOp::InstallPositive(idx) => {
+                                let hash = &keys[idx];
+                                clock.tick();
+                                rev += 1;
+                                let body = narinfo_body_for(hash, rev);
+                                source.set(hash, Some(body.clone()));
+                                let before_asks = source.asks();
+                                let resp = cache.fetch(&StoreHash::new(hash)).await.unwrap();
+                                cache.settled().await;
+                                let asked = source.asks() > before_asks;
+                                if let Some(expected_body) = live_positives.get(hash) {
+                                    // Already cached positive: must serve verbatim from disk without asking upstream.
+                                    prop_assert!(!asked, "cached positive must not re-ask upstream");
+                                    prop_assert_eq!(resp.status, 200);
+                                    prop_assert_eq!(&body_bytes(resp).await, expected_body);
+                                } else if !asked {
+                                    // Served from a cached negative; must NOT be an invalidated negative.
+                                    prop_assert!(!invalidated_negatives.contains(hash));
+                                    prop_assert_eq!(resp.status, 404);
+                                } else {
+                                    prop_assert_eq!(resp.status, 200);
+                                    prop_assert_eq!(body_bytes(resp).await, body.clone());
+                                    live_positives.insert(hash.clone(), body);
+                                    live_negatives.remove(hash);
+                                    invalidated_negatives.remove(hash);
+                                }
+                            }
+                            CacheOp::InstallNegative(idx) => {
+                                let hash = &keys[idx];
+                                clock.tick();
+                                source.set(hash, None);
+                                let before_asks = source.asks();
+                                let resp = cache.fetch(&StoreHash::new(hash)).await.unwrap();
+                                cache.settled().await;
+                                let asked = source.asks() > before_asks;
+                                if let Some(expected_body) = live_positives.get(hash) {
+                                    prop_assert!(!asked);
+                                    prop_assert_eq!(resp.status, 200);
+                                    prop_assert_eq!(&body_bytes(resp).await, expected_body);
+                                } else {
+                                    prop_assert_eq!(resp.status, 404);
+                                    if asked {
+                                        live_negatives.insert(hash.clone());
+                                        invalidated_negatives.remove(hash);
+                                    } else {
+                                        prop_assert!(!invalidated_negatives.contains(hash));
+                                    }
+                                }
+                            }
+                            CacheOp::Lookup(idx) => {
+                                let hash = &keys[idx];
+                                rev += 1;
+                                let fresh = narinfo_body_for(hash, rev);
+                                source.set(hash, Some(fresh.clone()));
+                                let before_asks = source.asks();
+                                let resp = cache.fetch(&StoreHash::new(hash)).await.unwrap();
+                                cache.settled().await;
+                                let asked = source.asks() > before_asks;
+                                if invalidated_negatives.contains(hash) {
+                                    // An invalidated negative must NEVER be served as a cached 404.
+                                    prop_assert!(
+                                        asked,
+                                        "invalidated negative must consult upstream, never serve cached 404"
+                                    );
+                                    prop_assert_eq!(resp.status, 200);
+                                    prop_assert_eq!(body_bytes(resp).await, fresh.clone());
+                                    live_positives.insert(hash.clone(), fresh);
+                                    invalidated_negatives.remove(hash);
+                                } else if let Some(expected_body) = live_positives.get(hash) {
+                                    prop_assert!(!asked);
+                                    prop_assert_eq!(resp.status, 200);
+                                    prop_assert_eq!(&body_bytes(resp).await, expected_body);
+                                } else if asked {
+                                    prop_assert_eq!(resp.status, 200);
+                                    prop_assert_eq!(body_bytes(resp).await, fresh.clone());
+                                    live_positives.insert(hash.clone(), fresh);
+                                    live_negatives.remove(hash);
+                                } else {
+                                    prop_assert_eq!(resp.status, 404);
+                                }
+                            }
+                            CacheOp::InvalidateNegative(idx) => {
+                                let hash = &keys[idx];
+                                let dropped = cache.invalidate_negatives(|h| h == hash);
+                                if live_positives.contains_key(hash) {
+                                    prop_assert_eq!(
+                                        dropped,
+                                        0,
+                                        "invalidate_negatives must never drop a positive entry"
+                                    );
+                                }
+                                if dropped > 0 {
+                                    live_negatives.remove(hash);
+                                    invalidated_negatives.insert(hash.clone());
+                                    // Verify immediately on disk: the negative file is gone.
+                                    let entry_path = dir.path().join(format!("{hash}.nic"));
+                                    prop_assert!(!entry_path.exists());
+                                }
+                            }
+                            CacheOp::InvalidateAllNegatives => {
+                                let dropped = cache.invalidate_all_negatives();
+                                if dropped > 0 {
+                                    for hash in std::mem::take(&mut live_negatives) {
+                                        if !dir.path().join(format!("{hash}.nic")).exists() {
+                                            invalidated_negatives.insert(hash);
+                                        }
+                                    }
+                                }
+                                // Every live positive on disk must remain untouched.
+                                for hash in live_positives.keys() {
+                                    prop_assert!(
+                                        dir.path().join(format!("{hash}.nic")).exists(),
+                                        "invalidate_all_negatives must not delete positives"
+                                    );
+                                }
+                            }
+                            CacheOp::PlantOversized(idx, extra) => {
+                                let hash = &keys[idx];
+                                let entry_path = dir.path().join(format!("{hash}.nic"));
+                                let file = std::fs::File::create(&entry_path).unwrap();
+                                file.set_len(MAX_ENTRY_FILE_BYTES as u64 + extra).unwrap();
+                                drop(file);
+                                live_positives.remove(hash);
+                                live_negatives.remove(hash);
+                                // Bounded disk read must reject the oversized file and refetch.
+                                rev += 1;
+                                let fresh = narinfo_body_for(hash, rev);
+                                source.set(hash, Some(fresh.clone()));
+                                let before_asks = source.asks();
+                                let resp = cache.fetch(&StoreHash::new(hash)).await.unwrap();
+                                cache.settled().await;
+                                prop_assert!(
+                                    source.asks() > before_asks,
+                                    "oversized entry file must miss to upstream, never be served"
+                                );
+                                prop_assert_eq!(resp.status, 200);
+                                prop_assert_eq!(body_bytes(resp).await, fresh.clone());
+                                let new_size = std::fs::metadata(&entry_path).unwrap().len() as usize;
+                                prop_assert!(new_size <= MAX_ENTRY_FILE_BYTES);
+                                live_positives.insert(hash.clone(), fresh);
+                                invalidated_negatives.remove(hash);
+                            }
+                            CacheOp::Restart(fault) => {
+                                cache.settled().await;
+                                // Snapshot which positives are actually on disk right before restart.
+                                let on_disk_before: Vec<(String, Vec<u8>)> = live_positives
+                                    .iter()
+                                    .filter(|(h, _)| dir.path().join(format!("{h}.nic")).exists())
+                                    .map(|(h, b)| (h.clone(), b.clone()))
+                                    .collect();
+                                let total_nic_before = std::fs::read_dir(dir.path())
+                                    .unwrap()
+                                    .flatten()
+                                    .filter(|e| e.path().extension().is_some_and(|x| x == "nic"))
+                                    .count();
+                                drop(cache);
+
+                                let index_path = dir.path().join(INDEX_FILE);
+                                match fault {
+                                    SidecarFault::Clean => {}
+                                    SidecarFault::Missing => {
+                                        let _ = std::fs::remove_file(&index_path);
+                                    }
+                                    SidecarFault::TruncatePercent(pct) => {
+                                        if let Ok(bytes) = std::fs::read(&index_path) {
+                                            let cut = bytes.len() * usize::from(pct) / 100;
+                                            std::fs::write(&index_path, &bytes[..cut]).unwrap();
+                                        }
+                                    }
+                                    SidecarFault::CorruptBytes(garbage) => {
+                                        std::fs::write(&index_path, garbage).unwrap();
+                                    }
+                                }
+
+                                cache = NarinfoDiskCache::with_max_entries(
+                                    dir.path(),
+                                    source.clone(),
+                                    clock.clone(),
+                                    NonZeroUsize::new(cap).unwrap(),
+                                )
+                                .unwrap();
+
+                                // Reconcile live_positives if trim_to_cap evicted an over-cap orphan,
+                                // while strictly asserting that when total entries <= cap, EVERY
+                                // valid positive entry survives restart verbatim with 0 upstream asks.
+                                for (hash, expected_body) in on_disk_before {
+                                    let still_on_disk =
+                                        dir.path().join(format!("{hash}.nic")).exists();
+                                    if total_nic_before <= cap {
+                                        prop_assert!(
+                                            still_on_disk,
+                                            "valid positive {hash} under cap must survive restart"
+                                        );
+                                    }
+                                    if still_on_disk {
+                                        let before_asks = source.asks();
+                                        let resp =
+                                            cache.fetch(&StoreHash::new(&hash)).await.unwrap();
+                                        prop_assert_eq!(
+                                            source.asks(),
+                                            before_asks,
+                                            "positive entry surviving restart must hit disk"
+                                        );
+                                        prop_assert_eq!(resp.status, 200);
+                                        prop_assert_eq!(body_bytes(resp).await, expected_body);
+                                    } else {
+                                        live_positives.remove(&hash);
+                                    }
+                                }
+
+                                // No invalidated negative may resurrect as a cached 404 after restart.
+                                for hash in &invalidated_negatives {
+                                    prop_assert!(
+                                        cache.shared.read_fresh(hash).is_none(),
+                                        "invalidated negative {hash} must not resurrect after restart"
+                                    );
+                                }
+                            }
+                        }
+
+                        // Sync our positive/negative tracking with eviction when over cap.
+                        live_positives.retain(|h, _| dir.path().join(format!("{h}.nic")).exists());
+                        live_negatives.retain(|h| dir.path().join(format!("{h}.nic")).exists());
+                    }
+                    Ok(())
+                })
+            })
+            .unwrap();
+    }
 }
