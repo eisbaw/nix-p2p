@@ -90,6 +90,18 @@ pub struct RunConfig {
     pub upstream_files: Option<crate::raw_fallback::UpstreamFiles>,
 }
 
+/// How many USABLE holders the pushed holdings name for this NAR. `Some(0)` covers BOTH
+/// "every pushed set says nobody holds it" and "a holder is listed but is down or suspect":
+/// either way no peer can serve soon, and the raw hedge goes upstream at once. `None` (no
+/// pushed knowledge) keeps the peer grace period. The fabric reports listed-but-unusable
+/// holders instead of dropping them, so a frozen holder stays distinguishable from no
+/// information.
+fn usable_holder_count(fabric: &dyn peer_fabric::PeerFabric, nar: &[u8; 32]) -> Option<usize> {
+    fabric
+        .known_holders(nar)
+        .map(|holders| holders.iter().filter(|h| fabric.peer_usable(h)).count())
+}
+
 /// The narinfo source the frontend serves. Over a cache, each served narinfo's references
 /// are prefetched through the same chain, so Nix's next closure level is already cached.
 /// Without a cache a prefetched narinfo is dropped when its task ends, so prefetch would
@@ -144,17 +156,7 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
             // holdings + liveness probes the p2p source itself consults on resolve.
             let usable_holders: crate::nar_redirect::UsableHolders = {
                 let fabric = fabric.clone();
-                Arc::new(move |nar: &[u8; 32]| {
-                    fabric
-                        .known_holders(nar)
-                        .filter(|holders| !holders.is_empty())
-                        .map(|holders| {
-                            holders
-                                .iter()
-                                .filter(|holder| fabric.peer_usable(holder))
-                                .count()
-                        })
-                })
+                Arc::new(move |nar: &[u8; 32]| usable_holder_count(fabric.as_ref(), nar))
             };
             (
                 Arc::new(
@@ -249,6 +251,74 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
+
+    /// A fake fabric reporting exactly the holders it is given, with a fixed usability
+    /// predicate - enough to pin the three-way distinction the hedge depends on.
+    struct FixedFabric {
+        known: Option<Vec<peer_fabric::NodeId>>,
+        usable: std::collections::HashSet<peer_fabric::NodeId>,
+    }
+    impl peer_fabric::PeerFabric for FixedFabric {
+        fn node_id(&self) -> peer_fabric::NodeId {
+            peer_fabric::NodeId::from_bytes([0; 32])
+        }
+        fn known_holders(&self, _: &[u8; 32]) -> Option<Vec<peer_fabric::NodeId>> {
+            self.known.clone()
+        }
+        fn peer_usable(&self, holder: &peer_fabric::NodeId) -> bool {
+            self.usable.contains(holder)
+        }
+        fn provider_directory(&self) -> Option<&Arc<dyn peer_fabric::ProviderDirectory>> {
+            None
+        }
+        fn announcer(&self) -> Option<&Arc<dyn peer_fabric::AvailabilityAnnouncer>> {
+            None
+        }
+        fn node_locator(&self) -> Option<&Arc<dyn peer_fabric::NodeLocator>> {
+            None
+        }
+        fn transfer(
+            &self,
+            _tag: peer_fabric::TransportTag,
+        ) -> Option<&dyn peer_fabric::NarTransfer> {
+            None
+        }
+        fn server(&self) -> Option<&Arc<dyn peer_fabric::NarServer>> {
+            None
+        }
+        fn hold_query(&self) -> Option<&Arc<dyn peer_fabric::PeerHoldQuery>> {
+            None
+        }
+        fn local_peers(&self) -> Option<&Arc<dyn peer_fabric::LocalPeerDiscovery>> {
+            None
+        }
+        fn exposure_ledger(&self) -> &peer_fabric::ExposureLedger {
+            unreachable!("the hedge probe never touches the ledger")
+        }
+    }
+    impl FixedFabric {
+        fn with(known: Option<Vec<u8>>, usable: &[u8]) -> Self {
+            let id = |b: &u8| peer_fabric::NodeId::from_bytes([*b; 32]);
+            Self {
+                known: known.map(|v| v.iter().map(&id).collect()),
+                usable: usable.iter().map(&id).collect(),
+            }
+        }
+    }
+
+    #[test]
+    fn the_hedge_counts_a_listed_but_unusable_holder_as_some_zero() {
+        // A frozen holder: listed by the pushed set, reported, not usable.
+        let fabric = FixedFabric::with(Some(vec![7]), &[]);
+        assert_eq!(usable_holder_count(&fabric, &[0; 32]), Some(0));
+        // A live holder.
+        let fabric = FixedFabric::with(Some(vec![7]), &[7]);
+        assert_eq!(usable_holder_count(&fabric, &[0; 32]), Some(1));
+        // No pushed knowledge at all keeps the grace period.
+        let fabric = FixedFabric::with(None, &[]);
+        assert_eq!(usable_holder_count(&fabric, &[0; 32]), None);
+    }
+
     use super::*;
     use crate::source::{SourceError, StoreHash, UpstreamResponse};
     use std::sync::atomic::{AtomicUsize, Ordering};

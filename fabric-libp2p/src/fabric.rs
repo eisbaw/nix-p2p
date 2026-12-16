@@ -536,9 +536,10 @@ impl PeerFabric for Libp2pFabric {
         handle.lan_holdings_protocol().ok()?;
         let mut holders = Vec::new();
         for (peer, _) in handle.lan_connected_peers() {
-            if handle.peer_unusable(&peer) {
-                continue;
-            }
+            // Every peer whose PUSHED SET lists the NAR is reported, including one that
+            // has since gone down or suspect: callers filter by usability themselves,
+            // and dropping it here would turn "a listed holder is frozen" into "no
+            // information" - hiding from the hedge exactly the case it exists for.
             if handle.lan_holdings().may_hold_nar(&peer, nar_hash_sha256)? {
                 holders.push(crate::keys::node_id_of_peer_id(&peer)?);
             }
