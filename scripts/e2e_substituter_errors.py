@@ -1,16 +1,25 @@
-"""Metadata failures must not strand Nix before a healthy second cache (TASK-308)."""
+"""Metadata failures must not strand Nix before a healthy second cache."""
 
 import itertools
 import json
 import shutil
 
+# Every arm in this scenario talks to live loopback listeners (daemon on :8082
+# and origin on :8080) and distinguishes HTTP 404/502/503 or trust/NarHash
+# failures; none exercises a TCP connect-timeout blackhole (a genuinely closed
+# loopback port still fails immediately with ECONNREFUSED). Under fanned-out CI
+# load, a 1 s connect-timeout can misclassify a slow loopback connect as an
+# unreachable substituter, so live-listener arms use a generous connect timeout
+# and pass it explicitly per arm (any future arm requiring a fast refusal can
+# pass a smaller value with a stated reason).
+GENEROUS_CONNECT_TIMEOUT_S = 30
 
 # Runs in a NEW container/store for each arm. The root daemon reads the module's
 # evaluated policy; an untrusted client cannot relax its signature enforcement.
 CLIENT = r'''
 import json, os, pathlib, subprocess, sys, time
 
-target, keys, policy_name, client_version = sys.argv[1:]
+target, keys, policy_name, client_version, connect_timeout_s = sys.argv[1:]
 policy = json.loads(pathlib.Path('/etc/nix-p2p-client-policies.json').read_text())[policy_name]
 env = dict(os.environ, NIX_CONF_DIR='/run/nixconf', NIX_USER_CONF_FILES='')
 env.pop('NIX_CONFIG', None)
@@ -27,10 +36,10 @@ substituters = http://127.0.0.1:8082?priority=10 http://127.0.0.1:8080?priority=
 max-jobs = 0
 builders =
 download-attempts = 1
-connect-timeout = 1
 narinfo-cache-positive-ttl = 0
 narinfo-cache-negative-ttl = 0
 """
+config += 'connect-timeout = ' + str(int(connect_timeout_s)) + '\n'
 config += 'fallback = ' + str(policy['fallback']).lower() + '\n'
 config += 'require-sigs = ' + str(policy['requireSigs']).lower() + '\n'
 config += 'trusted-public-keys = ' + keys + '\n'
@@ -73,7 +82,8 @@ try:
     print(json.dumps({
         'versions': versions,
         'settings': {k: resolved[k]['value'] for k in
-                     ['fallback', 'require-sigs', 'max-jobs', 'builders', 'substituters']},
+                     ['fallback', 'require-sigs', 'max-jobs', 'builders',
+                      'substituters', 'connect-timeout']},
         'rc': client.returncode, 'stderr': client.stderr,
         'valid': valid.returncode == 0, 'validity_error': valid.stderr,
         'narhash': narhash.stdout.strip(), 'daemon_log': log.read(),
@@ -96,7 +106,14 @@ def scenario_substituter_errors(ctx, expect):
 
     fixtures = ctx.fixtures
 
-    def client(pod, policy, target, client_version):
+    def client(
+        pod,
+        policy,
+        target,
+        client_version,
+        *,
+        connect_timeout_s=GENEROUS_CONNECT_TIMEOUT_S,
+    ):
         result = run(
             [
                 ctx.podman,
@@ -114,6 +131,7 @@ def scenario_substituter_errors(ctx, expect):
                 fixtures.public_key,
                 policy,
                 client_version,
+                str(connect_timeout_s),
             ],
             timeout=1800,
         )
@@ -132,6 +150,11 @@ def scenario_substituter_errors(ctx, expect):
         expect(evidence["settings"]["require-sigs"] is True, "signature checks enabled")
         expect(evidence["settings"]["max-jobs"] == 0, "local builds disabled")
         expect(evidence["settings"]["builders"] == "", "remote builds disabled")
+        expect(
+            evidence["settings"]["connect-timeout"] == connect_timeout_s,
+            f"client connect-timeout matches arm contract ({connect_timeout_s}s)",
+            str(evidence["settings"].get("connect-timeout")),
+        )
         if not evidence["valid"]:
             expect(
                 "is not valid" in evidence["validity_error"],

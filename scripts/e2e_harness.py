@@ -6796,6 +6796,45 @@ def narinfo_hold_kill_self_test() -> int:
     return 0
 
 
+def substituter_errors_config_self_test() -> int:
+    """Container-free self-test of `e2e_substituter_errors`: verifies the
+    client script parses cleanly, does not hardcode a load-sensitive 1 s
+    connect-timeout, and passes a generous per-arm connect-timeout."""
+    import ast
+    import e2e_substituter_errors
+
+    ast.parse(e2e_substituter_errors.CLIENT)
+    if e2e_substituter_errors.GENEROUS_CONNECT_TIMEOUT_S < 10:
+        print(
+            "substituter-errors self-test FAILED: generous connect-timeout too low: "
+            f"{e2e_substituter_errors.GENEROUS_CONNECT_TIMEOUT_S}",
+            file=sys.stderr,
+        )
+        return 2
+    if "connect-timeout = 1" in e2e_substituter_errors.CLIENT:
+        print(
+            "substituter-errors self-test FAILED: CLIENT still hardcodes "
+            "connect-timeout = 1",
+            file=sys.stderr,
+        )
+        return 2
+    if (
+        "connect_timeout_s" not in e2e_substituter_errors.CLIENT
+        or "'connect-timeout'" not in e2e_substituter_errors.CLIENT
+    ):
+        print(
+            "substituter-errors self-test FAILED: CLIENT does not parameterize "
+            "and report connect-timeout",
+            file=sys.stderr,
+        )
+        return 2
+    print(
+        "e2e: substituter-errors config self-test passed - per-arm connect-timeout "
+        f"(generous={e2e_substituter_errors.GENEROUS_CONNECT_TIMEOUT_S}s)"
+    )
+    return 0
+
+
 def _copy_seed_narinfos(fixtures: Fixtures, seed_dir: Path, seeds) -> None:
     """Copy each seed's SIGNED narinfo (fixture cache key) beside the raw NAR, under
     `<seed_dir>/narinfos/<store_hash>.narinfo`, so the PROVIDER container can PROVE each
@@ -10604,6 +10643,7 @@ def main() -> int:
             explicit_barrier_self_test,
             peer_kill_trigger_self_test,
             narinfo_hold_kill_self_test,
+            substituter_errors_config_self_test,
         ):
             rc = fn()
             if rc != 0:
