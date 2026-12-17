@@ -3,9 +3,10 @@ id: TASK-360
 title: >-
   Choose the rustls crypto provider for the upstream client (ring is deprecated
   from rustls 0.23.48)
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-05T15:56:00Z'
+updated_date: '2026-12-17T08:54:00Z'
 labels:
   - security
   - deps
@@ -24,3 +25,9 @@ rustls 0.23.48 deprecates rustls::crypto::ring::default_provider ('no support fo
 - [ ] #1 daemon-core's upstream client uses a non-deprecated rustls provider (or the choice to stay on ring is recorded with a reason)
 - [ ] #2 Cargo.lock carries the latest rustls 0.23.x; just lint and just audit pass
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at c51cfc1 (merge of ac23bab). Switched daemon-core/src/upstream.rs (production client_config_with_roots and test configs) and daemon-core/Cargo.toml from deprecated ring to rustls::crypto::aws_lc_rs::default_provider() (aws-lc-rs already in closure via libp2p-quic) and updated rustls 0.23.47 -> 0.23.49 in Cargo.lock and fuzz/Cargo.lock. just clippy (-D warnings), just fuzz-check, just kani (22/22), and PROPTEST_CASES=256 just cargo-test (94 suites, 1414 passed) all green with zero rustls advisories.
+<!-- SECTION:FINAL_SUMMARY:END -->
