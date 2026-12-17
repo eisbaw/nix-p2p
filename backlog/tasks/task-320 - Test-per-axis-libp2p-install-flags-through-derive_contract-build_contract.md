@@ -1,10 +1,10 @@
 ---
 id: TASK-320
 title: Test per-axis libp2p install flags through derive_contract/build_contract
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-03T19:12:00Z'
-updated_date: '2026-12-03T20:59:00Z'
+updated_date: '2026-12-17T02:26:00Z'
 labels:
   - testing
 dependencies: []
@@ -22,3 +22,9 @@ daemon-libp2p/src/main.rs build_contract sets libp2p_serve_installed/libp2p_anno
 - [ ] #1 A daemon-libp2p test drives build_contract for a serving and a non-serving profile and asserts both install flags
 - [ ] #2 Reverting the build_contract wiring reddens that test
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at e723ec5 (merge of 0b20bb1). Added build_contract_wires_per_axis_libp2p_install_flags_into_summary in daemon-libp2p/src/main.rs exercising parse_config -> build_contract -> preflight() across upstream-only, consume-only, --libp2p-leech, router, lan-share, and public-share, asserting both per-axis contract fields and rendered summary lines. Bite-proven: flipping either flag in build_contract fails the test.
+<!-- SECTION:FINAL_SUMMARY:END -->
