@@ -128,13 +128,9 @@ use crate::source::{
     UpstreamResponse,
 };
 
-/// The Nix base32 alphabet: `[0-9a-z]` MINUS `e o u t` (32 symbols). A store-path
-/// hash is EXACTLY 32 of these. Used to reject a hostile or malformed cache key
-/// before it can name a file (task-13: the "non-base32 rejected" claim, made true).
-const NIX_BASE32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
-
-/// Length of a Nix store-path hash in base32 characters.
-const STORE_HASH_LEN: usize = 32;
+use crate::nixbase32::is_valid_store_hash_bytes;
+#[cfg(test)]
+use crate::nixbase32::{ALPHABET as NIX_BASE32, STORE_HASH_LEN};
 
 /// Positive narinfo TTL: 30 days, matching Nix's default `narinfo-cache-positive-ttl`.
 pub const POSITIVE_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -1488,15 +1484,7 @@ pub fn is_well_formed_narinfo(body: &[u8]) -> bool {
 /// containment guard AND the "non-base32 / wrong-length rejected" claim). Enforced
 /// here rather than approximated with `[0-9a-z]` so the claim is exactly true.
 fn safe_key(store_hash: &str) -> Option<String> {
-    let bytes = store_hash.as_bytes();
-    if bytes.len() != STORE_HASH_LEN {
-        return None;
-    }
-    if bytes.iter().all(|b| NIX_BASE32.contains(b)) {
-        Some(store_hash.to_string())
-    } else {
-        None
-    }
+    is_valid_store_hash_bytes(store_hash.as_bytes()).then(|| store_hash.to_string())
 }
 
 /// Read a persistent-cache file WHOLE, but never more than `bound` bytes: the

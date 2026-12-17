@@ -236,7 +236,10 @@ mod tests {
     use super::*;
     use crate::keys::peer_id_of_provider;
     use ed25519_dalek::SigningKey;
-    use peer_fabric::{Blake3Digest, TransportOffer, sign_provider_record};
+    use peer_fabric::{
+        Blake3Digest, ProviderWithdrawal, TransportOffer, sign_provider_record,
+        sign_provider_withdrawal,
+    };
 
     fn signer(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
@@ -481,5 +484,266 @@ mod tests {
 
         let _ = std::fs::remove_file(&sub);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    fn prop_runner() -> proptest::test_runner::TestRunner {
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .unwrap_or(64);
+        let config = Config {
+            cases,
+            failure_persistence: None,
+            ..Config::default()
+        };
+        if std::env::var_os("PROPTEST_FREE_SEED").is_some() {
+            TestRunner::new(config)
+        } else {
+            TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha))
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum FloorOp {
+        Active {
+            seq: u64,
+            payload_tag: u8,
+            expiry_delta: u64,
+        },
+        Tombstone {
+            seq: u64,
+            expiry_delta: u64,
+        },
+        Replay {
+            history_idx: usize,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ModelSlot {
+        Active {
+            seq: u64,
+            payload_tag: u8,
+            expiry: u64,
+        },
+        Tombstone {
+            seq: u64,
+            expiry: u64,
+        },
+    }
+
+    impl ModelSlot {
+        fn seq(&self) -> u64 {
+            match self {
+                ModelSlot::Active { seq, .. } | ModelSlot::Tombstone { seq, .. } => *seq,
+            }
+        }
+    }
+
+    #[test]
+    fn prop_floor_store_anti_rollback_and_tombstone_dominance() {
+        use proptest::prelude::*;
+
+        let op_strategy = prop_oneof![
+            3 => (1u64..=24, any::<u8>(), 10u64..=10_000).prop_map(|(seq, payload_tag, expiry_delta)| {
+                FloorOp::Active { seq, payload_tag, expiry_delta }
+            }),
+            2 => (1u64..=24, 10u64..=10_000).prop_map(|(seq, expiry_delta)| {
+                FloorOp::Tombstone { seq, expiry_delta }
+            }),
+            3 => (0usize..=64).prop_map(|history_idx| FloorOp::Replay { history_idx }),
+        ];
+
+        let strategy = (1u8..=250, prop::collection::vec(op_strategy, 1..=48));
+        prop_runner()
+            .run(&strategy, |(seed, ops)| {
+                let sk = signer(seed);
+                let provider = provider_of(&sk);
+                let peer = peer_of(&sk);
+                let key = ContentKey::derive_from_signed_nar_hash(&[seed; 32]);
+                let now = 1_000u64;
+
+                let make_active = |seq: u64, payload_tag: u8, expiry: u64| {
+                    let record = ProviderRecord {
+                        key,
+                        content: Blake3Digest::from_bytes([payload_tag; 32]),
+                        provider,
+                        offers: vec![TransportOffer::libp2p(provider)],
+                        sequence: seq,
+                        issued_at: 0,
+                        expiry,
+                        signature: [0u8; 64],
+                    };
+                    ProviderAssertion::Provide(sign_provider_record(&sk, &record))
+                };
+                let make_tombstone = |seq: u64, expiry: u64| {
+                    let withdrawal = ProviderWithdrawal {
+                        key,
+                        provider,
+                        sequence: seq,
+                        issued_at: 0,
+                        expiry,
+                        signature: [0u8; 64],
+                    };
+                    ProviderAssertion::Withdraw(sign_provider_withdrawal(&sk, &withdrawal))
+                };
+
+                let mut store = FloorStore::with_cap(16);
+                let mut model: Option<ModelSlot> = None;
+                let mut highest_seq: u64 = 0;
+                let mut history: Vec<(ProviderAssertion, Option<u8>)> = Vec::new();
+
+                for op in ops {
+                    let (assertion, payload_tag_opt) = match op {
+                        FloorOp::Active {
+                            seq,
+                            payload_tag,
+                            expiry_delta,
+                        } => {
+                            let a = make_active(seq, payload_tag, now + expiry_delta);
+                            history.push((a.clone(), Some(payload_tag)));
+                            (a, Some(payload_tag))
+                        }
+                        FloorOp::Tombstone { seq, expiry_delta } => {
+                            let a = make_tombstone(seq, now + expiry_delta);
+                            history.push((a.clone(), None));
+                            (a, None)
+                        }
+                        FloorOp::Replay { history_idx } => {
+                            if history.is_empty() {
+                                continue;
+                            }
+                            history[history_idx % history.len()].clone()
+                        }
+                    };
+
+                    let offered_seq = assertion.sequence();
+                    let offered_expiry = assertion.expiry();
+                    let prev_highest = highest_seq;
+                    let admitted = store.admit(peer, assertion.clone(), now);
+
+                    match (&model, &assertion) {
+                        (None, ProviderAssertion::Provide(_)) => {
+                            let tag = payload_tag_opt.unwrap();
+                            prop_assert!(admitted.is_some());
+                            prop_assert_eq!(admitted.as_ref().unwrap().sequence, offered_seq);
+                            model = Some(ModelSlot::Active {
+                                seq: offered_seq,
+                                payload_tag: tag,
+                                expiry: offered_expiry,
+                            });
+                            highest_seq = offered_seq;
+                        }
+                        (None, ProviderAssertion::Withdraw(_)) => {
+                            prop_assert!(admitted.is_none());
+                            model = Some(ModelSlot::Tombstone {
+                                seq: offered_seq,
+                                expiry: offered_expiry,
+                            });
+                            highest_seq = offered_seq;
+                        }
+                        (Some(cur), ProviderAssertion::Provide(_)) => {
+                            let cur_seq = cur.seq();
+                            let tag = payload_tag_opt.unwrap();
+                            if offered_seq > cur_seq {
+                                prop_assert!(admitted.is_some());
+                                prop_assert_eq!(admitted.as_ref().unwrap().sequence, offered_seq);
+                                prop_assert_eq!(
+                                    admitted.as_ref().unwrap().content,
+                                    Blake3Digest::from_bytes([tag; 32])
+                                );
+                                model = Some(ModelSlot::Active {
+                                    seq: offered_seq,
+                                    payload_tag: tag,
+                                    expiry: offered_expiry,
+                                });
+                                highest_seq = offered_seq;
+                            } else if let ModelSlot::Active {
+                                seq,
+                                payload_tag,
+                                expiry,
+                            } = *cur
+                                && offered_seq == seq
+                                && tag == payload_tag
+                                && offered_expiry == expiry
+                            {
+                                // Idempotent refresh of the exact current active record.
+                                prop_assert!(admitted.is_some());
+                                prop_assert_eq!(admitted.as_ref().unwrap().sequence, seq);
+                            } else {
+                                // Lower sequence, same-sequence conflict, or ANY provide at
+                                // <= tombstone sequence MUST be rejected (no rollback / no
+                                // tombstone resurrection).
+                                prop_assert!(
+                                    admitted.is_none(),
+                                    "resurrected or rolled back: model={cur:?}, offered_seq={offered_seq}"
+                                );
+                            }
+                        }
+                        (Some(cur), ProviderAssertion::Withdraw(_)) => {
+                            // A withdrawal is never surfaced as a live provider record.
+                            prop_assert!(admitted.is_none());
+                            if offered_seq > cur.seq() {
+                                model = Some(ModelSlot::Tombstone {
+                                    seq: offered_seq,
+                                    expiry: offered_expiry,
+                                });
+                                highest_seq = offered_seq;
+                            }
+                        }
+                    }
+
+                    // Floor sequence is strictly monotone non-decreasing.
+                    prop_assert!(highest_seq >= prev_highest);
+                    prop_assert_eq!(store.inner.slot_count(), usize::from(model.is_some()));
+
+                    // Directory lookup matches the reference model exactly: a tombstoned
+                    // slot NEVER surfaces a provider; an active slot surfaces only the
+                    // current highest sequence and payload.
+                    let live = store.inner.find_providers(&key, now);
+                    match &model {
+                        None | Some(ModelSlot::Tombstone { .. }) => {
+                            prop_assert!(live.is_empty());
+                        }
+                        Some(ModelSlot::Active {
+                            seq, payload_tag, ..
+                        }) => {
+                            prop_assert_eq!(live.len(), 1);
+                            prop_assert_eq!(live[0].sequence, *seq);
+                            prop_assert_eq!(
+                                live[0].content,
+                                Blake3Digest::from_bytes([*payload_tag; 32])
+                            );
+                        }
+                    }
+                }
+
+                // Exhaustive post-run replay check: replaying ANY superseded or
+                // tombstoned Active assertion from history MUST NEVER resurrect it.
+                for (hist_assertion, hist_tag) in &history {
+                    if let ProviderAssertion::Provide(_) = hist_assertion {
+                        let is_current_exact = matches!(
+                            &model,
+                            Some(ModelSlot::Active {
+                                seq,
+                                payload_tag,
+                                expiry,
+                            }) if hist_assertion.sequence() == *seq
+                                && *hist_tag == Some(*payload_tag)
+                                && hist_assertion.expiry() == *expiry
+                        );
+                        if !is_current_exact {
+                            prop_assert!(
+                                store.admit(peer, hist_assertion.clone(), now).is_none(),
+                                "superseded/tombstoned historical assertion at seq {} was resurrected",
+                                hist_assertion.sequence()
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }

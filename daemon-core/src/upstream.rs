@@ -2,8 +2,8 @@
 //! of TASK-24, TLS (`https://`). THE ONLY MODULE IN THE DAEMON THAT SPEAKS TO A
 //! NETWORK UPSTREAM.
 //!
-//! TLS (TASK-24): an `https://` base wraps the same TCP connection in a
-//! rustls-validated session (over the `ring` provider) BEFORE the hyper http1
+//! TLS: an `https://` base wraps the same TCP connection in a
+//! rustls-validated session (over the `aws-lc-rs` provider) BEFORE the hyper http1
 //! handshake, so everything below - the verbatim byte forwarding, the
 //! no-auto-decompression discipline, the HTTP/1.1-only ceiling - holds
 //! unchanged; rustls is a byte transport, not a decoding layer. Certificate
@@ -427,22 +427,24 @@ fn webpki_root_store() -> RootCertStore {
     }
 }
 
-/// Build a rustls client config over the `ring` provider that VALIDATES the
+/// Build a rustls client config over the `aws-lc-rs` provider that VALIDATES the
 /// server certificate against `roots` using rustls's default
 /// `WebPkiServerVerifier` (chain + validity + hostname/SNI). There is
 /// deliberately no parameter, method or feature here that swaps in a
 /// verification-disabled verifier: the only `dangerous()` verifier in this crate
-/// lives under `#[cfg(test)]` and is unreachable in a production build (AC#3).
+/// lives under `#[cfg(test)]` and is unreachable in a production build.
 fn client_config_with_roots(roots: RootCertStore) -> rustls::ClientConfig {
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        // Infallible for the ring provider with the tls12/tls13 features we
-        // compile; a startup panic here would mean a mis-built binary, not a
-        // runtime condition, so fail loud rather than thread a Result nobody can
-        // act on.
-        .expect("ring provider supports the default TLS protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth()
+    rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    // Infallible for the aws-lc-rs provider with the tls12/tls13 features we
+    // compile; a startup panic here would mean a mis-built binary, not a
+    // runtime condition, so fail loud rather than thread a Result nobody can
+    // act on.
+    .expect("aws-lc-rs provider supports the default TLS protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth()
 }
 
 /// Transparent HTTP(S) client to a single upstream binary cache.
@@ -2029,10 +2031,10 @@ mod tls_tests {
         key: PrivateKeyDer<'static>,
     ) -> rustls::ServerConfig {
         rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
-        .expect("ring server protocol versions")
+        .expect("aws-lc-rs server protocol versions")
         .with_no_client_auth()
         .with_single_cert(chain, key)
         .expect("valid server cert/key")
@@ -2182,10 +2184,10 @@ mod tls_tests {
     }
 
     fn insecure_config() -> Arc<rustls::ClientConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
-            .expect("ring protocol versions")
+            .expect("aws-lc-rs protocol versions")
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
             .with_no_client_auth();

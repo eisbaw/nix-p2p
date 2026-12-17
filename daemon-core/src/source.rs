@@ -67,6 +67,13 @@ impl StoreHash {
     pub fn new(value: impl Into<String>) -> Self {
         StoreHash(value.into())
     }
+    /// Parse a strict 32-character Nix store-path hash (lowercase Nix base-32 only).
+    /// Rejects wrong lengths, path separators, dots, NUL bytes, whitespace, uppercase,
+    /// non-ASCII, and omitted Nix base-32 letters (`e`, `o`, `t`, `u`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        crate::nixbase32::is_valid_store_hash_bytes(raw.as_bytes())
+            .then(|| StoreHash(raw.to_string()))
+    }
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -643,6 +650,28 @@ mod tests {
     use super::*;
     use http::header::{CONNECTION, CONTENT_LENGTH, HeaderName, HeaderValue, TRANSFER_ENCODING};
     use proptest::prelude::*;
+
+    #[test]
+    fn store_hash_parse_enforces_strict_nixbase32_and_rejects_traversal() {
+        let valid = "0123456789abcdfghijklmnpqrsvwxyz";
+        assert_eq!(StoreHash::parse(valid).unwrap().as_str(), valid);
+        for bad in [
+            "",
+            "0123456789abcdfghijklmnpqrsvwxy",
+            "0123456789abcdfghijklmnpqrsvwxyz0",
+            "../0123456789abcdfghijklmnpqrsvw",
+            "0123456789abcdf/hijklmnpqrsvwxyz",
+            "0123456789abcdf\0hijklmnpqrsvwxyz",
+            "0123456789abcdf hijklmnpqrsvwxyz",
+            "0123456789ABCDFghijklmnpqrsvwxyz",
+            "0123456789abcdeghijklmnpqrsvwxyz",
+            "0123456789abcdoghijklmnpqrsvwxyz",
+            "0123456789abcdtghijklmnpqrsvwxyz",
+            "0123456789abcdughijklmnpqrsvwxyz",
+        ] {
+            assert!(StoreHash::parse(bad).is_none(), "must reject {bad:?}");
+        }
+    }
 
     fn token_strategy() -> impl Strategy<Value = String> {
         prop::collection::vec(

@@ -42,6 +42,44 @@ pub struct NarV4WireAccounting {
     pub exchange_protocol_bytes: u64,
 }
 
+/// Exact failure reasons for [`NarV4WireAccounting`] arithmetic, kept allocation-free
+/// so the arithmetic core is directly verifiable without formatting overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireAccountingError {
+    ResponseShorterThanFixed { response: u64, fixed: u64 },
+    LeafPrefixOverflow,
+    ProofOverflow,
+    FramedShorterThanGeometry { framed: u64, fixed_body: u64 },
+    RawEncodedLeafMismatch { encoded: u64, raw_size: u64 },
+    BodyOverflow,
+    ResponseOverflow,
+    ExchangeOverflow,
+    Inconsistent,
+}
+
+impl WireAccountingError {
+    fn into_io_error(self) -> io::Error {
+        let msg = match self {
+            Self::ResponseShorterThanFixed { response, fixed } => format!(
+                "successful /nar/4 response was {response} B, shorter than fixed {fixed} B framing"
+            ),
+            Self::LeafPrefixOverflow => "v4 leaf-prefix bytes overflow u64".to_string(),
+            Self::ProofOverflow => "v4 proof bytes overflow u64".to_string(),
+            Self::FramedShorterThanGeometry { framed, fixed_body } => format!(
+                "framed Bao body {framed} B is shorter than proof+prefix geometry {fixed_body} B"
+            ),
+            Self::RawEncodedLeafMismatch { encoded, raw_size } => {
+                format!("raw /nar/4 encoded-leaf bytes {encoded} differ from raw_size {raw_size}")
+            }
+            Self::BodyOverflow => "v4 body bytes overflow u64".to_string(),
+            Self::ResponseOverflow => "v4 response bytes overflow u64".to_string(),
+            Self::ExchangeOverflow => "v4 exchange bytes overflow u64".to_string(),
+            Self::Inconsistent => "inconsistent /nar/4 protocol-byte accounting".to_string(),
+        };
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    }
+}
+
 impl NarV4WireAccounting {
     pub const REQUEST_PROTOCOL_BYTES: u64 = 33;
     pub const RESPONSE_HEADER_BYTES: u64 = 10;
@@ -52,18 +90,25 @@ impl NarV4WireAccounting {
         codec: WireCodec,
         response_protocol_bytes: u64,
     ) -> io::Result<Self> {
+        Self::from_response_protocol_bytes_checked(raw_size, codec, response_protocol_bytes)
+            .map_err(WireAccountingError::into_io_error)
+    }
+
+    fn from_response_protocol_bytes_checked(
+        raw_size: u64,
+        codec: WireCodec,
+        response_protocol_bytes: u64,
+    ) -> Result<Self, WireAccountingError> {
         let fixed = Self::RESPONSE_HEADER_BYTES
             .checked_add(Self::COMPLETE_MARKER_BYTES)
             .expect("fixed v4 framing fits u64");
-        let framed_bao_bytes = response_protocol_bytes.checked_sub(fixed).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "successful /nar/4 response was {response_protocol_bytes} B, shorter than fixed {fixed} B framing"
-                ),
-            )
-        })?;
-        Self::from_framed_bao_bytes(raw_size, codec, framed_bao_bytes)
+        let framed_bao_bytes = response_protocol_bytes.checked_sub(fixed).ok_or(
+            WireAccountingError::ResponseShorterThanFixed {
+                response: response_protocol_bytes,
+                fixed,
+            },
+        )?;
+        Self::from_framed_bao_bytes_checked(raw_size, codec, framed_bao_bytes)
     }
 
     pub fn from_framed_bao_bytes(
@@ -71,54 +116,48 @@ impl NarV4WireAccounting {
         codec: WireCodec,
         framed_bao_bytes: u64,
     ) -> io::Result<Self> {
+        Self::from_framed_bao_bytes_checked(raw_size, codec, framed_bao_bytes)
+            .map_err(WireAccountingError::into_io_error)
+    }
+
+    fn from_framed_bao_bytes_checked(
+        raw_size: u64,
+        codec: WireCodec,
+        framed_bao_bytes: u64,
+    ) -> Result<Self, WireAccountingError> {
         let tree = BaoTree::new(raw_size, BAO_BLOCK_SIZE);
         let proof_bytes = tree.outboard_size();
         let leaf_count = raw_size.div_ceil(64 * 1024).max(1);
         let leaf_length_prefix_bytes = match codec {
             WireCodec::Raw => 0,
-            WireCodec::Zstd => leaf_count.checked_mul(4).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "v4 leaf-prefix bytes overflow u64",
-                )
-            })?,
+            WireCodec::Zstd => leaf_count
+                .checked_mul(4)
+                .ok_or(WireAccountingError::LeafPrefixOverflow)?,
         };
         let fixed_body = proof_bytes
             .checked_add(leaf_length_prefix_bytes)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "v4 proof bytes overflow u64")
-            })?;
-        let encoded_leaf_bytes = framed_bao_bytes.checked_sub(fixed_body).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "framed Bao body {framed_bao_bytes} B is shorter than proof+prefix geometry {fixed_body} B"
-                ),
-            )
-        })?;
+            .ok_or(WireAccountingError::ProofOverflow)?;
+        let encoded_leaf_bytes = framed_bao_bytes.checked_sub(fixed_body).ok_or(
+            WireAccountingError::FramedShorterThanGeometry {
+                framed: framed_bao_bytes,
+                fixed_body,
+            },
+        )?;
         if codec == WireCodec::Raw && encoded_leaf_bytes != raw_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "raw /nar/4 encoded-leaf bytes {encoded_leaf_bytes} differ from raw_size {raw_size}"
-                ),
-            ));
+            return Err(WireAccountingError::RawEncodedLeafMismatch {
+                encoded: encoded_leaf_bytes,
+                raw_size,
+            });
         }
         let response_body_bytes = framed_bao_bytes
             .checked_add(Self::COMPLETE_MARKER_BYTES)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "v4 body bytes overflow u64")
-            })?;
+            .ok_or(WireAccountingError::BodyOverflow)?;
         let response_protocol_bytes = Self::RESPONSE_HEADER_BYTES
             .checked_add(response_body_bytes)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "v4 response bytes overflow u64")
-            })?;
+            .ok_or(WireAccountingError::ResponseOverflow)?;
         let exchange_protocol_bytes = Self::REQUEST_PROTOCOL_BYTES
             .checked_add(response_protocol_bytes)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "v4 exchange bytes overflow u64")
-            })?;
+            .ok_or(WireAccountingError::ExchangeOverflow)?;
         let accounting = Self {
             request_protocol_bytes: Self::REQUEST_PROTOCOL_BYTES,
             response_header_bytes: Self::RESPONSE_HEADER_BYTES,
@@ -131,11 +170,16 @@ impl NarV4WireAccounting {
             response_protocol_bytes,
             exchange_protocol_bytes,
         };
-        accounting.validate()?;
+        accounting.validate_checked()?;
         Ok(accounting)
     }
 
     pub fn validate(&self) -> io::Result<()> {
+        self.validate_checked()
+            .map_err(WireAccountingError::into_io_error)
+    }
+
+    fn validate_checked(&self) -> Result<(), WireAccountingError> {
         let framed = self
             .proof_bytes
             .checked_add(self.leaf_length_prefix_bytes)
@@ -150,10 +194,7 @@ impl NarV4WireAccounting {
             || self.response_header_bytes != Self::RESPONSE_HEADER_BYTES
             || self.complete_marker_bytes != Self::COMPLETE_MARKER_BYTES
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "inconsistent /nar/4 protocol-byte accounting",
-            ));
+            return Err(WireAccountingError::Inconsistent);
         }
         Ok(())
     }
@@ -1360,5 +1401,322 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn prop_runner() -> proptest::test_runner::TestRunner {
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .unwrap_or(64);
+        let config = Config {
+            cases,
+            failure_persistence: None,
+            ..Config::default()
+        };
+        if std::env::var_os("PROPTEST_FREE_SEED").is_some() {
+            TestRunner::new(config)
+        } else {
+            TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha))
+        }
+    }
+
+    #[test]
+    fn prop_nar_v4_round_trip_and_single_bit_flip_tampering_rejected() {
+        use proptest::prelude::*;
+
+        let strategy = (
+            prop::collection::vec(any::<u8>(), 0..=4096),
+            any::<usize>(),
+            0u8..8,
+        );
+        prop_runner()
+            .run(&strategy, |(payload, byte_selector, bit)| {
+                let raw_size = payload.len() as u64;
+                let mut source = io::Cursor::new(&payload);
+                let outboard = create_outboard(&mut source, raw_size).unwrap();
+
+                for codec in [WireCodec::Raw, WireCodec::Zstd] {
+                    let mut wire = Vec::new();
+                    let (_, encoded_raw, framed_wire_bytes) =
+                        encode_validated(&payload[..], &outboard, &mut wire, codec, 3).unwrap();
+                    prop_assert_eq!(encoded_raw, raw_size);
+                    prop_assert_eq!(framed_wire_bytes, wire.len() as u64);
+
+                    let acc = NarV4WireAccounting::from_framed_bao_bytes(
+                        raw_size,
+                        codec,
+                        framed_wire_bytes,
+                    )
+                    .unwrap();
+                    prop_assert_eq!(
+                        NarV4WireAccounting::from_response_protocol_bytes(
+                            raw_size,
+                            codec,
+                            acc.response_protocol_bytes,
+                        )
+                        .unwrap(),
+                        acc
+                    );
+
+                    wire.extend_from_slice(COMPLETE_MARKER);
+                    prop_assert!(!wire.is_empty());
+
+                    // 1. Valid encode -> decode recovers exact payload bytes.
+                    let mut decoded = Vec::new();
+                    let verified = decode_verified(
+                        &mut io::Cursor::new(&wire),
+                        outboard.root,
+                        raw_size,
+                        codec,
+                        |leaf| {
+                            decoded.extend_from_slice(&leaf);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    prop_assert_eq!(verified, raw_size);
+                    prop_assert_eq!(&decoded, &payload);
+
+                    // 2. Single-bit wire tampering:
+                    //    - Raw (canonical Bao wire stream): EVERY single-bit flip anywhere
+                    //      in the stream MUST be rejected with zero bytes exposed.
+                    //    - Zstd: EVERY single-bit flip in the framing (length prefix 0..4,
+                    //      zstd magic 4..8, or terminal COMPLETE_MARKER) MUST be rejected
+                    //      with zero bytes exposed; a flip inside the zstd frame body may
+                    //      either be rejected (zero bytes exposed) or (on an RFC 8878
+                    //      malleable header/padding bit) decode to the exact authenticated
+                    //      payload — NEVER a single corrupted byte.
+                    let len = wire.len();
+                    let positions = [
+                        byte_selector % len,
+                        0,
+                        4.min(len - 1),
+                        len / 2,
+                        len.saturating_sub(COMPLETE_MARKER.len() + 1),
+                        len - 1,
+                    ];
+                    for pos in positions {
+                        let mut tampered = wire.clone();
+                        tampered[pos] ^= 1u8 << bit;
+                        let mut exposed = Vec::new();
+                        let res = decode_verified(
+                            &mut io::Cursor::new(&tampered),
+                            outboard.root,
+                            raw_size,
+                            codec,
+                            |leaf| {
+                                exposed.extend_from_slice(&leaf);
+                                Ok(())
+                            },
+                        );
+                        let in_zstd_framing =
+                            pos < 8 || pos >= len.saturating_sub(COMPLETE_MARKER.len());
+                        match res {
+                            Err(_) => {
+                                prop_assert!(
+                                    exposed.is_empty(),
+                                    "tampered single-leaf payload leaked {} bytes before rejection",
+                                    exposed.len()
+                                );
+                            }
+                            Ok(verified_len) => {
+                                prop_assert_eq!(
+                                    codec,
+                                    WireCodec::Zstd,
+                                    "Raw single-bit flip at byte {}/{} bit {} (raw_size={}) was silently accepted",
+                                    pos,
+                                    len,
+                                    bit,
+                                    raw_size
+                                );
+                                prop_assert!(
+                                    !in_zstd_framing,
+                                    "Zstd framing bit flip at byte {pos}/{len} bit {bit} (raw_size={raw_size}) was accepted"
+                                );
+                                prop_assert_eq!(verified_len, raw_size);
+                                prop_assert_eq!(
+                                    &exposed,
+                                    &payload,
+                                    "Zstd bit flip caused silent integrity bypass"
+                                );
+                            }
+                        }
+                    }
+
+                    // 3. Re-encoding a 1-bit-corrupted payload into a syntactically valid
+                    //    leaf frame MUST ALWAYS be rejected under the original Bao root.
+                    if !payload.is_empty() {
+                        let mut corrupted = payload.clone();
+                        let corrupt_idx = byte_selector % corrupted.len();
+                        corrupted[corrupt_idx] ^= 1u8 << bit;
+                        let mut forged_wire = match codec {
+                            WireCodec::Raw => corrupted,
+                            WireCodec::Zstd => encoded_leaf(&corrupted, 3, Vec::new()).unwrap(),
+                        };
+                        forged_wire.extend_from_slice(COMPLETE_MARKER);
+                        let mut exposed = Vec::new();
+                        let forged = decode_verified(
+                            &mut io::Cursor::new(&forged_wire),
+                            outboard.root,
+                            raw_size,
+                            codec,
+                            |leaf| {
+                                exposed.extend_from_slice(&leaf);
+                                Ok(())
+                            },
+                        );
+                        prop_assert!(
+                            forged.is_err(),
+                            "forged 1-bit-corrupted {codec:?} payload bypassed Bao verification"
+                        );
+                        prop_assert!(exposed.is_empty());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_nar_v4_every_single_bit_flip_in_small_stream_is_rejected() {
+        use proptest::prelude::*;
+
+        prop_runner()
+            .run(&prop::collection::vec(any::<u8>(), 0..=64), |payload| {
+                let raw_size = payload.len() as u64;
+                let mut source = io::Cursor::new(&payload);
+                let outboard = create_outboard(&mut source, raw_size).unwrap();
+
+                for codec in [WireCodec::Raw, WireCodec::Zstd] {
+                    let mut wire = Vec::new();
+                    encode_validated(&payload[..], &outboard, &mut wire, codec, 3).unwrap();
+                    wire.extend_from_slice(COMPLETE_MARKER);
+                    let len = wire.len();
+
+                    for byte_idx in 0..len {
+                        let in_zstd_framing =
+                            byte_idx < 8 || byte_idx >= len.saturating_sub(COMPLETE_MARKER.len());
+                        for bit in 0u8..8 {
+                            let mut tampered = wire.clone();
+                            tampered[byte_idx] ^= 1u8 << bit;
+                            let mut exposed = Vec::new();
+                            let res = decode_verified(
+                                &mut io::Cursor::new(&tampered),
+                                outboard.root,
+                                raw_size,
+                                codec,
+                                |leaf| {
+                                    exposed.extend_from_slice(&leaf);
+                                    Ok(())
+                                },
+                            );
+                            match res {
+                                Err(_) => prop_assert!(exposed.is_empty()),
+                                Ok(verified_len) => {
+                                    prop_assert_eq!(
+                                        codec,
+                                        WireCodec::Zstd,
+                                        "Raw bit flip at byte {}/{} bit {} (len={}) was accepted",
+                                        byte_idx,
+                                        len,
+                                        bit,
+                                        raw_size
+                                    );
+                                    prop_assert!(
+                                        !in_zstd_framing,
+                                        "Zstd framing bit flip at byte {byte_idx}/{len} bit {bit} (len={raw_size}) was accepted"
+                                    );
+                                    prop_assert_eq!(verified_len, raw_size);
+                                    prop_assert_eq!(&exposed, &payload);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_codec() -> WireCodec {
+        if kani::any() {
+            WireCodec::Raw
+        } else {
+            WireCodec::Zstd
+        }
+    }
+
+    #[kani::proof]
+    fn proof_nar_v4_wire_accounting_from_framed_bao_bytes_never_overflows() {
+        let raw_size: u64 = kani::any();
+        let codec = any_codec();
+        let framed_bao_bytes: u64 = kani::any();
+
+        if let Ok(acc) =
+            NarV4WireAccounting::from_framed_bao_bytes_checked(raw_size, codec, framed_bao_bytes)
+        {
+            assert!(acc.leaf_count >= 1);
+            assert_eq!(
+                acc.leaf_count,
+                BaoTree::new(raw_size, BAO_BLOCK_SIZE).blocks()
+            );
+            assert!(acc.response_body_bytes >= framed_bao_bytes);
+            assert!(acc.response_protocol_bytes >= framed_bao_bytes);
+            assert!(acc.exchange_protocol_bytes >= acc.response_protocol_bytes);
+            assert_eq!(
+                acc.response_protocol_bytes - framed_bao_bytes,
+                NarV4WireAccounting::RESPONSE_HEADER_BYTES
+                    + NarV4WireAccounting::COMPLETE_MARKER_BYTES
+            );
+            assert_eq!(
+                acc.exchange_protocol_bytes - acc.response_protocol_bytes,
+                NarV4WireAccounting::REQUEST_PROTOCOL_BYTES
+            );
+            match codec {
+                WireCodec::Raw => {
+                    assert_eq!(acc.leaf_length_prefix_bytes, 0);
+                    assert_eq!(acc.encoded_leaf_bytes, raw_size);
+                }
+                WireCodec::Zstd => {
+                    assert_eq!(acc.leaf_length_prefix_bytes, acc.leaf_count * 4);
+                }
+            }
+            assert_eq!(acc.validate_checked(), Ok(()));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_nar_v4_wire_accounting_from_response_protocol_bytes_never_overflows() {
+        let raw_size: u64 = kani::any();
+        let codec = any_codec();
+        let response_protocol_bytes: u64 = kani::any();
+
+        let fixed =
+            NarV4WireAccounting::RESPONSE_HEADER_BYTES + NarV4WireAccounting::COMPLETE_MARKER_BYTES;
+        let result = NarV4WireAccounting::from_response_protocol_bytes_checked(
+            raw_size,
+            codec,
+            response_protocol_bytes,
+        );
+        if response_protocol_bytes < fixed {
+            assert!(result.is_err());
+        }
+        if let Ok(acc) = result {
+            assert_eq!(acc.response_protocol_bytes, response_protocol_bytes);
+            let framed = acc
+                .proof_bytes
+                .checked_add(acc.leaf_length_prefix_bytes)
+                .and_then(|n| n.checked_add(acc.encoded_leaf_bytes))
+                .expect("validated framed_bao_bytes fits u64");
+            assert!(acc.response_protocol_bytes >= framed);
+            assert!(acc.exchange_protocol_bytes >= acc.response_protocol_bytes);
+            assert_eq!(acc.validate_checked(), Ok(()));
+        }
     }
 }

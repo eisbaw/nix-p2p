@@ -200,14 +200,22 @@ impl DurableSeqFloor {
     }
 
     /// The next durably-allocated POSITIVE sequence for `key`: `last + 1`, or 1 if never published.
-    /// PURE read; the reservation is made durable by [`persist_checked`](Self::persist_checked).
-    fn next_sequence(&self, key: &ContentKey) -> u64 {
-        self.announced
+    /// Returns `None` if the counter has reached `u64::MAX` rather than wrapping.
+    fn checked_next_sequence(&self, key: &ContentKey) -> Option<u64> {
+        let last = self
+            .announced
             .lock()
             .expect("announced-sequence mutex poisoned")
             .get(key)
-            .map(|last| last.sequence + 1)
-            .unwrap_or(1)
+            .map(|last| last.sequence);
+        peer_fabric::next_sequence(last)
+    }
+
+    /// The next durably-allocated POSITIVE sequence for `key`: `last + 1`, or 1 if never published.
+    /// PURE read; the reservation is made durable by [`persist_checked`](Self::persist_checked).
+    /// Saturates at `u64::MAX` instead of wrapping to `0` if the counter is exhausted.
+    fn next_sequence(&self, key: &ContentKey) -> u64 {
+        self.checked_next_sequence(key).unwrap_or(u64::MAX)
     }
 
     /// Whether this floor has ever recorded `key` (the self-serve set a withdrawal may retract).
@@ -386,8 +394,9 @@ impl Libp2pAvailabilityAnnouncer {
     }
 
     /// Mint a SIGNED withdrawal tombstone that STRICTLY SUPERSEDES the last record this
-    /// announcer published for `key` (AC#1), reading the tracked floor.
-    fn mint_withdrawal(&self, key: &ContentKey, now: u64) -> ProviderWithdrawal {
+    /// announcer published for `key`, reading the tracked floor. Returns `None` if the
+    /// sequence counter is exhausted at `u64::MAX`.
+    fn mint_withdrawal(&self, key: &ContentKey, now: u64) -> Option<ProviderWithdrawal> {
         let last = self.floor.last_published(key);
         mint_withdrawal(&self.signing_key, key, last, now)
     }
@@ -396,28 +405,24 @@ impl Libp2pAvailabilityAnnouncer {
 /// Mint a SIGNED withdrawal tombstone that strictly supersedes `last` (the last record
 /// published for `key`, or `None` if never published). PURE over its inputs, so the
 /// sequence/expiry choice is unit-testable without a live DHT or a swarm handle:
-///   * sequence = `last.sequence + 1` (or 1 if never published), which the frozen
-///     record_store requires to be strictly newer than the record it retracts. Note the
-///     `None` case (post-restart) mints sequence 1, which is NOT newer than a record a
-///     consumer already observed at a higher sequence - see the module-doc limit;
+///   * sequence = `next_sequence(last.sequence)` (`None` on `u64::MAX`, never wraps);
 ///   * expiry = MAX(the retracted record's own expiry, `now + MIN_TOMBSTONE_TTL_SECS`),
-///     so the tombstone is never itself already-expired (the frozen decode/apply would
-///     reject a stale one) AND, when `last` is known, outlives the record it retracts.
-///     When `last` is `None` this is only the best-effort floor (module-doc limit).
+///     so the tombstone is never itself already-expired AND, when `last` is known,
+///     outlives the record it retracts.
 fn mint_withdrawal(
     signing_key: &SigningKey,
     key: &ContentKey,
     last: Option<LastPublished>,
     now: u64,
-) -> ProviderWithdrawal {
-    let sequence = last.map(|l| l.sequence + 1).unwrap_or(1);
+) -> Option<ProviderWithdrawal> {
+    let sequence = peer_fabric::next_sequence(last.map(|l| l.sequence))?;
     let expiry = last
         .map(|l| l.expiry)
         .unwrap_or(0)
-        .max(now + MIN_TOMBSTONE_TTL_SECS);
+        .max(now.saturating_add(MIN_TOMBSTONE_TTL_SECS));
     // `sign_provider_withdrawal` overwrites `provider` from the key, so the unsigned
     // template leaves it zero; the result names the signer and is self-verifying.
-    sign_provider_withdrawal(
+    Some(sign_provider_withdrawal(
         signing_key,
         &ProviderWithdrawal {
             key: *key,
@@ -427,7 +432,7 @@ fn mint_withdrawal(
             expiry,
             signature: [0u8; 64],
         },
-    )
+    ))
 }
 
 #[async_trait]
@@ -617,7 +622,9 @@ impl AvailabilityAnnouncer for Libp2pAvailabilityAnnouncer {
         //   2. stop_providing our multi-provider INDEX entry so get_providers stops naming
         //      us (the index has no signed value; this is the local retraction).
         let now = crate::unix_now();
-        let withdrawal = self.mint_withdrawal(key, now);
+        let withdrawal = self
+            .mint_withdrawal(key, now)
+            .ok_or_else(|| AnnounceError::Rejected("sequence counter exhausted".to_string()))?;
         let value = encode_provider_withdrawal(&withdrawal)
             .map_err(|e| AnnounceError::Rejected(e.to_string()))?;
         // The tombstone should live at least as long as the record it retracts could
@@ -688,7 +695,7 @@ mod tests {
             sequence: 5,
             expiry: now + 10_000,
         });
-        let withdrawal = mint_withdrawal(&sk, &k, last, now);
+        let withdrawal = mint_withdrawal(&sk, &k, last, now).expect("sequence below u64::MAX");
         assert_eq!(withdrawal.sequence, 6, "strictly newer than the record");
         assert!(
             withdrawal.expiry >= now + 10_000,
@@ -716,7 +723,7 @@ mod tests {
         let sk = signer(8);
         let k = key(2);
         let now = 5_000;
-        let withdrawal = mint_withdrawal(&sk, &k, None, now);
+        let withdrawal = mint_withdrawal(&sk, &k, None, now).expect("initial withdrawal sequence");
         assert_eq!(withdrawal.sequence, 1);
         assert_eq!(withdrawal.expiry, now + MIN_TOMBSTONE_TTL_SECS);
         let bytes = encode_provider_withdrawal(&withdrawal).unwrap();
@@ -724,6 +731,24 @@ mod tests {
             decode_provider_assertion(&bytes, &k, now).is_ok(),
             "a minted tombstone must be fresh and self-verifying"
         );
+    }
+
+    #[test]
+    fn sequence_exhaustion_at_u64_max_fails_closed_without_wrapping() {
+        let sk = signer(10);
+        let k = key(4);
+        let exhausted = Some(LastPublished {
+            sequence: u64::MAX,
+            expiry: 10_000,
+        });
+        assert!(
+            mint_withdrawal(&sk, &k, exhausted, 1_000).is_none(),
+            "mint_withdrawal at u64::MAX must return None rather than wrap"
+        );
+        let floor = DurableSeqFloor::from_disk(None);
+        floor.advance(&k, u64::MAX, 10_000);
+        assert_eq!(floor.checked_next_sequence(&k), None);
+        assert_eq!(floor.next_sequence(&k), u64::MAX);
     }
 
     #[test]
@@ -740,7 +765,8 @@ mod tests {
         let now = 1_000_000;
         // A max-TTL record published at t0 <= now: its expiry is at most t0 + cap <= now + cap.
         let worst_case_record_expiry = now + MAX_RECORD_TTL_SECS;
-        let tombstone = mint_withdrawal(&sk, &k, None, now); // post-restart: last unknown
+        let tombstone =
+            mint_withdrawal(&sk, &k, None, now).expect("post-restart withdrawal sequence"); // post-restart: last unknown
         assert!(
             tombstone.expiry >= worst_case_record_expiry,
             "a post-restart tombstone (expiry {}) must outlive a max-TTL record \
