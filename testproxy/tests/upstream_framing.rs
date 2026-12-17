@@ -78,6 +78,59 @@ const CHUNKED_NARINFO: &[u8] = b"HTTP/1.1 200 OK\r\n\
      \r\n";
 
 #[test]
+fn security_sec36_nar_finishes_at_declared_length_before_origin_eof() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = scratch_cache("nar-length");
+    let proxy = spawn_proxy(listener.local_addr().unwrap(), dir.clone());
+    let addr = proxy.addr;
+    let (tx, rx) = mpsc::channel();
+    let client = std::thread::spawn(move || {
+        let _ = tx.send(get(addr, "/nar/test.nar"));
+    });
+    let timeout = Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + timeout;
+    listener.set_nonblocking(true).unwrap();
+    let mut origin = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("missing origin request: {e}"),
+        }
+    };
+    origin.set_nonblocking(false).unwrap();
+    origin.set_read_timeout(Some(timeout)).unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        origin.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    origin
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nXexcess")
+        .unwrap();
+    // A one-byte response is complete even if the origin keeps writing.
+    // The test client collects every forwarded byte through downstream EOF.
+    let response = rx.recv_timeout(Duration::from_secs(3));
+    drop(origin);
+    drop(listener);
+    client.join().unwrap();
+    let cached = std::fs::read(dir.join("nar/test.nar"));
+    let _ = std::fs::remove_dir_all(dir);
+    let response = response.expect("NAR fill waited for upstream EOF").unwrap();
+    assert_eq!(response.status, Some(200));
+    assert_eq!(response.body, b"X");
+    assert_eq!(cached.unwrap(), b"X");
+}
+
+#[test]
 fn security_sec32_passthrough_preserves_a_complete_upstream_miss() {
     let origin =
         raw_origin(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmiss");

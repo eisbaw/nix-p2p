@@ -23,13 +23,14 @@ members = ["daemon-core", "daemon-libp2p", "fabric-libp2p", "mainline-rendezvous
 # (`cargo test --manifest-path vendor/mainline/Cargo.toml no_adaptive`).
 # fuzz/ (TASK-296): the nightly-only cargo-fuzz crate is its OWN workspace (own
 # Cargo.lock), built only by `just fuzz` inside `nix develop .#fuzz`.
-exclude = ["vendor/mainline", "fuzz"]
+exclude = ["vendor/mainline", "vendor/libp2p-mdns", "fuzz"]
 
 # TASK-219: crates.io libp2p-stream 0.4.0-alpha chooses a random connection for a peer and exposes
 # no exact-ConnectionId stream-open API. The tiny upstream crate is vendored verbatim (MIT,
 # provenance in vendor/libp2p-stream/README.md) with a narrow exact-open method and matching
 # sender cleanup so a signature-authorized route cannot be substituted or reused after closure.
 [patch.crates-io]
+libp2p-mdns = { path = "vendor/libp2p-mdns" }
 libp2p-stream = { path = "vendor/libp2p-stream" }
 
 # TASK-284: stock `mainline` v8 has NO client-only mode — `build()` runs an ADAPTIVE

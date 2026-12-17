@@ -206,6 +206,7 @@ test-script:
           - decentralized_discovery_evidence --self-test
           - profile_p2p --self-test
           - lan_overhead --self-test
+          - test_live_overhead
           - prop_tests --check
   script:
     - nix develop -c just fixtures

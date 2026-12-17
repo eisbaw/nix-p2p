@@ -561,6 +561,63 @@ mod tests {
         assert_eq!(fetches.get(B), Some(&1), "B fetched once: {fetches:?}");
     }
 
+    #[tokio::test]
+    async fn perf10_foreground_delegated_miss_is_shared_only_while_in_flight() {
+        use crate::narinfo_cache::DELEGATED_404;
+        use std::task::{Context, Waker};
+
+        struct Delegated {
+            calls: AtomicUsize,
+            gate: Semaphore,
+        }
+        #[async_trait]
+        impl NarinfoSource for Delegated {
+            async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let _permit = self.gate.acquire().await.unwrap();
+                let mut headers = http::HeaderMap::new();
+                headers.insert(DELEGATED_404, http::HeaderValue::from_static("1"));
+                Ok(UpstreamResponse {
+                    status: 404,
+                    headers,
+                    body: crate::body::full(Bytes::from_static(b"missing")),
+                    source: None,
+                })
+            }
+        }
+        let inner = Arc::new(Delegated {
+            calls: AtomicUsize::new(0),
+            gate: Semaphore::new(0),
+        });
+        let source = PrefetchingNarinfoSource::new(inner.clone(), tempfile_dir());
+        let hash = StoreHash::new(A);
+        let mut requests: Vec<_> = (0..32).map(|_| source.fetch(&hash)).collect();
+        // Force every waiter to register before finishing the owner.
+        for request in &mut requests {
+            assert!(
+                request
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 1);
+        inner.gate.add_permits(1);
+        for request in requests {
+            let response = request.await.unwrap();
+            assert_eq!(response.status, 404);
+            assert_eq!(response.headers[DELEGATED_404], "1");
+            assert_eq!(
+                response.body.collect().await.unwrap().to_bytes(),
+                &b"missing"[..]
+            );
+        }
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 1);
+        // Current holdings can change immediately after the shared answer.
+        assert_eq!(source.fetch(&hash).await.unwrap().status, 404);
+        assert_eq!(inner.calls.load(Ordering::Relaxed), 2);
+    }
+
     /// A foreground fetch in flight for a hash a prefetch then wants must be REUSED, not
     /// fetched again: the upstream narinfo load while Nix actively fetches a closure
     /// stays at one fetch per hash. (The reverse sharing - a foreground request waiting

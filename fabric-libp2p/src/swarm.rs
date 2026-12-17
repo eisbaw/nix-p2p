@@ -3078,7 +3078,7 @@ impl Worker {
                 }
                 let kad = &mut self.swarm.behaviour_mut().kad;
                 for addr in admitted {
-                    kad.add_address(&peer_id, addr);
+                    add_discovered_address(kad, &peer_id, addr);
                 }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
@@ -3192,7 +3192,7 @@ impl Worker {
                             "DISCOVERY-LATENCY-MDNS first LAN peer discovered (elapsed since node start)"
                         );
                     }
-                    kad.add_address(&peer_id, addr);
+                    add_discovered_address(kad, &peer_id, addr);
                 }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Expired(peers))) => {
@@ -3541,6 +3541,15 @@ fn identify_admitted_addresses(
         .into_iter()
         .filter(|addr| !confined || multiaddr_lan_provenance(addr))
         .collect()
+}
+
+/// The common Kademlia insertion path for Identify and mDNS discoveries.
+fn add_discovered_address(
+    kad: &mut kad::Behaviour<ReservedStore>,
+    peer: &PeerId,
+    address: Multiaddr,
+) {
+    kad.add_address(peer, address);
 }
 
 fn lan_serve_permitted(
@@ -4823,6 +4832,90 @@ mod tests {
             handle.metadata_backoff.lock().unwrap().len(),
             1,
             "disconnected peers must not need to return for their backoff to expire"
+        );
+    }
+
+    fn discovered_address(port: u16) -> Multiaddr {
+        format!("/ip4/192.168.1.2/tcp/{port}").parse().unwrap()
+    }
+
+    /// The records are injected at the decoded mDNS interface boundary, before
+    /// the swarm emits Discovered and the application's admission window starts.
+    #[tokio::test]
+    async fn security_sec34_mdns_caps_retained_discoveries() {
+        let mut mdns = mdns::tokio::Behaviour::new(Default::default(), PeerId::random()).unwrap();
+        let expiry = std::time::Instant::now() + Duration::from_secs(300);
+        let first = PeerId::random();
+        for port in 1..=64 {
+            mdns.inject_discovery(first, discovered_address(port), expiry);
+        }
+        let retained = mdns.discovered_nodes().count();
+        for port in 1..=1100 {
+            mdns.inject_discovery(PeerId::random(), discovered_address(port), expiry);
+        }
+        let total = mdns.discovered_nodes().count();
+        assert!(
+            (1..=16).contains(&retained) && total > retained && total <= 1024,
+            "first peer retained {retained} addresses, total retained {total}"
+        );
+    }
+
+    #[tokio::test]
+    async fn security_sec34_mdns_caps_remote_ttl_even_on_refresh() {
+        let mut mdns = mdns::tokio::Behaviour::new(Default::default(), PeerId::random()).unwrap();
+        let now = std::time::Instant::now();
+        let peer = PeerId::random();
+        mdns.inject_discovery(peer, discovered_address(1), now + Duration::from_secs(20));
+        mdns.inject_discovery(
+            peer,
+            discovered_address(1),
+            now + Duration::from_secs(u64::from(u32::MAX)),
+        );
+        assert_eq!(mdns.discovered_nodes().count(), 1);
+        let lifetime = mdns.latest_expiry().unwrap().duration_since(now);
+        assert!(
+            lifetime > Duration::from_secs(20)
+                && lifetime <= now.elapsed() + Duration::from_secs(600),
+            "untrusted TTL extended retention to {lifetime:?}"
+        );
+    }
+
+    /// Rotating addresses over many small updates must not accumulate
+    /// indefinitely under a single identity, even across discovery sources.
+    #[tokio::test]
+    async fn security_sec35_kad_bounds_addresses_across_peer_updates() {
+        let mut kad = build_kad_behaviour(
+            PeerId::random(),
+            StreamProtocol::new("/test/kad"),
+            Duration::from_secs(10),
+            true,
+        );
+        let peer = PeerId::random();
+        let other = PeerId::random();
+        let mut admission = MdnsAdmission::new(4, Duration::from_secs(30), Instant::now());
+        for port in 1..=128 {
+            if port % 2 == 0 {
+                for addr in
+                    identify_admitted_addresses(true, "scope", "scope", [discovered_address(port)])
+                {
+                    add_discovered_address(&mut kad, &peer, addr);
+                }
+            } else {
+                assert!(admission.admit(peer, Instant::now()));
+                add_discovered_address(&mut kad, &peer, discovered_address(port));
+            }
+        }
+        add_discovered_address(&mut kad, &other, discovered_address(4001));
+        let mut counts = HashMap::new();
+        for bucket in kad.kbuckets() {
+            for entry in bucket.iter() {
+                counts.insert(*entry.node.key.preimage(), entry.node.value.iter().count());
+            }
+        }
+        assert_eq!(counts.get(&other), Some(&1));
+        assert!(
+            (1..=16).contains(&counts[&peer]),
+            "retained addresses: {counts:?}"
         );
     }
 
