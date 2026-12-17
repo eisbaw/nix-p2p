@@ -58,13 +58,13 @@ const COMPLETE: &[u8; 4] = b"N4OK";
 /// uses, but without the bootstrap/discovery machinery, so the compression tests stay cheap and
 /// deterministic (mped-architect: route (b)/(c) through `fetch_nar_streaming`, not the DHT
 /// transport path). The fetcher always offers raw+zstd (`ACCEPT_RAW_AND_ZSTD`).
-async fn direct_fetch(
+async fn direct_fetch_attributed(
     consumer: &Node,
     provider_peer: PeerId,
     provider_addr: &Multiaddr,
     content: Blake3Digest,
     expected_size: Option<u64>,
-) -> Result<Vec<u8>, TransferError> {
+) -> FetchOutcome {
     // Teach the address book AND explicitly dial by multiaddr (the same add_address + dial idiom
     // `join_bootstraps` uses): the dial ESTABLISHES the connection so the subsequent open_stream
     // reuses it, rather than racing a kad-provided address (which is not reliably surfaced for a
@@ -73,17 +73,62 @@ async fn direct_fetch(
         .handle
         .add_address(provider_peer, provider_addr.clone())
         .await;
-    let _ = consumer.handle.dial(provider_addr.clone()).await;
     consumer
         .handle
-        .fetch_nar_streaming(
+        .dial(provider_addr.clone())
+        .await
+        .expect("dial peer");
+    consumer
+        .handle
+        .fetch_nar_streaming_attributed(
             provider_peer,
             content,
             expected_size,
             Duration::from_secs(5),
             Duration::from_secs(5),
+            true,
         )
         .await
+}
+
+async fn direct_fetch(
+    consumer: &Node,
+    provider_peer: PeerId,
+    provider_addr: &Multiaddr,
+    content: Blake3Digest,
+    expected_size: Option<u64>,
+) -> Result<Vec<u8>, TransferError> {
+    match direct_fetch_attributed(
+        consumer,
+        provider_peer,
+        provider_addr,
+        content,
+        expected_size,
+    )
+    .await
+    {
+        FetchOutcome::Ok(fetch) => Ok(fetch.bytes),
+        FetchOutcome::NotOpened(err)
+        | FetchOutcome::DroppedBeforeRequest(err)
+        | FetchOutcome::ProtocolIncompatible(err)
+        | FetchOutcome::OpenedThenFailed(err) => Err(err),
+    }
+}
+
+/// Wait until `a` reports a live authenticated connection to `b`. Fails fast if a route/dial is
+/// broken so callers cannot mistake an unreachable peer for a post-open decline/drop.
+async fn wait_connected(a: &Node, b: PeerId) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if a.handle.is_connected(b).await {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "peer {b} never became connected (broken route or dial failure)"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A generous per-call envelope: loopback finishes in milliseconds, so a multi-second
@@ -535,25 +580,18 @@ async fn dropping_the_serve_handle_stops_admission() {
     );
 }
 
-/// TASK-78 leech serve-barrier (the AIRTIGHT peer-side proof): a LEECH node is one on which
-/// NO serve gate was ever installed (a pure consumer; on the seam, `PeerFabric::server()` is
-/// `None`, so nothing can start the serve lifecycle). This test proves the peer-observable
-/// consequence DIRECTLY, at the swarm boundary and INDEPENDENTLY of discovery: a consumer that
-/// has the leech's exact dial address (the "told the leech is a provider" case - `add_address` +
-/// `dial` in `direct_fetch`) and asks for content the leech holds gets an `Unavailable` fetch error -
-/// with an EMPTY serve slot the accept loop DROPS the inbound `/nar/4` stream pre-admission (HIGH#1
-/// fail-closed: a no-gate node cannot bound a serve response, so it declines rather than spawn an
-/// unbounded task), so the fetcher's substream is closed unanswered. So a peer cannot obtain bytes
-/// from a leech by ANY path: not via the DHT (a leech never announces, so there is no record to
-/// find), and not via a direct dial (this test). MUTATION: install a serve gate on the "leech" (make
-/// it serve) and the assertion reddens - the `dropping_the_serve_handle_stops_admission` test above is
-/// the live proof that WITH a gate the very same fetch succeeds.
+/// Leech serve-barrier proof at the swarm boundary: a leech node installs no serve gate, so its
+/// inbound serve slot stays empty. A reachable peer that dials the leech directly and requests
+/// content over `/nar/4` must prove a live connection and observe a post-open failure
+/// (`FetchOutcome::OpenedThenFailed(Unavailable)` or `FetchOutcome::DroppedBeforeRequest(Unavailable)`)
+/// — never `NotOpened`, which a dial/route failure produces. An in-test positive control proves a
+/// non-leech provider on the same setup serves the exact bytes.
 #[tokio::test]
 async fn a_leech_serves_nothing_to_a_reachable_peer() {
     let scope = "nar-leech";
     // The leech has, in the field, FETCHED this content (it holds it in its nix store) - but it
     // installs no serve gate, so it cannot hand it out. We model "content the leech holds" by the
-    // digest a peer would request; the leech must serve nothing regardless (the stream is dropped: Unavailable).
+    // digest a peer would request; the leech must serve nothing regardless.
     let held = b"content a leech fetched but must never serve".to_vec();
     let held_content = Blake3Digest::from_raw_nar(&held);
 
@@ -562,9 +600,20 @@ async fn a_leech_serves_nothing_to_a_reachable_peer() {
     let (leech, leech_addr) = start_listening([78u8; 32], scope).await;
 
     // A peer that is handed the leech's EXACT address (out-of-band "told it is a provider") and
-    // asks for the content the leech holds.
+    // asks for the content the leech holds. Establish and verify the live connection first so a
+    // broken route/dial fails here rather than passing as Unavailable.
     let (peer, _peer_addr) = start_listening([79u8; 32], scope).await;
-    let outcome = direct_fetch(
+    peer.handle
+        .add_address(leech.peer_id, leech_addr.clone())
+        .await;
+    peer.handle
+        .dial(leech_addr.clone())
+        .await
+        .expect("dial leech");
+    wait_connected(&peer, leech.peer_id).await;
+    wait_connected(&leech, peer.peer_id).await;
+
+    let outcome = direct_fetch_attributed(
         &peer,
         leech.peer_id,
         &leech_addr,
@@ -572,13 +621,50 @@ async fn a_leech_serves_nothing_to_a_reachable_peer() {
         Some(held.len() as u64),
     )
     .await;
-    let err = outcome.expect_err("a leech must serve NOTHING even to a peer holding its address");
     assert!(
-        matches!(err, TransferError::Unavailable(_)),
-        "a reachable leech serves NOTHING — with no serve gate installed the accept loop DROPS every \
-         inbound /nar/4 stream pre-admission (HIGH#1 fail-closed), so the fetcher sees Unavailable; \
-         got {err}"
+        matches!(
+            outcome,
+            FetchOutcome::OpenedThenFailed(TransferError::Unavailable(_))
+                | FetchOutcome::DroppedBeforeRequest(TransferError::Unavailable(_))
+        ),
+        "a reachable leech must open the /nar/4 substream and then fail/drop with Unavailable \
+         (never NotOpened, which a dial/route failure produces); got {outcome:?}"
     );
+    assert!(
+        peer.handle.is_connected(leech.peer_id).await,
+        "the peer-to-leech connection stayed live; only the /nar/4 substream was declined/dropped"
+    );
+
+    // Positive control on the exact same setup: a non-leech provider with a serve gate installed
+    // serves the held bytes to the same peer through the same attributed fetch path.
+    let (provider, provider_addr) = start_listening([80u8; 32], scope).await;
+    let server = Libp2pServer::new(
+        provider.handle.clone(),
+        Arc::new(MemoryNarSupplier::new([held.clone()])),
+        TaskSupervisorHandle::disconnected(),
+    );
+    let _serve = server
+        .serve(ServeBudget::default())
+        .await
+        .expect("serve starts");
+    let control = direct_fetch_attributed(
+        &peer,
+        provider.peer_id,
+        &provider_addr,
+        held_content,
+        Some(held.len() as u64),
+    )
+    .await;
+    match control {
+        FetchOutcome::Ok(fetch) => assert_eq!(
+            fetch.bytes, held,
+            "positive control: a non-leech provider on the same setup must serve the held bytes"
+        ),
+        other => panic!(
+            "positive control failed: a non-leech provider on the same setup must succeed; \
+             got {other:?}"
+        ),
+    }
 }
 
 #[tokio::test]

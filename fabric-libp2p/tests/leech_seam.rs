@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use fabric_libp2p::{Libp2pFabric, MemoryNarSupplier, Multiaddr, NodeConfig, PeerId};
+use fabric_libp2p::{FetchOutcome, Libp2pFabric, MemoryNarSupplier, Multiaddr, NodeConfig, PeerId};
 use peer_fabric::{
     AnnounceBudget, Blake3Digest, ContentKey, DiscoveryBudget, LeechFabric, Lookup, NodeId,
     PeerFabric, ProviderRecord, PublicationWitness, ServeBudget, TransferError, TransportOffer,
@@ -73,6 +73,20 @@ async fn listen_and_wait(fabric: &Libp2pFabric) -> Multiaddr {
             return addr;
         }
         assert!(Instant::now() < deadline, "no listen address bound in time");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_connected(node: &Libp2pFabric, peer: PeerId) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if node.handle().is_connected(peer).await {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "peer {peer} never became connected (broken route or dial failure)"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -152,28 +166,44 @@ async fn leech_over_content_serves_nothing_until_unwrapped() {
     );
 
     // A peer dials the holder DIRECTLY (told its address) and asks for the content it holds.
+    // Verify the live peer connection first so a broken route/dial fails here rather than
+    // masquerading as an Unavailable fetch outcome.
     let (consumer, _) = start_node(71, scope).await;
     consumer
         .handle()
         .add_address(holder.peer_id(), holder_addr.clone())
         .await;
-    let _ = consumer.handle().dial(holder_addr.clone()).await;
+    consumer
+        .handle()
+        .dial(holder_addr.clone())
+        .await
+        .expect("dial holder");
+    wait_connected(&consumer, holder.peer_id()).await;
+    wait_connected(&holder, consumer.peer_id()).await;
 
     let before = consumer
         .handle()
-        .fetch_nar_streaming(
+        .fetch_nar_streaming_attributed(
             holder.peer_id(),
             digest,
             Some(content.len() as u64),
             Duration::from_secs(5),
             Duration::from_secs(5),
+            true,
         )
         .await;
     assert!(
-        matches!(before, Err(TransferError::Unavailable(_))),
-        "a reachable leech HOLDING the content still serves NOTHING — with no serve gate installed the \
-         accept loop DROPS the inbound stream pre-admission (HIGH#1 fail-closed), so the fetcher sees \
-         Unavailable, not a served body; got {before:?}"
+        matches!(
+            before,
+            FetchOutcome::OpenedThenFailed(TransferError::Unavailable(_))
+                | FetchOutcome::DroppedBeforeRequest(TransferError::Unavailable(_))
+        ),
+        "a reachable leech holding the content must open the /nar/4 substream and then fail/drop \
+         with Unavailable (never NotOpened, which a dial/route failure produces); got {before:?}"
+    );
+    assert!(
+        consumer.handle().is_connected(holder.peer_id()).await,
+        "the peer-to-leech connection stayed live; only the /nar/4 substream was declined/dropped"
     );
 
     // MUTATION (unwrap): install the serve gate through the inner fabric's OWN server axis - the
@@ -186,19 +216,22 @@ async fn leech_over_content_serves_nothing_until_unwrapped() {
         .expect("serve gate installs");
     let after = consumer
         .handle()
-        .fetch_nar_streaming(
+        .fetch_nar_streaming_attributed(
             holder.peer_id(),
             digest,
             Some(content.len() as u64),
             Duration::from_secs(5),
             Duration::from_secs(5),
+            true,
         )
-        .await
-        .expect("unwrapped + serving, the peer gets the content");
-    assert_eq!(
-        after, content,
-        "unwrapping to install the gate reddens the Unavailable: serve was the ONLY masked axis"
-    );
+        .await;
+    match after {
+        FetchOutcome::Ok(fetch) => assert_eq!(
+            fetch.bytes, content,
+            "unwrapping to install the gate reddens the Unavailable: serve was the ONLY masked axis"
+        ),
+        other => panic!("unwrapped + serving, the peer must get the content; got {other:?}"),
+    }
 }
 
 /// FIX 3 (ANNOUNCE axis): a provider wrapped in `LeechFabric` publishes NOTHING, so a consumer's

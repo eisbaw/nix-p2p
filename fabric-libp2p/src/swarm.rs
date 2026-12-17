@@ -737,24 +737,26 @@ impl NarFetchRequest {
     }
 }
 
-/// The ATTRIBUTED outcome of a streaming NAR fetch (TASK-218): whether a failure happened
+/// The ATTRIBUTED outcome of a streaming NAR fetch: whether a failure happened
 /// BEFORE the substream opened or AFTER. This distinction is load-bearing for the
 /// relay-reachability oracle - only a `NotOpened` failure means the provider was UNREACHABLE.
 ///
 ///   * [`FetchOutcome::Ok`] - the NAR was fetched and Bao-authenticated.
 ///   * [`FetchOutcome::NotOpened`] - the substream was NEVER opened: `open_stream` returned an
 ///     error or the dial timed out. Over a relay this is a dial / circuit-establishment failure
-///     (the provider was NOT reached at any resolved dial address). This, and ONLY this, is an
-///     "unreachable" failure.
-///   * [`FetchOutcome::OpenedThenFailed`] - the substream OPENED (the provider WAS reached and
-///     `/nar/4` negotiated), but the transfer then failed: `NotHeld` / `Declined`, a declared-size
-///     rejection, Bao authentication/framing failure, a mid-body idle timeout, or
-///     a post-open write error. The relay WORKED here - conflating this with `NotOpened` would
-///     falsely blame the relay for a reachable provider that merely does not hold the content.
+///     (the provider was NOT reached at any resolved dial address).
+///   * [`FetchOutcome::DroppedBeforeRequest`] - `open_stream` succeeded (a substream was opened
+///     and `/nar/4` negotiated), but `write_request` failed because the stream was reset/closed
+///     before the request could be delivered (for example, a non-serving peer dropping the inbound
+///     stream pre-admission, or a stale pooled connection closed by the remote).
+///   * [`FetchOutcome::OpenedThenFailed`] - the substream OPENED and the request was delivered,
+///     but the transfer then failed: `NotHeld` / `Declined`, a declared-size rejection, Bao
+///     authentication/framing failure, a mid-header drop, or a mid-body idle timeout.
 #[derive(Debug)]
 pub enum FetchOutcome {
     Ok(StreamedFetch),
     NotOpened(TransferError),
+    DroppedBeforeRequest(TransferError),
     /// The peer was reached, but does not implement wholesale `/nar/4`.
     /// This is an offer-compatibility failure, never an unreachability signal,
     /// and there is deliberately no `/nar/3` downgrade attempt.
@@ -1677,6 +1679,7 @@ impl SwarmHandle {
         {
             FetchOutcome::Ok(fetch) => Ok(fetch),
             FetchOutcome::NotOpened(error)
+            | FetchOutcome::DroppedBeforeRequest(error)
             | FetchOutcome::ProtocolIncompatible(error)
             | FetchOutcome::OpenedThenFailed(error) => Err(error),
         }
@@ -1783,12 +1786,12 @@ impl SwarmHandle {
         };
         let request_started = std::time::Instant::now();
         // THE DELIVERY BOUNDARY: a substream can OPEN locally on a connection the remote has
-        // already closed (yamux opens it from pooled state), so the boundary between
-        // "unreachable" and "reached" is the REQUEST DELIVERED, not the substream object
-        // created. A write failure means the provider never saw the request — the same
-        // unreachable class as a failed open (it says nothing about the provider itself).
+        // already closed (yamux opens it from pooled state), or be reset immediately by a
+        // non-serving peer that drops inbound streams pre-admission. Distinguish this from a
+        // dial/open failure (`NotOpened`) while keeping transport-level unreachability/retry
+        // treatment identical.
         if let Err(error) = nar::write_request(&mut stream, &content, accept).await {
-            return FetchOutcome::NotOpened(TransferError::Unavailable(format!(
+            return FetchOutcome::DroppedBeforeRequest(TransferError::Unavailable(format!(
                 "libp2p could not deliver the NAR request to {peer}; the stream was dropped \
                  before the provider saw it: {error}"
             )));
