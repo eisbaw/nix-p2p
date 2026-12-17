@@ -113,7 +113,9 @@ def get_ms(url: str) -> tuple[int, int]:
     return int(out or 0), now_ms() - t0
 
 
-def deployed(unit: str) -> dict[str, str]:
+def deployed(
+    unit: str, need: tuple[str, ...] = ("bin", "listen", "upstream")
+) -> dict[str, str]:
     """Binary, --listen and --upstream of the deployed daemon unit's ExecStart."""
     out = run_out(["systemctl", "show", "-p", "ExecStart", "--value", unit])
     m = re.search(r"argv\[\]=([^;]+);", out)
@@ -122,21 +124,63 @@ def deployed(unit: str) -> dict[str, str]:
             f"cannot parse ExecStart of {unit}; pass --daemon/--control-upstream/--control-bin"
         )
     argv = shlex.split(m.group(1))
-    flags = {
-        argv[i]: argv[i + 1]
-        for i in range(1, len(argv) - 1)
-        if argv[i].startswith("--")
-    }
-    missing = [f for f in ("--listen", "--upstream") if f not in flags]
+    if not argv:
+        sys.exit(
+            f"cannot parse ExecStart of {unit}; pass --daemon/--control-upstream/--control-bin"
+        )
+    flags: dict[str, str] = {}
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok.startswith("--"):
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                flags[k] = v
+                i += 1
+                continue
+            if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+                flags[tok] = argv[i + 1]
+                i += 2
+                continue
+        i += 1
+    flag_for = {"listen": "--listen", "upstream": "--upstream"}
+    missing = [
+        flag_for[k] for k in need if k in flag_for and not flags.get(flag_for[k])
+    ]
     if missing:
         sys.exit(
             f"{unit} ExecStart lacks {' '.join(missing)}; pass --daemon/--control-upstream"
         )
-    return {
-        "bin": argv[0],
-        "listen": flags["--listen"],
-        "upstream": flags["--upstream"],
-    }
+    res = {"bin": argv[0]}
+    if flags.get("--listen"):
+        res["listen"] = flags["--listen"]
+    if flags.get("--upstream"):
+        res["upstream"] = flags["--upstream"]
+    return res
+
+
+def resolve_deployed(a: argparse.Namespace) -> None:
+    """Fill CLI options omitted by the caller from the systemd unit."""
+    if a.mode == "hitrate":
+        return
+    need: list[str] = []
+    if not a.daemon:
+        need.append("listen")
+    if a.mode == "narinfo":
+        if not a.control_upstream:
+            need.append("upstream")
+        if not a.control_bin:
+            need.append("bin")
+    if not need:
+        return
+    unit = deployed(a.unit, tuple(need))
+    if not a.daemon:
+        a.daemon = f"http://{unit['listen']}"
+    if a.mode == "narinfo":
+        if not a.control_upstream:
+            a.control_upstream = unit["upstream"]
+        if not a.control_bin:
+            a.control_bin = unit["bin"]
 
 
 class Ledger:
@@ -252,10 +296,18 @@ def journal(unit: str, since: str, until: str | None = None) -> list[str]:
     if until:
         args += ["--until", until]
     p = subprocess.run(args, capture_output=True, text=True)
-    lines = [line for line in p.stdout.splitlines() if not line.startswith("-- ")]
-    if p.returncode != 0 or not lines:
+    if p.returncode != 0:
         sys.exit(
             f"cannot read the journal of {unit} (rc={p.returncode}): {p.stderr.strip()}"
+        )
+    lines = [
+        line for line in p.stdout.splitlines() if line and not line.startswith("-- ")
+    ]
+    if not lines:
+        window = f"since {since}" + (f" until {until}" if until else "")
+        print(
+            f"warning: journal of {unit} has no entries ({window})",
+            file=sys.stderr,
         )
     return lines
 
@@ -473,12 +525,7 @@ def main() -> None:
     h.add_argument("--until")
     a = ap.parse_args()
     Path(a.workdir).mkdir(parents=True, exist_ok=True)
-    if a.mode != "hitrate":
-        unit = deployed(a.unit)
-        a.daemon = a.daemon or f"http://{unit['listen']}"
-        if a.mode == "narinfo":
-            a.control_upstream = a.control_upstream or unit["upstream"]
-            a.control_bin = a.control_bin or unit["bin"]
+    resolve_deployed(a)
     {"narinfo": cmd_narinfo, "realise": cmd_realise, "hitrate": cmd_hitrate}[a.mode](a)
 
 

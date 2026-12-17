@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Unit tests for live_overhead.py's private-store handling: which store-dir
-entries may reach `--delete --ignore-liveness`, and how the store URI is built.
+"""Unit tests for live_overhead.py: private-store handling, CLI overrides,
+ExecStart parsing, and empty journal windows.
 
 pytest-compatible (plain `test_*` functions, no fixtures required), but also
 runnable directly with the dev-shell python, which has no test framework:
@@ -10,11 +10,15 @@ runnable directly with the dev-shell python, which has no test framework:
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -95,13 +99,180 @@ def test_store_uri_is_explicit_local_root() -> None:
     assert lo.store_uri(Path("/abs/work/store-p2p")) == "local?root=/abs/work/store-p2p"
 
 
+def test_cli_overrides_bypass_deployed_in_narinfo_mode() -> None:
+    root = Path(tempfile.mkdtemp(prefix="live-overhead-test-"))
+    try:
+        seen: list[object] = []
+
+        def fail_deployed(_unit: str, *_args: object, **_kw: object) -> dict[str, str]:
+            raise AssertionError(
+                "deployed() must not be called when all overrides are given"
+            )
+
+        with (
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "live_overhead.py",
+                    "--workdir",
+                    str(root),
+                    "--daemon",
+                    "http://127.0.0.1:9001",
+                    "narinfo",
+                    "--control-upstream",
+                    "https://cache.nixos.org",
+                    "--control-bin",
+                    "/usr/bin/fake-daemon",
+                ],
+            ),
+            mock.patch.object(lo, "deployed", side_effect=fail_deployed),
+            mock.patch.object(lo, "cmd_narinfo", side_effect=seen.append),
+        ):
+            lo.main()
+        assert len(seen) == 1
+        ns = seen[0]
+        assert ns.daemon == "http://127.0.0.1:9001"
+        assert ns.control_upstream == "https://cache.nixos.org"
+        assert ns.control_bin == "/usr/bin/fake-daemon"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_cli_overrides_bypass_deployed_in_realise_mode() -> None:
+    root = Path(tempfile.mkdtemp(prefix="live-overhead-test-"))
+    try:
+        seen: list[object] = []
+
+        def fail_deployed(_unit: str, *_args: object, **_kw: object) -> dict[str, str]:
+            raise AssertionError("deployed() must not be called when --daemon is given")
+
+        with (
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "live_overhead.py",
+                    "--workdir",
+                    str(root),
+                    "--daemon",
+                    "http://127.0.0.1:9002",
+                    "realise",
+                ],
+            ),
+            mock.patch.object(lo, "deployed", side_effect=fail_deployed),
+            mock.patch.object(lo, "cmd_realise", side_effect=seen.append),
+        ):
+            lo.main()
+        assert len(seen) == 1
+        assert seen[0].daemon == "http://127.0.0.1:9002"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_partial_cli_override_only_requires_missing_unit_fields() -> None:
+    root = Path(tempfile.mkdtemp(prefix="live-overhead-test-"))
+    try:
+        seen: list[object] = []
+        # ExecStart lacks --listen, but --daemon was supplied on the CLI.
+        exec_start = "{ path=/bin/daemon ; argv[]=/bin/daemon --upstream=https://cache.nixos.org ; }\n"
+        with (
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "live_overhead.py",
+                    "--workdir",
+                    str(root),
+                    "--daemon",
+                    "http://127.0.0.1:9003",
+                    "narinfo",
+                ],
+            ),
+            mock.patch.object(lo, "run_out", return_value=exec_start),
+            mock.patch.object(lo, "cmd_narinfo", side_effect=seen.append),
+        ):
+            lo.main()
+        assert len(seen) == 1
+        ns = seen[0]
+        assert ns.daemon == "http://127.0.0.1:9003"
+        assert ns.control_upstream == "https://cache.nixos.org"
+        assert ns.control_bin == "/bin/daemon"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_deployed_parses_opt_equals_value_and_mixed_flags() -> None:
+    exec_start = (
+        "{ path=/nix/store/x-daemon/bin/daemon ; "
+        "argv[]=/nix/store/x-daemon/bin/daemon --no-narinfo-cache "
+        "--listen=127.0.0.1:8080 --upstream=https://cache.nixos.org?a=1 ; }\n"
+    )
+    with mock.patch.object(lo, "run_out", return_value=exec_start):
+        info = lo.deployed("nix-p2p-daemon")
+    assert info == {
+        "bin": "/nix/store/x-daemon/bin/daemon",
+        "listen": "127.0.0.1:8080",
+        "upstream": "https://cache.nixos.org?a=1",
+    }
+
+    mixed = (
+        "{ path=/bin/d ; "
+        "argv[]=/bin/d --listen 127.0.0.1:7070 --no-narinfo-cache --upstream=https://u.example ; }\n"
+    )
+    with mock.patch.object(lo, "run_out", return_value=mixed):
+        info2 = lo.deployed("nix-p2p-daemon")
+    assert info2 == {
+        "bin": "/bin/d",
+        "listen": "127.0.0.1:7070",
+        "upstream": "https://u.example",
+    }
+
+
+def test_empty_journal_window_warns_and_returns_zero_counts() -> None:
+    fake = subprocess.CompletedProcess(
+        args=["journalctl"], returncode=0, stdout="-- No entries --\n", stderr=""
+    )
+    err = io.StringIO()
+    out = io.StringIO()
+    with (
+        mock.patch.object(lo.subprocess, "run", return_value=fake),
+        contextlib.redirect_stderr(err),
+        contextlib.redirect_stdout(out),
+    ):
+        lines = lo.journal("nix-p2p-daemon", "-1h")
+        assert lines == []
+        assert "warning:" in err.getvalue().lower()
+        assert lo.provenance(lines, "") == {
+            "provider_found": 0,
+            "peer_served": 0,
+            "declined_busy": 0,
+            "nix_404_retries": 0,
+        }
+        ns = mock.Mock(unit="nix-p2p-daemon", since="-1h", until=None)
+        lo.cmd_hitrate(ns)
+    assert "NAR fetches completed or aborted : 0" in out.getvalue()
+
+    # A non-zero journalctl exit code must still abort.
+    bad = subprocess.CompletedProcess(
+        args=["journalctl"], returncode=1, stdout="", stderr="permission denied\n"
+    )
+    with mock.patch.object(lo.subprocess, "run", return_value=bad):
+        try:
+            lo.journal("nix-p2p-daemon", "-1h")
+        except SystemExit as e:
+            assert "rc=1" in str(e)
+        else:
+            raise AssertionError("non-zero journalctl exit must abort")
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
             try:
                 fn()
-            except Exception as e:  # noqa: BLE001 - plain runner reports all failures
+            except (Exception, SystemExit) as e:  # noqa: BLE001 - plain runner reports all failures
                 failed += 1
                 print(f"FAIL {name}: {e}")
             else:
