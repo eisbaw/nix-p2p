@@ -1839,6 +1839,8 @@ impl fabric_libp2p::holdings::HoldingsSource for LocalLanMetadata {
 /// with the signing key: this publisher never claims a custom path, so a consumer never
 /// skips its upstream on a key-less peer's word.
 pub struct StoreBackedHoldings {
+    #[cfg(test)]
+    snapshot_walks: Mutex<Vec<(usize, Duration)>>,
     names: StoreNames,
     index: Arc<AvailabilityIndex>,
     /// Set once the first store scan finished: before that nothing is pushed (an exact
@@ -1851,6 +1853,8 @@ impl StoreBackedHoldings {
     /// `store_dir` (the full name index).
     pub fn new(index: Arc<AvailabilityIndex>, store_dir: PathBuf) -> Arc<Self> {
         Arc::new(StoreBackedHoldings {
+            #[cfg(test)]
+            snapshot_walks: Mutex::default(),
             names: StoreNames::new(store_dir),
             index,
             ready: std::sync::atomic::AtomicBool::new(false),
@@ -1897,9 +1901,16 @@ impl fabric_libp2p::holdings::HoldingsSource for StoreBackedHoldings {
         };
         self.names.with_names(|names| {
             if let Some(names) = names {
+                #[cfg(test)]
+                let started = std::time::Instant::now();
                 for entry in names.values() {
                     holdings.store.insert(entry.fingerprint);
                 }
+                #[cfg(test)]
+                self.snapshot_walks
+                    .lock()
+                    .unwrap()
+                    .push((names.len(), started.elapsed()));
             }
         });
         for key in self.index.registered_nar_hashes() {
@@ -4124,6 +4135,55 @@ mod tests {
         assert!(
             !asked.get(),
             "origin polled for private hash after keyless copy"
+        );
+    }
+
+    #[test]
+    fn perf03_unchanged_publisher_walks_large_store_only_once() {
+        use fabric_libp2p::holdings::HoldingsSource;
+        let store = TempDir::new("perf03");
+        let index = holdings_index();
+        let publisher = StoreBackedHoldings::new(index.clone(), store.0.clone());
+        // Populate the scanned index directly so this measures snapshot work,
+        // not 100k filesystem calls. Timing is diagnostic, never a pass limit.
+        let names = (0..100_000u64)
+            .map(|ino| {
+                let name = format!("{ino:032x}");
+                (
+                    name.clone(),
+                    StoreEntry {
+                        name,
+                        ino,
+                        fingerprint: ino,
+                    },
+                )
+            })
+            .collect();
+        *publisher.names.names.lock().unwrap() = Some(names);
+        publisher
+            .ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        for _ in 0..3 {
+            let snapshot = publisher.holdings().expect("ready");
+            assert_eq!(snapshot.store.len(), 100_000);
+            assert!(snapshot.nar.is_empty());
+        }
+        let walks = publisher.snapshot_walks.lock().unwrap().clone();
+        let nar = NarHashKey::from_raw_nar(b"verified");
+        index
+            .register(nar, daemon_core::StorePath::new("/nix/store/served"))
+            .unwrap();
+        assert!(
+            publisher
+                .holdings()
+                .unwrap()
+                .nar
+                .contains(&fabric_libp2p::holdings::nar_fingerprint(nar.as_bytes()))
+        );
+        assert_eq!(
+            walks.len(),
+            1,
+            "full store walks (entries, lock-held time): {walks:?}"
         );
     }
 

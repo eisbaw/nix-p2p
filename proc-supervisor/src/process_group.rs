@@ -142,6 +142,8 @@ struct ProcessJobControl {
     completion_changed: Condvar,
     #[cfg(test)]
     stream_backpressured: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    slept_with_ready_output: std::sync::atomic::AtomicBool,
 }
 
 impl ProcessJobControl {
@@ -313,6 +315,8 @@ impl ProcessJob {
             completion_changed: Condvar::new(),
             #[cfg(test)]
             stream_backpressured: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            slept_with_ready_output: std::sync::atomic::AtomicBool::new(false),
         });
         if let Some(registry) = registry.as_ref() {
             registry
@@ -1041,6 +1045,12 @@ fn supervise_owned_process_group(
         {
             break;
         }
+        #[cfg(test)]
+        if pending_stdout.is_some() && stdout_sender.as_ref().is_some_and(|s| s.capacity() > 0) {
+            control
+                .slept_with_ready_output
+                .store(true, Ordering::Release);
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
 
@@ -1450,6 +1460,33 @@ mod tests {
             1,
             "an admitting pre-spawn gate is consulted exactly once, at the spawn"
         );
+    }
+
+    #[test]
+    fn ready_stream_chunks_are_forwarded_without_polling_sleeps() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let job = ProcessJobRegistry::default()
+            .start_streaming(
+                "ready-output",
+                ProcessJobSpec {
+                    program: PathBuf::from("head"),
+                    args: vec!["-c".into(), "131072".into(), "/dev/zero".into()],
+                    environment: Vec::new(),
+                    stdout_limit: Some(131072),
+                    stderr_limit: 1024,
+                },
+                tx,
+                None,
+            )
+            .unwrap();
+        let control = job.control.clone();
+        let mut bytes = 0;
+        while let Some(chunk) = rx.blocking_recv() {
+            bytes += chunk.len();
+        }
+        assert!(job.wait().unwrap().status.success());
+        assert_eq!(bytes, 131072);
+        assert!(!control.slept_with_ready_output.load(Ordering::Acquire));
     }
 
     #[test]

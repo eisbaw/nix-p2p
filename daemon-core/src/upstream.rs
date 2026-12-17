@@ -2795,6 +2795,56 @@ mod streaming_bounds_tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn security_sec24_error_body_has_one_total_deadline() {
+        let budget = Duration::from_secs(10);
+        let upstream = plain_client("127.0.0.1:1".parse().unwrap(), budget);
+        for gap in [Duration::from_secs(1), Duration::from_secs(6)] {
+            let (io, mut origin) = tokio::io::duplex(1024);
+            let writer = tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(origin.read_u8().await.unwrap());
+                }
+                origin
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\na")
+                    .await
+                    .unwrap();
+                for byte in b"bcd" {
+                    tokio::time::sleep(gap).await;
+                    if origin.write_u8(*byte).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let path = "/missing.narinfo";
+            let response = upstream
+                .send_over(TokioIo::new(io), path, None, Instant::now())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 404);
+            let start = TokioInstant::now();
+            let result = upstream.read_error_body(path, 404, response).await;
+            let elapsed = start.elapsed();
+            writer.abort();
+            if gap == Duration::from_secs(1) {
+                let response = result.unwrap();
+                assert_eq!(response.status, 404);
+                assert_eq!(
+                    response.body.collect().await.unwrap().to_bytes(),
+                    &b"abcd"[..]
+                );
+            } else {
+                // Three gaps less than the idle timeout add up to 18 s.
+                // A total deadline may preserve status or return a timeout.
+                assert!(
+                    elapsed <= budget + Duration::from_millis(10),
+                    "dripping 404 spent {elapsed:?} against one {budget:?} budget"
+                );
+            }
+        }
+    }
+
     /// Keep-alive: sequential requests share ONE upstream connection once the previous
     /// body has been read, and a connection the upstream closed is replaced transparently.
     #[tokio::test]

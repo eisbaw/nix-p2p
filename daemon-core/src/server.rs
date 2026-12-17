@@ -1060,6 +1060,124 @@ fn text_status(status: StatusCode, message: &str) -> Response<NarBody> {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn security_sec21_stalled_response_releases_http_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // One duplex buffer cannot hold even the response headers. A client
+        // that drains the response is the control for the stalled reader.
+        for drain in [true, false] {
+            let upstream =
+                Arc::new(crate::upstream::UpstreamHttp::new("http://127.0.0.1:1").unwrap());
+            let app = Arc::new(App {
+                narinfo: upstream.clone(),
+                nar: upstream.clone(),
+                passthrough: upstream,
+                cache_info: CacheInfo::default(),
+                catalog: Arc::new(NarCatalog::new()),
+                upstream_label: "unused".into(),
+                nar_url_base: None,
+                correlation: Arc::new(crate::NullCorrelation),
+                raw_serve: Arc::new(rewrite::NoRawServe),
+                public_allowlist: Arc::new(crate::public_allowlist::PublicNarAllowlist::disabled()),
+                post_fetch_announce: None,
+            });
+            let supervisor = crate::TaskSupervisor::new();
+            let handle = supervisor.handle();
+            let (mut client, stream) = tokio::io::duplex(16);
+            let one = std::sync::Mutex::new(Some(stream));
+            let server = tokio::spawn(async move {
+                serve_connections(
+                    || {
+                        let socket = one.lock().unwrap().take();
+                        async move {
+                            match socket {
+                                Some(stream) => Ok(stream),
+                                None => std::future::pending().await,
+                            }
+                        }
+                    },
+                    app,
+                    handle,
+                    false,
+                )
+                .await
+            });
+            client
+                .write_all(
+                    b"GET /nix-cache-info HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut prefix = [0; 12];
+            client.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix, b"HTTP/1.1 200");
+            assert_eq!(supervisor.active_task_count(), 1);
+            if drain {
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                assert!(String::from_utf8(rest).unwrap().contains("StoreDir:"));
+            }
+            // Keep the socket open. Yield via timers so virtual time advances
+            // while the actual supervised connection waits on a blocked write.
+            let released = tokio::time::timeout(Duration::from_secs(120), async {
+                while supervisor.active_task_count() != 0 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            })
+            .await;
+            server.abort();
+            assert!(released.is_ok(), "HTTP slot pinned for 120s, drain={drain}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf01_http_allowlist_append_runs_off_the_request_worker() {
+        use crate::public_allowlist::tests::{LIB_NARINFO, lib_hash, trusted};
+        use crate::public_allowlist::{AllowlistPersistError, AllowlistStore, PublicNarAllowlist};
+        use std::thread::{ThreadId, current};
+        struct Probe(std::sync::mpsc::Sender<ThreadId>);
+        impl AllowlistStore for Probe {
+            fn load(&self) -> Result<Vec<(crate::NarHashKey, u64, String)>, AllowlistPersistError> {
+                Ok(Vec::new())
+            }
+            fn append(
+                &self,
+                _: &str,
+                _: &crate::NarHashKey,
+                _: u64,
+            ) -> Result<(), AllowlistPersistError> {
+                self.0.send(current().id()).unwrap();
+                Ok(())
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let list = Arc::new(PublicNarAllowlist::open(trusted(), Box::new(Probe(tx))).unwrap());
+        let response = respond_narinfo(
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: full(Bytes::from_static(LIB_NARINFO)),
+                source: None,
+            }),
+            &lib_hash(),
+            &NarCatalog::new(),
+            &rewrite::NoRawServe,
+            &list,
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let writer = rx
+            .try_recv()
+            .expect("signed metadata must persist before the answer");
+        assert_ne!(
+            writer,
+            current().id(),
+            "the HTTP worker ran blocking persistence"
+        );
+    }
+
     #[test]
     fn security_sec14_default_substitution_logs_hide_raw_nar_hash() {
         // Capture the real print macros in a child, isolated from parallel tests.

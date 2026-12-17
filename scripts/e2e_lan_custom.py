@@ -667,11 +667,45 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         stop_daemon("producer")
         start("producer", key, share=False)
         await_mdns("producer")
+        # A cached raw URL must retain its privacy after the only certified
+        # holder disconnects, including through a consumer restart.
+        raw_path = next(
+            line[5:] for line in warm.stdout.splitlines() if line.startswith("URL: ")
+        )
+        expect(raw_path.startswith("nar/"), "custom LAN: warmed raw URL", raw_path)
+
+        def probe_private_url():
+            before = execute("untrusted", "cat", "/tmp/upstream.log").stdout
+            response = execute(
+                "untrusted",
+                "python3",
+                "-c",
+                "import urllib.request, urllib.error, sys\n"
+                "try: print(urllib.request.urlopen(sys.argv[1], timeout=90).status)\n"
+                "except urllib.error.HTTPError as error: print(error.code)",
+                f"http://127.0.0.1:8082/{raw_path}",
+            )
+            after = execute("untrusted", "cat", "/tmp/upstream.log").stdout
+            return response.stdout.strip(), after[len(before) :]
+
+        disconnected = probe_private_url()
         declined = realize("untrusted", drv, key, cache_name="disabled-consumer")
         expect(
             declined.returncode != 0,
             "custom LAN: sharing-disabled consumer does not serve its retained custom output",
             declined.stderr,
+        )
+        stop_daemon("untrusted")
+        start("untrusted", key)
+        await_mdns("untrusted")
+        restarted = probe_private_url()
+        expect(
+            all(
+                status in {"404", "502", "503"} and not leaked
+                for status, leaked in (disconnected, restarted)
+            ),
+            "custom LAN: private raw requests fail without contacting origin after disconnect and restart",
+            repr((disconnected, restarted)),
         )
         expect(
             execute("consumer", "cat", output).stdout == expected_content,

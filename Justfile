@@ -111,18 +111,20 @@ fmt-check: _toolchain
 fuzz-check: _toolchain
     cd fuzz && cargo check --locked --bins
 
-# Run all Kani formal-verification harnesses across the workspace (pinned Kani
-# + CBMC in `devShells.kani`; default dev shell stays on stable).
-kani:
+# Run all Kani proofs, or select a package and optionally one harness.
+kani package="" harness="":
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ -n "${NIX_P2P_KANI:-}" ]; then
-        for pkg in peer-fabric fabric-libp2p daemon-core daemon-libp2p; do
-            cargo-kani kani --lib -p "${pkg}"
-        done
-    else
-        nix develop .#kani -c bash -c 'set -euo pipefail; for pkg in peer-fabric fabric-libp2p daemon-core daemon-libp2p; do cargo-kani kani --lib -p "${pkg}"; done'
+    if [ -z "${NIX_P2P_KANI:-}" ]; then
+        exec nix develop .#kani -c just kani {{quote(package)}} {{quote(harness)}}
     fi
+    packages=(peer-fabric fabric-libp2p daemon-core daemon-libp2p)
+    if [[ -n {{quote(package)}} ]]; then packages=({{quote(package)}}); fi
+    args=()
+    if [[ -n {{quote(harness)}} ]]; then args=(--harness {{quote(harness)}}); fi
+    for pkg in "${packages[@]}"; do
+        cargo-kani kani --lib -p "$pkg" "${args[@]}"
+    done
 
 # Ruff lint over scripts/: the gate scripts are safety-critical and the repo gates at -D warnings.
 ruff-check: _python
@@ -205,7 +207,7 @@ check-commit-msg range="HEAD~1..HEAD":
 # the same properties at a free seed for exploration.
 # Run the workspace's unit and integration tests.
 cargo-test: _headroom _toolchain
-    cargo test --locked --workspace
+    cargo test --locked --workspace --no-fail-fast
 
 # Real nix accepts the daemon's rewritten narinfo + raw nar (none/xz/zstd) and
 # rejects a signed-field mutation. Depends on `build` for the daemon-libp2p

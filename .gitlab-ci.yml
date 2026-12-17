@@ -171,6 +171,13 @@ cargo-test:
     - nix develop -c cargo clean --target-dir "$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID"
     - CARGO_TARGET_DIR="$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID" nix develop -c just cargo-test
 
+kani-holdings:
+  stage: test
+  needs: []
+  timeout: 60m
+  script:
+    - nix develop .#kani -c just kani fabric-libp2p proof_security_sec23_duplicate_delta_respects_capacity
+
 rewrite-realnix:
   stage: test
   needs: []

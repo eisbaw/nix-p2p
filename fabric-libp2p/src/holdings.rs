@@ -1630,6 +1630,134 @@ mod tests {
         }
     }
 
+    fn exact_store(items: Vec<u64>) -> HoldingsMessage {
+        HoldingsMessage::Full {
+            generation: 1,
+            store_quiet: true,
+            store: HoldingsSet::Exact(items),
+            nar: HoldingsSet::Exact(Vec::new()),
+            custom: HoldingsSet::Exact(Vec::new()),
+        }
+    }
+
+    fn store_delta(base: u64, added: Vec<u64>, removed: Vec<u64>) -> HoldingsMessage {
+        let wire = HoldingsMessage::Delta {
+            base,
+            generation: base + 1,
+            store_quiet: true,
+            delta: HoldingsDelta {
+                store_added: added,
+                store_removed: removed,
+                ..Default::default()
+            },
+        }
+        .encode();
+        HoldingsMessage::decode(&wire).expect("well-framed delta")
+    }
+
+    #[test]
+    fn security_sec20_cancelling_delta_cannot_trigger_global_invalidation() {
+        let observer = Arc::new(RecordingObserver::default());
+        let receiver = PeerHoldings::default();
+        receiver.set_store_gain_observer(observer.clone());
+        let peer = PeerId::random();
+        assert_eq!(receiver.apply(peer, exact_store(Vec::new())), 1);
+        // One more distinct item than PendingGains will retain before a full sweep.
+        let cancelled: Vec<u64> = (0..65_537).collect();
+        for base in 1..=2 {
+            let frame = store_delta(base, cancelled.clone(), cancelled.clone());
+            assert_eq!(receiver.apply(peer, frame), base + 1);
+            assert_eq!(receiver.footprint(), (1, 0));
+        }
+        let gain = store_fingerprint(HELD);
+        assert_eq!(receiver.apply(peer, store_delta(3, vec![gain], vec![])), 4);
+        assert_eq!(receiver.may_hold_store(&peer, HELD), Some(true));
+        let calls = observer.gained.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the final real gain warrants a sweep");
+        assert_eq!(calls[0], vec![gain]);
+        assert_eq!(
+            observer.unknown.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn prop_security_sec20_exact_notifications_equal_net_gains() {
+        use proptest::prelude::*;
+        let list = || proptest::collection::vec(0u64..16, 0..32);
+        prop_runner()
+            .run(&(list(), list(), list()), |(old, added, removed)| {
+                let initial: BTreeSet<_> = old.into_iter().collect();
+                let mut expected = initial.clone();
+                expected.extend(added.iter().copied());
+                for item in &removed {
+                    expected.remove(item);
+                }
+                let gains: Vec<_> = expected.difference(&initial).copied().collect();
+                let peer = PeerId::random();
+                let receiver = PeerHoldings::default();
+                receiver.apply(peer, exact_store(initial.into_iter().collect()));
+                let observer = Arc::new(RecordingObserver::default());
+                receiver.set_store_gain_observer(observer.clone());
+                prop_assert_eq!(receiver.apply(peer, store_delta(1, added, removed)), 2);
+                let mut notified: Vec<_> = observer
+                    .gained
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                notified.sort_unstable();
+                prop_assert_eq!(notified, gains);
+                prop_assert_eq!(
+                    observer.unknown.load(std::sync::atomic::Ordering::Relaxed),
+                    0
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn security_sec23_overlapping_deltas_obey_allocated_byte_ceilings() {
+        // Count backing allocations directly, independently of footprint().
+        let allocated = |set: &HoldingsSet| match set {
+            HoldingsSet::Exact(v) | HoldingsSet::Bloom { words: v, .. } => {
+                v.capacity() * size_of::<u64>()
+            }
+        };
+        let limit = 64 * size_of::<u64>();
+        let receiver = PeerHoldings::with_ceilings(limit, limit * 2);
+        let peers = [PeerId::random(), PeerId::random()];
+        let full: Vec<_> = (0..64).collect();
+        for peer in peers {
+            assert_eq!(receiver.apply(peer, exact_store(full.clone())), 1);
+            for base in 1..=4 {
+                let frame = if base % 2 == 0 {
+                    store_delta(base, (64..128).collect(), (64..128).collect())
+                } else {
+                    store_delta(base, full.clone(), vec![])
+                };
+                assert_eq!(receiver.apply(peer, frame), base + 1);
+            }
+            assert_eq!(receiver.apply(peer, store_delta(5, vec![99], vec![])), 0);
+            let states = receiver.peers.lock().unwrap();
+            assert_eq!(states[&peer].generation, 5);
+            assert_eq!(states[&peer].store, HoldingsSet::Exact(full.clone()));
+        }
+        let states = receiver.peers.lock().unwrap();
+        let sizes: Vec<_> = states
+            .values()
+            .map(|state| allocated(&state.store) + allocated(&state.nar) + allocated(&state.custom))
+            .collect();
+        assert!(
+            sizes.iter().all(|&size| size <= limit) && sizes.iter().sum::<usize>() <= limit * 2,
+            "allocated {sizes:?} bytes, per-peer limit {limit}, aggregate limit {}",
+            limit * 2
+        );
+    }
+
     /// An accepted push that GAINS store fingerprints names them to the observer: a
     /// first exact full set is all gained (nothing was known before), a delta names
     /// only its adds, and nothing fires for a push that adds no store item (a nar
@@ -1944,6 +2072,44 @@ mod tests {
                 .is_some()
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn perf03_no_snapshot_walks_until_a_peer_connects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counted(AtomicUsize);
+        impl HoldingsSource for Counted {
+            fn holdings(&self) -> Option<LocalHoldings> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Some(local(&[HELD]))
+            }
+        }
+        let publisher = node(201, true);
+        let source = Arc::new(Counted(AtomicUsize::new(0)));
+        let _task = publisher
+            .handle
+            .run_lan_holdings(Some((HoldingsEncoding::Exact, source.clone())))
+            .unwrap();
+        tokio::time::sleep(PUSH_TICK * 3).await;
+        let idle = source.0.load(Ordering::Relaxed);
+        publisher
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = publisher.handle.listen_addrs().await.remove(0);
+        let consumer = node(202, true);
+        let _accept = consumer.handle.run_lan_holdings(None).unwrap();
+        consumer.handle.dial(address).await.unwrap();
+        wait_until(|| {
+            consumer
+                .handle
+                .lan_holdings()
+                .may_hold_store(&publisher.peer_id, HELD)
+                == Some(true)
+        })
+        .await;
+        assert_eq!(idle, 0, "disconnected publisher polled the snapshot source");
     }
 
     /// Two LAN-confined lan-share nodes: the publisher's full set and then its delta reach
@@ -3448,6 +3614,22 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    // One retained fingerprint fills this scaled budget. Re-adding that
+    // fingerprint must not leave space for a second item allocated.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn proof_security_sec23_duplicate_delta_respects_capacity() {
+        let item: u64 = kani::any();
+        let mut set = HoldingsSet::Exact(vec![item]);
+        set.apply(&[item], &[]);
+        let HoldingsSet::Exact(items) = set else {
+            unreachable!()
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0], item);
+        assert!(items.capacity() <= 1, "duplicate retained an extra slot");
+    }
 
     // A replay of an identical store filter carries no new membership information.
     // Scope: one legal word, arbitrary bits and every supported probe count.

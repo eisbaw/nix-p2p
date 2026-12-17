@@ -255,6 +255,69 @@ mod tests {
         .expect("test node")
     }
 
+    #[tokio::test]
+    async fn security_sec25_stalled_calibrations_bound_outbound_fanout() {
+        let client = node(210);
+        let mut peers = Vec::new();
+        let mut stalled = tokio::task::JoinSet::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(SERVE_SLOTS + 1);
+        for seed in 211..=211 + SERVE_SLOTS as u8 {
+            let peer = node(seed);
+            let mut incoming = peer
+                .handle
+                .metadata_control()
+                .accept(peer.handle.lan_calibration_protocol().unwrap())
+                .unwrap();
+            let started = tx.clone();
+            stalled.spawn(async move {
+                let (_, _, mut stream) = incoming.next().await.unwrap();
+                let mut len = [0; 4];
+                stream.read_exact(&mut len).await.unwrap();
+                // Retain the open stream without answering the request.
+                started
+                    .send((u32::from_be_bytes(len), stream))
+                    .await
+                    .unwrap();
+            });
+            peer.handle
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            client
+                .handle
+                .dial(peer.handle.listen_addrs().await.remove(0))
+                .await
+                .unwrap();
+            peers.push(peer);
+        }
+        tokio::time::timeout(TIMEOUT, async {
+            while client.handle.lan_connected_peers().len() != peers.len() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("all calibration candidates connected");
+        let _task = client.handle.run_lan_calibration().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..SERVE_SLOTS {
+            let (len, stream) = tokio::time::timeout(TIMEOUT / 2, rx.recv())
+                .await
+                .expect("outbound probes started")
+                .unwrap();
+            assert_eq!(len, PROBE_BYTES);
+            held.push(stream);
+        }
+        assert!(
+            tokio::time::timeout(4 * TICK, rx.recv()).await.is_err(),
+            "outbound measurements exceeded the concurrent probe budget"
+        );
+        drop(held);
+        tokio::time::timeout(TIMEOUT / 2, rx.recv())
+            .await
+            .expect("deferred peer should make progress after a slot frees")
+            .unwrap();
+    }
+
     /// Two LAN-confined nodes calibrate each other soon after connecting.
     #[tokio::test]
     async fn lan_peers_calibrate_each_other_after_connecting() {

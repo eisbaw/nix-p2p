@@ -2491,6 +2491,49 @@ NarSize: 40";
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn queued_negative_cannot_return_after_a_holdings_gain() {
+        let dir = TempCacheDir::new("queued-gain");
+        let cache = cache_with_cap(dir.path(), 2);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (ready, wait) = std::sync::mpsc::channel();
+        rt.spawn_blocking(move || {
+            ready.send(()).unwrap();
+            blocked.recv().unwrap();
+        });
+        wait.recv().unwrap();
+        let now = SystemClock.now_unix_secs();
+        rt.block_on(async {
+            cache.install_in_background(
+                &StoreHash::new(VALID_KEY),
+                Entry {
+                    kind: EntryKind::Negative,
+                    fetched_at: now,
+                    body: Vec::new(),
+                },
+            );
+        });
+        cache.invalidate_negatives(|key| key == VALID_KEY);
+        // A later answer commits in the same clock tick before the delayed writer.
+        cache.shared.install(VALID_KEY, &positive(now));
+        release.send(()).unwrap();
+        drop(rt); // joins the delayed install even after pending was cleared
+        assert_eq!(
+            cache.shared.read_fresh(VALID_KEY).unwrap().kind,
+            EntryKind::Positive
+        );
+        drop(cache);
+        let reopened = cache_with_cap(dir.path(), 2);
+        assert_eq!(
+            reopened.shared.read_fresh(VALID_KEY).unwrap().kind,
+            EntryKind::Positive
+        );
+    }
+
     /// The invalidation still finds the negatives after a RESTART: the sidecar's
     /// status column (index v3) carries the entry kind, so a restarted daemon does
     /// not need to re-decode every `.nic` to know which entries are negatives.

@@ -4686,6 +4686,33 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
+    #[tokio::test]
+    async fn security_sec26_metadata_backoff_prunes_disconnected_identities() {
+        let node = Node::start(
+            NodeConfig::new([231; 32])
+                .with_lan_confinement(true)
+                .with_relay_server(false),
+        )
+        .unwrap();
+        let handle = &node.handle;
+        for _ in 0..512 {
+            handle.back_off_metadata_peer(PeerId::random());
+        }
+        // Expire the whole previous generation without sleeping for 30 seconds.
+        for deadline in handle.metadata_backoff.lock().unwrap().values_mut() {
+            *deadline = std::time::Instant::now() - Duration::from_secs(1);
+        }
+        let recent = PeerId::random();
+        handle.back_off_metadata_peer(recent);
+        assert!(!handle.metadata_peer_backed_off(PeerId::random()));
+        assert!(handle.metadata_peer_backed_off(recent));
+        assert_eq!(
+            handle.metadata_backoff.lock().unwrap().len(),
+            1,
+            "disconnected peers must not need to return for their backoff to expire"
+        );
+    }
+
     /// TASK-257 F-1: the mDNS admission gate bounds how many DISTINCT LAN peers we act on per
     /// window, so an unauthenticated flood cannot make us dial/admit an unbounded set. BITE: emit
     /// N > cap distinct mDNS PeerIds in ONE window -> exactly `cap` admitted, the surplus dropped.

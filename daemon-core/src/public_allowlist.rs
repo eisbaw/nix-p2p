@@ -1429,7 +1429,7 @@ impl fmt::Debug for PublicNarAllowlist {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Per-thread observations of synchronous work, independent of CPU speed and RSS.
@@ -1520,7 +1520,7 @@ Sig: nix-p2p-test-1:Xqf1bjNJ1ReFahm86zY+hv80+7QeJer5V/HjlEAvP39yJEK8w8jHG9WH5lM7
 
     // The `lib` path with an EMPTY References field (a leaf) - proves the empty-refs
     // fingerprint (`...;<narsize>;` with a trailing empty segment) is right too.
-    const LIB_NARINFO: &[u8] = b"StorePath: /nix/store/0a0lslqb6gbqnj6xqjlaljjqg6kgb3wz-nix-p2p-fixture-lib\n\
+    pub(crate) const LIB_NARINFO: &[u8] = b"StorePath: /nix/store/0a0lslqb6gbqnj6xqjlaljjqg6kgb3wz-nix-p2p-fixture-lib\n\
 URL: nar/06rgb4vfjsg365xwwdjz12qhjnvg3w0agfvyqfp977hp3yk2bczb.nar\n\
 Compression: none\n\
 FileHash: sha256:06rgb4vfjsg365xwwdjz12qhjnvg3w0agfvyqfp977hp3yk2bczb\n\
@@ -1536,7 +1536,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
     // A deterministic per-node MAC key for the file-store tests.
     const TEST_MAC_KEY: [u8; 32] = [0x42u8; 32];
 
-    fn trusted() -> TrustedNarKeys {
+    pub(crate) fn trusted() -> TrustedNarKeys {
         TrustedNarKeys::from_lines([FIXTURE_PUBKEY]).expect("fixture pubkey parses")
     }
 
@@ -1544,7 +1544,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
         StoreHash::new(APP_STORE_HASH)
     }
 
-    fn lib_hash() -> StoreHash {
+    pub(crate) fn lib_hash() -> StoreHash {
         StoreHash::new(LIB_STORE_HASH)
     }
 
@@ -1997,6 +1997,40 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
     fn set_0600(path: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// Count bytes returned to this thread, independent of OS page cache
+    /// hits and other parallel tests. Startup replay is outside the sample.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perf01_one_new_grant_does_not_reread_the_committed_log() {
+        fn read_bytes() -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("rchar: "))
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+        let dir = temp_dir("append-io");
+        let path = dir.join("allowlist");
+        let records = mac_line(APP_NAR_HASH, 408).repeat(4096);
+        std::fs::write(&path, &records).unwrap();
+        set_0600(&path);
+        let list = PublicNarAllowlist::open_file(trusted(), &path, TEST_MAC_KEY).unwrap();
+        assert!(list.contains(&app_nar_hash()));
+        let before = read_bytes();
+        let result = list.learn(&lib_hash(), LIB_NARINFO);
+        let bytes = read_bytes() - before;
+        assert!(matches!(result, LearnOutcome::Appended { .. }));
+        assert!(std::fs::metadata(&path).unwrap().len() > records.len() as u64);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            bytes < 64 * 1024,
+            "appending one grant read {bytes} bytes with {} bytes committed",
+            records.len()
+        );
     }
 
     #[test]

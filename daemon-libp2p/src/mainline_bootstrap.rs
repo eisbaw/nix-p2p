@@ -260,6 +260,159 @@ async fn run_mainline_rendezvous(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::net::{TcpListener, UdpSocket};
+
+    // A loopback-only BEP5 responder. Echo the four-byte transaction id,
+    // answer bootstrap lookups, and inject the selected get_peers results.
+    async fn bootstrap_fixture(
+        referral: Option<u16>,
+        values: impl Fn() -> Vec<SocketAddrV4> + Send + 'static,
+    ) -> SocketAddrV4 {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, socket.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            let mut packet = [0; 2048];
+            while let Ok((len, from)) = socket.recv_from(&mut packet).await {
+                let request = &packet[..len];
+                let Some(i) = request.windows(5).rposition(|w| w == b"1:t4:") else {
+                    continue;
+                };
+                let mut reply = b"d1:rd2:id20:aaaaaaaaaaaaaaaaaaaa".to_vec();
+                if request.windows(9).any(|w| w == b"get_peers") {
+                    if let Some(port) = referral {
+                        reply.extend_from_slice(b"5:nodes26:bbbbbbbbbbbbbbbbbbbb");
+                        reply.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+                        reply.extend_from_slice(&port.to_be_bytes());
+                    }
+                    reply.extend_from_slice(b"5:token1:x6:valuesl");
+                    for peer in values() {
+                        reply.extend_from_slice(b"6:");
+                        reply.extend_from_slice(&peer.ip().octets());
+                        reply.extend_from_slice(&peer.port().to_be_bytes());
+                    }
+                    reply.push(b'e');
+                } else if request.windows(9).any(|w| w == b"find_node") {
+                    reply.extend_from_slice(b"5:nodes0:");
+                }
+                reply.extend_from_slice(b"e1:t4:");
+                reply.extend_from_slice(&request[i + 5..i + 9]);
+                reply.extend_from_slice(b"1:y1:re");
+                socket.send_to(&reply, from).await.unwrap();
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn security_sec22_public_lookup_does_not_probe_a_loopback_referral() {
+        let canary = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        // This address is only returned as a value. No TCP dial is performed.
+        let marker = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 1234);
+        let bootstrap = bootstrap_fixture(Some(canary.local_addr().unwrap().port()), move || {
+            vec![marker]
+        })
+        .await;
+        let dht = build_node(DhtRole::Client, &[bootstrap], Ipv4Addr::LOCALHOST, 0).unwrap();
+        let found = discover(&dht, LookupBound::default()).await;
+        assert!(
+            found.addrs.contains(&marker),
+            "bootstrap response was not processed"
+        );
+        let mut buf = [0; 2048];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), canary.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "an untrusted closer-node referral triggered a local UDP probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn perf05_unusable_members_cannot_consume_the_discovery_quota() {
+        let valid = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 1234);
+        let bootstrap = bootstrap_fixture(None, move || {
+            (1..=64)
+                .map(|port| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+                .chain([valid])
+                .collect()
+        })
+        .await;
+        let dht = build_node(DhtRole::Client, &[bootstrap], Ipv4Addr::LOCALHOST, 0).unwrap();
+        let found = discover(
+            &dht,
+            LookupBound {
+                max_addrs: MAINLINE_RENDEZVOUS_MAX_ADDRS,
+                ..LookupBound::default()
+            },
+        )
+        .await;
+        let usable: Vec<_> = found
+            .addrs
+            .into_iter()
+            .filter(|addr| dial_multiaddr(*addr, false).is_some())
+            .collect();
+        assert_eq!(usable, [valid]);
+    }
+
+    #[tokio::test]
+    async fn perf06_failed_handshake_does_not_end_bootstrap_warmup() {
+        use fabric_libp2p::{Node, NodeConfig};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU16, Ordering},
+        };
+        let refused = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = Arc::new(AtomicU16::new(refused.local_addr().unwrap().port()));
+        let advertised = port.clone();
+        let bootstrap = bootstrap_fixture(None, move || {
+            vec![SocketAddrV4::new(
+                Ipv4Addr::LOCALHOST,
+                advertised.load(Ordering::SeqCst),
+            )]
+        })
+        .await;
+        let client = Node::start(NodeConfig::new([221; 32])).unwrap();
+        let peer = Node::start(NodeConfig::new([222; 32])).unwrap();
+        peer.handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = peer.handle.listen_addrs().await.remove(0);
+        let live_port = address
+            .iter()
+            .find_map(|p| match p {
+                Protocol::Tcp(n) => Some(n),
+                _ => None,
+            })
+            .unwrap();
+        let _guard = spawn_mainline_rendezvous(
+            client.handle.clone(),
+            MainlineRendezvousConfig {
+                loopback_only: true,
+                bootstrap: vec![bootstrap],
+                announce_libp2p_port: None,
+            },
+        )
+        .unwrap();
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(25), refused.accept())
+            .await
+            .expect("first dial was never attempted")
+            .unwrap();
+        port.store(live_port, Ordering::SeqCst);
+        drop(stream); // TCP succeeded but the Noise handshake could not complete.
+        drop(refused);
+        tokio::time::timeout(
+            Duration::from_secs(3 * MAINLINE_RENDEZVOUS_WARMUP_SECS),
+            async {
+                while !client.handle.is_connected(peer.peer_id).await {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+        )
+        .await
+        .expect("failed dial must not suppress the next warmup lookup");
+    }
 
     /// A discovered bare IP:port becomes a `/ip4/../tcp/..` dial multiaddr with NO PeerId hop — the
     /// AC#13 finding (BEP5 carries no PeerId) made concrete, and the exact shape `SwarmHandle::dial`
