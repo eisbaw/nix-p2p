@@ -163,7 +163,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1314,6 +1314,8 @@ pub struct AvailabilityIndex {
     /// mutation's disk write briefly serialises other mutations - an accepted
     /// latency-coupling limit for a small index (see the module-level honest limits).
     entries: Mutex<HashMap<NarHashKey, Arc<Entry>>>,
+    /// Changed under the entries lock when the advertised key set changes.
+    registration_revision: AtomicU64,
     /// Provider-facing SUPPLY direction (task-72 AC#2). The catalog contains
     /// inert records keyed by digest and scalar registration identity. It never
     /// contains `Arc<Entry>` or an index callback, and is rebuilt on demand.
@@ -1438,6 +1440,7 @@ impl AvailabilityIndex {
         Ok(AvailabilityIndex {
             node_id,
             entries: Mutex::new(entries),
+            registration_revision: AtomicU64::new(0),
             supply_catalog,
             dumper,
             store,
@@ -1578,6 +1581,8 @@ impl AvailabilityIndex {
             // Only a committed replacement retires the old backing's supply.
             if let Some(replaced) = replaced {
                 self.retire_supply_registration(&replaced);
+            } else {
+                self.registration_revision.fetch_add(1, Ordering::Release);
             }
         }
         Ok(())
@@ -1849,6 +1854,12 @@ impl AvailabilityIndex {
     /// persist, announce, or reach an [`AvailabilityIndex`] entry.
     pub fn supply_catalog(&self) -> SupplyCatalogHandle {
         self.supply_catalog.read_handle()
+    }
+
+    /// Sample before enumerating keys. A racing mutation then invalidates
+    /// the snapshot on the next poll, even for a same-size key substitution.
+    pub fn registration_revision(&self) -> u64 {
+        self.registration_revision.load(Ordering::Acquire)
     }
 
     /// Every registered NarHash key. The one enumeration accessor, for the LAN
@@ -2152,6 +2163,7 @@ impl AvailabilityIndex {
     pub fn unregister(&self, key: &NarHashKey) -> Result<(), PersistError> {
         let mut entries = self.entries.lock().expect("entries mutex");
         if let Some(removed) = entries.remove(key) {
+            self.registration_revision.fetch_add(1, Ordering::Release);
             self.retire_supply_registration(&removed);
             self.persist_locked(&entries)?;
         }
@@ -2203,6 +2215,7 @@ impl AvailabilityIndex {
                     return Ok(());
                 }
                 entries.remove(key);
+                self.registration_revision.fetch_add(1, Ordering::Release);
                 self.retire_supply_registration(observed);
                 self.persist_locked(&entries)?;
             }

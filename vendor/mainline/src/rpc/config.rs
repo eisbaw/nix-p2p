@@ -45,6 +45,8 @@ pub struct Config {
     /// Defaults to `false` — stock adaptive behaviour is unchanged for any caller
     /// that does not opt in via [`DhtBuilder::no_adaptive`](crate::DhtBuilder::no_adaptive).
     pub no_adaptive: bool,
+    /// Optional policy for untrusted referrals and suggested address probes.
+    pub referral_filter: Option<fn(SocketAddrV4) -> bool>,
     /// A known public IPv4 address for this node to generate
     /// a secure node Id from according to [BEP_0042](https://www.bittorrent.org/beps/bep_0042.html)
     ///
@@ -65,6 +67,7 @@ impl Default for Config {
             server_settings: Default::default(),
             server_mode: false,
             no_adaptive: false,
+            referral_filter: None,
             public_ip: None,
             bind_address: None,
         }

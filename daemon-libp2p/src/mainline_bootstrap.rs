@@ -39,7 +39,7 @@
 //! TRAFFIC BOUND (PRD "not abusive to the shared DHT we don't own"). A fresh node re-discovers on a
 //! SHORT warmup cadence ([`MAINLINE_RENDEZVOUS_WARMUP_SECS`]) so it converges quickly past the
 //! normal race where its first `get_peers` precedes the other members' announces — but the warmup is
-//! BOUNDED ([`MAINLINE_RENDEZVOUS_WARMUP_CYCLES`]) and ends the moment it has dialed a peer, after
+//! BOUNDED ([`MAINLINE_RENDEZVOUS_WARMUP_CYCLES`]) and ends the moment it has connected to a peer, after
 //! which it backs off to the gentle steady cadence ([`MAINLINE_RENDEZVOUS_CYCLE_SECS`]); never a
 //! tight spin. Each `get_peers` is itself bounded ([`LookupBound`]: an integer deadline and a
 //! distinct-address cap). There is NO persisted peer cache: the node is COLD every boot, so a
@@ -50,7 +50,9 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
 use fabric_libp2p::{Multiaddr, Protocol, SwarmHandle};
-use mainline_rendezvous::{DhtRole, LookupBound, RendezvousNode, announce, build_node, discover};
+use mainline_rendezvous::{
+    DhtRole, LookupBound, RendezvousNode, announce, build_node_filtered, discover_filtered,
+};
 
 /// The fixed INTEGER cadence (seconds) for the periodic re-announce + re-discover. Generous — a
 /// Mainline announce lives well beyond this on the serving nodes — so the loop is deliberately
@@ -65,10 +67,10 @@ pub const MAINLINE_RENDEZVOUS_DISCOVER_DEADLINE_SECS: u64 = 10;
 /// on a popular infohash, so a cycle's dial fan-out is bounded.
 pub const MAINLINE_RENDEZVOUS_MAX_ADDRS: usize = 64;
 
-/// COLD-START warmup interval (seconds, integer). A fresh node that has dialed NO peer yet
+/// COLD-START warmup interval (seconds, integer). A fresh node that has connected to NO peer yet
 /// re-discovers on this SHORT cadence, because its very first `get_peers` often races ahead of the
 /// other members' announces propagating to the bootstrap (an empty first lookup is normal). Once it
-/// has dialed at least one peer — or the bounded warmup window elapses — it backs off to the gentle
+/// has connected to at least one peer — or the bounded warmup window elapses — it backs off to the gentle
 /// steady [`MAINLINE_RENDEZVOUS_CYCLE_SECS`].
 pub const MAINLINE_RENDEZVOUS_WARMUP_SECS: u64 = 5;
 
@@ -121,16 +123,20 @@ impl Drop for MainlineRendezvousGuard {
 
 /// Convert a discovered BEP5 `SocketAddrV4` (a bare IP:port — NO PeerId, the AC#13 spike finding)
 /// into a libp2p TCP DIAL multiaddr `/ip4/<ip>/tcp/<port>`. Deliberately NO `/p2p/<PeerId>` hop:
+/// Keep the same scope for UDP traversal and TCP membership results.
+fn address_policy(loopback_only: bool) -> fn(SocketAddrV4) -> bool {
+    if loopback_only {
+        |addr| addr.port() != 0 && *addr.ip() == Ipv4Addr::LOCALHOST
+    } else {
+        |addr| addr.port() != 0 && fabric_libp2p::ipv4_is_public(*addr.ip())
+    }
+}
+
 /// BEP5 carries no PeerId, so libp2p dials the bare address and learns the PeerId from the Noise
 /// handshake, after which identify feeds the peer into kad. This is the permitted address-bootstrap
 /// path — the same shape as an explicit `--libp2p-bootstrap` dial — never content discovery.
 fn dial_multiaddr(addr: SocketAddrV4, loopback_only: bool) -> Option<Multiaddr> {
-    let allowed = if loopback_only {
-        *addr.ip() == Ipv4Addr::LOCALHOST
-    } else {
-        fabric_libp2p::ipv4_is_public(*addr.ip())
-    };
-    if !allowed || addr.port() == 0 {
+    if !address_policy(loopback_only)(addr) {
         return None;
     }
     Some(
@@ -165,7 +171,13 @@ pub fn spawn_mainline_rendezvous(
     // SOURCE IP is this node's
     // routable address (what a peer will dial). `router.bittorrent.com` is never contacted: the only
     // bootstrap is the operator-supplied LOCAL entry point.
-    let dht = build_node(DhtRole::Client, &config.bootstrap, Ipv4Addr::UNSPECIFIED, 0)?;
+    let dht = build_node_filtered(
+        DhtRole::Client,
+        &config.bootstrap,
+        Ipv4Addr::UNSPECIFIED,
+        0,
+        address_policy(config.loopback_only),
+    )?;
     let task = tokio::spawn(async move {
         run_mainline_rendezvous(dht, handle, config).await;
     });
@@ -190,11 +202,11 @@ async fn run_mainline_rendezvous(
         deadline: Duration::from_secs(MAINLINE_RENDEZVOUS_DISCOVER_DEADLINE_SECS),
         max_addrs: MAINLINE_RENDEZVOUS_MAX_ADDRS,
     };
-    // COLD-START: a fresh node has dialed no peer yet. While that holds (and within a BOUNDED warmup
+    // COLD-START: a fresh node has connected to no peer yet. While that holds (and within a BOUNDED warmup
     // window) it re-discovers on the short warmup cadence, because the very first `get_peers` often
-    // races ahead of the other members' announces propagating. Once it has dialed a peer — or the
+    // races ahead of the other members' announces propagating. Once it has connected to a peer — or the
     // warmup budget is spent — it backs off to the gentle steady cadence.
-    let mut dialed_any = false;
+    let mut connected = false;
     let mut warmup_cycle: u32 = 0;
     loop {
         // ANNOUNCE our membership so a later joiner discovers us. Only when we have a reachable
@@ -215,7 +227,7 @@ async fn run_mainline_rendezvous(
         // DISCOVER member addresses and DIAL each into the libp2p swarm. This is the ADDRESS
         // bootstrap: the bare IP:port is dialed; libp2p learns the PeerId via the handshake and
         // identify seeds kad. We never resolve "who holds hash X?" here.
-        let found = discover(&dht, bound).await;
+        let found = discover_filtered(&dht, bound, address_policy(config.loopback_only)).await;
         if found.addrs.is_empty() {
             println!(
                 "MAINLINE-RENDEZVOUS-DISCOVER count=0 elapsed_ms={}",
@@ -233,7 +245,6 @@ async fn run_mainline_rendezvous(
                 };
                 match handle.dial(ma.clone()).await {
                     Ok(()) => {
-                        dialed_any = true;
                         println!("MAINLINE-RENDEZVOUS-DIAL addr={ma}");
                     }
                     Err(err) => tracing::debug!(
@@ -246,8 +257,12 @@ async fn run_mainline_rendezvous(
         }
 
         // Short warmup cadence while still peerless within the bounded warmup window; gentle steady
-        // cadence once a peer has been dialed or the warmup budget is spent.
-        let interval = if !dialed_any && warmup_cycle < MAINLINE_RENDEZVOUS_WARMUP_CYCLES {
+        // cadence once a peer has connected or the warmup budget is spent.
+        // Dial submission does not imply a successful Noise handshake.
+        if !connected && warmup_cycle < MAINLINE_RENDEZVOUS_WARMUP_CYCLES {
+            connected = handle.has_connected_peer().await;
+        }
+        let interval = if !connected && warmup_cycle < MAINLINE_RENDEZVOUS_WARMUP_CYCLES {
             warmup_cycle += 1;
             MAINLINE_RENDEZVOUS_WARMUP_SECS
         } else {
@@ -278,7 +293,15 @@ mod tests {
                 let Some(i) = request.windows(5).rposition(|w| w == b"1:t4:") else {
                     continue;
                 };
-                let mut reply = b"d1:rd2:id20:aaaaaaaaaaaaaaaaaaaa".to_vec();
+                let mut reply = vec![b'd'];
+                if let Some(port) = referral {
+                    // A second referral path is an address vote that triggers
+                    // a ping to "confirm" our supposed public endpoint.
+                    reply.extend_from_slice(b"2:ip6:");
+                    reply.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+                    reply.extend_from_slice(&port.to_be_bytes());
+                }
+                reply.extend_from_slice(b"1:rd2:id20:aaaaaaaaaaaaaaaaaaaa");
                 if request.windows(9).any(|w| w == b"get_peers") {
                     if let Some(port) = referral {
                         reply.extend_from_slice(b"5:nodes26:bbbbbbbbbbbbbbbbbbbb");
@@ -313,8 +336,15 @@ mod tests {
             vec![marker]
         })
         .await;
-        let dht = build_node(DhtRole::Client, &[bootstrap], Ipv4Addr::LOCALHOST, 0).unwrap();
-        let found = discover(&dht, LookupBound::default()).await;
+        let dht = build_node_filtered(
+            DhtRole::Client,
+            &[bootstrap],
+            Ipv4Addr::LOCALHOST,
+            0,
+            address_policy(false),
+        )
+        .unwrap();
+        let found = discover_filtered(&dht, LookupBound::default(), address_policy(false)).await;
         assert!(
             found.addrs.contains(&marker),
             "bootstrap response was not processed"
@@ -338,13 +368,21 @@ mod tests {
                 .collect()
         })
         .await;
-        let dht = build_node(DhtRole::Client, &[bootstrap], Ipv4Addr::LOCALHOST, 0).unwrap();
-        let found = discover(
+        let dht = build_node_filtered(
+            DhtRole::Client,
+            &[bootstrap],
+            Ipv4Addr::LOCALHOST,
+            0,
+            address_policy(false),
+        )
+        .unwrap();
+        let found = discover_filtered(
             &dht,
             LookupBound {
                 max_addrs: MAINLINE_RENDEZVOUS_MAX_ADDRS,
                 ..LookupBound::default()
             },
+            address_policy(false),
         )
         .await;
         let usable: Vec<_> = found

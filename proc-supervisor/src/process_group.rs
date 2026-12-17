@@ -909,6 +909,7 @@ fn supervise_owned_process_group(
             pending_stdout = None;
             stdout = None;
         }
+        let mut read_chunk = false;
         if let Some(sender) = stdout_sender.as_ref() {
             if let Some(chunk) = pending_stdout.take() {
                 match sender.try_send(chunk) {
@@ -952,6 +953,7 @@ fn supervise_owned_process_group(
                             let mut chunk = std::mem::replace(scratch, vec![0u8; 64 * 1024]);
                             chunk.truncate(allowed);
                             pending_stdout = Some(chunk);
+                            read_chunk = true;
                         }
                         if allowed != read {
                             stdout_exceeded_limit = true;
@@ -1044,6 +1046,11 @@ fn supervise_owned_process_group(
             && stderr.is_none()
         {
             break;
+        }
+        // Try each new chunk immediately. A Full retry reads nothing and
+        // therefore still backs off. Every pass services stderr and reaping.
+        if read_chunk {
+            continue;
         }
         #[cfg(test)]
         if pending_stdout.is_some() && stdout_sender.as_ref().is_some_and(|s| s.capacity() > 0) {

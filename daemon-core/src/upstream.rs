@@ -975,7 +975,7 @@ impl UpstreamHttp {
     }
 
     /// Read a non-200's body up to the short [`MAX_ERROR_BODY`] bound, honouring
-    /// the same body-idle deadline as the buffered path. If the body is larger, the
+    /// the same whole-body deadline as the buffered path. If the body is larger, the
     /// bounded PREFIX is returned (the status is the whole machine answer) and the
     /// upstream's own `Content-Length` is dropped - it now disagrees with the bytes
     /// served, and the serving layer re-frames the known-size body honestly rather
@@ -989,17 +989,23 @@ impl UpstreamHttp {
         let mut headers = response.headers().clone();
         let mut body = std::pin::pin!(response.into_body());
         let mut buf: Vec<u8> = Vec::new();
+        // An origin can drip small frames below the idle timeout indefinitely.
+        // Every frame, including empty frames and trailers, shares this deadline.
+        let started = TokioInstant::now();
+        let expired = || {
+            SourceError::Upstream(format!(
+                "reading body from {path}: not complete within {:?}",
+                self.body_idle_timeout
+            ))
+        };
         let oversize = loop {
-            let frame =
-                match tokio::time::timeout(self.body_idle_timeout, body.as_mut().frame()).await {
-                    Ok(frame) => frame,
-                    Err(_) => {
-                        return Err(SourceError::Upstream(format!(
-                            "reading body from {path}: not complete within {:?}",
-                            self.body_idle_timeout
-                        )));
-                    }
-                };
+            let remaining = self
+                .body_idle_timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(expired)?;
+            let frame = tokio::time::timeout(remaining, body.as_mut().frame())
+                .await
+                .map_err(|_| expired())?;
             let Some(frame) = frame else {
                 break false;
             };

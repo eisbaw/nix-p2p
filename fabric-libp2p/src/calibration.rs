@@ -2,8 +2,9 @@
 //!
 //! The peer-or-upstream rule ([`peer_fabric::transfer_stats`]) may only call a peer slower
 //! than the upstream from a measured bandwidth, and a closure's narinfos are all decided
-//! before its first NAR arrives. So each lan-share node measures every LAN-connected peer
-//! soon after connecting and then every [`INTERVAL`]: it asks for [`PROBE_BYTES`] of
+//! before its first NAR arrives. Each node rotates through connected peers under a
+//! shared budget and waits at least [`INTERVAL`] between probes of the same peer.
+//! It asks for [`PROBE_BYTES`] of
 //! pseudo-random bytes and records request-to-first-byte and the body rate with
 //! [`TransferStats::record_calibration`](peer_fabric::transfer_stats::TransferStats::record_calibration)
 //! under the peer's provider key. The bytes are pseudo-random so no layer could compress
@@ -38,6 +39,10 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(250);
 /// Calibrations served at once; one more request is refused (stream dropped).
 const SERVE_SLOTS: usize = 2;
+/// At most two outbound probes in flight and 64 starts per rolling
+/// minute (64 MB requested), even when every connection uses a new identity.
+const MEASURE_SLOTS: usize = 2;
+const MEASURE_STARTS: usize = 64;
 /// The per-peer serve allowance: at most one served calibration per [`INTERVAL`], the
 /// measure side's cadence. Each serve is up to [`PROBE_BYTES`] of filler egress for a
 /// ~5-byte request, so a peer looping requests must not turn the LAN into its pipe.
@@ -118,6 +123,46 @@ async fn measure(
     Ok(sample(started, first_byte.unwrap_or(done), done, got))
 }
 
+/// Reconnecting does not reset a peer's allowance. A rotating cursor gives
+/// later entries a turn even when the connected set exceeds the minute budget.
+#[derive(Default)]
+struct ProbeBudget {
+    last: HashMap<PeerId, Instant>,
+    cursor: usize,
+}
+
+impl ProbeBudget {
+    fn available(&mut self, now: Instant, in_flight: usize) -> usize {
+        self.last.retain(|_, at| now.duration_since(*at) < INTERVAL);
+        MEASURE_SLOTS
+            .saturating_sub(in_flight)
+            .min(MEASURE_STARTS - self.last.len())
+    }
+
+    fn select<T: Copy>(
+        &mut self,
+        peers: &[(PeerId, T)],
+        now: Instant,
+        slots: usize,
+        unusable: impl Fn(&PeerId) -> bool,
+    ) -> Vec<(PeerId, T)> {
+        let mut selected = Vec::new();
+        for _ in 0..peers.len() {
+            if selected.len() >= slots {
+                break;
+            }
+            let (peer, connection) = peers[self.cursor % peers.len()];
+            self.cursor = (self.cursor + 1) % peers.len();
+            if self.last.contains_key(&peer) || unusable(&peer) {
+                continue;
+            }
+            self.last.insert(peer, now);
+            selected.push((peer, connection));
+        }
+        selected
+    }
+}
+
 impl SwarmHandle {
     /// Serve calibration requests from LAN peers and calibrate every LAN-connected peer
     /// (once soon after it connects, then every [`INTERVAL`]). Refused without LAN
@@ -131,8 +176,7 @@ impl SwarmHandle {
         let handle = self.clone();
         let slots = Arc::new(Semaphore::new(SERVE_SLOTS));
         Ok(LanCalibrationTask::new(tokio::spawn(async move {
-            // Per peer: when the last calibration started (and on which connection).
-            let mut last: HashMap<PeerId, (libp2p::swarm::ConnectionId, Instant)> = HashMap::new();
+            let mut budget = ProbeBudget::default();
             // Per peer: when the last calibration was SERVED (the egress allowance).
             let mut served: HashMap<PeerId, Instant> = HashMap::new();
             let mut serving = tokio::task::JoinSet::new();
@@ -185,18 +229,12 @@ impl SwarmHandle {
                         });
                     }
                     _ = tick.tick() => {
-                        let connected = handle.lan_connected_peers();
-                        last.retain(|peer, _| connected.iter().any(|(p, _)| p == peer));
                         let now = Instant::now();
-                        // The allowance map only needs the live interval's entries.
                         served.retain(|_, at| now.duration_since(*at) < SERVE_ALLOWANCE);
-                        for (peer, connection) in connected {
-                            let due = match last.get(&peer) {
-                                None => true,
-                                Some((conn, at)) => *conn != connection || now.duration_since(*at) >= INTERVAL,
-                            };
-                            if !due || handle.peer_unusable(&peer) { continue; }
-                            last.insert(peer, (connection, now));
+                        let available = budget.available(now, measuring.len());
+                        if available == 0 { continue; }
+                        let connected = handle.lan_connected_peers();
+                        for (peer, connection) in budget.select(&connected, now, available, |p| handle.peer_unusable(p)) {
                             let control = handle.metadata_control();
                             let protocol = protocol.clone();
                             measuring.spawn(async move {
@@ -253,6 +291,34 @@ mod tests {
                 .with_relay_server(false),
         )
         .expect("test node")
+    }
+
+    #[test]
+    fn security_sec25_reconnects_and_identity_churn_share_a_rolling_budget() {
+        let mut budget = ProbeBudget::default();
+        let now = Instant::now();
+        let peers: Vec<_> = (0..=MEASURE_STARTS)
+            .map(|id| (PeerId::random(), id))
+            .collect();
+        let slots = budget.available(now, MEASURE_SLOTS - 1);
+        assert_eq!(budget.select(&peers, now, slots, |_| false), peers[..1]);
+        let reconnected = [(peers[0].0, 999)];
+        assert!(
+            budget
+                .select(&reconnected, now, slots, |_| false)
+                .is_empty()
+        );
+        for _ in 1..MEASURE_STARTS {
+            let slots = budget.available(now, MEASURE_SLOTS - 1);
+            assert_eq!(budget.select(&peers, now, slots, |_| false).len(), 1);
+        }
+        assert_eq!(budget.available(now + INTERVAL / 2, 0), 0);
+        let later = now + INTERVAL;
+        let slots = budget.available(later, MEASURE_SLOTS - 1);
+        assert_eq!(
+            budget.select(&peers, later, slots, |_| false),
+            peers[MEASURE_STARTS..]
+        );
     }
 
     #[tokio::test]

@@ -1,10 +1,10 @@
 ---
 id: TASK-365
 title: PERF-04 Prevent stale background 404 writes after LAN cache invalidation
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
-updated_date: '2026-12-17T22:39:00Z'
+updated_date: '2026-12-17T22:54:00Z'
 labels:
   - performance
   - lan-share
@@ -27,7 +27,7 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #10). daemon-li
 <!-- AC:BEGIN -->
 - [ ] #1 A negative entry does not hide a path that a LAN peer lists in its holdings
 - [ ] #2 Test: miss -> provider publishes -> same hash on the same running consumer is served
-- [ ] #3 Before any fix, re-confirm PERF-04 against current HEAD and record the commit, reproduction steps and result. If stale or disproved, document the evidence and close without code changes.
+- [x] #3 Before any fix, re-confirm PERF-04 against current HEAD and record the commit, reproduction steps and result. If stale or disproved, document the evidence and close without code changes.
 - [ ] #4 If confirmed, fix the root cause and add regression coverage. Pause the writer before installation, invalidate the negative on a holdings gain, install a fresh positive in the same second and release the old writer. Verify no stale 404 on repeat lookup or restart.
 <!-- AC:END -->
 
@@ -35,6 +35,8 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #10). daemon-li
 
 <!-- SECTION:NOTES:BEGIN -->
 Reopened for PERF-04 after static review of b9383f8. Re-confirm against current HEAD before fixing. Earlier completion evidence applies to the original case.
+
+Reconfirmed at HEAD 55c6362 in GitLab pipeline 1334. Run just cargo-test and inspect queued_negative_cannot_return_after_a_holdings_gain. The regression failed before production changes in job 20355.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

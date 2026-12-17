@@ -1,6 +1,7 @@
 //! Explicitly trusted LAN metadata, backed by the local Nix store and existing
 //! verified supply/announcement path. Pool keys never enter PublicNarAllowlist.
 
+use fabric_libp2p::holdings::LocalHoldings;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -566,6 +567,14 @@ struct StoreNames {
     /// `None` until the first scan finished.
     names: Mutex<Option<HashMap<String, StoreEntry>>>,
     scan: tokio::sync::Mutex<StoreScan>,
+    revision: std::sync::atomic::AtomicU64,
+    snapshot: Mutex<Option<PublishedSnapshot>>,
+}
+
+struct PublishedSnapshot {
+    names_revision: u64,
+    supply_revision: u64,
+    holdings: Arc<LocalHoldings>,
 }
 
 impl StoreNames {
@@ -574,7 +583,36 @@ impl StoreNames {
             store_dir,
             names: Mutex::new(None),
             scan: tokio::sync::Mutex::new(StoreScan::default()),
+            revision: Default::default(),
+            snapshot: Mutex::default(),
         }
+    }
+
+    /// Cache one immutable snapshot shared with the publisher. Sample both
+    /// revisions before enumeration so a mutation during a rebuild cannot
+    /// be mistaken for part of that snapshot on the next tick.
+    fn snapshot(
+        &self,
+        supply_revision: u64,
+        build: impl FnOnce(bool) -> LocalHoldings,
+    ) -> Arc<LocalHoldings> {
+        let mut cached = self.snapshot.lock().expect("holdings snapshot poisoned");
+        let quiet = self.is_quiet();
+        let names_revision = self.revision.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(previous) = cached.as_ref()
+            && previous.names_revision == names_revision
+            && previous.supply_revision == supply_revision
+            && previous.holdings.store_quiet == quiet
+        {
+            return previous.holdings.clone();
+        }
+        let holdings = Arc::new(build(quiet));
+        *cached = Some(PublishedSnapshot {
+            names_revision,
+            supply_revision,
+            holdings: holdings.clone(),
+        });
+        holdings
     }
 
     /// The file name for `hash`; `None` while the first scan is still pending.
@@ -624,7 +662,7 @@ impl StoreNames {
         };
         if let Some(names) = self.names.lock().expect("store index poisoned").as_mut() {
             use std::os::unix::fs::MetadataExt;
-            names.insert(
+            let previous = names.insert(
                 hash.to_owned(),
                 StoreEntry {
                     name: name.to_owned(),
@@ -632,6 +670,10 @@ impl StoreNames {
                     fingerprint: fabric_libp2p::holdings::store_fingerprint(hash),
                 },
             );
+            if previous.is_none() {
+                self.revision
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -671,6 +713,10 @@ impl StoreNames {
                     .collect(),
                 None => Vec::new(),
             };
+            if !added.is_empty() || index.as_ref().is_none_or(|old| old.len() != names.len()) {
+                self.revision
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             *index = Some(names);
             added
         };
@@ -741,6 +787,7 @@ struct Signed {
 /// inserting a new store hash evicts the least-recently-used entry instead of dropping
 /// the new arrival.
 struct AnswerCache {
+    revision: u64,
     limit: usize,
     next_use: u64,
     entries: HashMap<Arc<str>, (u64, Signed)>,
@@ -750,6 +797,7 @@ struct AnswerCache {
 impl AnswerCache {
     fn new(limit: usize) -> Self {
         Self {
+            revision: 0,
             limit,
             next_use: 1,
             entries: HashMap::new(),
@@ -797,11 +845,13 @@ impl AnswerCache {
         let key: Arc<str> = Arc::from(hash);
         self.order.insert(seq, key.clone());
         self.entries.insert(key, (seq, signed));
+        self.revision = self.revision.wrapping_add(1);
         evicted
     }
 
     fn remove(&mut self, hash: &str) {
         if let Some((seq, _)) = self.entries.remove(hash) {
+            self.revision = self.revision.wrapping_add(1);
             self.order.remove(&seq);
         }
     }
@@ -810,6 +860,7 @@ impl AnswerCache {
         self.entries.retain(|hash, (seq, signed)| {
             let kept = keep(hash, signed);
             if !kept {
+                self.revision = self.revision.wrapping_add(1);
                 self.order.remove(seq);
             }
             kept
@@ -1123,15 +1174,6 @@ impl LocalLanMetadata {
     /// looked up directly (one stat-free name check is impossible without the name).
     fn store_name(&self, hash: &str) -> Option<String> {
         self.names.name(hash)
-    }
-
-    /// True iff `/nix/store`'s mtime is unchanged since the scan the pushed store index
-    /// reflects (one stat per push tick): the index then names every entry that exists,
-    /// so a "not held" from this snapshot is provable absence. A rescan in flight
-    /// (`try_lock` refused) or a failed stat answers false - the safe direction keeps
-    /// peers asking.
-    fn store_is_quiet(&self) -> bool {
-        self.names.is_quiet()
     }
 
     /// Record a path the daemon just fetched, ahead of the next store rescan.
@@ -1810,22 +1852,31 @@ fn local_holdings(
 }
 
 /// What this node advertises in the LAN holdings exchange: the whole store index
-/// (admitted or not) with the admitted paths' nar and custom fingerprints, derived on
-/// each tick, never stored twice.
+/// (admitted or not) with the admitted paths' nar and custom fingerprints.
 impl fabric_libp2p::holdings::HoldingsSource for LocalLanMetadata {
-    fn holdings(&self) -> Option<fabric_libp2p::holdings::LocalHoldings> {
+    fn holdings(&self) -> Option<LocalHoldings> {
+        self.snapshot().map(|snapshot| (*snapshot).clone())
+    }
+
+    fn snapshot(&self) -> Option<Arc<LocalHoldings>> {
         if !self
             .holdings_ready
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return None;
         }
-        let store_quiet = self.store_is_quiet();
-        // Same lock order as `prune_answers`: the index, then the answers.
-        self.names.with_names(|names| {
-            let answers = self.answers.lock().expect("LAN answer cache poisoned");
-            Some(local_holdings(&answers, names, store_quiet))
-        })
+        let revision = self
+            .answers
+            .lock()
+            .expect("LAN answer cache poisoned")
+            .revision;
+        Some(self.names.snapshot(revision, |store_quiet| {
+            // Same lock order as `prune_answers`: the index, then the answers.
+            self.names.with_names(|names| {
+                let answers = self.answers.lock().expect("LAN answer cache poisoned");
+                local_holdings(&answers, names, store_quiet)
+            })
+        }))
     }
 }
 
@@ -1891,35 +1942,44 @@ impl StoreBackedHoldings {
 }
 
 impl fabric_libp2p::holdings::HoldingsSource for StoreBackedHoldings {
-    fn holdings(&self) -> Option<fabric_libp2p::holdings::LocalHoldings> {
+    fn holdings(&self) -> Option<LocalHoldings> {
+        self.snapshot().map(|snapshot| (*snapshot).clone())
+    }
+
+    fn snapshot(&self) -> Option<Arc<LocalHoldings>> {
         if !self.ready.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        let mut holdings = fabric_libp2p::holdings::LocalHoldings {
-            store_quiet: self.names.is_quiet(),
-            ..Default::default()
-        };
-        self.names.with_names(|names| {
-            if let Some(names) = names {
-                #[cfg(test)]
-                let started = std::time::Instant::now();
-                for entry in names.values() {
-                    holdings.store.insert(entry.fingerprint);
-                }
-                #[cfg(test)]
-                self.snapshot_walks
-                    .lock()
-                    .unwrap()
-                    .push((names.len(), started.elapsed()));
-            }
-        });
-        for key in self.index.registered_nar_hashes() {
-            holdings
-                .nar
-                .insert(fabric_libp2p::holdings::nar_fingerprint(key.as_bytes()));
-        }
-        // `custom` stays empty: a key-less peer never claims a custom path.
-        Some(holdings)
+        Some(
+            self.names
+                .snapshot(self.index.registration_revision(), |store_quiet| {
+                    let mut holdings = LocalHoldings {
+                        store_quiet,
+                        ..Default::default()
+                    };
+                    self.names.with_names(|names| {
+                        if let Some(names) = names {
+                            #[cfg(test)]
+                            let started = std::time::Instant::now();
+                            for entry in names.values() {
+                                holdings.store.insert(entry.fingerprint);
+                            }
+                            #[cfg(test)]
+                            self.snapshot_walks
+                                .lock()
+                                .unwrap()
+                                .push((names.len(), started.elapsed()));
+                        }
+                    });
+                    for key in self.index.registered_nar_hashes() {
+                        holdings
+                            .nar
+                            .insert(fabric_libp2p::holdings::nar_fingerprint(key.as_bytes()));
+                    }
+                    // `custom` stays empty: a key-less peer never claims a custom path.
+                    holdings
+                }),
+        )
     }
 }
 

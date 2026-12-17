@@ -188,6 +188,81 @@ pub(crate) async fn serve_with_diagnostics(
     }
 }
 
+/// Hyper's header timer stops when it has read a request. Bound a blocked
+/// socket write separately, so a client that stops reading cannot pin the
+/// connection and its streamed response (including a raw decoder permit).
+/// No timer runs while waiting for an upstream frame or between requests.
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct WriteBounded<S> {
+    stream: S,
+    stalled: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteBounded<S> {
+    fn bound<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if result.is_ready() {
+            self.stalled = None;
+            return result;
+        }
+        let timer = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_STALL_TIMEOUT)));
+        timer
+            .as_mut()
+            .poll(cx)
+            .map(|()| Err(std::io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteBounded<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteBounded<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write(cx, buf);
+        self.bound(cx, written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let written = Pin::new(&mut self.stream).poll_write_vectored(cx, bufs);
+        self.bound(cx, written)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let flushed = Pin::new(&mut self.stream).poll_flush(cx);
+        self.bound(cx, flushed)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let closed = Pin::new(&mut self.stream).poll_shutdown(cx);
+        self.bound(cx, closed)
+    }
+}
+
 async fn serve_connections<S, F>(
     accept: impl Fn() -> F,
     app: Arc<App>,
@@ -200,7 +275,10 @@ where
 {
     loop {
         let stream = accept_client(&accept).await?;
-        let io = TokioIo::new(stream);
+        let io = TokioIo::new(WriteBounded {
+            stream,
+            stalled: None,
+        });
         let app = Arc::clone(&app);
         let registration = supervisor.spawn("http-connection", async move {
             let service = service_fn(move |req| {
@@ -298,7 +376,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
                 &hash,
                 &app.catalog,
                 app.raw_serve.as_ref(),
-                app.public_allowlist.as_ref(),
+                &app.public_allowlist,
                 app.nar_url_base.as_deref(),
                 is_head,
             )
@@ -469,7 +547,7 @@ async fn respond_narinfo(
     requested: &StoreHash,
     catalog: &NarCatalog,
     raw_serve: &dyn rewrite::RawServeDecision,
-    public_allowlist: &crate::public_allowlist::PublicNarAllowlist,
+    public_allowlist: &Arc<crate::public_allowlist::PublicNarAllowlist>,
     nar_url_base: Option<&str>,
     is_head: bool,
 ) -> Response<NarBody> {
@@ -519,7 +597,7 @@ async fn respond_narinfo(
     // no configured trusted keys uses a disabled allowlist and this is a cheap no-op.
     // `learn` also correlates the signed StorePath to the EXACT `<requested>.narinfo` key,
     // so a response for a DIFFERENT path than the one requested appends nothing.
-    match public_allowlist.learn(requested, &bytes) {
+    match public_allowlist.learn_async(requested, &bytes).await {
         crate::public_allowlist::LearnOutcome::Appended { nar_size, .. } => {
             println!("daemon: public-allowlist appended nar_size={nar_size}");
         }
@@ -1283,7 +1361,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
         // will_serve_raw = YES for this NarHash: the p2p-discovery HIT that triggers
         // the rewrite-to-raw branch (the exact path where the bug lived).
         let raw_serve = rewrite::AllowlistRawServe::new([format!("sha256:{digest}")]);
-        let public = crate::public_allowlist::PublicNarAllowlist::disabled();
+        let public = Arc::new(crate::public_allowlist::PublicNarAllowlist::disabled());
         let requested = StoreHash::new("0a0lslqb6gbqnj6xqjlaljjqg6kgb3wz");
 
         let response = respond_narinfo(

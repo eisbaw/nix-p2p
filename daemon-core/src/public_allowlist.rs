@@ -661,10 +661,60 @@ fn record_mac(mac_key: &[u8; 32], nar_hash: &NarHashKey, nar_size: u64) -> Strin
 /// to be owned by this euid and not group/other-writable. A cross-process `flock` serialises
 /// writers. A file that fails any check is refused (fail-closed) rather than trusted.
 pub(crate) struct FileAllowlistStore {
+    /// Accounting only. Never used to grant publication authority.
+    cursor: Mutex<Option<AppendCursor>>,
     signers: std::collections::BTreeSet<String>,
     path: PathBuf,
     /// The per-node MAC secret (derived from the durable identity seed by the caller).
     mac_key: [u8; 32],
+}
+
+/// Reuse the committed prefix only when the file is unchanged under flock.
+/// A replacement, truncation or another writer forces a fresh bounded scan.
+/// This keeps the normal single-writer append O(1) without a second durable
+/// file that might drift from the authenticated log across crashes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    len: u64,
+    change: (i64, i64),
+    modified: (i64, i64),
+}
+
+impl FileStamp {
+    fn read(file: &std::fs::File) -> Result<Self, AllowlistPersistError> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file
+            .metadata()
+            .map_err(|e| AllowlistPersistError(format!("stat allowlist: {e}")))?;
+        Ok(Self {
+            device: m.dev(),
+            inode: m.ino(),
+            len: m.len(),
+            change: (m.ctime(), m.ctime_nsec()),
+            modified: (m.mtime(), m.mtime_nsec()),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AppendCursor {
+    stamp: FileStamp,
+    committed: u64,
+    records: usize,
+}
+
+impl AppendCursor {
+    fn scan(stamp: FileStamp, bytes: &[u8]) -> Self {
+        let committed = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let records = bytes[..committed].iter().filter(|&&b| b == b'\n').count();
+        Self {
+            stamp,
+            committed: committed as u64,
+            records,
+        }
+    }
 }
 
 /// How [`FileAllowlistStore::open_strict`] should open the file.
@@ -751,6 +801,7 @@ impl FileAllowlistStore {
     /// directory is created on first append if absent.
     pub(crate) fn new(path: impl Into<PathBuf>, mac_key: [u8; 32]) -> Self {
         FileAllowlistStore {
+            cursor: Mutex::new(None),
             signers: Default::default(),
             path: path.into(),
             mac_key,
@@ -996,7 +1047,11 @@ impl AllowlistStore for FileAllowlistStore {
                 .map_err(|e| {
                     AllowlistPersistError(format!("reading {}: {e}", self.path.display()))
                 })?;
-            self.parse_committed(&bytes)
+            let records = self.parse_committed(&bytes)?;
+            let stamp = FileStamp::read(&file)?;
+            *self.cursor.lock().expect("allowlist cursor poisoned") =
+                Some(AppendCursor::scan(stamp, &bytes));
+            Ok(records)
         })();
         lock.finish(result)
     }
@@ -1033,42 +1088,53 @@ impl AllowlistStore for FileAllowlistStore {
             // TRUNCATE any torn tail before appending, so the new record is never concatenated
             // onto a partial line (which would make BOTH fail their MAC). The committed prefix
             // is everything up to and including the last newline.
-            let mut existing = Vec::new();
-            (&file)
-                .take(MAX_ALLOWLIST_FILE_BYTES + 1)
-                .read_to_end(&mut existing)
-                .map_err(|e| {
-                    AllowlistPersistError(format!("reading {}: {e}", self.path.display()))
-                })?;
-            let committed_len = match existing.iter().rposition(|b| *b == b'\n') {
-                Some(i) => i + 1,
-                None => 0,
-            };
-            let mac = record_mac(&signer_mac_key(&self.mac_key, signer), nar_hash, nar_size);
-            let line = format!("{} {signer} {mac}\n", record_canonical(nar_hash, nar_size));
-            if existing.len() as u64 > MAX_ALLOWLIST_FILE_BYTES
-                || (committed_len + line.len()) as u64 > MAX_ALLOWLIST_FILE_BYTES
-                || existing[..committed_len]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count()
-                    >= MAX_ALLOWLIST_RECORDS
-            {
+            let stamp = FileStamp::read(&file)?;
+            if stamp.len > MAX_ALLOWLIST_FILE_BYTES {
                 return Err(AllowlistPersistError("allowlist capacity reached".into()));
             }
-            if committed_len as u64 != existing.len() as u64 {
-                rustix::fs::ftruncate(&file, committed_len as u64).map_err(|e| {
+            // Invalidate before any mutation. A short write or failed sync
+            // leaves no reusable accounting for the next append.
+            let cached = self
+                .cursor
+                .lock()
+                .expect("allowlist cursor poisoned")
+                .take();
+            let cursor = match cached {
+                Some(cursor) if cursor.stamp == stamp => cursor,
+                _ => {
+                    let mut existing = Vec::new();
+                    (&file)
+                        .take(MAX_ALLOWLIST_FILE_BYTES + 1)
+                        .read_to_end(&mut existing)
+                        .map_err(|e| {
+                            AllowlistPersistError(format!("reading {}: {e}", self.path.display()))
+                        })?;
+                    if stamp.len != existing.len() as u64 {
+                        return Err(AllowlistPersistError(
+                            "allowlist changed while locked".into(),
+                        ));
+                    }
+                    AppendCursor::scan(stamp, &existing)
+                }
+            };
+            let committed_len = cursor.committed;
+            let mac = record_mac(&signer_mac_key(&self.mac_key, signer), nar_hash, nar_size);
+            let line = format!("{} {signer} {mac}\n", record_canonical(nar_hash, nar_size));
+            let next_len = committed_len + line.len() as u64;
+            if next_len > MAX_ALLOWLIST_FILE_BYTES || cursor.records >= MAX_ALLOWLIST_RECORDS {
+                return Err(AllowlistPersistError("allowlist capacity reached".into()));
+            }
+            if committed_len != stamp.len {
+                rustix::fs::ftruncate(&file, committed_len).map_err(|e| {
                     AllowlistPersistError(format!(
                         "truncating torn tail of {}: {e}",
                         self.path.display()
                     ))
                 })?;
             }
-            (&file)
-                .seek(SeekFrom::Start(committed_len as u64))
-                .map_err(|e| {
-                    AllowlistPersistError(format!("seeking {}: {e}", self.path.display()))
-                })?;
+            (&file).seek(SeekFrom::Start(committed_len)).map_err(|e| {
+                AllowlistPersistError(format!("seeking {}: {e}", self.path.display()))
+            })?;
 
             (&file).write_all(line.as_bytes()).map_err(|e| {
                 AllowlistPersistError(format!("appending to {}: {e}", self.path.display()))
@@ -1090,6 +1156,17 @@ impl AllowlistStore for FileAllowlistStore {
                     AllowlistPersistError(format!("fsyncing parent dir {}: {e}", parent.display()))
                 })?;
             }
+            let stamp = FileStamp::read(&file)?;
+            if stamp.len != next_len {
+                return Err(AllowlistPersistError(
+                    "unexpected allowlist length after append".into(),
+                ));
+            }
+            *self.cursor.lock().expect("allowlist cursor poisoned") = Some(AppendCursor {
+                stamp,
+                committed: next_len,
+                records: cursor.records + 1,
+            });
             Ok(())
         })();
         lock.finish(result)
@@ -1200,8 +1277,11 @@ pub struct PublicNarAllowlist {
     /// The trusted authority that decides "public". Empty => a DISABLED allowlist that
     /// proves nothing and appends nothing.
     trusted: TrustedNarKeys,
-    /// `NarHash -> NarSize`. The in-memory dedup + query set, guarded by a Mutex held
-    /// across check->append->insert so a concurrent duplicate learn cannot double-append.
+    /// Serialize writers independently of readers. No query waits for fsync.
+    writer: Mutex<()>,
+    /// Bound HTTP submissions to the shared blocking pool, even on cancellation.
+    admission: std::sync::Arc<tokio::sync::Semaphore>,
+    /// `NarHash -> NarSize` and the identities of the granting authorities.
     entries: Mutex<BTreeMap<NarHashKey, (u64, std::collections::BTreeSet<String>)>>,
     /// The durable backing.
     store: Box<dyn AllowlistStore>,
@@ -1227,6 +1307,8 @@ impl PublicNarAllowlist {
         }
         Ok(PublicNarAllowlist {
             trusted,
+            writer: Mutex::new(()),
+            admission: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             entries: Mutex::new(entries),
             store,
         })
@@ -1267,9 +1349,36 @@ impl PublicNarAllowlist {
     pub fn disabled() -> Self {
         PublicNarAllowlist {
             trusted: TrustedNarKeys::empty(),
+            writer: Mutex::new(()),
+            admission: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
             entries: Mutex::new(BTreeMap::new()),
             store: Box::new(NullAllowlistStore),
         }
+    }
+
+    pub(crate) async fn learn_async(
+        self: &std::sync::Arc<Self>,
+        requested: &StoreHash,
+        narinfo: &bytes::Bytes,
+    ) -> LearnOutcome {
+        if self.trusted.is_empty() {
+            return self.learn(requested, narinfo);
+        }
+        let permit = self
+            .admission
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("allowlist admission never closed");
+        let list = self.clone();
+        let requested = requested.clone();
+        let narinfo = narinfo.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            list.learn(&requested, &narinfo)
+        })
+        .await
+        .expect("allowlist worker panicked")
     }
 
     /// LEARN from a narinfo the daemon is serving in response to a `<requested>.narinfo`
@@ -1293,10 +1402,13 @@ impl PublicNarAllowlist {
                 signed: verified.store_hash,
             };
         }
-        let mut entries = self.entries.lock().expect("allowlist mutex poisoned");
+        let _writer = self.writer.lock().expect("allowlist writer poisoned");
         let mut appended = false;
         for signer in verified.signers {
-            if entries
+            if self
+                .entries
+                .lock()
+                .expect("allowlist mutex poisoned")
                 .get(&verified.nar_hash)
                 .is_some_and(|(_, keys)| keys.contains(&signer))
             {
@@ -1309,7 +1421,9 @@ impl PublicNarAllowlist {
             {
                 return LearnOutcome::PersistFailed(e);
             }
-            entries
+            self.entries
+                .lock()
+                .expect("allowlist mutex poisoned")
                 .entry(verified.nar_hash)
                 .or_insert_with(|| (verified.nar_size, Default::default()))
                 .1
@@ -2308,6 +2422,36 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
         assert_eq!(reopened.status().count, 2);
         assert!(reopened.contains(&app_nar_hash()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn perf01_other_writer_and_torn_tail_invalidate_cached_cursor() {
+        use std::io::Write as _;
+        let dir = temp_dir("cursor");
+        let path = dir.join("allowlist");
+        std::fs::write(&path, []).unwrap();
+        set_0600(&path);
+        let open = || PublicNarAllowlist::open_file(trusted(), &path, TEST_MAC_KEY).unwrap();
+        let first = open();
+        let second = open();
+        assert!(matches!(
+            first.learn(&app_hash(), APP_NARINFO),
+            LearnOutcome::Appended { .. }
+        ));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"partial")
+            .unwrap();
+        assert!(matches!(
+            second.learn(&lib_hash(), LIB_NARINFO),
+            LearnOutcome::Appended { .. }
+        ));
+        let reopened = open();
+        assert_eq!(reopened.status().count, 2);
+        assert!(reopened.contains(&app_nar_hash()));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

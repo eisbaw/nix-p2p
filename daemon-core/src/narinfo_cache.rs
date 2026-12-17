@@ -616,7 +616,10 @@ struct Shared {
     index_log: Mutex<IndexLog>,
     /// Entries answered to a client and still being written to disk, by store hash: a
     /// repeat request is served from here, so the write never delays a response.
-    pending: Mutex<std::collections::HashMap<String, Entry>>,
+    pending: Mutex<std::collections::HashMap<String, std::sync::Arc<Entry>>>,
+    /// Serialize publication (rename through eviction) with invalidation.
+    /// Temporary files are written concurrently. Never hold pending over I/O.
+    publication: Mutex<()>,
     /// Bytes written to the sidecar, for the per-install cost oracle.
     #[cfg(test)]
     index_bytes_written: AtomicU64,
@@ -653,7 +656,7 @@ impl NarinfoDiskCache {
 
     fn install_in_background(&self, store_hash: &StoreHash, entry: Entry) {
         let key = store_hash.as_str().to_string();
-        let fetched_at = entry.fetched_at;
+        let entry = std::sync::Arc::new(entry);
         self.shared
             .pending
             .lock()
@@ -662,12 +665,12 @@ impl NarinfoDiskCache {
         let shared = std::sync::Arc::clone(&self.shared);
         tokio::task::spawn_blocking(move || {
             let started = std::time::Instant::now();
-            shared.install(&key, &entry);
+            shared.install_if_current(&key, &entry, true);
             let mut pending = shared.pending.lock().expect("narinfo pending poisoned");
             // A newer answer for the same hash may have replaced this one meanwhile.
             if pending
                 .get(&key)
-                .is_some_and(|e| e.fetched_at == fetched_at)
+                .is_some_and(|e| std::sync::Arc::ptr_eq(e, &entry))
             {
                 pending.remove(&key);
             }
@@ -763,6 +766,7 @@ impl NarinfoDiskCache {
             book: RwLock::new(Bookkeeping::default()),
             index_log: Mutex::new(IndexLog::default()),
             pending: Mutex::new(std::collections::HashMap::new()),
+            publication: Mutex::new(()),
             #[cfg(test)]
             index_bytes_written: AtomicU64::new(0),
         });
@@ -983,7 +987,12 @@ impl Shared {
     /// (not durable; see the module doc). Best-effort: a write failure is logged and the fetch still
     /// serves the upstream bytes (caching is an optimisation, never a hard
     /// dependency of correctness).
+    #[cfg(test)]
     fn install(&self, store_hash: &str, entry: &Entry) {
+        self.install_if_current(store_hash, entry, false);
+    }
+
+    fn install_if_current(&self, store_hash: &str, entry: &Entry, queued: bool) {
         // Validate the key ONCE: a hostile hash never reaches the filesystem, and
         // the same validated key names both the tmp file and the final path (no
         // dead-defensive fallback).
@@ -1001,6 +1010,20 @@ impl Shared {
             eprintln!("narinfo-cache: write tmp {tmp:?}: {err}");
             // A mid-write failure (e.g. ENOSPC) leaves a partial tmp; remove it
             // now rather than wait for the next startup reap (task-13 hygiene).
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        let _publication = self.publication.lock().expect("publication poisoned");
+        // Removal invalidates a queued write. Reference identity distinguishes
+        // even two different answers fetched during the same clock tick.
+        if queued
+            && !self
+                .pending
+                .lock()
+                .expect("narinfo pending poisoned")
+                .get(store_hash)
+                .is_some_and(|current| std::ptr::eq(current.as_ref(), entry))
+        {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
@@ -1123,6 +1146,7 @@ impl Shared {
     }
 
     fn drop_negatives(&self, now_held: &dyn Fn(&str) -> bool) -> usize {
+        let _publication = self.publication.lock().expect("publication poisoned");
         // The in-memory half of a not-yet-written negative must not outlive the
         // on-disk one: a repeat request would otherwise be served from `pending`.
         self.pending
@@ -1310,7 +1334,7 @@ impl NarinfoSource for NarinfoDiskCache {
             .expect("narinfo pending poisoned")
             .get(store_hash.as_str())
             .filter(|entry| self.shared.is_fresh(entry))
-            .cloned();
+            .map(|entry| entry.as_ref().clone());
         let hit = match pending {
             Some(entry) => Some(entry),
             None => {
@@ -2120,6 +2144,7 @@ NarSize: 40";
             book: RwLock::new(Bookkeeping::default()),
             index_log: Mutex::new(IndexLog::default()),
             pending: Mutex::new(std::collections::HashMap::new()),
+            publication: Mutex::new(()),
             index_bytes_written: AtomicU64::new(0),
         };
         let mut rng = Rng(0x1234_5678_9abc_def0);

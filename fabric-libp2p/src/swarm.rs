@@ -436,6 +436,10 @@ pub enum Command {
         peer: PeerId,
         reply: oneshot::Sender<(Option<ConnectionId>, Vec<Multiaddr>)>,
     },
+    /// Any live post-handshake connection, including peers without a kad route.
+    HasConnectedPeer {
+        reply: oneshot::Sender<bool>,
+    },
     RoutingPeers {
         reply: oneshot::Sender<usize>,
     },
@@ -951,11 +955,25 @@ impl SwarmHandle {
 
     /// Skip `peer` as a LAN metadata candidate for [`crate::metadata::LAN_METADATA_BACKOFF`].
     pub(crate) fn back_off_metadata_peer(&self, peer: PeerId) {
-        let until = std::time::Instant::now() + crate::metadata::LAN_METADATA_BACKOFF;
-        self.metadata_backoff
+        // An identity need never return. Reclaim its expired entry on the
+        // next insertion and cap even a burst of distinct failures.
+        const MAX_BACKOFF_PEERS: usize = 1024;
+        let mut backoff = self
+            .metadata_backoff
             .lock()
-            .expect("metadata backoff poisoned")
-            .insert(peer, until);
+            .expect("metadata backoff poisoned");
+        let now = std::time::Instant::now();
+        backoff.retain(|_, until| *until > now);
+        if backoff.len() >= MAX_BACKOFF_PEERS
+            && !backoff.contains_key(&peer)
+            && let Some(oldest) = backoff
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(id, _)| *id)
+        {
+            backoff.remove(&oldest);
+        }
+        backoff.insert(peer, now + crate::metadata::LAN_METADATA_BACKOFF);
     }
 
     pub(crate) fn clear_metadata_backoff(&self, peer: PeerId) {
@@ -965,8 +983,6 @@ impl SwarmHandle {
             .remove(&peer);
     }
 
-    /// Whether `peer` is currently skipped as a LAN metadata candidate. Expired entries are
-    /// dropped here, so the map holds only peers inside their backoff window.
     /// Is `peer` known DOWN (it stopped answering LAN pings, TASK-337)?
     pub fn peer_down(&self, peer: &PeerId) -> bool {
         self.liveness.is_down(peer)
@@ -1287,6 +1303,13 @@ impl SwarmHandle {
         let (reply, rx) = oneshot::channel();
         self.send(Command::RoutingPeers { reply }).await;
         rx.await.unwrap_or(0)
+    }
+
+    /// Address-only bootstrap cannot name the peer until the handshake completes.
+    pub async fn has_connected_peer(&self) -> bool {
+        let (reply, receiver) = oneshot::channel();
+        self.send(Command::HasConnectedPeer { reply }).await;
+        receiver.await.unwrap_or(false)
     }
 
     /// Is there a fully-established connection to `peer` right now (Noise + yamux upgrade already
@@ -2706,6 +2729,9 @@ impl Worker {
                     }
                 }
                 let _ = reply.send((connection, addresses));
+            }
+            Command::HasConnectedPeer { reply } => {
+                let _ = reply.send(self.swarm.connected_peers().next().is_some());
             }
             Command::RoutingPeers { reply } => {
                 let count: usize = self
@@ -4695,9 +4721,10 @@ mod tests {
         )
         .unwrap();
         let handle = &node.handle;
-        for _ in 0..512 {
+        for _ in 0..1536 {
             handle.back_off_metadata_peer(PeerId::random());
         }
+        assert_eq!(handle.metadata_backoff.lock().unwrap().len(), 1024);
         // Expire the whole previous generation without sleeping for 30 seconds.
         for deadline in handle.metadata_backoff.lock().unwrap().values_mut() {
             *deadline = std::time::Instant::now() - Duration::from_secs(1);

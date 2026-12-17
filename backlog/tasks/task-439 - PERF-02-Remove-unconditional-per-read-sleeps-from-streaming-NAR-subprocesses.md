@@ -1,9 +1,10 @@
 ---
 id: TASK-439
 title: PERF-02 Remove unconditional per-read sleeps from streaming NAR subprocesses
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-17T22:38:00Z'
+updated_date: '2026-12-17T22:54:00Z'
 labels:
   - performance
   - performance-review
@@ -19,6 +20,12 @@ Static review of b9383f8. Re-confirm against current HEAD before fixing. proc-su
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Before any fix, re-confirm PERF-02 against current HEAD and record the commit, reproduction steps and result. If stale or disproved, document the evidence and close without code changes.
+- [x] #1 Before any fix, re-confirm PERF-02 against current HEAD and record the commit, reproduction steps and result. If stale or disproved, document the evidence and close without code changes.
 - [ ] #2 If confirmed, fix the root cause and add regression coverage. Compare sustained throughput and idle CPU before and after with a ready producer. Verify backpressure, cancellation, stderr draining, byte limits and process cleanup.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD 55c6362 in GitLab pipeline 1334. Run just cargo-test and inspect ready_stream_chunks_are_forwarded_without_polling_sleeps. The regression failed before production changes in job 20355.
+<!-- SECTION:NOTES:END -->

@@ -81,6 +81,18 @@ pub fn build_node(
     bind: Ipv4Addr,
     port: u16,
 ) -> Result<AsyncDht, String> {
+    // The standalone spike needs only its configured bootstrap.
+    build_node_filtered(role, bootstrap, bind, port, |_| false)
+}
+
+/// Build a node allowing traversal only through approved untrusted endpoints.
+pub fn build_node_filtered(
+    role: DhtRole,
+    bootstrap: &[SocketAddrV4],
+    bind: Ipv4Addr,
+    port: u16,
+    allow: fn(SocketAddrV4) -> bool,
+) -> Result<AsyncDht, String> {
     let boot: Vec<String> = bootstrap.iter().map(|a| a.to_string()).collect();
     let mut builder = Dht::builder();
     builder.bind_address(bind);
@@ -108,7 +120,7 @@ pub fn build_node(
             // "no adaptive promotion"). The vendored crate's own co-located oracle
             // (`no_adaptive_client_never_promotes_when_not_firewalled`) pins this and is
             // mutation-provable (revert the guard -> RED).
-            builder.no_adaptive();
+            builder.no_adaptive().referral_filter(allow);
         }
     }
     // A client answers no inbound query (no server_mode) AND is never adaptively promoted
@@ -170,6 +182,15 @@ pub async fn announce(dht: &AsyncDht, libp2p_port: u16) -> Result<Duration, Stri
 /// addresses are REACHABLE is a separate question the caller (a libp2p dial) answers,
 /// and the AC#13 finding is that for NAT'd members they are not.
 pub async fn discover(dht: &AsyncDht, bound: LookupBound) -> Discovery {
+    discover_filtered(dht, bound, |_| true).await
+}
+
+/// Deduplicate and count only addresses permitted by the caller's dial policy.
+pub async fn discover_filtered(
+    dht: &AsyncDht,
+    bound: LookupBound,
+    allow: fn(SocketAddrV4) -> bool,
+) -> Discovery {
     let started = Instant::now();
     let mut seen: BTreeSet<SocketAddrV4> = BTreeSet::new();
     let mut stream = dht.get_peers(rendezvous_infohash());
@@ -181,7 +202,9 @@ pub async fn discover(dht: &AsyncDht, bound: LookupBound) -> Discovery {
         match tokio::time::timeout(remaining, stream.next()).await {
             Ok(Some(batch)) => {
                 for addr in batch {
-                    seen.insert(addr);
+                    if allow(addr) && seen.len() < bound.max_addrs {
+                        seen.insert(addr);
+                    }
                 }
                 if seen.len() >= bound.max_addrs {
                     break;
@@ -190,8 +213,7 @@ pub async fn discover(dht: &AsyncDht, bound: LookupBound) -> Discovery {
             Ok(None) | Err(_) => break,
         }
     }
-    let mut addrs: Vec<SocketAddrV4> = seen.into_iter().collect();
-    addrs.truncate(bound.max_addrs);
+    let addrs = seen.into_iter().collect();
     Discovery {
         addrs,
         elapsed: started.elapsed(),
