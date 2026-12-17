@@ -123,7 +123,10 @@ use async_trait::async_trait;
 use http_body_util::BodyExt;
 
 use crate::catalog::{CorrelationStore, NarMeta};
-use crate::source::{NarHash, NarinfoSource, SourceError, StoreHash, UpstreamResponse};
+use crate::source::{
+    NarCompression, NarHash, NarinfoSource, NarinfoTransport, SourceError, StoreHash,
+    UpstreamResponse,
+};
 
 /// The Nix base32 alphabet: `[0-9a-z]` MINUS `e o u t` (32 symbols). A store-path
 /// hash is EXACTLY 32 of these. Used to reject a hostile or malformed cache key
@@ -155,10 +158,10 @@ const INDEX_FILE: &str = "index";
 
 /// Magic first line of the sidecar index; a version bump invalidates an old
 /// sidecar (it fails to parse -> a one-time full rescan rebuilds and rewrites it).
-/// v3 adds the per-install `status` column, so a restart knows WHICH entries are
-/// negatives - the holdings-gain invalidation below must find them without a
-/// full `.nic` decode.
-const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t3";
+/// v3 added the per-install `status` column (negative invalidation); v4 adds the
+/// `raw_token` column (`<narhash-digest>.nar`) so a raw-rewritten URL handed out
+/// before a restart correlates straight from the sidecar without rescanning `.nic`s.
+const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t4";
 
 /// Records the sidecar log may carry beyond twice the live set before it is
 /// compacted, so a small cache does not rewrite its log every few installs.
@@ -485,9 +488,12 @@ pub(crate) fn decode_and_roundtrip_entry(raw: &[u8]) -> Option<bool> {
 struct Record {
     /// Integer Unix-seconds stamp the entry was fetched at - the LRU key.
     fetched_at: u64,
-    /// The narinfo's NAR token, for positive entries whose body parsed a
-    /// correlation; `None` for negatives and un-parseable positives.
+    /// The narinfo's verbatim upstream NAR token, for positive entries whose body
+    /// parsed a correlation; `None` for negatives and un-parseable positives.
     token: Option<String>,
+    /// The synthetic raw-rewritten URL token (`<narhash-digest>.nar`) when distinct
+    /// from `token`, so a raw URL handed out before a restart correlates back here.
+    raw_token: Option<String>,
     /// Which kind of outcome this entry records - needed to enumerate the
     /// negatives for the holdings-gain invalidation without decoding `.nic` files.
     kind: EntryKind,
@@ -495,7 +501,7 @@ struct Record {
 
 /// In-memory bookkeeping for the on-disk cache: the single source of truth for
 /// what is live, the LRU order, and the `token -> store_hash` correlation. All
-/// three move together under one lock so they cannot race apart. Every field is a
+/// views move together under one lock so they cannot race apart. Every field is a
 /// DERIVED VIEW of the `.nic` files on disk (re-derivable by a full scan); it is
 /// held in memory, and mirrored to the sidecar index, purely to make restart and
 /// eviction cheap.
@@ -505,13 +511,16 @@ struct Bookkeeping {
     records: HashMap<String, Record>,
     /// `(fetched_at, store_hash)` ordered for O(log n) oldest-first eviction.
     lru: BTreeSet<(u64, String)>,
-    /// `token -> store_hash` correlation (positive entries only).
+    /// Verbatim upstream `token -> store_hash` correlation (positive entries only).
     token_index: HashMap<String, String>,
+    /// Synthetic raw `<narhash-digest>.nar -> store_hash` correlation when distinct
+    /// from the upstream token (positive entries only).
+    raw_token_index: HashMap<String, String>,
 }
 
 impl Bookkeeping {
-    /// Drop `store_hash` from all three views. A no-op if absent. The token map is
-    /// only cleared when it still points at THIS hash, so replacing an entry never
+    /// Drop `store_hash` from all views. A no-op if absent. The token maps are
+    /// only cleared when they still point at THIS hash, so replacing an entry never
     /// unlinks a token that a newer entry has taken over.
     fn remove(&mut self, store_hash: &str) {
         if let Some(rec) = self.records.remove(store_hash) {
@@ -524,16 +533,25 @@ impl Bookkeeping {
             {
                 self.token_index.remove(&token);
             }
+            if let Some(raw_token) = rec.raw_token
+                && self
+                    .raw_token_index
+                    .get(&raw_token)
+                    .is_some_and(|h| h == store_hash)
+            {
+                self.raw_token_index.remove(&raw_token);
+            }
         }
     }
 
-    /// Insert (or replace) `store_hash`'s record across all three views. Callers
+    /// Insert (or replace) `store_hash`'s record across all views. Callers
     /// [`Bookkeeping::remove`] first when replacing so no stale LRU/token lingers.
     fn insert(
         &mut self,
         store_hash: &str,
         fetched_at: u64,
         token: Option<String>,
+        raw_token: Option<String>,
         kind: EntryKind,
     ) {
         self.lru.insert((fetched_at, store_hash.to_string()));
@@ -541,11 +559,16 @@ impl Bookkeeping {
             self.token_index
                 .insert(token.clone(), store_hash.to_string());
         }
+        if let Some(raw_token) = &raw_token {
+            self.raw_token_index
+                .insert(raw_token.clone(), store_hash.to_string());
+        }
         self.records.insert(
             store_hash.to_string(),
             Record {
                 fetched_at,
                 token,
+                raw_token,
                 kind,
             },
         );
@@ -807,8 +830,9 @@ impl Shared {
         for (fetched_at, store_hash) in &book.lru {
             let record = book.records.get(store_hash);
             let token = record.and_then(|r| r.token.as_deref());
+            let raw_token = record.and_then(|r| r.raw_token.as_deref());
             let status = record.map_or(404, |r| entry_status(r.kind));
-            push_install_record(&mut out, store_hash, *fetched_at, token, status);
+            push_install_record(&mut out, store_hash, *fetched_at, token, raw_token, status);
         }
         out.into_bytes()
     }
@@ -988,12 +1012,12 @@ impl Shared {
         // and log the change to the sidecar. Serving never consults this
         // bookkeeping, so an eviction can only turn a later request into a MISS
         // (refetch), never a wrong serve.
-        let token = if entry.kind == EntryKind::Positive {
-            crate::catalog::parse_correlation(&entry.body).map(|c| c.token.as_str().to_string())
+        let (token, raw_token) = if entry.kind == EntryKind::Positive {
+            entry_tokens(&entry.body)
         } else {
-            None
+            (None, None)
         };
-        self.record_and_evict(store_hash, entry.fetched_at, token, entry.kind);
+        self.record_and_evict(store_hash, entry.fetched_at, token, raw_token, entry.kind);
     }
 
     /// Insert `store_hash` into bookkeeping, evict the oldest (coldest by
@@ -1007,6 +1031,7 @@ impl Shared {
         store_hash: &str,
         fetched_at: u64,
         token: Option<String>,
+        raw_token: Option<String>,
         kind: EntryKind,
     ) {
         let mut lines = String::new();
@@ -1015,12 +1040,13 @@ impl Shared {
             store_hash,
             fetched_at,
             token.as_deref(),
+            raw_token.as_deref(),
             entry_status(kind),
         );
         let (victims, live, mut log) = {
             let mut book = self.book.write().expect("book poisoned");
             book.remove(store_hash);
-            book.insert(store_hash, fetched_at, token, kind);
+            book.insert(store_hash, fetched_at, token, raw_token, kind);
             // Spare the just-installed hash so the cap is met by dropping COLD
             // entries (AC#3) - the newest always survives.
             let victims = evict_over_cap(&mut book, self.max_entries.get(), Some(store_hash));
@@ -1144,38 +1170,60 @@ impl Shared {
             let Some(decoded) = Entry::decode(&raw) else {
                 continue;
             };
-            let token = if decoded.kind == EntryKind::Positive {
-                crate::catalog::parse_correlation(&decoded.body)
-                    .map(|c| c.token.as_str().to_string())
+            let (token, raw_token) = if decoded.kind == EntryKind::Positive {
+                entry_tokens(&decoded.body)
             } else {
-                None
+                (None, None)
             };
             book.remove(store_hash);
-            book.insert(store_hash, decoded.fetched_at, token, decoded.kind);
+            book.insert(
+                store_hash,
+                decoded.fetched_at,
+                token,
+                raw_token,
+                decoded.kind,
+            );
         }
     }
 
     /// Blocking core of [`CorrelationStore::meta_for_token`]: the `token -> hash`
     /// index gives a candidate store_hash, and the authoritative answer is
     /// re-parsed from the actual `.nic` on disk so it cannot drift from the bytes.
+    /// Checks the verbatim upstream token index first (preserving the authoritative
+    /// `Compression` on the upstream's own URL), then the synthetic raw-URL token
+    /// index (`<narhash-digest>.nar`, yielding `NarCompression::Raw`).
     /// The bounded read + decode here is the disk I/O the async trait impl runs
     /// off-worker (TASK-28).
     fn meta_for_token(&self, token: &str) -> Option<NarMeta> {
         // TTL ASYMMETRY (intentional): unlike `fetch`, correlation does NOT honour
         // the positive TTL - a present positive entry yields correlation even past
         // 30 days. `token -> NarHash` is effectively immutable (the token embeds
-        // the content-addressed FileHash), so the mapping does not go stale; and
-        // expiring it would drop a warm daemon back to the `UpstreamPath` fallback,
-        // which a p2p-only wave-2 NarSource cannot resolve. So we keep it available.
-        // See `warm_on_disk_correlation_survives_past_positive_ttl` for the guard.
-        let store_hash = self
-            .book
-            .read()
-            .expect("book poisoned")
-            .token_index
-            .get(token)
-            .cloned()?;
-        let path = self.entry_path(&store_hash)?;
+        // the content-addressed FileHash or NarHash), so the mapping does not go
+        // stale; and expiring it would drop a warm daemon back to the `UpstreamPath`
+        // fallback, which a p2p-only wave-2 NarSource cannot resolve. So we keep it
+        // available. See `warm_on_disk_correlation_survives_past_positive_ttl`.
+        let (primary, raw) = {
+            let book = self.book.read().expect("book poisoned");
+            (
+                book.token_index.get(token).cloned(),
+                book.raw_token_index.get(token).cloned(),
+            )
+        };
+        if let Some(store_hash) = primary
+            && let Some(meta) = self.read_correlation(&store_hash, token, false)
+        {
+            return Some(meta);
+        }
+        if let Some(store_hash) = raw
+            && let Some(meta) = self.read_correlation(&store_hash, token, true)
+        {
+            return Some(meta);
+        }
+        None
+    }
+
+    fn read_correlation(&self, store_hash: &str, token: &str, as_raw: bool) -> Option<NarMeta> {
+        let path = self.entry_path(store_hash)?;
         // Over the bound = corrupt/invalid (treated as absent), same as unreadable.
         let raw = read_bounded(&path, MAX_ENTRY_FILE_BYTES).ok()??;
         let entry = Entry::decode(&raw)?;
@@ -1183,17 +1231,28 @@ impl Shared {
             return None;
         }
         let c = crate::catalog::parse_correlation(&entry.body)?;
-        // Confirm the file really carries THIS token (guards a stale index entry).
-        if c.token.as_str() != token {
-            return None;
-        }
+        // Confirm the file really backs THIS token (guards a stale index entry).
+        let transport = if as_raw {
+            if crate::rewrite::raw_url_token(c.nar_hash.as_str()).as_deref() != Some(token) {
+                return None;
+            }
+            NarinfoTransport {
+                compression: NarCompression::Raw,
+            }
+        } else {
+            if c.token.as_str() != token {
+                return None;
+            }
+            c.transport
+        };
         Some(NarMeta {
             nar_hash: NarHash::new(c.nar_hash.as_str()),
             nar_size: c.nar_size,
-            transport: c.transport,
-            // Re-derived from the verbatim cached narinfo body (TASK-77): a warm-on-disk,
-            // cold-in-memory node can still announce-after-fetch. No NEW on-disk exposure -
-            // the `.nic` already holds the verbatim narinfo carrying this StorePath.
+            transport,
+            // Re-derived from the verbatim cached narinfo body: a warm-on-disk,
+            // cold-in-memory node still recovers StorePath for announce-after-fetch
+            // and raw-NAR upstream fallback. No NEW on-disk exposure - the `.nic`
+            // already holds the verbatim narinfo carrying this StorePath.
             store_path: c.store_path,
         })
     }
@@ -1480,15 +1539,29 @@ fn entry_status(kind: EntryKind) -> u16 {
     }
 }
 
+/// Extract `(upstream_token, raw_token)` from a positive narinfo body.
+/// `raw_token` is `Some(<narhash-digest>.nar)` when distinct from `upstream_token`
+/// (when they coincide, the primary `token_index` already maps it).
+fn entry_tokens(body: &[u8]) -> (Option<String>, Option<String>) {
+    let Some(c) = crate::catalog::parse_correlation(body) else {
+        return (None, None);
+    };
+    let token = c.token.as_str().to_string();
+    let raw_token = crate::rewrite::raw_url_token(c.nar_hash.as_str())
+        .filter(|raw| raw != &token && !raw.contains(['\t', '\n', '\r']));
+    (Some(token), raw_token)
+}
+
 /// Append the sidecar install record for `store_hash` to `out`. Layout:
-/// `+\t<hash>\t<fetched_at>\t<token>\t<status>` - `status` is the LAST column so
-/// a token containing a tab still round-trips (the reader splits the tail from the
-/// right), and the entry kind survives a restart without re-decoding every `.nic`.
+/// `+\t<hash>\t<fetched_at>\t<token>\t<raw_token>\t<status>` - `raw_token` and
+/// `status` are the LAST two columns (neither contains a tab), so a `token`
+/// containing a tab still round-trips (the reader splits the tail from the right).
 fn push_install_record(
     out: &mut String,
     store_hash: &str,
     fetched_at: u64,
     token: Option<&str>,
+    raw_token: Option<&str>,
     status: u16,
 ) {
     out.push_str("+\t");
@@ -1497,6 +1570,8 @@ fn push_install_record(
     out.push_str(&fetched_at.to_string());
     out.push('\t');
     out.push_str(token.unwrap_or(""));
+    out.push('\t');
+    out.push_str(raw_token.unwrap_or(""));
     out.push('\t');
     out.push_str(&status.to_string());
     out.push('\n');
@@ -1531,17 +1606,19 @@ fn replay_index(raw: &[u8]) -> Option<Bookkeeping> {
                 let mut cols = rest.splitn(3, '\t');
                 let store_hash = safe_key(cols.next()?)?;
                 let fetched_at = cols.next()?.parse::<u64>().ok()?;
-                // The tail is `<token>\t<status>`: split from the RIGHT so a token
-                // containing a tab survives, exactly as the writer intended.
-                let (token, status) = cols.next()?.rsplit_once('\t')?;
+                // The tail is `<token>\t<raw_token>\t<status>`: split from the RIGHT
+                // so a token containing a tab survives, exactly as the writer intended.
+                let (before_status, status) = cols.next()?.rsplit_once('\t')?;
+                let (token, raw_token) = before_status.rsplit_once('\t')?;
                 let kind = match status {
                     "200" => EntryKind::Positive,
                     "404" => EntryKind::Negative,
                     _ => return None,
                 };
                 let token = (!token.is_empty()).then(|| token.to_string());
+                let raw_token = (!raw_token.is_empty()).then(|| raw_token.to_string());
                 book.remove(&store_hash);
-                book.insert(&store_hash, fetched_at, token, kind);
+                book.insert(&store_hash, fetched_at, token, raw_token, kind);
             }
             "-" => book.remove(&safe_key(rest)?),
             _ => return None,
@@ -2321,7 +2398,7 @@ NarSize: 40";
             .expect("clock after epoch")
             .as_secs();
         let pad = "t".repeat(3 * 1024 * 1024);
-        let record = format!("+\t{hash}\t{now}\t{pad}\t404\n");
+        let record = format!("+\t{hash}\t{now}\t{pad}\t\t404\n");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(INDEX_FILE), format!("{INDEX_MAGIC}\n{record}")).unwrap();
         let source = std::sync::Arc::new(NoopSource);
@@ -2530,8 +2607,9 @@ NarSize: 40";
         // negatives without re-decoding every `.nic`.
         let key_a = VALID_KEY;
         let key_b = "1a0lslqb6gbqnj6xqjlaljjqg6kgb3wz"; // distinct, still valid base32
-        let sidecar =
-            format!("{INDEX_MAGIC}\n+\t{key_a}\t100\ttok-a.nar.xz\t200\n+\t{key_b}\t200\t\t404\n");
+        let sidecar = format!(
+            "{INDEX_MAGIC}\n+\t{key_a}\t100\ttok-a.nar.xz\traw-a.nar\t200\n+\t{key_b}\t200\t\t\t404\n"
+        );
         std::fs::write(root.join(INDEX_FILE), sidecar).unwrap();
 
         let cache = NarinfoDiskCache::with_max_entries(
@@ -2555,9 +2633,18 @@ NarSize: 40";
                 Some(key_a),
                 "the positive entry's token->hash correlation was loaded from the sidecar"
             );
+            assert_eq!(
+                book.raw_token_index.get("raw-a.nar").map(String::as_str),
+                Some(key_a),
+                "the positive entry's raw_token->hash correlation was loaded from the sidecar"
+            );
             assert!(
                 !book.token_index.contains_key(""),
                 "the negative entry's empty token is not indexed"
+            );
+            assert!(
+                !book.raw_token_index.contains_key(""),
+                "the negative entry's empty raw token is not indexed"
             );
             assert_eq!(
                 book.negative_store_hashes(),
@@ -2592,7 +2679,7 @@ NarSize: 40";
         )
         .unwrap();
         let dup = format!(
-            "{INDEX_MAGIC}\n+\t{VALID_KEY}\t100\ttok-old\t200\n+\t{VALID_KEY}\t200\t\t404\n"
+            "{INDEX_MAGIC}\n+\t{VALID_KEY}\t100\ttok-old\traw-old.nar\t200\n+\t{VALID_KEY}\t200\t\t\t404\n"
         );
         std::fs::write(root.join(INDEX_FILE), dup).unwrap();
         let book = cache
@@ -2608,6 +2695,10 @@ NarSize: 40";
         assert!(
             book.token_index.is_empty(),
             "the replaced token is unlinked"
+        );
+        assert!(
+            book.raw_token_index.is_empty(),
+            "the replaced raw token is unlinked"
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -2653,6 +2744,7 @@ NarSize: 40";
                     &key_n(i),
                     1_000 + i as u64,
                     Some(format!("tok-{i}.nar.xz")),
+                    Some(format!("raw-{i}.nar")),
                     EntryKind::Positive,
                 );
             }
@@ -2706,6 +2798,7 @@ NarSize: 40";
         let book = cache.shared.book.read().unwrap();
         assert_eq!(replayed.lru, book.lru, "the log replays to the live set");
         assert_eq!(replayed.token_index, book.token_index);
+        assert_eq!(replayed.raw_token_index, book.raw_token_index);
         drop(book);
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -2719,7 +2812,7 @@ NarSize: 40";
         std::fs::create_dir_all(&root).unwrap();
         let (a, b, c) = (key_n(1), key_n(2), key_n(3));
         let log = format!(
-            "{INDEX_MAGIC}\n+\t{a}\t100\ttok-a\t200\n+\t{b}\t200\ttok-b\t200\n-\t{a}\n+\t{c}\t30"
+            "{INDEX_MAGIC}\n+\t{a}\t100\ttok-a\traw-a.nar\t200\n+\t{b}\t200\ttok-b\traw-b.nar\t200\n-\t{a}\n+\t{c}\t30"
         );
         std::fs::write(root.join(INDEX_FILE), log).unwrap();
         let cache = cache_with_cap(&root, 10);
@@ -2728,11 +2821,12 @@ NarSize: 40";
             let live: Vec<&str> = book.lru.iter().map(|(_, h)| h.as_str()).collect();
             assert_eq!(live, [b.as_str()], "a removed, c torn, b loaded");
             assert_eq!(book.token_index.get("tok-b"), Some(&b));
+            assert_eq!(book.raw_token_index.get("raw-b.nar"), Some(&b));
         }
         let compacted = std::fs::read_to_string(root.join(INDEX_FILE)).unwrap();
         assert_eq!(
             compacted,
-            format!("{INDEX_MAGIC}\n+\t{b}\t200\ttok-b\t200\n")
+            format!("{INDEX_MAGIC}\n+\t{b}\t200\ttok-b\traw-b.nar\t200\n")
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -2743,26 +2837,28 @@ NarSize: 40";
     fn replay_rejects_a_malformed_line_and_the_v1_format() {
         let a = key_n(1);
         for bad in [
-            format!("{INDEX_MAGIC}\n+\t{a}\tnot-a-number\t\t200\n"),
+            format!("{INDEX_MAGIC}\n+\t{a}\tnot-a-number\t\t\t200\n"),
             format!("{INDEX_MAGIC}\n+\t{a}\t100\n"),
-            // The pre-v3 (status-less) install line: rejected, so an old log forces
-            // the one-time rescan rather than half-loading.
             format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\n"),
-            format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\t999\n"),
+            // Pre-v4 (raw_token-less) install line under v4 magic: rejected.
+            format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\t200\n"),
+            format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\traw.nar\t999\n"),
             format!("{INDEX_MAGIC}\n-\t../etc\n"),
             format!("{INDEX_MAGIC}\n*\t{a}\n"),
             format!("{INDEX_MAGIC}\n\n"),
             format!("NIXP2P-NARINFO-INDEX\t1\n{a}\t100\t\n"),
             format!("NIXP2P-NARINFO-INDEX\t2\n+\t{a}\t100\ttok\n"),
+            format!("NIXP2P-NARINFO-INDEX\t3\n+\t{a}\t100\ttok\t200\n"),
         ] {
             assert!(
                 replay_index(bad.as_bytes()).is_none(),
                 "must reject {bad:?}"
             );
         }
-        let good = format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\twith-tab\t404\n");
+        let good = format!("{INDEX_MAGIC}\n+\t{a}\t100\ttok\twith-tab\traw.nar\t404\n");
         let book = replay_index(good.as_bytes()).expect("a tab inside the token is fine");
         assert_eq!(book.records[&a].token.as_deref(), Some("tok\twith-tab"));
+        assert_eq!(book.records[&a].raw_token.as_deref(), Some("raw.nar"));
         assert_eq!(book.records[&a].kind, EntryKind::Negative);
     }
 

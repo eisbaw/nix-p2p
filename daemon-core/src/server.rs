@@ -245,7 +245,22 @@ async fn handle(req: Request<Incoming>, app: Arc<App>) -> Response<NarBody> {
             // off-worker) so it never stalls a Tokio worker on the NAR path.
             let correlated = match app.catalog.meta_for_token(token.as_str()) {
                 Some(meta) => Some(meta),
-                None => app.correlation.meta_for_token(token.as_str()).await,
+                None => {
+                    let persisted = app.correlation.meta_for_token(token.as_str()).await;
+                    if let Some(ref meta) = persisted {
+                        // Warm the in-memory catalog from persisted correlation so downstream
+                        // consumers sharing the catalog (e.g. raw-NAR upstream fallback looking up
+                        // the store path) see the recovered entry without re-reading disk.
+                        app.catalog.record(
+                            token.clone(),
+                            meta.nar_hash.clone(),
+                            meta.nar_size,
+                            meta.transport,
+                            meta.store_path.clone(),
+                        );
+                    }
+                    persisted
+                }
             };
             // Capture the inbound token for the log's `path=` before it is moved
             // into the key; it is the exact NAR locator the client asked for.
