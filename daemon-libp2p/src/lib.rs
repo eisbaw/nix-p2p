@@ -1004,6 +1004,79 @@ pub async fn announce_provider_seeds(
 /// genuinely-alone provider fails with a clear error rather than hanging; long enough to absorb
 /// link-local discovery + a dial handshake. No float enters the bound.
 const ANNOUNCE_QUORUM_RETRY_WINDOW_SECS: u64 = 30;
+const ANNOUNCE_QUORUM_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Retry `announcer.announce` only on transient `AnnounceError::Unreachable` (for example,
+/// when a newly dialed peer has not yet finished identify/kad setup under load or an mDNS peer
+/// has not yet joined). Record-level errors (`Rejected`, `Ineligible`, `Persist`) and budget
+/// `DeadlineExceeded` return immediately without retry.
+async fn retry_announce_on_unreachable<R, RFut>(
+    announcer: &dyn AvailabilityAnnouncer,
+    witness: &peer_fabric::PublicationWitness,
+    budget: &AnnounceBudget,
+    retry_window: Duration,
+    retry_interval: Duration,
+    mut routing_peers: R,
+) -> Result<(), AnnounceError>
+where
+    R: FnMut() -> RFut,
+    RFut: std::future::Future<Output = usize>,
+{
+    let retry_deadline = Instant::now() + retry_window;
+    loop {
+        match announcer.announce(witness, budget).await {
+            Ok(_receipt) => return Ok(()),
+            Err(AnnounceError::Unreachable(why)) => {
+                if retry_deadline
+                    .saturating_duration_since(Instant::now())
+                    .is_zero()
+                {
+                    return Err(AnnounceError::Unreachable(why));
+                }
+                loop {
+                    let step = retry_interval
+                        .min(retry_deadline.saturating_duration_since(Instant::now()));
+                    if step.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(step).await;
+                    if routing_peers().await > 0 {
+                        break;
+                    }
+                }
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+async fn announce_with_quorum_retry(
+    fabric: &Libp2pFabric,
+    announcer: &dyn AvailabilityAnnouncer,
+    witness: &peer_fabric::PublicationWitness,
+    budget: &AnnounceBudget,
+    nar_hash: &NarHashKey,
+    record_label: &str,
+) -> Result<(), String> {
+    let handle = fabric.handle();
+    match retry_announce_on_unreachable(
+        announcer,
+        witness,
+        budget,
+        Duration::from_secs(ANNOUNCE_QUORUM_RETRY_WINDOW_SECS),
+        ANNOUNCE_QUORUM_RETRY_INTERVAL,
+        || async { handle.routing_peers().await },
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(AnnounceError::Unreachable(why)) => Err(format!(
+            "announcing {record_label} for {nar_hash}: publication \
+             substrate unreachable after a bounded retry: {why}"
+        )),
+        Err(e) => Err(format!("announcing {record_label} for {nar_hash}: {e}")),
+    }
+}
 
 async fn announce_seed_records(
     fabric: &Libp2pFabric,
@@ -1082,38 +1155,15 @@ async fn announce_one_verified_seed(
     let witness = witness_authority.authorize(record.clone()).map_err(|e| {
         format!("publication eligibility refused libp2p seed record for {nar_hash}: {e}")
     })?;
-    // TASK-257 F-4: a lone GENESIS provider (zero-bootstrap / mDNS) can lose the startup
-    // put-quorum race - its first announce fails `Unreachable` because no same-scope peer is in
-    // the routing table YET. Retry within a BOUNDED integer window, WAITING for a routing peer
-    // to appear (via mDNS) between attempts, so the zero-bootstrap feature does not depend on an
-    // external supervisor restart. Only `Unreachable` (no-quorum) is retried; a record-level
-    // fault (Rejected/Ineligible/Persist) or a budget DeadlineExceeded returns immediately (a
-    // retry cannot help and must not mask it). Each attempt still respects the caller's announce
-    // budget - the retry adds a bounded WAIT, never an unbounded or un-budgeted publish.
-    let retry_deadline = Instant::now() + Duration::from_secs(ANNOUNCE_QUORUM_RETRY_WINDOW_SECS);
-    loop {
-        match announcer.announce(&witness, config.budget).await {
-            Ok(_receipt) => break,
-            Err(AnnounceError::Unreachable(why)) => {
-                if Instant::now() >= retry_deadline {
-                    return Err(format!(
-                        "announcing libp2p provider record for {nar_hash}: publication \
-                         substrate unreachable after a bounded retry: {why}"
-                    ));
-                }
-                // Wait (bounded) for a routing peer to appear, then retry the announce.
-                while fabric.handle().routing_peers().await == 0 && Instant::now() < retry_deadline
-                {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            }
-            Err(e) => {
-                return Err(format!(
-                    "announcing libp2p provider record for {nar_hash}: {e}"
-                ));
-            }
-        }
-    }
+    announce_with_quorum_retry(
+        fabric,
+        announcer,
+        &witness,
+        config.budget,
+        nar_hash,
+        "libp2p provider record",
+    )
+    .await?;
     Ok(record)
 }
 
@@ -1733,15 +1783,15 @@ async fn announce_store_records(
                 provision.nar_hash
             )
         })?;
-        announcer
-            .announce(&witness, config.budget)
-            .await
-            .map_err(|e| {
-                format!(
-                    "announcing libp2p store provider record for {}: {e}",
-                    provision.nar_hash
-                )
-            })?;
+        announce_with_quorum_retry(
+            fabric,
+            &**announcer,
+            &witness,
+            config.budget,
+            &provision.nar_hash,
+            "libp2p store provider record",
+        )
+        .await?;
         records.push(record);
     }
     Ok(records)
@@ -5230,6 +5280,146 @@ mod announce_after_fetch_tests {
         assert!(
             validate_store_path(&format!("/tmp/store/{HASH32}-x"), STORE_DIR).is_err(),
             "a /tmp/store decoy is not the real /nix/store"
+        );
+    }
+}
+
+#[cfg(test)]
+mod announce_quorum_retry_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ScriptedAnnouncer {
+        outcomes: Mutex<VecDeque<Result<peer_fabric::Receipt, AnnounceError>>>,
+        attempts: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl AvailabilityAnnouncer for ScriptedAnnouncer {
+        async fn announce(
+            &self,
+            _witness: &peer_fabric::PublicationWitness,
+            _budget: &AnnounceBudget,
+        ) -> Result<peer_fabric::Receipt, AnnounceError> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(AnnounceError::Unreachable("still unreachable".into())))
+        }
+
+        async fn withdraw(
+            &self,
+            _key: &peer_fabric::ContentKey,
+        ) -> Result<peer_fabric::Receipt, AnnounceError> {
+            Ok(peer_fabric::Receipt::new("scripted"))
+        }
+
+        fn declared_exposure(&self) -> peer_fabric::ExposureSurface {
+            peer_fabric::ExposureSurface::none()
+        }
+    }
+
+    fn dummy_witness() -> peer_fabric::PublicationWitness {
+        let body = b"retry test nar body";
+        let nar_hash = NarHashKey::from_raw_nar(body);
+        let record = sign_libp2p_provider_record(
+            [1u8; 32],
+            &nar_hash,
+            body,
+            RelayHints::empty(),
+            3600,
+            1_700_000_000,
+            1,
+        );
+        AdmitAllPublication.authorize(record).expect("admitted")
+    }
+
+    #[tokio::test]
+    async fn retry_announce_recovers_from_transient_quorum_unreachable() {
+        let announcer = ScriptedAnnouncer {
+            outcomes: Mutex::new(VecDeque::from([
+                Err(AnnounceError::Unreachable("quorum failed".into())),
+                Err(AnnounceError::Unreachable("quorum failed".into())),
+                Ok(peer_fabric::Receipt::new("ok")),
+            ])),
+            attempts: AtomicUsize::new(0),
+        };
+        let witness = dummy_witness();
+        let budget = AnnounceBudget::new(Duration::from_secs(5), 20);
+        let res = retry_announce_on_unreachable(
+            &announcer,
+            &witness,
+            &budget,
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            || async { 1 },
+        )
+        .await;
+        assert!(res.is_ok(), "transient unreachable should recover: {res:?}");
+        assert_eq!(announcer.attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn retry_announce_does_not_retry_non_unreachable_errors() {
+        let witness = dummy_witness();
+        let budget = AnnounceBudget::new(Duration::from_secs(5), 20);
+        let cases = [
+            AnnounceError::Rejected("bad sig".into()),
+            AnnounceError::Ineligible(IneligibleReason::NotAllowlisted),
+            AnnounceError::Persist("disk full".into()),
+            AnnounceError::DeadlineExceeded,
+        ];
+        for err in cases {
+            let announcer = ScriptedAnnouncer {
+                outcomes: Mutex::new(VecDeque::from([Err(err)])),
+                attempts: AtomicUsize::new(0),
+            };
+            let res = retry_announce_on_unreachable(
+                &announcer,
+                &witness,
+                &budget,
+                Duration::from_secs(2),
+                Duration::from_millis(5),
+                || async { 1 },
+            )
+            .await;
+            assert!(res.is_err(), "non-unreachable error must propagate");
+            assert_eq!(
+                announcer.attempts.load(Ordering::SeqCst),
+                1,
+                "non-unreachable error must fail on attempt 1 without retrying"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_announce_returns_unreachable_when_window_expires() {
+        let announcer = ScriptedAnnouncer {
+            outcomes: Mutex::new(VecDeque::new()),
+            attempts: AtomicUsize::new(0),
+        };
+        let witness = dummy_witness();
+        let budget = AnnounceBudget::new(Duration::from_secs(5), 20);
+        let res = retry_announce_on_unreachable(
+            &announcer,
+            &witness,
+            &budget,
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+            || async { 1 },
+        )
+        .await;
+        assert!(
+            matches!(res, Err(AnnounceError::Unreachable(_))),
+            "expired retry window must return Unreachable, got {res:?}"
+        );
+        assert!(
+            announcer.attempts.load(Ordering::SeqCst) >= 2,
+            "should have retried within the bounded window"
         );
     }
 }
