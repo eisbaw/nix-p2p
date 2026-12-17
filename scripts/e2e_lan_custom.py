@@ -8,6 +8,7 @@ supplied by the harness. All containers have separate writable Nix databases.
 import contextlib
 import json
 import os
+import re
 import shlex
 import time
 import uuid
@@ -434,6 +435,32 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         )
         expect(
             hashes[0] == hashes[1], "custom LAN: producer and consumer NarHash match"
+        )
+        nar_digest = hashes[0].removeprefix("sha256:")
+        nar_size = execute(
+            "consumer", "nix-store", "--query", "--size", output
+        ).stdout.strip()
+        consumer_log = logs("consumer")
+        peer_subst_re = re.compile(
+            rf"daemon: substituted path=/nar/{re.escape(nar_digest)}\.nar "
+            rf"source=peer:[0-9a-f]{{64}} bytes={re.escape(nar_size)} duration_ms=\d+"
+        )
+        expect(
+            bool(peer_subst_re.search(consumer_log)),
+            "custom LAN: consumer logs completed substitution with peer source and exact NAR bytes",
+            consumer_log,
+        )
+        expect(
+            f"daemon: substitution-aborted path=/nar/{nar_digest}.nar "
+            not in consumer_log,
+            "custom LAN: consumer does not log false substitution-aborted for completed peer NAR",
+            consumer_log,
+        )
+        expect(
+            f"path=/nar/{nar_digest}.nar source=http://127.0.0.1:8081 "
+            not in consumer_log,
+            "custom LAN: consumer does not misattribute peer NAR to configured upstream",
+            consumer_log,
         )
         expect(
             any(

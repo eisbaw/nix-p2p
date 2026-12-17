@@ -75,6 +75,7 @@ fn ok(body: Vec<u8>, content_type: Option<&str>) -> UpstreamResponse {
         body: Full::new(Bytes::from(body))
             .map_err(|never| match never {})
             .boxed(),
+        source: None,
     }
 }
 

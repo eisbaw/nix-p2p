@@ -364,6 +364,7 @@ mod tests {
                 status: 200,
                 headers: http::HeaderMap::new(),
                 body: crate::body::full(narinfo.into()),
+                source: None,
             })
         }
     }

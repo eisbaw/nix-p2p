@@ -51,6 +51,7 @@ impl NarinfoSource for FixedNarinfo {
             body: Full::new(Bytes::from(self.0.clone()))
                 .map_err(|never| match never {})
                 .boxed(),
+            source: None,
         })
     }
 }

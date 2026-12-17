@@ -192,10 +192,15 @@ pub enum NarKey {
 /// (AC#4): a 404 upstream stays a 404 to the client, a 403 stays a 403. Mapping
 /// either to a 5xx would make Nix mark the whole substituter failed instead of
 /// "this path is absent here, fall back".
+///
+/// `source` carries the actual selected serve source when a non-upstream source
+/// (such as a LAN/P2P peer) produced the response; `None` means the configured
+/// HTTP upstream (`App::upstream_label`).
 pub struct UpstreamResponse {
     pub status: u16,
     pub headers: HeaderMap,
     pub body: NarBody,
+    pub source: Option<String>,
 }
 
 /// Upper bound on a buffered narinfo body, applied at EVERY layer that buffers

@@ -967,6 +967,7 @@ impl UpstreamHttp {
             status,
             headers,
             body: crate::body::full(bytes),
+            source: None,
         })
     }
 
@@ -1017,6 +1018,7 @@ impl UpstreamHttp {
             status,
             headers,
             body: crate::body::full(buf.into()),
+            source: None,
         })
     }
 
@@ -1071,6 +1073,7 @@ impl UpstreamHttp {
             status,
             headers,
             body,
+            source: None,
         })
     }
 }

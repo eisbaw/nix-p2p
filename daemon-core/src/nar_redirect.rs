@@ -169,6 +169,7 @@ fn found(location: &str) -> Option<UpstreamResponse> {
         status: 302,
         headers,
         body: empty(),
+        source: None,
     })
 }
 
@@ -267,6 +268,7 @@ mod tests {
                 body: Full::new(Bytes::from_static(self.body))
                     .map_err(|never| match never {})
                     .boxed(),
+                source: None,
             })
         }
     }
@@ -291,6 +293,7 @@ mod tests {
                         body: Full::new(Bytes::from_static(body))
                             .map_err(|never| match never {})
                             .boxed(),
+                        source: None,
                     })
                 }
                 _ => Err(SourceError::Unreachable("no peer".to_string())),

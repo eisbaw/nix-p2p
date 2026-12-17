@@ -124,8 +124,11 @@ type Chunk = Result<Bytes, io::Error>;
 /// the wire bytes it would send ([`peer_fabric::transfer_stats`]). `None` before any measured
 /// upstream transfer - then a slow peer is not "known slower" (the same rule as
 /// [`peer_fabric::transfer_stats::peer_known_slower`]).
-fn upstream_estimate_ms(want: &NarHashKey, nar_size: u64) -> Option<u64> {
-    let stats = peer_fabric::transfer_stats::global();
+fn upstream_estimate_ms(
+    stats: &peer_fabric::transfer_stats::TransferStats,
+    want: &NarHashKey,
+    nar_size: u64,
+) -> Option<u64> {
     let wire = stats.upstream_wire_bytes(want.as_bytes(), nar_size);
     peer_fabric::transfer_stats::LinkEstimate::upstream(
         stats
@@ -234,6 +237,7 @@ fn status_only(status: u16) -> UpstreamResponse {
         status,
         headers: http::HeaderMap::new(),
         body: crate::body::empty(),
+        source: None,
     }
 }
 
@@ -475,6 +479,7 @@ fn verified(response: UpstreamResponse, want: NarHashKey, nar_size: u64) -> Upst
             done: false,
         }
         .boxed(),
+        source: response.source,
     }
 }
 
@@ -733,6 +738,7 @@ impl UpstreamRawNar {
             status: 200,
             headers: http::HeaderMap::new(),
             body: channel_body(out_rx),
+            source: None,
         }
     }
 }
@@ -868,9 +874,10 @@ impl BoundedRawPeer {
             status,
             headers,
             body: mut peer_body,
+            source: peer_source,
         } = peer;
         tokio::spawn(async move {
-            let upstream_ms = upstream_estimate_ms(&want, nar_size);
+            let upstream_ms = upstream_estimate_ms(upstream.stats, &want, nar_size);
             let mut sent: u64 = 0;
             let mut since_bytes = tokio::time::Instant::now();
             let mut first_byte: Option<tokio::time::Instant> = None;
@@ -982,6 +989,7 @@ impl BoundedRawPeer {
             status,
             headers,
             body: channel_body(rx),
+            source: Some(peer_source.unwrap_or_else(|| "peer".to_string())),
         };
         verified(response, want, nar_size)
     }
@@ -1122,6 +1130,7 @@ mod tests {
                     status: 200,
                     headers: http::HeaderMap::new(),
                     body: crate::body::full(Bytes::from(body.clone())),
+                    source: None,
                 },
                 None => status_only(404),
             })
@@ -1150,6 +1159,7 @@ mod tests {
                     status: 200,
                     headers: http::HeaderMap::new(),
                     body: crate::body::full(Bytes::from(self.file.clone())),
+                    source: None,
                 }
             } else {
                 status_only(404)
@@ -1183,6 +1193,7 @@ mod tests {
                 status: 200,
                 headers: http::HeaderMap::new(),
                 body,
+                source: None,
             })
         }
     }
@@ -1232,6 +1243,7 @@ mod tests {
                         status: 200,
                         headers: http::HeaderMap::new(),
                         body: channel_body(rx),
+                        source: None,
                     })
                 }
                 Peer::Sends(chunks) | Peer::StallsAfter(chunks) => {
@@ -1251,6 +1263,7 @@ mod tests {
                         status: 200,
                         headers: http::HeaderMap::new(),
                         body: channel_body(rx),
+                        source: None,
                     })
                 }
             }
@@ -1857,10 +1870,92 @@ mod tests {
             .await
             .expect("headers");
         assert_eq!(
+            response.source.as_deref(),
+            Some("peer"),
+            "BoundedRawPeer peer serve must attribute source to peer"
+        );
+        assert_eq!(
             response.headers[http::header::CONTENT_LENGTH],
             raw.len().to_string().as_str()
         );
         assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn bounded_raw_peer_preserves_peer_id_and_leaves_upstream_hedge_source_none() {
+        let raw = nar();
+        let zstd_file = zstd::stream::encode_all(raw.as_slice(), 1).expect("zstd");
+        let narinfo = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(&raw, "nar/up.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let files = Arc::new(Files {
+            token: "up.nar.zst".to_owned(),
+            file: zstd_file,
+        });
+        let upstream = Arc::new(UpstreamRawNar::new(
+            narinfo,
+            files,
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+
+        // Peer serving with an explicit peer:<id> source preserves it through VerifiedRawBody.
+        struct NamedPeer {
+            chunks: Vec<Vec<u8>>,
+            source: String,
+        }
+        #[async_trait]
+        impl NarSource for NamedPeer {
+            async fn resolve(
+                &self,
+                _: &NarKey,
+                _: Option<u64>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                let chunks = self.chunks.clone();
+                tokio::spawn(async move {
+                    for chunk in chunks {
+                        if tx.send(Ok(Bytes::from(chunk))).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: channel_body(rx),
+                    source: Some(self.source.clone()),
+                })
+            }
+        }
+        let peer_id = "peer:abcdef0123456789";
+        let named = BoundedRawPeer::new(
+            Arc::new(NamedPeer {
+                chunks: chunks_of(&raw),
+                source: peer_id.to_owned(),
+            }),
+            Arc::clone(&upstream),
+        );
+        let peer_resp = named
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("peer response");
+        assert_eq!(peer_resp.source.as_deref(), Some(peer_id));
+        assert_eq!(body_of(peer_resp).await.unwrap(), raw);
+
+        // Upstream hedge win leaves source as None so server.rs attributes it to upstream_label.
+        let mut hedged = BoundedRawPeer::new(Arc::new(Peer::Hangs), upstream);
+        hedged.headers_within = Duration::from_millis(10);
+        let upstream_resp = hedged
+            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .await
+            .expect("upstream hedge wins");
+        assert_eq!(
+            upstream_resp.source, None,
+            "upstream hedge win must keep source=None so server.rs logs upstream_label"
+        );
+        assert_eq!(body_of(upstream_resp).await.unwrap(), raw);
     }
 
     /// A client that has received exactly the promised bytes may close without one more
@@ -2371,6 +2466,7 @@ mod tests {
                 status: 200,
                 headers: http::HeaderMap::new(),
                 body: body.boxed(),
+                source: None,
             })
         }
     }
@@ -2399,6 +2495,7 @@ mod tests {
                         status: 200,
                         headers: http::HeaderMap::new(),
                         body: inner,
+                        source: None,
                     },
                     nar_hash(&raw),
                     raw.len() as u64,
@@ -2458,6 +2555,7 @@ mod tests {
                         status: 200,
                         headers: http::HeaderMap::new(),
                         body: inner,
+                        source: None,
                     },
                     nar_hash(&raw),
                     raw.len() as u64,

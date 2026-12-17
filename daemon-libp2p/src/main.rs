@@ -5084,12 +5084,14 @@ Sig: k:AAAA==\n";
                     status: 404,
                     headers: http::HeaderMap::new(),
                     body: full_body(b""),
+                    source: None,
                 }
             } else {
                 UpstreamResponse {
                     status: 200,
                     headers: http::HeaderMap::new(),
                     body: full_body(GOOD),
+                    source: None,
                 }
             })
         }

@@ -1397,6 +1397,7 @@ impl NarinfoSource for NarinfoDiskCache {
             status: 200,
             headers,
             body: crate::body::full(bytes),
+            source: None,
         })
     }
 }
@@ -1650,6 +1651,7 @@ fn positive_response(body: Vec<u8>) -> UpstreamResponse {
         status: 200,
         headers,
         body: crate::body::full(bytes::Bytes::from(body)),
+        source: None,
     }
 }
 
@@ -1661,6 +1663,7 @@ fn negative_response() -> UpstreamResponse {
         status: 404,
         headers,
         body: crate::body::empty(),
+        source: None,
     }
 }
 
@@ -2254,6 +2257,7 @@ NarSize: 40";
                 status: 200,
                 headers: http::HeaderMap::new(),
                 body: crate::body::full(bytes::Bytes::from_static(GOOD)),
+                source: None,
             })
         }
     }
@@ -2292,12 +2296,14 @@ NarSize: 40";
                     status: 404,
                     headers: http::HeaderMap::new(),
                     body: crate::body::empty(),
+                    source: None,
                 })
             } else {
                 Ok(UpstreamResponse {
                     status: 200,
                     headers: http::HeaderMap::new(),
                     body: crate::body::full(bytes::Bytes::from_static(GOOD)),
+                    source: None,
                 })
             }
         }
@@ -3069,11 +3075,13 @@ NarSize: 40";
                     status: 200,
                     headers: http::HeaderMap::new(),
                     body: crate::body::full(bytes::Bytes::from(body)),
+                    source: None,
                 }),
                 None => Ok(UpstreamResponse {
                     status: 404,
                     headers: http::HeaderMap::new(),
                     body: crate::body::empty(),
+                    source: None,
                 }),
             }
         }
