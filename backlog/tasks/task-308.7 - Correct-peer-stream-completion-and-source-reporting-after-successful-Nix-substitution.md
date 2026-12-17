@@ -3,10 +3,10 @@ id: TASK-308.7
 title: >-
   Correct peer-stream completion and source reporting after successful Nix
   substitution
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-10-05 12:05'
-updated_date: '2026-10-07 05:18'
+created_date: 2026-10-05 12:05
+updated_date: '2026-12-17T02:56:00Z'
 labels: []
 dependencies: []
 parent_task_id: TASK-308
@@ -31,3 +31,9 @@ On deployed revision 9de0f51, a fresh input-addressed custom output containing 8
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed on 2026-10-07 in live measurements: every peer-served NAR in go and php closure realises was logged as `substitution-aborted path=/nar/<h>.nar source=http://127.0.0.1:8083 ... reason=body dropped before completion` while Nix imported the path successfully. scripts/live_overhead.py counts peer hits from exactly these lines until this is fixed; update its `provenance()` when the log changes.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at d02d0de (merge of b8d5ec3) and live-verified end-to-end. AC#2: UpstreamResponse now carries selected source provenance (peer:<64-hex> from PeerFabricNarSource, peer fallback from BoundedRawPeer, None->upstream_label for upstream/hedge wins); NarStreamBody implements authoritative is_end_stream() (not inferred from declared length); server.rs::forward_nar logs daemon: substituted ... source=peer:<64-hex> bytes=<n> duration_ms=<ms>. AC#3: 9 new unit/integration tests verify positive completion and negative truncated/pending-error/disconnect abort accounting with peer source; scripts/live_overhead.py provenance() updated (11/11 tests pass). AC#1: real multi-node Podman regression libp2p-lan-custom-build passed 40/40 checks (177.2s) asserting consumer log emits daemon: substituted ... source=peer:<64-hex> with zero substitution-aborted and zero upstream attribution. All workspace gates green (92 suites / 1381 passed / 7/7 Kani).
+<!-- SECTION:FINAL_SUMMARY:END -->
