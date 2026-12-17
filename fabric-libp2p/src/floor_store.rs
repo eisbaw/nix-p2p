@@ -1,37 +1,26 @@
-//! [`FloorStore`] - the BOUNDED anti-rollback floor the directory keeps across queries
-//! (TASK-176 #3). It wraps the frozen [`peer_fabric::ProviderRecordSet`] (the validation
-//! oracle) with a hard entry CAP + LRU/TTL eviction, closing the memory/DoS vector
-//! TASK-152 documented as an honest limit: the set never evicted, and `provider` is
-//! attacker-choosable (anyone may announce under any key), so resolving attacker-chosen
-//! keys grew it without bound.
+//! [`FloorStore`] - the bounded, fail-closed anti-rollback floor the directory keeps across
+//! queries. It wraps the frozen [`peer_fabric::ProviderRecordSet`] validation oracle with a
+//! hard entry cap, monotonic per-slot expiry guards (`guard_until`), and TTL sweep.
 //!
-//! The frozen module explicitly HANDS GC to the backend ("a real DHT GCs it by TTL; that
-//! is the backend's job"), so the bound lives HERE, over the store's GC primitives
-//! ([`ProviderRecordSet::evict_expired`] / [`ProviderRecordSet::remove_slot`] /
-//! [`ProviderRecordSet::slot_count`]), not inside the frozen oracle.
+//! ## Fail-closed capacity bound
 //!
-//! ## The bound, and what it costs
+//! `slot_count()` is capped at [`DEFAULT_STORE_CAP`] (4096). Refreshes and withdrawals for
+//! already-tracked `(key, provider)` slots never grow the set and are always processed. When a
+//! NEW slot arrives at capacity, expired guards (`guard_until <= now`) are swept first. If all
+//! retained slots are still live (unexpired active floors or live tombstones), the store FAILS
+//! CLOSED and refuses the new slot rather than evicting a live guard — preventing an attacker
+//! from flooding distinct keys to evict a floor and replay a rolled-back or withdrawn record.
 //!
-//! `slot_count()` is capped at [`DEFAULT_STORE_CAP`]. A NEW slot that would exceed the
-//! cap first triggers a TTL sweep, then, if still over, evicts the LEAST-recently-touched
-//! live slot. Evicting ANY live floor DEGRADES that one `(key, provider)` to session-fresh:
-//! a subsequent replay below the forgotten floor is admitted again, a ROLLBACK if the
-//! evicted floor was Active and a RESURRECTION of the withdrawn provider if it was a live
-//! TOMBSTONE. The TTL sweep is NOT a clean "guards nothing" reclaim either: because
-//! sequence and expiry are independent signed fields, an expired active/tombstone slot
-//! dropped by the sweep can be rolled back / resurrected by a replay of an older record
-//! carrying a longer still-valid expiry (see `ProviderRecordSet::evict_expired`). This
-//! residue is BOUNDED (the same window a restart has) and is the price of a hard memory
-//! bound against an attacker who controls keys, providers, sequences AND TTLs; a pure TTL
-//! sweep cannot bound memory within the TTL window, so the hard cap + LRU is load-bearing.
-//! A FAIL-CLOSED bound that never drops a live floor/tombstone (a guard window) is TASK-188;
-//! this store makes the DoS/memory guarantee (#3), not a fail-closed anti-rollback one.
+//! Each slot retains `guard_until = max(observed expiry)` so a newer sequence with a shorter
+//! refresh TTL cannot be swept while an older lower-sequence record is still unexpired.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use libp2p::PeerId;
-use peer_fabric::{ContentKey, NodeId, ProviderAssertion, ProviderRecord, ProviderRecordSet};
+use peer_fabric::{
+    ContentKey, NodeId, ProviderAssertion, ProviderRecord, ProviderRecordSet, SlotFloor,
+};
 
 use crate::directory::{Admitted, admit};
 use crate::persist;
@@ -43,16 +32,24 @@ use crate::persist;
 /// frozen wire rule), tunable here without touching the oracle.
 pub const DEFAULT_STORE_CAP: usize = 4096;
 
-/// The bounded anti-rollback floor. Wraps the frozen [`ProviderRecordSet`] and an LRU
-/// order over its live slots, with OPTIONAL on-disk durability (TASK-176 #1): when a
-/// `path` is configured, the floor is loaded at construction and re-flushed whenever it
-/// advances, so a restarted consumer still rejects a rolled-back record.
+/// Extract `(sequence, expiry)` from a [`SlotFloor`].
+fn floor_seq_and_expiry(floor: &SlotFloor) -> (u64, u64) {
+    match floor {
+        SlotFloor::Active(record) => (record.sequence, record.expiry),
+        SlotFloor::Withdrawn { sequence, expiry } => (*sequence, *expiry),
+    }
+}
+
+/// The bounded, fail-closed anti-rollback floor. Wraps the frozen [`ProviderRecordSet`] and
+/// per-slot monotonic expiry guards, with optional on-disk durability: when a `path` is
+/// configured, the floor is loaded (with TTL sweep and cap enforcement) at construction and
+/// re-flushed whenever it advances, so a restarted consumer still rejects a rolled-back record.
 pub struct FloorStore {
     inner: ProviderRecordSet,
-    /// LRU order of the live slots, LEAST-recently-touched at the front (the eviction
-    /// end). Kept in sync with `inner`: every touch moves a slot to the back, every
-    /// eviction pops the front, and a TTL sweep reconciles what it dropped.
-    order: VecDeque<(ContentKey, NodeId)>,
+    /// Per-slot monotonic guard deadline (`max` observed expiry across all accepted assertions
+    /// for `(key, provider)`). A slot is eligible for TTL sweep only once `guard_until <= now`,
+    /// so a shorter-TTL refresh cannot allow an older longer-lived record to roll back the floor.
+    guard_until: HashMap<(ContentKey, NodeId), u64>,
     cap: usize,
     /// The durable-floor file, or `None` for an in-memory (session-scoped) floor.
     path: Option<PathBuf>,
@@ -86,7 +83,7 @@ impl FloorStore {
     pub fn with_cap(cap: usize) -> Self {
         FloorStore {
             inner: ProviderRecordSet::new(),
-            order: VecDeque::new(),
+            guard_until: HashMap::new(),
             cap: cap.max(1),
             path: None,
             floor_available: true,
@@ -94,16 +91,22 @@ impl FloorStore {
         }
     }
 
-    /// A bounded floor DURABLY backed by `path`: any existing floor is loaded (so a
-    /// restart re-seeds its anti-rollback state), and every advance is re-flushed. An
-    /// ABSENT file is first creation (an empty floor); a file that EXISTS but cannot be
-    /// read fails CLOSED - the whole floor is unknown, so the store refuses to admit any
-    /// record for the rest of the session rather than silently restarting from an empty
-    /// floor and accepting an older still-valid record (restart = the recovery path).
+    /// A bounded floor DURABLY backed by `path`: any existing floor is loaded (with TTL sweep
+    /// against current Unix time and cap enforcement so an oversized file cannot bypass `cap`
+    /// at startup), and every advance is re-flushed. An ABSENT file is first creation (an empty
+    /// floor); a file that EXISTS but cannot be read fails CLOSED - the whole floor is unknown,
+    /// so the store refuses to admit any record for the rest of the session rather than silently
+    /// restarting from an empty floor and accepting an older still-valid record.
     pub fn durable(path: PathBuf, cap: usize) -> Self {
+        Self::durable_at(path, cap, crate::unix_now())
+    }
+
+    /// Reload a durable floor using an explicit `now` timestamp for deterministic TTL sweep
+    /// and startup cap enforcement.
+    pub(crate) fn durable_at(path: PathBuf, cap: usize, now: u64) -> Self {
         let mut store = FloorStore {
             inner: ProviderRecordSet::new(),
-            order: VecDeque::new(),
+            guard_until: HashMap::new(),
             cap: cap.max(1),
             path: Some(path.clone()),
             floor_available: true,
@@ -111,9 +114,50 @@ impl FloorStore {
         };
         match persist::load_floors(&path) {
             Ok(floors) => {
+                // Sweep expired floors and deduplicate by (key, provider), retaining the
+                // highest sequence and maximum observed expiry guard.
+                let mut dedup: HashMap<(ContentKey, NodeId), (SlotFloor, u64, u64)> =
+                    HashMap::new();
                 for (key, provider, floor) in floors {
+                    let (seq, exp) = floor_seq_and_expiry(&floor);
+                    if exp <= now {
+                        continue;
+                    }
+                    dedup
+                        .entry((key, provider))
+                        .and_modify(|(cur_floor, cur_seq, cur_guard)| {
+                            *cur_guard = (*cur_guard).max(exp);
+                            if seq > *cur_seq {
+                                *cur_floor = floor.clone();
+                                *cur_seq = seq;
+                            }
+                        })
+                        .or_insert((floor, seq, exp));
+                }
+                let mut live: Vec<((ContentKey, NodeId), SlotFloor, u64, u64)> = dedup
+                    .into_iter()
+                    .map(|(slot, (floor, seq, guard))| (slot, floor, seq, guard))
+                    .collect();
+                if live.len() > store.cap {
+                    let dropped = live.len() - store.cap;
+                    tracing::warn!(
+                        total = live.len(),
+                        cap = store.cap,
+                        dropped,
+                        path = %path.display(),
+                        "durable provider-floor file exceeded entry cap on reload; retaining longest-lived guards"
+                    );
+                    live.sort_unstable_by(|a, b| {
+                        b.3.cmp(&a.3)
+                            .then_with(|| b.2.cmp(&a.2))
+                            .then_with(|| a.0.0.as_bytes().cmp(b.0.0.as_bytes()))
+                            .then_with(|| a.0.1.as_bytes().cmp(b.0.1.as_bytes()))
+                    });
+                    live.truncate(store.cap);
+                }
+                for ((key, provider), floor, _seq, guard) in live {
                     store.inner.restore_floor(key, provider, floor);
-                    store.order.push_back((key, provider));
+                    store.guard_until.insert((key, provider), guard);
                 }
             }
             Err(why) => {
@@ -126,8 +170,8 @@ impl FloorStore {
 
     /// Apply one fetched, decoded `assertion` (from DHT provider `peer`) against the
     /// bounded floor, returning the live record IFF it is admitted (see [`admit`] for the
-    /// per-assertion decision). Enforces the entry cap around the admit so the retained
-    /// set never exceeds `cap`, and re-flushes the durable floor when it advanced.
+    /// per-assertion decision). Enforces the entry cap fail-closed (never evicting a live
+    /// floor or tombstone), and re-flushes the durable floor when it changed.
     pub fn admit(
         &mut self,
         peer: PeerId,
@@ -136,66 +180,61 @@ impl FloorStore {
     ) -> Option<ProviderRecord> {
         // FAIL-CLOSED (durable mode only): while the required floor cannot be established
         // (unreadable at restart, or a persist now repeatedly failing), the anti-rollback
-        // guarantee for every slot is unavailable, so no record is surfaced - resolving to
-        // this provider is disabled rather than serving from a floor that was silently
-        // empty when it should not have been. An in-memory floor is never marked
-        // unavailable; session-fresh is its contract.
+        // guarantee for every slot is unavailable, so no record is surfaced.
         if !self.floor_available {
             return None;
         }
         let key = *assertion.key();
         let provider = *assertion.provider();
+        let expiry = assertion.expiry();
+
+        let is_existing = self.inner.contains_slot(&key, &provider);
+        let mut swept = false;
+        if !is_existing && self.inner.slot_count() >= self.cap {
+            swept = self.sweep_expired(now);
+            if self.inner.slot_count() >= self.cap {
+                tracing::warn!(
+                    %peer,
+                    cap = self.cap,
+                    "provider floor at capacity with live anti-rollback guards; refusing new slot instead of evicting a live floor"
+                );
+                return None;
+            }
+        }
 
         let Admitted {
             record,
             floor_advanced,
         } = admit(&mut self.inner, peer, assertion, now);
 
-        // Track LRU position for whatever slot now exists at (key, provider): a fresh
-        // apply created it, a refresh updated it, a spoof left a pre-existing one intact.
-        // Moving it to the back (MRU) keeps a just-touched slot safe from the eviction
-        // that follows.
-        if self.inner.contains_slot(&key, &provider) {
-            self.touch(key, provider);
+        // Advance the per-slot monotonic expiry guard only when the assertion was accepted
+        // (Applied, Withdrawn, or Idempotent), never on a rejected spoof/replay/over-cap input.
+        if (floor_advanced || record.is_some()) && self.inner.contains_slot(&key, &provider) {
+            let guard = self.guard_until.entry((key, provider)).or_insert(0);
+            *guard = (*guard).max(expiry);
         }
-        let evicted = self.enforce_cap(now);
-        // Persist only when the durable state actually changed: an advanced floor, or an
-        // eviction that dropped a persisted slot. Idempotent refreshes and rejected
-        // replays (the steady-state majority) leave the file untouched, so a busy
-        // consumer is not writing on every resolve.
-        if self.path.is_some() && (floor_advanced || evicted) {
+
+        // Persist only when the durable state actually changed: an advanced floor, or a
+        // TTL sweep that dropped persisted expired slots.
+        if self.path.is_some() && (floor_advanced || swept) {
             self.persist();
         }
         record
     }
 
-    /// Move `(key, provider)` to the MRU end of the LRU order (removing any stale copy).
-    /// O(n) in the retained set, which the cap keeps small, and only on a touched slot.
-    fn touch(&mut self, key: ContentKey, provider: NodeId) {
-        self.order.retain(|slot| *slot != (key, provider));
-        self.order.push_back((key, provider));
-    }
-
-    /// Bring `slot_count` back to `<= cap`: sweep expired slots first (they guard
-    /// nothing), then LRU-evict live floors from the front until under the cap. Returns
-    /// whether anything was removed (so the caller knows a durable re-flush is due).
-    fn enforce_cap(&mut self, now: u64) -> bool {
-        if self.inner.slot_count() <= self.cap {
-            return false;
-        }
-        let mut removed = self.inner.evict_expired(now) > 0;
-        if removed {
-            self.order.retain(|(k, p)| self.inner.contains_slot(k, p));
-        }
-        while self.inner.slot_count() > self.cap {
-            match self.order.pop_front() {
-                Some((k, p)) => {
-                    self.inner.remove_slot(&k, &p);
-                    removed = true;
-                }
-                // Order desynced (should not happen): nothing left to evict by LRU, so
-                // stop rather than spin. The cap is still honored on the next admit.
-                None => break,
+    /// Reclaim every slot whose monotonic expiry guard has elapsed (`guard_until <= now`).
+    /// Never evicts a live active floor or live tombstone.
+    fn sweep_expired(&mut self, now: u64) -> bool {
+        let expired: Vec<(ContentKey, NodeId)> = self
+            .guard_until
+            .iter()
+            .filter_map(|(slot, &until)| (until <= now).then_some(*slot))
+            .collect();
+        let mut removed = false;
+        for (key, provider) in expired {
+            self.guard_until.remove(&(key, provider));
+            if self.inner.remove_slot(&key, &provider) {
+                removed = true;
             }
         }
         removed
@@ -268,6 +307,21 @@ mod tests {
         ProviderAssertion::Provide(sign_provider_record(sk, &record))
     }
 
+    /// A signed self-serve withdrawal tombstone from `sk` under a DISTINCT content key per `nth`.
+    fn signed_withdraw(sk: &SigningKey, nth: u64, sequence: u64, expiry: u64) -> ProviderAssertion {
+        let provider = provider_of(sk);
+        let key = ContentKey::derive_from_signed_nar_hash(&(nth).to_be_bytes_padded());
+        let withdrawal = ProviderWithdrawal {
+            key,
+            provider,
+            sequence,
+            issued_at: 0,
+            expiry,
+            signature: [0u8; 64],
+        };
+        ProviderAssertion::Withdraw(sign_provider_withdrawal(sk, &withdrawal))
+    }
+
     // Small helper: derive a 32-byte nar-hash from a counter.
     trait Padded {
         fn to_be_bytes_padded(self) -> [u8; 32];
@@ -282,16 +336,25 @@ mod tests {
 
     #[test]
     fn resolving_many_distinct_keys_never_exceeds_the_cap() {
-        // THE #3 DoS BITE: a bounded floor with cap 4, flooded with 100 distinct
-        // attacker-chosen keys (same provider - one signer). The retained set must NEVER
-        // exceed the cap. Remove the enforce_cap eviction and slot_count climbs to 100 -
-        // the assertion fails on the first admit past the cap.
+        // Bounded floor with cap 4 flooded with 100 distinct attacker-chosen keys. The
+        // retained set must NEVER exceed the cap, and once filled with live guards, overflow
+        // keys fail closed rather than evicting live floors.
         let mut store = FloorStore::with_cap(4);
         let sk = signer(3);
         let peer = peer_of(&sk);
         for nth in 0..100u64 {
-            let admitted = store.admit(peer, signed_provide(&sk, nth, 1, 1_000_000), 0);
-            assert!(admitted.is_some(), "each fresh honest record is admitted");
+            let admitted = store.admit(peer, signed_provide(&sk, nth, 1, 10_000), 0);
+            if nth < 4 {
+                assert!(
+                    admitted.is_some(),
+                    "slots up to cap are admitted (nth={nth})"
+                );
+            } else {
+                assert!(
+                    admitted.is_none(),
+                    "new slot beyond cap must fail closed while all retained guards are live (nth={nth})"
+                );
+            }
             assert!(
                 store.inner.slot_count() <= 4,
                 "the bounded floor must never exceed its cap (at nth={nth}, count={})",
@@ -302,6 +365,108 @@ mod tests {
             store.inner.slot_count(),
             4,
             "the floor holds exactly the cap at rest"
+        );
+    }
+
+    #[test]
+    fn capacity_flood_never_evicts_live_active_floor_or_tombstone() {
+        // Fail-closed eviction guard bite: fill a cap-2 store with one live active floor
+        // (seq 5) and one live withdrawal tombstone (seq 6), then flood 64 distinct keys.
+        // Neither live guard may be evicted, so a subsequent rollback (seq 3) and tombstone
+        // resurrection (seq 1) are STILL rejected; once the guards expire, sweep reclaims
+        // space and new slots can enter again.
+        let mut store = FloorStore::with_cap(2);
+        let sk = signer(11);
+        let peer = peer_of(&sk);
+
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 0, 5, 10_000), 0)
+                .is_some(),
+            "active floor seq 5 admitted"
+        );
+        assert!(
+            store
+                .admit(peer, signed_withdraw(&sk, 1, 6, 10_000), 0)
+                .is_none(),
+            "withdrawal tombstone seq 6 lands in slot 1"
+        );
+        assert_eq!(store.inner.slot_count(), 2);
+
+        // Flood 64 distinct attacker keys while both guards are live.
+        for nth in 2..66u64 {
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, nth, 1, 10_000), 0)
+                    .is_none(),
+                "overflow key {nth} must be refused at capacity"
+            );
+        }
+        assert_eq!(store.inner.slot_count(), 2);
+
+        // Neither live guard was evicted: rollback and resurrection are both still blocked.
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 0, 3, 10_000), 0)
+                .is_none(),
+            "active floor seq 5 survived the flood and still rejects seq 3 rollback"
+        );
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 1, 1, 10_000), 0)
+                .is_none(),
+            "live tombstone seq 6 survived the flood and still blocks seq 1 resurrection"
+        );
+        // Existing live slots can still be refreshed in place even at capacity.
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 0, 6, 10_000), 0)
+                .is_some(),
+            "refreshing an existing slot at capacity succeeds"
+        );
+
+        // Once both guards expire, a new slot triggers TTL sweep and is admitted.
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 99, 1, 20_000), 10_000)
+                .is_some(),
+            "expired guards are reclaimed so new slots can enter"
+        );
+        assert_eq!(store.inner.slot_count(), 1);
+    }
+
+    #[test]
+    fn shorter_refresh_ttl_cannot_be_swept_early_to_allow_rollback() {
+        // Monotonic guard_until bite: seq 1 has expiry 10_000, seq 2 refreshes with a shorter
+        // expiry 2_000. At now=3_000 (past seq 2's expiry, before seq 1's expiry), capacity
+        // pressure triggers a sweep; the slot must NOT be swept early, so replaying seq 1
+        // still fails instead of rolling back seq 2 -> seq 1.
+        let mut store = FloorStore::with_cap(1);
+        let sk = signer(12);
+        let peer = peer_of(&sk);
+
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 0, 1, 10_000), 0)
+                .is_some()
+        );
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 0, 2, 2_000), 0)
+                .is_some()
+        );
+        // At now=3_000, seq 2 has lapsed, but seq 1 is still unexpired until 10_000.
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 1, 1, 10_000), 3_000)
+                .is_none(),
+            "slot guard must stay active until max observed expiry (10_000)"
+        );
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 0, 1, 10_000), 3_000)
+                .is_none(),
+            "replay of older longer-lived seq 1 must still be rejected at now=3_000"
         );
     }
 
@@ -339,12 +504,6 @@ mod tests {
 
     #[test]
     fn a_durable_floor_survives_a_restart_and_still_rejects_a_rollback() {
-        // THE #1 RESTART BITE: a durable store admits seq 5 (its floor advances and is
-        // flushed to disk), is DROPPED (a process restart), then a fresh durable store on
-        // the SAME path re-seeds the floor from disk - so a rolled-back seq-3 record is
-        // still rejected. Mutation A: skip the persist() flush -> the file is empty ->
-        // the restart re-seeds nothing -> seq 3 is admitted. Mutation B: skip the
-        // load_floors re-seed in `durable` -> same. Either way the assertion fails.
         let path = std::env::temp_dir().join(format!(
             "nix-p2p-floor-restart-{}-{:?}.txt",
             std::process::id(),
@@ -354,32 +513,29 @@ mod tests {
 
         let sk = signer(6);
         let peer = peer_of(&sk);
+        let now = crate::unix_now();
+        let expiry = now + 3_600;
 
         {
             let mut store = FloorStore::durable(path.clone(), 64);
             assert!(
                 store
-                    .admit(peer, signed_provide(&sk, 0, 5, 1_000_000), 0)
+                    .admit(peer, signed_provide(&sk, 0, 5, expiry), now)
                     .is_some(),
                 "seq 5 is admitted and its floor persisted"
             );
         } // dropped == restart
 
         let mut restarted = FloorStore::durable(path.clone(), 64);
-        // THE ROLLBACK IS TESTED FIRST, with NO re-observation this session: a seq-3
-        // record is rejected PURELY by the floor re-seeded from disk. (Re-observing seq 5
-        // first would rebuild the floor in-memory and mask a missing persist - the trap
-        // this ordering avoids.)
         assert!(
             restarted
-                .admit(peer, signed_provide(&sk, 0, 3, 1_000_000), 0)
+                .admit(peer, signed_provide(&sk, 0, 3, expiry), now)
                 .is_none(),
             "a rollback below the persisted floor is rejected after a restart"
         );
-        // And the current record still serves (idempotent against the restored floor).
         assert!(
             restarted
-                .admit(peer, signed_provide(&sk, 0, 5, 1_000_000), 0)
+                .admit(peer, signed_provide(&sk, 0, 5, expiry), now)
                 .is_some(),
             "the current record is still served after a restart"
         );
@@ -388,14 +544,62 @@ mod tests {
     }
 
     #[test]
+    fn durable_reload_sweeps_expired_and_caps_oversized_floor_file() {
+        // Reload sweep/cap bite: an oversized floor file containing expired entries and
+        // more live entries than `cap` must sweep expired entries and cap live slots at
+        // startup rather than bypassing `cap`.
+        let path = std::env::temp_dir().join(format!(
+            "nix-p2p-floor-reload-cap-{}-{:?}.txt",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let sk = signer(13);
+        let provider = provider_of(&sk);
+        let now = 10_000u64;
+        let mut floors = Vec::new();
+        // 5 expired tombstones that must be swept on reload.
+        for nth in 0..5u64 {
+            let key = ContentKey::derive_from_signed_nar_hash(&nth.to_be_bytes_padded());
+            floors.push((
+                key,
+                provider,
+                SlotFloor::Withdrawn {
+                    sequence: 10,
+                    expiry: now - nth,
+                },
+            ));
+        }
+        // 10 live active records exceeding cap=4.
+        for nth in 10..20u64 {
+            let ProviderAssertion::Provide(record) = signed_provide(&sk, nth, nth, now + nth * 100)
+            else {
+                unreachable!()
+            };
+            floors.push((record.key, provider, SlotFloor::Active(record)));
+        }
+        persist::save_floors(&path, &floors).expect("seed oversized floor file");
+
+        let reloaded = FloorStore::durable_at(path.clone(), 4, now);
+        assert_eq!(
+            reloaded.inner.slot_count(),
+            4,
+            "durable reload must enforce cap at startup"
+        );
+        for nth in 0..5u64 {
+            let key = ContentKey::derive_from_signed_nar_hash(&nth.to_be_bytes_padded());
+            assert!(
+                !reloaded.inner.contains_slot(&key, &provider),
+                "expired slot {nth} must be swept on reload"
+            );
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn a_durable_store_fails_closed_when_the_floor_file_cannot_be_read() {
-        // FAIL-CLOSED BITE: a floor file that EXISTS but cannot be read (here: non-UTF-8
-        // bytes, i.e. a corrupt file; a permissions/EIO failure behaves the same) must NOT
-        // be silently treated as an empty floor - that would restart the consumer from a
-        // floor it never established and let an older still-valid record back in. The
-        // store refuses to admit anything until restart. OLD CODE (load error -> Vec::new())
-        // admits the fresh record, so the first assertion fails on it. First creation
-        // (file ABSENT) stays admitted - the last assertions pin that distinction.
         let dir = std::env::temp_dir().join(format!(
             "nix-p2p-floor-closed-{}-{:?}",
             std::process::id(),
@@ -410,7 +614,7 @@ mod tests {
         let mut store = FloorStore::durable(path.clone(), 64);
         assert!(
             store
-                .admit(peer, signed_provide(&sk, 0, 5, 1_000_000), 0)
+                .admit(peer, signed_provide(&sk, 0, 5, 10_000), 0)
                 .is_none(),
             "an unreadable durable floor must fail closed, not admit from an empty floor"
         );
@@ -420,7 +624,7 @@ mod tests {
         let mut fresh = FloorStore::durable(path.clone(), 64);
         assert!(
             fresh
-                .admit(peer, signed_provide(&sk, 0, 5, 1_000_000), 0)
+                .admit(peer, signed_provide(&sk, 0, 5, 10_000), 0)
                 .is_some(),
             "an ABSENT floor file is first creation, not a failure"
         );
@@ -431,11 +635,6 @@ mod tests {
 
     #[test]
     fn a_durable_store_fails_closed_when_persists_repeatedly_fail() {
-        // FAIL-CLOSED BITE, the WRITE side: the floor advances but CANNOT be made durable
-        // (here: the floor file's parent stops being a directory). A single transient
-        // failure is tolerated; once failures repeat the store must stop admitting (its
-        // durable claim is hollow) instead of logging-and-continuing. OLD CODE (errors
-        // logged only) admits every record, so the final assertion fails on it.
         let dir = std::env::temp_dir().join(format!(
             "nix-p2p-floor-persist-{}-{:?}",
             std::process::id(),
@@ -451,7 +650,7 @@ mod tests {
         let mut store = FloorStore::durable(path.clone(), 64);
         assert!(
             store
-                .admit(peer, signed_provide(&sk, 0, 1, 1_000_000), 0)
+                .admit(peer, signed_provide(&sk, 0, 1, 10_000), 0)
                 .is_some(),
             "first admit persists fine"
         );
@@ -465,19 +664,19 @@ mod tests {
         // Distinct keys each advance the floor, so each admit triggers a persist.
         assert!(
             store
-                .admit(peer, signed_provide(&sk, 1, 1, 1_000_000), 0)
+                .admit(peer, signed_provide(&sk, 1, 1, 10_000), 0)
                 .is_some(),
             "a single transient persist failure is tolerated"
         );
         assert!(
             store
-                .admit(peer, signed_provide(&sk, 2, 1, 1_000_000), 0)
+                .admit(peer, signed_provide(&sk, 2, 1, 10_000), 0)
                 .is_some(),
             "the record is surfaced; the failure that trips the limit is itself logged"
         );
         assert!(
             store
-                .admit(peer, signed_provide(&sk, 3, 1, 1_000_000), 0)
+                .admit(peer, signed_provide(&sk, 3, 1, 10_000), 0)
                 .is_none(),
             "repeated persist failures must fail closed, not admit further records"
         );

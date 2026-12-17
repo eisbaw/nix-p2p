@@ -24,6 +24,7 @@ use crate::directory::Libp2pProviderDirectory;
 use crate::keys::{RelayHintDerivationError, relay_hints_from_circuit_addresses};
 use crate::locator::Libp2pNodeLocator;
 use crate::nar::Libp2pNarSupplier;
+use crate::persist::StateDirLock;
 use crate::server::Libp2pServer;
 use crate::swarm::{Node, NodeConfig, NodeError, SwarmHandle};
 use crate::transport::{LegacyIrohTagLibp2pAdapter, Libp2pTransport};
@@ -108,6 +109,9 @@ pub struct Libp2pFabric {
     /// production group (RAII cancellation-safety; TASK-193). `None` for a pure consumer.
     _serve_supervisor: Option<TaskSupervisor>,
     _node: Node,
+    /// Exclusive advisory lock on `<state_dir>/.state.lock` held for the lifetime of a durable
+    /// fabric. Declared after `_node` so the swarm worker stops before the lock releases.
+    _state_lock: Option<StateDirLock>,
 }
 
 impl Libp2pFabric {
@@ -175,6 +179,12 @@ impl Libp2pFabric {
         supplier: Option<Arc<dyn Libp2pNarSupplier>>,
         state_dir: Option<PathBuf>,
     ) -> Result<Libp2pFabric, NodeError> {
+        // Acquire the cross-process advisory lock BEFORE spawning the swarm or touching
+        // durable state files, so two nodes sharing one state_dir fail loud at startup.
+        let state_lock = match &state_dir {
+            Some(dir) => Some(StateDirLock::acquire(dir).map_err(NodeError::StateLock)?),
+            None => None,
+        };
         // The node identity IS the record-signing secret (self-serve v1). Capture it
         // BEFORE `Node::start` consumes `config`, so the announcer can sign its own
         // withdrawal tombstones (TASK-152, AC#1) with the same key `node_id` derives from.
@@ -319,6 +329,7 @@ impl Libp2pFabric {
             provider_server,
             _serve_supervisor: serve_supervisor,
             _node: node,
+            _state_lock: state_lock,
         })
     }
 

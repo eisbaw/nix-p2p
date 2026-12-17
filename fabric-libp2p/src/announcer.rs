@@ -269,8 +269,8 @@ impl DurableSeqFloor {
     /// The serialized snapshot+write. `after_snapshot` runs INSIDE the `persist_lock` critical
     /// section, AFTER the snapshot but BEFORE the write — a no-op in production (the closure is
     /// inlined away), a test seam that forces the concurrent-write window so the serialization can
-    /// be proven by mutation. Holding `persist_lock` across snapshot AND write is the HIGH-1 fix:
-    /// a second saver cannot snapshot-and-rename in between, so no advance is lost.
+    /// be proven by mutation. Holding `persist_lock` across snapshot AND write ensures a second
+    /// saver cannot snapshot-and-rename in between, so no advance is lost.
     fn persist_checked_hooked(&self, after_snapshot: impl FnOnce()) -> std::io::Result<()> {
         let Some(path) = &self.seq_path else {
             return Ok(());
@@ -282,19 +282,6 @@ impl DurableSeqFloor {
         let snapshot = self.snapshot();
         after_snapshot();
         crate::persist::save_seqs_checked(path, &snapshot)
-    }
-
-    /// Flush the floor to disk, LOGGING any error (the withdraw path, where a failed flush only
-    /// costs a re-minted-but-idempotent same-process withdrawal). Serialized like the checked path.
-    fn persist_lossy(&self) {
-        let Some(path) = &self.seq_path else {
-            return;
-        };
-        let _persist = self
-            .persist_lock
-            .lock()
-            .expect("persist-serialize mutex poisoned");
-        crate::persist::save_seqs(path, &self.snapshot());
     }
 }
 
@@ -632,6 +619,17 @@ impl AvailabilityAnnouncer for Libp2pAvailabilityAnnouncer {
         let expires =
             Some(Instant::now() + Duration::from_secs(withdrawal.expiry.saturating_sub(now)));
 
+        // Save-before-publish on withdraw, symmetric with announce: advance and durably
+        // persist the tombstone sequence BEFORE publishing `put_record`. Publishing before
+        // saving would allow a crash after publish to reload the pre-withdrawal sequence N
+        // and re-allocate N+1 for a new positive announce, splitting consumers that observed
+        // the N+1 tombstone from fresh consumers.
+        self.floor
+            .advance(key, withdrawal.sequence, withdrawal.expiry);
+        if let Err(why) = self.floor.persist_checked() {
+            return Err(AnnounceError::Persist(why.to_string()));
+        }
+
         self.ledger.record_all([
             Exposure::new(Recipient::DhtNode, Disclosed::ContentKey),
             Exposure::new(Recipient::DhtNode, Disclosed::OurNodeId),
@@ -642,20 +640,6 @@ impl AvailabilityAnnouncer for Libp2pAvailabilityAnnouncer {
             .put_record(value_key, value, expires)
             .await
             .map_err(AnnounceError::Unreachable)?;
-        // Advance our own per-key floor to the tombstone, so a LATER same-process withdraw
-        // mints something strictly newer still and never regresses. This `announced` map is
-        // the SHARED durable per-key sequence floor for BOTH announce and withdraw (TASK-185):
-        // `announce` now WRITES it (the save-before-publish reserve) and `next_sequence` READS
-        // it to allocate the next positive sequence. What `announce` still does NOT do is
-        // REJECT-ON-FLOOR: it does not compare a positive record against this map and refuse a
-        // stale one (the caller owns record sequencing above the seam - the rollback test
-        // relies on a stale re-put being admitted at the substrate). So this map is an
-        // allocation + withdrawal-sequencing floor, not an announce-time monotonicity GATE.
-        self.floor
-            .advance(key, withdrawal.sequence, withdrawal.expiry);
-        // Persist the advanced per-key floor so a restart mints the NEXT withdrawal
-        // strictly newer still (TASK-176 #1). Serialized with every other saver (HIGH-1).
-        self.floor.persist_lossy();
         self.handle.stop_providing(provider_index_key(key)).await;
         Ok(Receipt::new("libp2p-kad-withdraw"))
     }
@@ -804,7 +788,8 @@ mod tests {
         let floor = Arc::new(DurableSeqFloor::from_disk(Some(path.clone())));
         let k1 = key(1);
         let k2 = key(2);
-        floor.advance(&k1, 7, 1_000);
+        let now = crate::unix_now();
+        floor.advance(&k1, 7, now + 1_000);
 
         // Saver A: persist k1; its hook signals after snapshot, then PAUSES (holding persist_lock in
         // the fixed build) to open the concurrent-write window for B.
@@ -821,7 +806,7 @@ mod tests {
 
         // Saver B: once A has snapshotted, advance a DIFFERENT key and persist it.
         snapped_rx.recv().expect("saver A signalled its snapshot");
-        floor.advance(&k2, 3, 2_000);
+        floor.advance(&k2, 3, now + 2_000);
         floor.persist_checked().expect("saver B persist ok");
 
         a.join().expect("saver A joined");
