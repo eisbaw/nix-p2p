@@ -1,10 +1,10 @@
 ---
 id: TASK-404
 title: 'store_names + a store_quiet freshness bit: delegation 404 from RAM'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-16T12:11:00Z'
-updated_date: '2026-12-16T15:43:00Z'
+updated_date: '2026-12-17T01:01:00Z'
 labels:
   - performance
   - lan-share
@@ -33,3 +33,9 @@ Panel (Kimi) 2026-12-16 - the candidate design to close cold no-peer 102% -> 100
 
 Mechanism landed and verified (c23bc06); the quiet-run re-measurement rides the TASK-400 rebuild window. Board reconciled 2026-12-16.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Verified and closed at a02a1eb. Mechanism (wire v3 store_names + store_quiet freshness bit) landed earlier (c23bc06), tightened by RAM-only zero-peer/suspect delegation (8661b38) and fast local-LAN 15ms public delegation (f745a5f). Quiet paired verification (#49 f745a5f: cold 100% [23648 vs 23519ms], warm 99%; #50 a02a1eb: cold 101% [23723 vs 23403ms], warm 100%): 926/936 requests answered 404 from RAM, ZERO upstream narinfos fetched by the daemon (ni_cnt=182 every round). Remaining ~240ms (+1%) is proven to be Nix's own client-side two-substituter DAG round-trip floor.
+<!-- SECTION:FINAL_SUMMARY:END -->

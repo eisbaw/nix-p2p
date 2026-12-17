@@ -1,10 +1,10 @@
 ---
 id: TASK-333
 title: 'Take kad off the lan-share narinfo path: will_serve_raw from a local LAN index'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-03T22:44:00Z'
-updated_date: '2026-12-04T01:52:00Z'
+updated_date: '2026-12-17T01:01:00Z'
 labels:
   - performance
   - lan-share
@@ -31,3 +31,9 @@ will_serve_raw runs a kad find_providers walk before every narinfo response, inc
 <!-- SECTION:NOTES:BEGIN -->
 Partial: MemoRawServe (30 s yes / 2 s no, single-flight) removes repeat kad lookups; a frozen LAN peer still costs the 5 s discovery deadline on the first lookup per NarHash. A 1 s LAN kad substream timeout was tried and reverted (2347701/753efa2): it cut busy healthy peers off (full-arm narinfo p50 2.5 s).
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Verified and closed at a02a1eb. AC#1: PeerFabricRawServe::will_serve_raw_sized answers from pushed LAN holdings only (never a kad walk, TASK-335 pin restored in d8fc5f2; 124-319ns memory probe). AC#2: just lan-overhead PASSES all 4 arms on 55d979e (unreachable@0 narinfo p50 2ms vs 117ms direct, cold realise 691 vs 697ms). AC#3: healthy/full arms serve peer NARs (full@0 99/99 peer NARs, 265 vs 697ms cold, 112 vs 318ms warm; mpv VM tournament full arm 59/48% of direct).
+<!-- SECTION:FINAL_SUMMARY:END -->
