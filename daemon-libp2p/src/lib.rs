@@ -1798,6 +1798,31 @@ fn build_store_provision_witness(
     Ok((record, witness))
 }
 
+/// Allocate the next durable sequence, sign, authorize, and announce one verified store-provision
+/// record. Shared by both initial store-provision announce and periodic re-sign so the two paths
+/// cannot drift on anti-rollback sequence allocation, save-before-publish, or quorum retry.
+async fn announce_one_store_provision(
+    fabric: &Libp2pFabric,
+    announcer: &dyn AvailabilityAnnouncer,
+    relay_hints: RelayHints,
+    config: &InitialAnnounceConfig<'_>,
+    provision: &StoreProvision,
+    witness_authority: &dyn PublicationEligibility,
+) -> Result<ProviderRecord, String> {
+    let (record, witness) =
+        build_store_provision_witness(fabric, relay_hints, config, provision, witness_authority)?;
+    announce_with_quorum_retry(
+        fabric,
+        announcer,
+        &witness,
+        config.budget,
+        &provision.nar_hash,
+        "libp2p store provider record",
+    )
+    .await?;
+    Ok(record)
+}
+
 /// The shared record-signing announce loop. PRIVATE to this module: neither the public nor the
 /// private door is a bare-provision entry point reachable from outside. For each provision it
 /// durably allocates the announce sequence, signs a record whose `content` is the verified digest
@@ -1817,20 +1842,13 @@ async fn announce_store_records(
     let relay_hints = readiness.capture(fabric).await?;
     let mut records = Vec::with_capacity(provisions.len());
     for provision in provisions {
-        let (record, witness) = build_store_provision_witness(
+        let record = announce_one_store_provision(
             fabric,
+            &**announcer,
             relay_hints,
             &config,
             provision,
             witness_authority,
-        )?;
-        announce_with_quorum_retry(
-            fabric,
-            &**announcer,
-            &witness,
-            config.budget,
-            &provision.nar_hash,
-            "libp2p store provider record",
         )
         .await?;
         records.push(record);
@@ -3417,28 +3435,22 @@ pub struct SeedResignOutcome {
     pub failed: Vec<(NarHashKey, String)>,
 }
 
-/// Run ONE seed re-sign cycle (TASK-285): for EACH durable seed INDEPENDENTLY, allocate the NEXT
-/// monotonic sequence, sign a FRESH record (new `issued_at`/`expiry` from a fresh `now`), and announce
-/// it through the SAME anti-rollback + save-before-publish path the initial announce uses
-/// ([`announce_one_verified_seed`] → [`Libp2pFabric::next_announce_sequence`] →
-/// `Libp2pAvailabilityAnnouncer::announce`). Reusing that SSOT is what makes the re-sign monotonic
-/// (strictly-higher sequence, never a rollback/reuse) AND fail-closed (the advanced floor is persisted
-/// BEFORE the DHT publish) — AC#3 — with NO second announce path to drift. A re-sign is always a
-/// SUPERSEDE (a strictly-newer positive record), never a tombstone/withdraw.
+/// Run one periodic re-sign cycle for durable provider supply (both static seeds and verified
+/// store provisions): for each record independently, allocate the next monotonic sequence, sign a
+/// fresh record with a fresh per-record timestamp, and announce it through the same anti-rollback +
+/// save-before-publish path the initial announce uses ([`announce_one_verified_seed`] for seeds and
+/// [`announce_one_store_provision`] for store provisions).
 ///
-/// HIGH-2 (per-seed isolation): unlike the initial [`announce_seed_records`] (all-or-nothing), this
-/// isolates each seed - a verify/announce failure for one seed is collected into
-/// [`SeedResignOutcome::failed`] and the loop CONTINUES, so a persistently-failing seed cannot starve
-/// the healthy ones out of their refresh. A NODE-LEVEL fault (no announcer, relay-readiness capture)
-/// returns `Err` (the whole cycle retries next interval); only PER-SEED faults are isolated.
-///
-/// Exposed so the loop, an operator-triggered manual refresh, and the AC#3 test can drive exactly ONE
-/// re-sign cycle deterministically (the loop just calls it on a timer).
-pub async fn resign_seed_records_once(
+/// Per-item failures are isolated in [`SeedResignOutcome::failed`] so one failing key cannot starve
+/// healthy siblings; node-level faults (missing announcer or relay-readiness capture) return `Err`
+/// so the whole cycle retries on the next interval.
+#[allow(clippy::too_many_arguments)]
+pub async fn resign_supply_records_once(
     fabric: &Libp2pFabric,
     readiness: &ProviderRelayReadiness,
     identity_seed: [u8; 32],
     seeds: &[(NarHashKey, Vec<u8>)],
+    provisions: &[StoreProvision],
     ttl_secs: u64,
     budget: &AnnounceBudget,
     authority: &SeedResignAuthority,
@@ -3446,11 +3458,11 @@ pub async fn resign_seed_records_once(
     let announcer = fabric
         .announcer()
         .ok_or_else(|| "internal: libp2p provider fabric exposes no announcer".to_string())?;
-    // NODE-LEVEL capture (fail the whole cycle, retry next interval): one live route snapshot every
-    // re-signed record in this cycle states, exactly as the initial announce.
+    // Node-level capture: one live route snapshot shared across every re-signed record in this
+    // cycle, mirroring the initial announce path.
     let relay_hints = readiness.capture(fabric).await?;
-    // Bind the witness authority so its borrow outlives the loop (the Public arm borrows the
-    // allowlist). It MIRRORS the initial announce door so a re-signed record passes the SAME gate.
+    // Bind the witness authority so its borrow outlives both loops; mirrors the initial announce
+    // door so re-signed records pass the exact same eligibility gate.
     let admit_all = AdmitAllPublication;
     let allow_auth = match authority {
         SeedResignAuthority::Public(allowlist) => Some(AllowlistWitnessAuthority {
@@ -3465,19 +3477,18 @@ pub async fn resign_seed_records_once(
     let mut outcome = SeedResignOutcome::default();
     for seed in seeds {
         let (nar_hash, bytes) = seed;
-        // Per-seed TASK-56 re-verify (isolated): a corrupted seed is refused WITHOUT blocking the
-        // others - it never announces a false claim, and a healthy sibling still refreshes.
+        // Per-seed re-verify (isolated): a corrupted seed is refused without blocking siblings.
         if let Err(e) = verify_provider_seeds(std::slice::from_ref(seed)) {
             outcome.failed.push((*nar_hash, e.to_string()));
             continue;
         }
-        // FIX 1: re-time PER SEED. Each seed signs from its OWN fresh `now`, so its `expiry =
-        // now + ttl_secs` is fresh at sign time. Because the seeds are signed SEQUENTIALLY and a
-        // slow earlier seed can burn up to ANNOUNCE_QUORUM_RETRY_WINDOW_SECS (30s) in its bounded
-        // put-quorum retry, one shared `now` captured before the loop could leave a LATER seed
-        // signed with an already-elapsed `now + ttl` at a small TTL — which `announce` then rejects
-        // as `record.expiry <= now`. A fresh `now` per seed keeps every record's validity window
-        // forward at the moment it is minted. (Integer seconds, no float.)
+        if let SeedResignAuthority::Public(allowlist) = authority
+            && let Err(e) = allowlist.approve(nar_hash, Some(bytes.len() as u64))
+        {
+            outcome.failed.push((*nar_hash, e.to_string()));
+            continue;
+        }
+        // Re-time per record so slow quorum retries on earlier keys cannot age out later keys.
         let config = InitialAnnounceConfig::new(identity_seed, ttl_secs, now_unix_secs(), budget);
         match announce_one_verified_seed(
             fabric,
@@ -3494,7 +3505,53 @@ pub async fn resign_seed_records_once(
             Err(e) => outcome.failed.push((*nar_hash, e)),
         }
     }
+    for provision in provisions {
+        if let SeedResignAuthority::Public(allowlist) = authority
+            && let Err(e) = allowlist.approve(provision.nar_hash(), Some(provision.declared_size()))
+        {
+            outcome.failed.push((*provision.nar_hash(), e.to_string()));
+            continue;
+        }
+        let config = InitialAnnounceConfig::new(identity_seed, ttl_secs, now_unix_secs(), budget);
+        match announce_one_store_provision(
+            fabric,
+            &**announcer,
+            relay_hints,
+            &config,
+            provision,
+            witness_authority,
+        )
+        .await
+        {
+            Ok(record) => outcome.records.push(record),
+            Err(e) => outcome.failed.push((*provision.nar_hash(), e)),
+        }
+    }
     Ok(outcome)
+}
+
+/// Run one periodic re-sign cycle for durable seed records only. Delegates to
+/// [`resign_supply_records_once`].
+pub async fn resign_seed_records_once(
+    fabric: &Libp2pFabric,
+    readiness: &ProviderRelayReadiness,
+    identity_seed: [u8; 32],
+    seeds: &[(NarHashKey, Vec<u8>)],
+    ttl_secs: u64,
+    budget: &AnnounceBudget,
+    authority: &SeedResignAuthority,
+) -> Result<SeedResignOutcome, String> {
+    resign_supply_records_once(
+        fabric,
+        readiness,
+        identity_seed,
+        seeds,
+        &[],
+        ttl_secs,
+        budget,
+        authority,
+    )
+    .await
 }
 
 /// The supervised re-sign loop: sleep one interval, then run one cycle in a guarded child task so
@@ -3581,24 +3638,65 @@ async fn run_resign_supervised<F, Fut>(
     }
 }
 
-/// Spawn the periodic seed RE-SIGN background task (TASK-285 AC#1): a supervised loop, OFF the swarm
-/// poll loop (a `tokio::spawn`, like the announce-after-fetch dispatch), that re-signs + re-announces
-/// every durable `--libp2p-seed-nar` record BEFORE its signed expiry, so a continuously-running
-/// seeding node stays discoverable for its seeded NarHashes INDEFINITELY (no 24h TTL cliff, no
-/// restart).
+/// Spawn the periodic re-sign background task for durable provider supply (both static seeds and
+/// verified `--libp2p-provide-store` provisions): a supervised loop off the swarm poll loop that
+/// re-signs and re-announces every durable supply record before its signed expiry.
 ///
 /// Cadence: [`seed_resign_interval_secs`] = `ttl_secs / 2` (integer), strictly inside the TTL for
-/// `ttl_secs >= 2`, so a record never lapses. Each cycle mints the NEXT monotonic sequence and
-/// persists the advanced floor BEFORE publishing (AC#3), via the shared SSOT
-/// [`resign_seed_records_once`] — never a parallel announce path.
-///
-/// OWNERSHIP (TASK-279 discipline, non-overlapping): this task owns the SEED keys; the
-/// announce-after-fetch hook owns GROWN keys (its `seed_owned` set makes it a strict no-op on these),
-/// so the two never both mint a record for the same key.
-///
-/// SUPERVISION (HIGH-3): the loop runs each cycle in a child task and survives a cycle panic (logged
-/// ERROR, loop continues); a per-seed failure is isolated (HIGH-2); a whole-cycle fault retries next
-/// interval. Returns `None` for an EMPTY seed set (nothing to re-sign).
+/// `ttl_secs >= 2`. Each cycle mints the next monotonic sequence and persists the advanced floor
+/// before publishing via [`resign_supply_records_once`]. Dropping the returned [`SeedResignTask`]
+/// aborts both the supervisor and any in-flight cycle child. Returns `None` when both `seeds` and
+/// `provisions` are empty.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_supply_resign(
+    fabric: Arc<Libp2pFabric>,
+    readiness: ProviderRelayReadiness,
+    identity_seed: [u8; 32],
+    seeds: Vec<(NarHashKey, Vec<u8>)>,
+    provisions: Vec<StoreProvision>,
+    ttl_secs: u64,
+    budget: AnnounceBudget,
+    authority: SeedResignAuthority,
+) -> Option<SeedResignTask> {
+    if seeds.is_empty() && provisions.is_empty() {
+        return None;
+    }
+    let interval = Duration::from_secs(seed_resign_interval_secs(ttl_secs));
+    tracing::info!(
+        seeds = seeds.len(),
+        provisions = provisions.len(),
+        ttl_secs,
+        interval_secs = interval.as_secs(),
+        "LIBP2P-SUPPLY-RESIGN enabled"
+    );
+    // Share the immutable inputs so each cycle spins up a fresh future in its own child task.
+    let seeds = Arc::new(seeds);
+    let provisions = Arc::new(provisions);
+    let authority = Arc::new(authority);
+    Some(SeedResignTask::spawn(interval, move || {
+        let fabric = Arc::clone(&fabric);
+        let readiness = readiness.clone();
+        let seeds = Arc::clone(&seeds);
+        let provisions = Arc::clone(&provisions);
+        let authority = Arc::clone(&authority);
+        async move {
+            resign_supply_records_once(
+                &fabric,
+                &readiness,
+                identity_seed,
+                seeds.as_slice(),
+                provisions.as_slice(),
+                ttl_secs,
+                &budget,
+                &authority,
+            )
+            .await
+        }
+    }))
+}
+
+/// Spawn the periodic re-sign background task for durable seed records only. Delegates to
+/// [`spawn_supply_resign`].
 pub fn spawn_seed_resign(
     fabric: Arc<Libp2pFabric>,
     readiness: ProviderRelayReadiness,
@@ -3608,38 +3706,16 @@ pub fn spawn_seed_resign(
     budget: AnnounceBudget,
     authority: SeedResignAuthority,
 ) -> Option<SeedResignTask> {
-    if seeds.is_empty() {
-        return None;
-    }
-    let interval = Duration::from_secs(seed_resign_interval_secs(ttl_secs));
-    let key_count = seeds.len();
-    tracing::info!(
-        seeds = key_count,
+    spawn_supply_resign(
+        fabric,
+        readiness,
+        identity_seed,
+        seeds,
+        Vec::new(),
         ttl_secs,
-        interval_secs = interval.as_secs(),
-        "LIBP2P-SEED-RESIGN enabled"
-    );
-    // Share the immutable inputs so each cycle spins up a fresh future in its own child task.
-    let seeds = Arc::new(seeds);
-    let authority = Arc::new(authority);
-    Some(SeedResignTask::spawn(interval, move || {
-        let fabric = Arc::clone(&fabric);
-        let readiness = readiness.clone();
-        let seeds = Arc::clone(&seeds);
-        let authority = Arc::clone(&authority);
-        async move {
-            resign_seed_records_once(
-                &fabric,
-                &readiness,
-                identity_seed,
-                seeds.as_slice(),
-                ttl_secs,
-                &budget,
-                &authority,
-            )
-            .await
-        }
-    }))
+        budget,
+        authority,
+    )
 }
 
 #[cfg(test)]
