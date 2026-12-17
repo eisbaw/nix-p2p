@@ -37,7 +37,7 @@ use daemon_libp2p::{
     build_libp2p_nar_source, build_libp2p_provider_source, effective_network_scope,
     lan_isolation_or_refuse, lan_serving_disclosures, libp2p_leg_consume_capable,
     open_public_allowlist, resolve_durable_identity_seed, should_hint_lan_share_scope,
-    spawn_seed_resign, verify_store_provisions, wire_disclose_serve_provider,
+    spawn_supply_resign, verify_store_provisions, wire_disclose_serve_provider,
 };
 use ed25519_dalek::SigningKey;
 use fabric_libp2p::{
@@ -2092,24 +2092,24 @@ async fn install_provider(
             None
         };
 
-    // TASK-285: the durable seed leg's records carry an ABSOLUTE signed expiry that kad's native
-    // republish cannot extend, so without this a seed goes undiscoverable one TTL after boot. Spawn a
-    // background task that re-signs each seed record at `ttl/2` under the SAME announce door/authority
-    // (so it passes the same eligibility gate) via the same monotonic + save-before-publish path. It
-    // owns SEED keys; the announce-after-fetch hook owns GROWN keys (non-overlapping, TASK-279). No
-    // seeds ⇒ no task.
-    let seed_resign = if seeds.is_empty() {
+    // Both durable static supply legs (`--libp2p-seed-nar` and `--libp2p-provide-store`) carry an
+    // absolute signed expiry that kad's native republish cannot extend, so without periodic re-sign
+    // their records go undiscoverable after one TTL. Spawn one supervised background task that
+    // re-signs every seed and verified store provision before expiry under the same eligibility
+    // authority and monotonic save-before-publish path. Empty supply => no task.
+    let seed_resign = if seeds.is_empty() && provisions.is_empty() {
         None
     } else {
         let authority = match &plan {
             PublicationPlan::Allowlist => SeedResignAuthority::Public(allowlist.clone()),
             PublicationPlan::Lan(_) => SeedResignAuthority::Lan,
         };
-        spawn_seed_resign(
+        spawn_supply_resign(
             Arc::clone(&fabric),
             readiness.clone(),
             identity_seed,
             seeds,
+            provisions,
             ttl_secs,
             announce_budget,
             authority,
