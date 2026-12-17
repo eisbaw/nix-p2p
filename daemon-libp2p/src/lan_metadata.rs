@@ -834,6 +834,10 @@ const PATH_INFO_BATCH: usize = 64;
 /// least `max(min_pace, verify_elapsed * duty_spacing)` between paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StartupAdmissionPace {
+    /// Quiet grace period after daemon startup before beginning low-priority backfill
+    /// of pre-existing store paths, so immediate builds after a daemon start/restart
+    /// face zero background admission CPU or disk contention.
+    pub initial_delay: Duration,
     /// Minimum pause between admitting consecutive pre-existing paths (caps tiny-path
     /// rate to <= 10 paths/s at the 100 ms default).
     pub min_pace: Duration,
@@ -845,6 +849,7 @@ pub struct StartupAdmissionPace {
 
 impl StartupAdmissionPace {
     pub const DEFAULT: Self = Self {
+        initial_delay: Duration::from_secs(30),
         min_pace: Duration::from_millis(100),
         duty_spacing: 3,
     };
@@ -1374,6 +1379,9 @@ impl LocalLanMetadata {
     /// and stops once `aliases.len() >= path_limit` so startup backfill never evicts
     /// persisted or newly built paths.
     async fn admit_preexisting(self: &Arc<Self>) {
+        if !self.startup_pace.initial_delay.is_zero() {
+            tokio::time::sleep(self.startup_pace.initial_delay).await;
+        }
         if self.aliases.len() >= self.path_limit {
             return;
         }
@@ -2434,8 +2442,11 @@ async fn lan_only_lookup(
 /// admitted narinfo answers in 1-5 ms, so waiting 15 ms and delegating 404 beats
 /// opening a cold upstream TCP connection in the daemon.
 const FAST_LAN_SRTT_MAX: Duration = Duration::from_millis(5);
-/// Brief local-LAN window for public paths when `delegate_absent` is active.
-const FAST_LAN_PUBLIC_WINDOW: Duration = Duration::from_millis(15);
+/// Brief local-LAN window for public paths when `delegate_absent` is active:
+/// long enough for a fast LAN peer holding a path in `/nix/store` to finish
+/// on-demand admission and serve the NAR over LAN, while still delegating 404
+/// quickly to Nix's warm upstream pool if the peer does not answer.
+const FAST_LAN_PUBLIC_WINDOW: Duration = Duration::from_millis(60);
 
 /// Fast local-LAN public path: take a valid `Use` LAN answer inside `window`; otherwise
 /// delegate 404 so Nix fetches from its own warm upstream pool.
@@ -4306,6 +4317,7 @@ mod tests {
         );
 
         let pace = StartupAdmissionPace {
+            initial_delay: Duration::ZERO,
             min_pace: Duration::from_millis(40),
             duty_spacing: 0,
         };
@@ -4417,6 +4429,7 @@ mod tests {
 
         // Part A: stops at path_limit = 2, admitting only the 2 newest paths.
         let fast = StartupAdmissionPace {
+            initial_delay: Duration::ZERO,
             min_pace: Duration::from_millis(5),
             duty_spacing: 0,
         };
@@ -4449,6 +4462,7 @@ mod tests {
 
         // Part B: dropping the server handle aborts startup backfill cleanly.
         let slow = StartupAdmissionPace {
+            initial_delay: Duration::ZERO,
             min_pace: Duration::from_millis(300),
             duty_spacing: 0,
         };
