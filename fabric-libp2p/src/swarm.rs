@@ -326,7 +326,7 @@ pub struct Behaviour {
     /// session (the swarm upgrades the transport before ANY behaviour hook runs), but it guarantees no
     /// sibling behaviour ever acts on a non-LAN connection.
     pub lan_dial_guard: Toggle<LanDialGuard>,
-    pub kad: kad::Behaviour<MemoryStore>,
+    pub kad: kad::Behaviour<ReservedStore>,
     pub identify: identify::Behaviour,
     pub stream: libp2p_stream::Behaviour,
     pub autonat: autonat::Behaviour,
@@ -501,6 +501,7 @@ pub enum Command {
         reply: oneshot::Sender<Result<ProviderFanOut, QueryFail>>,
     },
     GetRecord {
+        expected: Option<(peer_fabric::ContentKey, PeerId)>,
         key: kad::RecordKey,
         /// See [`Command::GetProviders::id_reply`] (TASK-154).
         id_reply: oneshot::Sender<kad::QueryId>,
@@ -1558,9 +1559,18 @@ impl SwarmHandle {
 
     /// Fetch the value stored under `key` from the DHT, if any.
     pub async fn get_record(&self, key: kad::RecordKey) -> Result<Option<Vec<u8>>, QueryFail> {
+        self.get_record_for(key, None).await
+    }
+
+    pub(crate) async fn get_record_for(
+        &self,
+        key: kad::RecordKey,
+        expected: Option<(peer_fabric::ContentKey, PeerId)>,
+    ) -> Result<Option<Vec<u8>>, QueryFail> {
         let (reply, rx) = oneshot::channel();
         let (id_reply, id_rx) = oneshot::channel();
         self.send(Command::GetRecord {
+            expected,
             key,
             id_reply,
             reply,
@@ -2013,6 +2023,7 @@ enum Pending {
         reply: oneshot::Sender<Result<ProviderFanOut, QueryFail>>,
     },
     GetRecord {
+        expected: Option<(peer_fabric::ContentKey, PeerId)>,
         reply: oneshot::Sender<Result<Option<Vec<u8>>, QueryFail>>,
     },
     /// A kad peer-routing lookup awaiting its terminal `GetClosestPeers` event. `target`
@@ -2040,7 +2051,7 @@ impl Pending {
         match self {
             Pending::Simple(reply) | Pending::Bootstrap(reply) => reply.is_closed(),
             Pending::GetProviders { reply, .. } => reply.is_closed(),
-            Pending::GetRecord { reply } => reply.is_closed(),
+            Pending::GetRecord { reply, .. } => reply.is_closed(),
             Pending::GetClosestPeers { reply, .. } => reply.is_closed(),
         }
     }
@@ -2818,6 +2829,7 @@ impl Worker {
                 );
             }
             Command::GetRecord {
+                expected,
                 key,
                 id_reply,
                 reply,
@@ -2827,7 +2839,8 @@ impl Worker {
                     self.cancel_query(id);
                     return;
                 }
-                self.pending.insert(id, Pending::GetRecord { reply });
+                self.pending
+                    .insert(id, Pending::GetRecord { reply, expected });
             }
             Command::LocatePeer {
                 peer,
@@ -3325,8 +3338,25 @@ impl Worker {
             }
             QueryResult::GetRecord(res) => match res {
                 Ok(GetRecordOk::FoundRecord(peer_record)) => {
-                    // First record wins; reply and stop the query early.
-                    if let Some(Pending::GetRecord { reply }) = self.pending.remove(&id) {
+                    // Keep the original bounded query running past poisoned
+                    // replicas, including a locally cached incorrect value.
+                    if let Some(Pending::GetRecord {
+                        expected: Some((key, peer)),
+                        ..
+                    }) = self.pending.get(&id)
+                    {
+                        let Ok(assertion) = peer_fabric::decode_provider_assertion(
+                            &peer_record.record.value,
+                            key,
+                            crate::unix_now(),
+                        ) else {
+                            return;
+                        };
+                        if crate::keys::peer_id_of_provider(assertion.provider()) != Some(*peer) {
+                            return;
+                        }
+                    }
+                    if let Some(Pending::GetRecord { reply, .. }) = self.pending.remove(&id) {
                         let _ = reply.send(Ok(Some(peer_record.record.value)));
                     }
                     if let Some(mut query) = self.swarm.behaviour_mut().kad.query_mut(&id) {
@@ -3334,12 +3364,12 @@ impl Worker {
                     }
                 }
                 Ok(GetRecordOk::FinishedWithNoAdditionalRecord { .. }) => {
-                    if let Some(Pending::GetRecord { reply }) = self.pending.remove(&id) {
+                    if let Some(Pending::GetRecord { reply, .. }) = self.pending.remove(&id) {
                         let _ = reply.send(Ok(None));
                     }
                 }
                 Err(e) => {
-                    if let Some(Pending::GetRecord { reply }) = self.pending.remove(&id) {
+                    if let Some(Pending::GetRecord { reply, .. }) = self.pending.remove(&id) {
                         let _ = reply.send(match e {
                             kad::GetRecordError::NotFound { .. } => Ok(None),
                             kad::GetRecordError::Timeout { .. } => Err(QueryFail::Timeout),
@@ -3794,6 +3824,70 @@ pub const MDNS_ADMISSION_CAP: usize = 64;
 pub const MDNS_ADMISSION_WINDOW_SECS: u64 = 30;
 
 // ---------------------------------------------------------------------------------------
+/// Independent provider budgets prevent remote advertisements consuming
+/// local publication slots. Values always reside in the shared remote store.
+pub struct ReservedStore {
+    local: PeerId,
+    own: MemoryStore,
+    remote: MemoryStore,
+}
+impl ReservedStore {
+    fn new(local: PeerId) -> Self {
+        let mut config = content_store_config();
+
+        config.max_providers_per_key -= 1;
+        Self {
+            local,
+            own: MemoryStore::with_config(
+                local,
+                MemoryStoreConfig {
+                    max_provided_keys: STORE_MAX_PROVIDED_KEYS,
+                    max_providers_per_key: 1,
+                    ..content_store_config()
+                },
+            ),
+            remote: MemoryStore::with_config(local, config),
+        }
+    }
+    fn provider_store(&mut self, peer: &PeerId) -> &mut MemoryStore {
+        if *peer == self.local {
+            &mut self.own
+        } else {
+            &mut self.remote
+        }
+    }
+}
+impl kad::store::RecordStore for ReservedStore {
+    type RecordsIter<'a> = <MemoryStore as kad::store::RecordStore>::RecordsIter<'a>;
+    type ProvidedIter<'a> = <MemoryStore as kad::store::RecordStore>::ProvidedIter<'a>;
+    fn get(&self, key: &kad::RecordKey) -> Option<std::borrow::Cow<'_, kad::Record>> {
+        self.remote.get(key)
+    }
+    fn put(&mut self, r: kad::Record) -> kad::store::Result<()> {
+        self.remote.put(r)
+    }
+    fn remove(&mut self, key: &kad::RecordKey) {
+        self.remote.remove(key)
+    }
+    fn records(&self) -> Self::RecordsIter<'_> {
+        self.remote.records()
+    }
+    fn add_provider(&mut self, r: kad::ProviderRecord) -> kad::store::Result<()> {
+        self.provider_store(&r.provider).add_provider(r)
+    }
+    fn providers(&self, key: &kad::RecordKey) -> Vec<kad::ProviderRecord> {
+        let mut records = self.own.providers(key);
+        records.extend(self.remote.providers(key));
+        records
+    }
+    fn provided(&self) -> Self::ProvidedIter<'_> {
+        self.own.provided()
+    }
+    fn remove_provider(&mut self, key: &kad::RecordKey, peer: &PeerId) {
+        self.provider_store(peer).remove_provider(key, peer)
+    }
+}
+
 // kad MemoryStore STORAGE bounds (TASK-154 AC#1).
 //
 // The kad value/provider store is where a hostile peer's records LAND: because a node runs
@@ -4221,11 +4315,11 @@ fn build_kad_behaviour(
     kad_protocol: StreamProtocol,
     kad_query_timeout: Duration,
     kad_server: bool,
-) -> kad::Behaviour<MemoryStore> {
+) -> kad::Behaviour<ReservedStore> {
     // EXPLICIT storage caps for a shipped home node (TASK-154 AC#1), never the library
     // defaults - a poisoning/amplification/sybil flood against the store costs only bounded
     // memory. See `content_store_config`.
-    let store = MemoryStore::with_config(peer_id, content_store_config());
+    let store = ReservedStore::new(peer_id);
     let mut kad_config = kad::Config::new(kad_protocol);
     // Configurable per-query deadline (TASK-210). Was a hardcoded 10s, which TASK-209's RTT
     // sweep showed covers only up to ~250ms one-way and silently DeadlineExceeds GEO-satellite
@@ -5128,6 +5222,28 @@ mod tests {
             store.put(legit).is_ok(),
             "a legitimate frozen-size record must be accepted (the cap has headroom)"
         );
+    }
+
+    #[test]
+    fn security_sec08_remote_provider_keys_leave_local_publication_capacity() {
+        use libp2p::kad::store::RecordStore;
+        let mut kad = build_kad_behaviour(
+            PeerId::random(),
+            StreamProtocol::new("/test/kad"),
+            Duration::from_secs(5),
+            true,
+        );
+        let remote = PeerId::random();
+        // Exercise the configured store boundary used by unfiltered ADD_PROVIDER.
+        for n in 0..STORE_MAX_PROVIDED_KEYS {
+            let key = kad::RecordKey::new(blake3::hash(&n.to_le_bytes()).as_bytes());
+            let record = kad::ProviderRecord::new(key, remote, Vec::new());
+            if kad.store_mut().add_provider(record).is_err() {
+                break;
+            }
+        }
+        kad.start_providing(kad::RecordKey::new(&[0x75; 32]))
+            .expect("one remote identity exhausted local publication");
     }
 
     #[test]
@@ -6137,6 +6253,7 @@ mod tests {
         };
         assert!(
             Pending::GetRecord {
+                expected: None,
                 reply: dropped_get_record
             }
             .reply_is_closed()

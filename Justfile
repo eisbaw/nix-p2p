@@ -332,6 +332,10 @@ package:
 # One scenario per invocation; CI runs each scenario as its own job and
 # scripts/check-ci-scenarios.py keeps that list complete. Concurrent runs need
 # distinct NIX_P2P_E2E_RUN_ID and NIX_P2P_E2E_HOST_PORT_BASE (CI sets both).
+# Run all registered scenarios with the same checks and image as CI.
+e2e: _headroom _python fixtures-large
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py
+
 # Run one e2e scenario, e.g. `just e2e-scenario s1-byte-and-counts`.
 e2e-scenario name: _headroom _python fixtures-large
     "${NIX_P2P_PYTHON}/bin/python3" scripts/e2e_harness.py --only {{ quote(name) }}

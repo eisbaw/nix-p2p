@@ -110,6 +110,7 @@ mod keys;
 mod lan;
 pub mod liveness;
 mod locator;
+pub use locator::ipv4_is_public;
 pub mod metadata;
 mod nar;
 mod nar_v4;

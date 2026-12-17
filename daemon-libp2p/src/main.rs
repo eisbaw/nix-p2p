@@ -1879,6 +1879,13 @@ async fn install_provider(
         report,
     } = supply;
 
+    // The supplier can answer direct requests as soon as the serve gate opens.
+    // Check both static legs before handing either one to a networked node.
+    if matches!(plan, PublicationPlan::Allowlist) {
+        daemon_libp2p::authorize_public_supply(&seeds, &provisions, allowlist)
+            .map_err(|e| format!("public supply refused by the allowlist gate: {e}"))?;
+    }
+
     // ONE fabric over the union supplier, ONE serve gate under the one serve budget. The publication
     // authority is derived from the ALREADY-TAKEN plan (guard consulted once, above).
     let authority = plan.announce_authority(allowlist);
@@ -2082,6 +2089,7 @@ async fn install_provider(
                 cfg.store_dir.clone(),
                 cfg.libp2p_announce_budget,
                 seed_owned,
+                cfg.diagnostics,
             );
             println!(
                 "LIBP2P-ANNOUNCE-AFTER-FETCH enabled budget={}",
@@ -2210,7 +2218,15 @@ async fn install_provider(
             remember_links(state_dir);
         }
         Some((
-            fabric.handle().run_lan_holdings(source)?,
+            fabric.handle().run_certified_lan_holdings(
+                source,
+                lan_metadata
+                    .as_ref()
+                    .map(|local| local.signer.holdings_certificate(fabric.peer_id())),
+                TrustedNarKeys::from_lines(&cfg.lan_trusted_public_keys)
+                    .map_err(|e| e.to_string())?
+                    .public_keys(),
+            )?,
             fabric.handle().run_lan_calibration()?,
         ))
     } else {
@@ -2431,27 +2447,105 @@ fn lan_upstream_keys(configured: &[String]) -> TrustedNarKeys {
 /// and forgets it, so daemon-core never learns a p2p concept.
 struct NarinfoNegativeInvalidator {
     cache: Arc<daemon_core::narinfo_cache::NarinfoDiskCache>,
+    state: Arc<std::sync::Mutex<InvalidationState>>,
+}
+
+#[derive(Default)]
+struct InvalidationState {
+    running: bool,
+    pending: PendingGains,
+}
+
+#[derive(Default)]
+struct PendingGains {
+    all: bool,
+    items: std::collections::BTreeSet<u64>,
+}
+
+impl PendingGains {
+    fn merge(&mut self, added: Option<&[u64]>) {
+        if self.all {
+            return;
+        }
+        if let Some(items) = added {
+            for item in items {
+                self.items.insert(*item);
+                if self.items.len() > 65536 {
+                    self.all = true;
+                    self.items.clear();
+                    break;
+                }
+            }
+        } else {
+            self.all = true;
+            self.items.clear();
+        }
+    }
+    fn sweep(self, cache: &daemon_core::narinfo_cache::NarinfoDiskCache) {
+        if self.all {
+            cache.invalidate_all_negatives();
+        } else {
+            cache.invalidate_negatives(|hash| {
+                self.items
+                    .contains(&fabric_libp2p::holdings::store_fingerprint(hash))
+            });
+        }
+    }
+}
+
+impl NarinfoNegativeInvalidator {
+    fn new(cache: Arc<daemon_core::narinfo_cache::NarinfoDiskCache>) -> Self {
+        Self {
+            cache,
+            state: Default::default(),
+        }
+    }
+
+    /// The receive loop invokes this on a blocking worker. Apply the first
+    /// gain immediately. During a burst merge a bounded set across all peers
+    /// and sweep at most once per second, including a final trailing sweep.
+    fn gained(&self, added: Option<&[u64]>) {
+        {
+            let mut state = self.state.lock().expect("invalidation state poisoned");
+            if state.running {
+                state.pending.merge(added);
+                return;
+            }
+            state.running = true;
+        }
+        let mut batch = PendingGains::default();
+        batch.merge(added);
+        batch.sweep(&self.cache);
+        let state = self.state.clone();
+        let cache = Arc::downgrade(&self.cache);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let batch = {
+                    let mut state = state.lock().expect("invalidation state poisoned");
+                    if !state.pending.all && state.pending.items.is_empty() {
+                        state.running = false;
+                        break;
+                    }
+                    std::mem::take(&mut state.pending)
+                };
+                let Some(cache) = cache.upgrade() else {
+                    break;
+                };
+                if let Err(error) = tokio::task::spawn_blocking(move || batch.sweep(&cache)).await {
+                    tracing::warn!(%error,"negative cache sweep failed");
+                }
+            }
+        });
+    }
 }
 
 impl fabric_libp2p::holdings::StoreGainObserver for NarinfoNegativeInvalidator {
     fn store_gained(&self, added: &[u64]) {
-        let added: std::collections::BTreeSet<u64> = added.iter().copied().collect();
-        let dropped = self.cache.invalidate_negatives(|hash| {
-            added.contains(&fabric_libp2p::holdings::store_fingerprint(hash))
-        });
-        if dropped > 0 {
-            tracing::debug!(dropped, "holdings gain invalidated narinfo negatives");
-        }
+        self.gained(Some(added));
     }
-
     fn store_gained_unknown(&self) {
-        let dropped = self.cache.invalidate_all_negatives();
-        if dropped > 0 {
-            tracing::debug!(
-                dropped,
-                "holdings gain (unenumerable) invalidated narinfo negatives"
-            );
-        }
+        self.gained(None);
     }
 }
 
@@ -2879,6 +2973,7 @@ async fn main() -> ExitCode {
         match spawn_mainline_rendezvous(
             handle,
             MainlineRendezvousConfig {
+                loopback_only: false,
                 bootstrap,
                 announce_libp2p_port,
             },
@@ -3042,7 +3137,7 @@ async fn main() -> ExitCode {
                 let handle = swarm_handle.clone().expect("validated LAN swarm");
                 handle
                     .lan_holdings()
-                    .set_store_gain_observer(Arc::new(NarinfoNegativeInvalidator { cache }));
+                    .set_store_gain_observer(Arc::new(NarinfoNegativeInvalidator::new(cache)));
             }
             (narinfo, correlation, true)
         }
@@ -5465,6 +5560,17 @@ mod holdings_negative_invalidation_tests {
     //! the next fetch consults the LAN again and is served.
 
     use super::NarinfoNegativeInvalidator;
+
+    #[test]
+    fn security_sec03_exact_bursts_coalesce_without_forgetting_other_negatives() {
+        let mut batch = super::PendingGains::default();
+        for n in 0..1000 {
+            batch.merge(Some(&[n % 3]));
+        }
+        assert!(!batch.all);
+        assert_eq!(batch.items.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
     use daemon_core::narinfo_cache::{NarinfoDiskCache, SystemClock};
     use daemon_core::{NarinfoSource, StoreHash, UpstreamResponse};
     use fabric_libp2p::holdings::{HoldingsMessage, HoldingsSet, PeerHoldings, store_fingerprint};
@@ -5572,9 +5678,7 @@ Sig: k:AAAA==\n";
             Arc::new(NarinfoDiskCache::new(&root, source.clone(), Arc::new(SystemClock)).unwrap());
         // The wiring under test: the observer the binary registers in production.
         let holdings = PeerHoldings::default();
-        holdings.set_store_gain_observer(Arc::new(NarinfoNegativeInvalidator {
-            cache: cache.clone(),
-        }));
+        holdings.set_store_gain_observer(Arc::new(NarinfoNegativeInvalidator::new(cache.clone())));
 
         // The miss: no peer holds the path, the upstream has no answer -> a plain
         // (non-delegated) 404, negative-cached for the negative TTL.

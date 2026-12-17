@@ -543,16 +543,26 @@ impl Observability {
 /// `--status-listen` means no admin surface at all, the fail-safe posture. Every response is
 /// already redacted by the active [`PrivacyPolicy`]; a non-admin path is a 404, a non-GET a 405.
 pub async fn serve_admin(listener: TcpListener, observ: Arc<Observability>) -> std::io::Result<()> {
+    let slots = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        let (stream, _peer) = crate::server::accept_client(&listener).await?;
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
         let io = TokioIo::new(stream);
         let observ = Arc::clone(&observ);
         tokio::spawn(async move {
+            let _permit = permit;
             let service = service_fn(move |req| {
                 let observ = Arc::clone(&observ);
                 async move { Ok::<_, Infallible>(admin_respond(req, observ).await) }
             });
-            if let Err(err) = http1::Builder::new().serve_connection(io, service).await
+            if let Err(err) = http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(crate::server::HEADER_READ_TIMEOUT)
+                .keep_alive(false)
+                .serve_connection(io, service)
+                .await
                 && !err.is_incomplete_message()
             {
                 eprintln!("daemon: admin connection error: {err}");

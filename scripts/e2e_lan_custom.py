@@ -76,6 +76,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
     def start(role, key, share=True, record_ttl=12):
         argv = [
             "/bin/daemon-libp2p",
+            "--diagnostics",  # Match the exact NAR and source in this isolated fixture.
             "--profile",
             "lan-share",
             "--listen",

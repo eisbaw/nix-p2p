@@ -58,6 +58,18 @@ impl LanSigningKey {
         })
     }
 
+    pub fn holdings_certificate(&self, peer: PeerId) -> [u8; 96] {
+        let mut proof = [0; 96];
+        proof[..32].copy_from_slice(&self.key.verifying_key().to_bytes());
+        proof[32..].copy_from_slice(
+            &self
+                .key
+                .sign(&fabric_libp2p::holdings::holdings_certificate_message(peer))
+                .to_bytes(),
+        );
+        proof
+    }
+
     pub fn public_key(&self) -> String {
         format!(
             "{}:{}",
@@ -2149,7 +2161,7 @@ impl NarinfoSource for LanNarinfoSource {
         // TASK-309: the LAN lookup and the upstream fetch run CONCURRENTLY. A frozen or asleep
         // LAN peer keeps its connection open, so a serial "LAN first, then upstream" made every
         // cold narinfo wait out LAN_METADATA_TIMEOUT. Which answer is used:
-        //   * a path KNOWN CUSTOM from holdings (every pushed set that names it lists it
+        //   * a path KNOWN CUSTOM from holdings (a certified producer lists it as
         //     custom) never races the upstream at all: the upstream has no copy, so its
         //     request is a pure round trip that also discloses the custom hash to the
         //     upstream cache (PRD: a custom path's hash stays in the pool). The LAN lookup
@@ -4015,6 +4027,104 @@ mod tests {
             )
             .expect("index opens"),
         )
+    }
+
+    #[tokio::test]
+    async fn security_sec02_saturated_bloom_cannot_suppress_public_fallback() {
+        use fabric_libp2p::holdings::{HoldingsMessage, HoldingsSet, PeerHoldings};
+        let all = HoldingsSet::Bloom {
+            hashes: 1,
+            words: vec![u64::MAX],
+        };
+        let push = HoldingsMessage::Full {
+            generation: 1,
+            store_quiet: true,
+            store: all.clone(),
+            custom: all,
+            nar: HoldingsSet::Exact(vec![]),
+        };
+        let consumer = PeerHoldings::default();
+        consumer.apply(
+            PeerId::random(),
+            HoldingsMessage::decode(&push.encode()).unwrap(),
+        );
+        let hash = "9lmc8ad19psaj2cpwav6a0yzjqlrn00j";
+        let result = narinfo_race(
+            consumer.known_custom_store(hash),
+            Duration::from_secs(1),
+            async { None },
+            async { upstream_status(200) },
+            LAN_HEAD_START,
+            |_| LanVerdict::Use,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.status, 200,
+            "unsigned all-positive filter suppressed the origin"
+        );
+    }
+
+    #[tokio::test]
+    async fn security_sec11_keyless_copy_must_not_disclose_a_custom_hash() {
+        use fabric_libp2p::holdings::{
+            HoldingsEncoding, HoldingsPublisher, HoldingsSource, PeerHoldings, store_fingerprint,
+        };
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let store = TempDir::new("mixed-pool");
+        std::fs::create_dir(store.0.join(format!("{hash}-private"))).unwrap();
+        let keyless = StoreBackedHoldings::new(holdings_index(), store.0.clone());
+        keyless.names.rescan().await.unwrap();
+        keyless
+            .ready
+            .store(true, std::sync::atomic::Ordering::Release);
+        let copy = keyless.holdings().unwrap();
+        let mut original = copy.clone();
+        assert!(original.store.contains(&store_fingerprint(hash)));
+        original.custom.insert(store_fingerprint(hash));
+        let consumer = PeerHoldings::default();
+        let signer = LanSigningKey {
+            name: "producer".into(),
+            key: SigningKey::from_bytes(&[8; 32]),
+        };
+        let producer = PeerId::random();
+        let proof = signer.holdings_certificate(producer);
+        let keys = [signer.key.verifying_key().to_bytes()];
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(original);
+        assert_eq!(
+            consumer.apply_certified(PeerId::random(), publisher.full(), &proof, &keys),
+            0
+        );
+        assert_ne!(
+            consumer.apply_certified(producer, publisher.full(), &proof, &keys),
+            0
+        );
+        publisher.update(copy);
+        assert_ne!(consumer.apply(PeerId::random(), publisher.full()), 0);
+        let asked = std::cell::Cell::new(false);
+        let lan = async {
+            tokio::time::sleep(LAN_HEAD_START * 3).await;
+            Some(b"private".to_vec())
+        };
+        let origin = async {
+            asked.set(true);
+            upstream_status(404)
+        };
+        let response = narinfo_race(
+            consumer.known_custom_store(hash),
+            Duration::from_secs(5),
+            lan,
+            origin,
+            LAN_HEAD_START,
+            |_| LanVerdict::Use,
+        )
+        .await;
+        assert_eq!(body(response).await, (200, b"private".to_vec()));
+        assert!(
+            !asked.get(),
+            "origin polled for private hash after keyless copy"
+        );
     }
 
     /// A key-less store-backed publisher pushes nothing until its first scan is in

@@ -348,7 +348,9 @@ impl Libp2pProviderDirectory {
             let handle = self.handle.clone();
             let key = *key;
             async move {
-                let outcome = handle.get_record(provider_value_key(&key, &peer)).await;
+                let outcome = handle
+                    .get_record_for(provider_value_key(&key, &peer), Some((key, peer)))
+                    .await;
                 (peer, outcome)
             }
         });
@@ -593,6 +595,58 @@ mod tests {
     }
     fn peer_of(sk: &SigningKey) -> PeerId {
         peer_id_of_provider(&provider_of(sk)).expect("valid ed25519 identity")
+    }
+
+    #[tokio::test]
+    async fn security_sec09_corrupt_local_value_cannot_hide_a_valid_replica() {
+        use crate::swarm::{Node, NodeConfig};
+        use std::time::Duration;
+        let node = |seed| {
+            Node::start(
+                NodeConfig::new([seed; 32])
+                    .with_network_scope("replica-test")
+                    .with_kad_server(true)
+                    .with_relay_server(false),
+            )
+            .unwrap()
+        };
+        let provider = node(71);
+        let key = a_key();
+        let value_key = provider_value_key(&key, &provider.peer_id);
+        let sk = signer(71);
+        assert_eq!(peer_of(&sk), provider.peer_id);
+        let mut record = a_record();
+        record.key = key;
+        record.provider = provider_of(&sk);
+        record.offers = vec![TransportOffer::libp2p(record.provider)];
+        record.issued_at = crate::unix_now();
+        record.expiry = record.issued_at + 600;
+        let signed = sign_provider_record(&sk, &record);
+        let good = peer_fabric::encode_provider_record(&signed).unwrap();
+        let timeout = Duration::from_secs(10);
+        tokio::time::timeout(timeout, async {
+            provider.handle.listen("/ip4/127.0.0.1/tcp/0".parse().unwrap()).await.unwrap();
+            let addr = provider.handle.listen_addrs().await.remove(0);
+            // Isolated puts seed only the local store. Network quorum is unavailable
+            // until the nodes join. Check the stored bytes independently.
+            let _ = provider.handle.start_providing(provider_index_key(&key)).await;
+            let _ = provider.handle.put_record(value_key.clone(), good.clone(), None).await;
+            for (seed, poisoned) in [(72, false), (73, true)] {
+                let reader = node(seed);
+                if poisoned {
+                    let _ = reader.handle.put_record(value_key.clone(), vec![0], None).await;
+                    assert_eq!(reader.handle.get_record(value_key.clone()).await.unwrap(), Some(vec![0]));
+                }
+                reader.handle.add_address(provider.peer_id, addr.clone()).await;
+                reader.handle.dial(addr.clone()).await.unwrap();
+                reader.handle.bootstrap().await.unwrap();
+                let directory = Libp2pProviderDirectory::new(reader.handle.clone(), Arc::new(ExposureLedger::new()));
+                let result = directory.resolve(&key, 8).await;
+                assert_eq!(provider.handle.get_record(value_key.clone()).await.unwrap(), Some(good.clone()));
+                assert!(matches!(&result, Lookup::Found(records) if records == std::slice::from_ref(&signed)),
+                    "poisoned={poisoned}: expected the authentic replica, got {result:?}");
+            }
+        }).await.expect("bounded two-node lookup");
     }
 
     #[test]

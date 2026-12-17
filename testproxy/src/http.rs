@@ -75,7 +75,13 @@ impl Request {
 pub fn parse_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     let mut raw = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
         match stream.read(&mut byte)? {
             0 => {
                 if raw.is_empty() {
@@ -89,6 +95,7 @@ pub fn parse_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
             _ => {
                 raw.push(byte[0]);
                 if raw.ends_with(b"\r\n\r\n") {
+                    stream.set_read_timeout(None)?;
                     break;
                 }
                 // A request head this large is not our client; fail fast rather

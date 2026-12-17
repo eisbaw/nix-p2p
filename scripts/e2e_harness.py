@@ -1278,6 +1278,7 @@ class Pod:
             # allowlist DYNAMICALLY from the narinfo it fetches, so NO `--libp2p-prove-public-narinfo`
             # staging and NO seed/provide-store args. The scenario drives A's own daemon to fetch.
             seed_args += [
+                "--diagnostics",  # The growth oracle matches the exact published digest.
                 "--libp2p-announce-after-fetch",
                 "--libp2p-announce-budget",
                 str(self.libp2p_announce_budget),

@@ -73,6 +73,9 @@ where
 
     let stop_for_loop = Arc::clone(&stop);
     let accept = thread::spawn(move || {
+        // Each live worker owns exactly one strong reference, released
+        // on normal return, spawn failure or panic. Only this loop admits.
+        let workers = Arc::new(());
         for incoming in listener.incoming() {
             if stop_for_loop.load(Ordering::SeqCst) {
                 break;
@@ -83,9 +86,18 @@ where
                     // Detached: the connection outlives the accept iteration and
                     // is bounded by the request it serves. A fixture does not
                     // need graceful in-flight drain on shutdown.
-                    thread::spawn(move || serve_connection(stream, &*handler));
+                    if Arc::strong_count(&workers) > 128 {
+                        continue;
+                    }
+                    let slot = workers.clone();
+                    if let Err(error) = thread::Builder::new().spawn(move || {
+                        let _slot = slot;
+                        serve_connection(stream, &*handler)
+                    }) {
+                        eprintln!("testproxy worker unavailable: {error}");
+                    }
                 }
-                Err(_) => continue,
+                Err(_) => thread::sleep(std::time::Duration::from_millis(100)),
             }
         }
     });
@@ -105,6 +117,11 @@ where
         Ok(Some(request)) => handler(request, stream),
         // Cleanly closed / empty connection (e.g. the shutdown dial): ignore.
         Ok(None) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
         Err(_) => {
             let _ = http::write_response(&mut stream, 400, "text/plain", b"bad request\n");
         }

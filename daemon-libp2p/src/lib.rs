@@ -2484,12 +2484,12 @@ impl Withdrawer for FabricWithdrawer {
         };
         match announcer.withdraw(key).await {
             Ok(_) => {
-                println!("LIBP2P-ANNOUNCE-AFTER-FETCH withdrew content_key={key} (GC'd path)");
+                println!("LIBP2P-ANNOUNCE-AFTER-FETCH withdrew (GC'd path)");
                 true
             }
-            Err(e) => {
+            Err(_) => {
                 eprintln!(
-                    "LIBP2P-ANNOUNCE-AFTER-FETCH withdraw of {key} failed: {e} (retained; retried \
+                    "LIBP2P-ANNOUNCE-AFTER-FETCH withdraw failed (retained; retried \
                      on the next fetch, and it expires by TTL regardless)"
                 );
                 false
@@ -2516,11 +2516,11 @@ struct IndexSupplyPruner {
 
 impl SupplyPruner for IndexSupplyPruner {
     fn prune(&self, key: &NarHashKey) {
-        if let Err(error) = self.index.prune_if_gone(key) {
+        if self.index.prune_if_gone(key).is_err() {
             // The record was already dropped in memory; only the disk persist failed, so a RESTART
             // reloads it until the next reconcile re-prunes. Non-fatal, mirrors register's caveat.
             eprintln!(
-                "LIBP2P-RECONCILE supply prune of {key} did not persist: {error} (record retired \
+                "LIBP2P-RECONCILE supply prune did not persist (record retired \
                  in-memory; reloaded on restart until the next reconcile)"
             );
         }
@@ -2624,7 +2624,7 @@ fn validate_store_path(store_path: &str, store_dir: &str) -> Result<(), String> 
 /// The pure AC#3 core: STRUCTURALLY validate `store_path` (FIX 3a), register `key -> store_path`
 /// in `index` and VERIFY it is servable (TASK-56 `sha256(--dump)==NarHash`, quarantine on
 /// mismatch), enforce the per-NAR serve-size guard, and - for a PUBLIC door - approve it against
-/// the allowlist (refuse an unallowlisted fetched path BEFORE any DHT touch). Returns the verified
+/// the allowlist before registration (a hold publishes to the live supplier). Returns the verified
 /// provisions ready to announce, or a typed refusal. This is where "never announce what you cannot
 /// serve" is enforced independently of the announcer's own TASK-231 re-check; removing the allowlist
 /// approval (the mutation the eligibility bite catches) lets an unallowlisted fetched path become a
@@ -2639,9 +2639,24 @@ fn eligible_provisions(
     store_path: &str,
 ) -> Result<Vec<StoreProvision>, String> {
     validate_store_path(store_path, store_dir)?;
-    index
-        .register(*key, StorePath::new(store_path))
-        .map_err(|e| format!("registering fetched store path {store_path:?} under {key}: {e}"))?;
+    let path = StorePath::new(store_path);
+    match door {
+        AnnounceAfterFetchDoor::Public(allowlist) => {
+            let claim = allowlist
+                .approve(key, None)
+                .map_err(|e| format!("announce-after-fetch refused by the allowlist gate: {e}"))?;
+            if claim.nar_size() > serve_budget.max_nar_bytes_uncompressed_nar {
+                return Err("allowlisted NAR exceeds the per-NAR serve bound".into());
+            }
+            // Verify both signed dimensions before replacing any existing binding.
+            index
+                .verify_and_register(*key, path, claim.nar_size(), &NoVerificationCancellation)
+                .map_err(|e| format!("verifying public supply: {e}"))?;
+        }
+        AnnounceAfterFetchDoor::Lan(_) => index.register(*key, path).map_err(|e| {
+            format!("registering fetched store path {store_path:?} under {key}: {e}")
+        })?,
+    }
     // verify_store_provisions runs the index's TASK-56 dump+sha256==NarHash gate and refuses (Err)
     // an Absent/quarantined/undumpable path - so index-coverage == provider-coverage.
     let provisions = verify_store_provisions(index, std::slice::from_ref(key))?;
@@ -2702,6 +2717,7 @@ impl Default for MaterialiseWait {
 /// [`Libp2pAnnounceAfterFetch`]; the worker is stateless over the ledger.
 #[derive(Clone)]
 struct GrowWorker {
+    diagnostics: bool,
     fabric: Arc<Libp2pFabric>,
     identity_seed: [u8; 32],
     /// The SHARED availability index: the provider serve path (`CatalogNarSupplier`) reads its
@@ -2800,23 +2816,35 @@ impl GrowWorker {
                 .map(|_| ()),
             content_key,
         );
-        match &attempt {
-            AnnounceAttempt::Published(_) => println!(
-                "LIBP2P-ANNOUNCE-AFTER-FETCH narhash={} content={} content_key={content_key} nar_size={}",
-                provision.nar_hash(),
-                provision.content().to_hex(),
-                provision.declared_size(),
-            ),
-            AnnounceAttempt::Ambiguous(_) => eprintln!(
-                "LIBP2P-ANNOUNCE-AFTER-FETCH narhash={} reason=announce-ambiguous \
+        if self.diagnostics {
+            match &attempt {
+                AnnounceAttempt::Published(_) => println!(
+                    "LIBP2P-ANNOUNCE-AFTER-FETCH narhash={} content={} content_key={content_key} nar_size={}",
+                    provision.nar_hash(),
+                    provision.content().to_hex(),
+                    provision.declared_size(),
+                ),
+                AnnounceAttempt::Ambiguous(_) => eprintln!(
+                    "LIBP2P-ANNOUNCE-AFTER-FETCH narhash={} reason=announce-ambiguous \
                  (record may be live; tracked for withdraw, budget spent)",
-                provision.nar_hash()
-            ),
-            AnnounceAttempt::CleanFailure(why) => eprintln!(
-                "LIBP2P-ANNOUNCE-AFTER-FETCH narhash={} reason=announce-clean-fail: {why} \
+                    provision.nar_hash()
+                ),
+                AnnounceAttempt::CleanFailure(why) => eprintln!(
+                    "LIBP2P-ANNOUNCE-AFTER-FETCH narhash={} reason=announce-clean-fail: {why} \
                  (guaranteed not published; budget refunded)",
-                provision.nar_hash()
-            ),
+                    provision.nar_hash()
+                ),
+            }
+        } else {
+            match &attempt {
+                AnnounceAttempt::Published(_) => println!("LIBP2P-ANNOUNCE-AFTER-FETCH published"),
+                AnnounceAttempt::Ambiguous(_) => {
+                    eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH reason=announce-ambiguous")
+                }
+                AnnounceAttempt::CleanFailure(_) => {
+                    eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH reason=announce-clean-fail")
+                }
+            }
         }
         attempt
     }
@@ -2908,8 +2936,8 @@ impl Grower for GrowWorker {
         }
         if !materialised {
             eprintln!(
-                "LIBP2P-ANNOUNCE-AFTER-FETCH skipped narhash={key} reason=not-materialised \
-                 (store path {store_path:?} did not appear within the wait bound; not announced)"
+                "LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=not-materialised \
+                 (store path did not appear within the wait bound; not announced)"
             );
             return None; // clean pre-publication failure -> refund
         }
@@ -2924,15 +2952,23 @@ impl Grower for GrowWorker {
         let provisions = match verified {
             Ok(Ok(p)) => p,
             Ok(Err(why)) => {
-                eprintln!(
-                    "LIBP2P-ANNOUNCE-AFTER-FETCH skipped narhash={key} reason=ineligible: {why}"
-                );
+                if self.diagnostics {
+                    eprintln!(
+                        "LIBP2P-ANNOUNCE-AFTER-FETCH skipped narhash={key} reason=ineligible: {why}"
+                    );
+                } else {
+                    eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=ineligible");
+                }
                 return None;
             }
             Err(join) => {
-                eprintln!(
-                    "LIBP2P-ANNOUNCE-AFTER-FETCH skipped narhash={key} reason=verify-panicked: {join}"
-                );
+                if self.diagnostics {
+                    eprintln!(
+                        "LIBP2P-ANNOUNCE-AFTER-FETCH skipped narhash={key} reason=verify-panicked: {join}"
+                    );
+                } else {
+                    eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=verify-panicked");
+                }
                 return None;
             }
         };
@@ -3049,6 +3085,7 @@ impl Libp2pAnnounceAfterFetch {
         // no-op for these (never grows/tracks/withdraws them), so a store-path GC can never tombstone
         // the seed leg's own never-GC'd announce. Empty when there is no seed leg.
         seed_owned: HashSet<NarHashKey>,
+        diagnostics: bool,
     ) -> Self {
         // The pruner shares the SAME index the provider serves from (TASK-297 HIGH-B), so a reconcile
         // retirement is visible on the exact serve path. Clone before `index` moves into GrowWorker.
@@ -3056,6 +3093,7 @@ impl Libp2pAnnounceAfterFetch {
             index: Arc::clone(&index),
         });
         let worker = GrowWorker {
+            diagnostics,
             fabric: Arc::clone(&fabric),
             identity_seed,
             index,
@@ -3117,7 +3155,7 @@ impl PostFetchAnnounce for Libp2pAnnounceAfterFetch {
             Begin::SeedOwned => None,
             Begin::Exhausted => {
                 eprintln!(
-                    "LIBP2P-ANNOUNCE-AFTER-FETCH budget-exhausted narhash={key} \
+                    "LIBP2P-ANNOUNCE-AFTER-FETCH budget-exhausted \
                      (announce budget spent; not announcing - swarm growth is capped here)"
                 );
                 None
@@ -5952,6 +5990,32 @@ mod announce_after_fetch_tests {
             max_inflight_bytes_uncompressed_nar: 1 << 30,
             max_serve_duration: std::time::Duration::from_secs(30),
         }
+    }
+
+    #[test]
+    fn security_sec05_refused_fetch_is_invisible_to_direct_serve_probe() {
+        use fabric_libp2p::CatalogProbe;
+        let (index, key, dir, path) = verified_index();
+        let probe = crate::store_probe::Libp2pCatalogProbe::new(index.supply_catalog());
+        let digest = peer_fabric::Blake3Digest::from_raw_nar(&std::fs::read(&path).unwrap());
+        assert!(probe.probe(&digest).is_none());
+        let refusal = eligible_provisions(
+            &index,
+            &big_serve_budget(),
+            &AnnounceAfterFetchDoor::Public(Arc::new(PublicNarAllowlist::disabled())),
+            &dir,
+            &key,
+            &path,
+        )
+        .unwrap_err();
+        assert!(refusal.contains("allowlist"), "{refusal}");
+        let visible = probe.probe(&digest).is_some();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(
+            !visible,
+            "refused artifact remains available to the direct NAR supplier"
+        );
     }
 
     #[test]

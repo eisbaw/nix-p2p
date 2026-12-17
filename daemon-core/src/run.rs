@@ -26,7 +26,7 @@ use crate::catalog::{CorrelationStore, NarCatalog};
 use crate::discovery::FallbackNarSource;
 use crate::peer_source::{PeerFabricNarSource, PeerFabricRawServe};
 use crate::rewrite::{AnyRawServe, RawServeDecision};
-use crate::server::{App, serve};
+use crate::server::{App, serve_with_diagnostics};
 use crate::source::{NarSource, NarinfoSource, RawUpstream};
 use crate::{CacheInfo, TaskSupervisor};
 
@@ -267,9 +267,16 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
         }
     }
 
-    serve(cfg.listener, app, supervisor.handle())
-        .await
-        .map_err(|error| format!("HTTP serve loop ended with error: {error}"))
+    serve_with_diagnostics(
+        cfg.listener,
+        app,
+        supervisor.handle(),
+        cfg.observability
+            .as_ref()
+            .is_some_and(|o| o.contract.privacy.diagnostics_opt_in),
+    )
+    .await
+    .map_err(|error| format!("HTTP serve loop ended with error: {error}"))
 }
 
 #[cfg(test)]

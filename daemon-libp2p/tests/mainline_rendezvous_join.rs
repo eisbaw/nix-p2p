@@ -98,6 +98,7 @@ fn spawn_rendezvous(
     spawn_mainline_rendezvous(
         fabric.handle().clone(),
         MainlineRendezvousConfig {
+            loopback_only: true,
             bootstrap: vec![boot],
             announce_libp2p_port: announce_port,
         },
