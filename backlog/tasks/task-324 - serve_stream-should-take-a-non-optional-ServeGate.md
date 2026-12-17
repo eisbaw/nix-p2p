@@ -1,9 +1,10 @@
 ---
 id: TASK-324
 title: serve_stream should take a non-optional ServeGate
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-03T19:12:00Z'
+updated_date: '2026-12-17T04:53:00Z'
 labels:
   - refactor
 dependencies: []
@@ -20,3 +21,9 @@ Since admit_accepted_stream(&None) declines, run_accept_loop never spawns serve_
 <!-- AC:BEGIN -->
 - [ ] #1 serve_stream takes Arc<ServeGate>; the dead None branch is removed and callers compile
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at c032cc3 (merge of 8c7367b). StreamAdmission::Spawn now carries gate: Arc<ServeGate> directly and serve_stream / serve_stream_with_process_pools take non-optional Arc<ServeGate>, removing the dead None => NotHeld branch and UNSERVED_STREAM_DEADLINE; spawning serve_stream without a ServeGate is now unrepresentable at compile time.
+<!-- SECTION:FINAL_SUMMARY:END -->
