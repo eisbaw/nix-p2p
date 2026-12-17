@@ -7706,19 +7706,37 @@ def scenario_libp2p_seed_and_grow(ctx: Ctx, expect) -> None:
     the genuine cross-node serve of the seed leg - not by A fetching S from itself.
     """
     fixtures = ctx.fixtures
-    # A pure Kademlia consumer has no certified LAN holdings authorizing a
-    # compressed-to-raw rewrite. Use two distinct raw paths so both legs
-    # actually exercise peer transport. The LAN suite covers compressed URLs.
+    # A Kademlia-only consumer has no certified LAN holdings authorizing a
+    # compressed-to-raw rewrite. Serve app uncompressed at the origin so B
+    # can ask A for both app and its lib dependency. Keep the original Nix
+    # signature, reference set, store path, NarHash and NarSize unchanged.
     seed_dir, prov_seeds, seed_sp = _s7_seeds(ctx, "seed-and-grow", S7_TARGET)
     seed_nar_hash = fixtures.nar_hash(S7_TARGET)
-    grow_sp = fixtures.store_path(BIG_ATTR)
-    grow_nar_hash = fixtures.nar_hash(BIG_ATTR)
+    grow_sp = fixtures.store_path(S7_DECOY)
+    grow_nar_hash = fixtures.nar_hash(S7_DECOY)
+    scratch = ctx.scratch / "s10-origin"
+    cache = scratch / "cache"
+    _minimal_cache(fixtures, cache, [S7_TARGET, S7_DECOY])
+    raw_dir, (app,) = build_p2p_seed_dir(fixtures, scratch, [S7_DECOY])
+    shutil.copyfile(raw_dir / app.filename, cache / "nar" / app.filename)
+    info = _narinfo_path(cache, fixtures, S7_DECOY)
+    transport = {
+        "URL": f"nar/{app.filename}",
+        "Compression": "none",
+        "FileHash": app.nar_hash,
+        "FileSize": str(app.nar_size),
+    }
+    lines = []
+    for line in info.read_text().splitlines():
+        field = line.partition(":")[0]
+        lines.append(f"{field}: {transport[field]}" if field in transport else line)
+    info.write_text("\n".join(lines) + "\n")
     a_daemon = f"http://127.0.0.1:{DAEMON_PORT + 1}"
 
     with Pod(
         ctx,
         "s10",
-        fixtures.cache,
+        cache,
         with_daemon=False,
         expect=expect,
         libp2p_seed_dir=seed_dir,
@@ -7839,7 +7857,10 @@ def scenario_libp2p_seed_and_grow(ctx: Ctx, expect) -> None:
             announced,
             "S10 GROWTH: A ANNOUNCED the fetched P' (became a discoverable holder) via the "
             "announce-after-fetch door - the growth leg is live alongside the seed leg",
-            f"want narhash={grow_nar_hash}; provider log tail: {pod.logs('lp-provider')[-900:]!r}",
+            f"want narhash={grow_nar_hash}; provider events: "
+            + repr(
+                [line for line in plog.splitlines() if "ANNOUNCE-AFTER-FETCH" in line]
+            ),
         )
         time.sleep(LIBP2P_CONVERGE_S)  # let A's grown record propagate
 
@@ -7856,7 +7877,7 @@ def scenario_libp2p_seed_and_grow(ctx: Ctx, expect) -> None:
         got2 = res2.narhash(grow_sp)
         expect(
             got2 == grow_nar_hash,
-            f"S10 GROWTH byte-identity: {BIG_ATTR} NarHash from A matches the signed upstream",
+            f"S10 GROWTH byte-identity: {S7_DECOY} NarHash from A matches the signed upstream",
             f"got={got2} want={grow_nar_hash}",
         )
         p_nar_up = pod.proxy_stats()["upstream"].get("nar", 0)
