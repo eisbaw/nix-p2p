@@ -1,16 +1,15 @@
 ---
 id: TASK-365
-title: >-
-  A LAN 404 is cached as a negative for an hour, hiding a path a peer publishes
-  later
-status: Done
+title: PERF-04 Prevent stale background 404 writes after LAN cache invalidation
+status: To Do
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
-updated_date: '2026-12-16T11:13:00Z'
+updated_date: '2026-12-17T22:39:00Z'
 labels:
   - performance
   - lan-share
   - review-2026-12
+  - performance-review
 dependencies: []
 priority: medium
 ---
@@ -18,14 +17,25 @@ priority: medium
 ## Description
 
 <!-- SECTION:DESCRIPTION:BEGIN -->
+Static review of b9383f8. Re-confirm against current HEAD before fixing. daemon-core/src/narinfo_cache.rs install_in_background can write an old 404 after drop_negatives removes pending state. Same-second writes also share fetched_at. This can hide a newly published path for an hour. Related TASK-389.
+
+Original report
 Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #10). daemon-libp2p/src/main.rs:2444-2491, daemon-core/src/narinfo_cache.rs:123-125, 954-986: the disk cache wraps the combined LAN+upstream source and stores any 404 for 3600 s; a hit returns before holdings are consulted. Ask just before a custom build finishes on a peer -> 404 for an hour on that consumer.
 <!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [x] #1 A negative entry does not hide a path that a LAN peer lists in its holdings
-- [x] #2 Test: miss -> provider publishes -> same hash on the same running consumer is served
+- [ ] #1 A negative entry does not hide a path that a LAN peer lists in its holdings
+- [ ] #2 Test: miss -> provider publishes -> same hash on the same running consumer is served
+- [ ] #3 Before any fix, re-confirm PERF-04 against current HEAD and record the commit, reproduction steps and result. If stale or disproved, document the evidence and close without code changes.
+- [ ] #4 If confirmed, fix the root cause and add regression coverage. Pause the writer before installation, invalidate the negative on a holdings gain, install a fresh positive in the same second and release the old writer. Verify no stale 404 on repeat lookup or restart.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reopened for PERF-04 after static review of b9383f8. Re-confirm against current HEAD before fixing. Earlier completion evidence applies to the original case.
+<!-- SECTION:NOTES:END -->
 
 ## Final Summary
 

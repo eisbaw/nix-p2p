@@ -1,0 +1,26 @@
+---
+id: TASK-432
+title: >-
+  SEC-20 Ignore cancelling LAN holdings deltas during negative cache
+  invalidation
+status: To Do
+assignee: []
+created_date: '2026-12-17T22:38:00Z'
+labels:
+  - security
+  - security-review
+dependencies: []
+priority: high
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Static review of b9383f8. Re-confirm against current HEAD before fixing. fabric-libp2p/src/holdings.rs apply_inner reports raw additions even when removal cancels them. In daemon-libp2p/src/main.rs PendingGains promotes over 65,536 distinct additions to a full sweep. TASK-413 covers repeated Bloom snapshots.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Before any fix, re-confirm SEC-20 against current HEAD and record the commit, reproduction steps and result. If stale or disproved, document the evidence and close without code changes.
+- [ ] #2 If confirmed, fix the root cause and add regression coverage. Send advancing exact deltas with the same 65,537 additions and removals. Check that unchanged holdings cause no invalidation or disk work, while real gains invalidate matching negatives.
+<!-- AC:END -->

@@ -1,0 +1,24 @@
+---
+id: TASK-441
+title: PERF-05 Filter unusable Mainline addresses before applying the discovery quota
+status: To Do
+assignee: []
+created_date: '2026-12-17T22:39:00Z'
+labels:
+  - performance
+  - performance-review
+dependencies: []
+priority: medium
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Static review of b9383f8. Re-confirm against current HEAD before fixing. mainline-rendezvous/src/lib.rs discover counts and truncates before daemon-libp2p/src/mainline_bootstrap.rs filters addresses. Invalid results can crowd out usable peers. Related TASK-427 and SEC-22.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Before any fix, re-confirm PERF-05 against current HEAD and record the commit, reproduction steps and result. If stale or disproved, document the evidence and close without code changes.
+- [ ] #2 If confirmed, fix the root cause and add regression coverage. Feed 64 unusable addresses followed by a usable peer in the same and separate batches. Find the usable peer while retaining bounded lookup time, memory and dial count.
+<!-- AC:END -->
