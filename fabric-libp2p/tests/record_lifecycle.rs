@@ -24,7 +24,10 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use fabric_libp2p::{Libp2pFabric, MAX_RECORD_TTL_SECS, Multiaddr, NodeConfig, PeerId};
+use fabric_libp2p::{
+    ANNOUNCE_SEQ_FILENAME, Libp2pFabric, MAX_RECORD_TTL_SECS, Multiaddr, NodeConfig, NodeError,
+    PROVIDER_FLOOR_FILENAME, PeerId, STATE_INITIALIZED_FILENAME,
+};
 use peer_fabric::{
     AdmitAllPublication, AnnounceBudget, AnnounceError, Blake3Digest, ContentKey, DiscoveryBudget,
     Lookup, NodeId, PeerFabric, ProviderRecord, PublicationEligibility, PublicationWitness,
@@ -274,34 +277,28 @@ async fn announce_rejects_a_zero_signature_record_before_reaching_the_dht() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn announce_fails_closed_when_the_sequence_cannot_be_persisted() {
-    // TASK-185 AC#3 BITE (save-before-publish, fail-closed): if the durably-allocated
-    // per-key sequence CANNOT be written, `announce` returns `AnnounceError::Persist` and
-    // does NOT publish - so a crash can never expose a record whose sequence is not on disk
-    // (the F3 rollback hazard). We force a persist failure by pointing the state dir UNDER a
-    // REGULAR FILE, so `create_dir_all` for the sequence file fails. No network is needed:
-    // the fail-closed check is BEFORE the DHT publish. Mutation: drop the fail-closed persist
-    // check in `announce` and this announce proceeds (to a publish/deadline) instead of
-    // returning `Persist` - the match below then panics.
     let _ = tracing_subscriber::fmt::try_init();
 
-    // A regular file that cannot serve as a directory parent for the sequence file.
-    let blocker = std::env::temp_dir().join(format!(
+    let state_dir = std::env::temp_dir().join(format!(
         "nix-p2p-persist-blocker-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
-    let _ = std::fs::remove_dir_all(&blocker);
-    std::fs::write(&blocker, b"not a directory").unwrap();
-    // state_dir's PARENT is a regular file -> any save's create_dir_all(parent) fails.
-    let state_dir = blocker.join("state");
+    let _ = std::fs::remove_dir_all(&state_dir);
 
     let fabric = Libp2pFabric::start_durable(
         NodeConfig::new([7u8; 32])
             .with_network_scope("persist-failclosed")
             .with_admit_all_publication(),
-        state_dir,
+        state_dir.clone(),
     )
-    .expect("fabric builds even with an unwritable state dir (load is best-effort)");
+    .expect("fabric acquires state_dir lock and starts");
+
+    // Block atomic rename onto announce-seq-v1.txt by placing a directory at that exact path
+    // (POSIX rename of a file over a directory fails with EISDIR).
+    let seq_path = state_dir.join(ANNOUNCE_SEQ_FILENAME);
+    let _ = std::fs::remove_file(&seq_path);
+    std::fs::create_dir(&seq_path).expect("directory blocker at seq path");
 
     // A valid, in-cap, self-serve record (seed 7 matches the node identity).
     let (_key, record) = signed_record(7, [0x55u8; 32], 1, 3600);
@@ -321,7 +318,158 @@ async fn announce_fails_closed_when_the_sequence_cannot_be_persisted() {
         ),
     }
 
-    let _ = std::fs::remove_file(&blocker);
+    drop(fabric);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdraw_fails_closed_before_publish_when_sequence_cannot_be_persisted() {
+    // Save-before-publish withdraw bite: announce seeds the key into the durable floor, then
+    // we make the sequence file unwritable (directory at target path). Calling withdraw MUST
+    // fail closed with AnnounceError::Persist BEFORE any DHT put_record (which on this
+    // peerless node would instead fail with AnnounceError::Unreachable).
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let state_dir = std::env::temp_dir().join(format!(
+        "nix-p2p-withdraw-persist-blocker-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    let fabric = Libp2pFabric::start_durable(
+        NodeConfig::new([8u8; 32])
+            .with_network_scope("withdraw-persist-failclosed")
+            .with_admit_all_publication(),
+        state_dir.clone(),
+    )
+    .expect("fabric acquires state_dir lock and starts");
+
+    let (key, record) = signed_record(8, [0x66u8; 32], 1, 3600);
+    // Announce persists seq 1 before attempting DHT publish (which fails/times out peerless).
+    let _ = fabric
+        .announcer()
+        .unwrap()
+        .announce(
+            &eligible(&record),
+            &AnnounceBudget::new(Duration::from_millis(300), 20),
+        )
+        .await;
+
+    // Now break persistence for the sequence file before withdrawing.
+    let seq_path = state_dir.join(ANNOUNCE_SEQ_FILENAME);
+    let _ = std::fs::remove_file(&seq_path);
+    std::fs::create_dir(&seq_path).expect("directory blocker at seq path");
+
+    let result = fabric.announcer().unwrap().withdraw(&key).await;
+    match result {
+        Err(AnnounceError::Persist(_)) => {}
+        other => panic!(
+            "withdraw whose tombstone sequence cannot be durably persisted must FAIL-CLOSED \
+             with AnnounceError::Persist before publishing, got: {other:?}"
+        ),
+    }
+
+    drop(fabric);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_durable_node_on_same_state_dir_fails_loud_until_first_drops() {
+    // Advisory lock bite: two durable fabrics must not share one state_dir. The second
+    // startup fails loud with NodeError::StateLock while the first is alive, and succeeds
+    // once the first drops and releases the lock.
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let state_dir = std::env::temp_dir().join(format!(
+        "nix-p2p-shared-state-dir-lock-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    let first = Libp2pFabric::start_durable(
+        NodeConfig::new([9u8; 32])
+            .with_network_scope("state-lock-bite")
+            .with_admit_all_publication(),
+        state_dir.clone(),
+    )
+    .expect("first durable node acquires state_dir lock");
+
+    let second = Libp2pFabric::start_durable(
+        NodeConfig::new([9u8; 32])
+            .with_network_scope("state-lock-bite")
+            .with_admit_all_publication(),
+        state_dir.clone(),
+    );
+    match second {
+        Err(NodeError::StateLock(why)) => assert!(
+            why.contains("already locked"),
+            "lock failure must explain contention, got: {why}"
+        ),
+        Ok(_) => panic!("second durable node on same state_dir must fail loud, not start"),
+        Err(other) => panic!("expected NodeError::StateLock, got: {other:?}"),
+    }
+
+    drop(first);
+
+    let restarted = Libp2pFabric::start_durable(
+        NodeConfig::new([9u8; 32])
+            .with_network_scope("state-lock-bite")
+            .with_admit_all_publication(),
+        state_dir.clone(),
+    )
+    .expect("restarted durable node succeeds once prior holder drops");
+    drop(restarted);
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_fabric_startup_fails_closed_when_any_initialized_sidecar_is_missing() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    for victim in [
+        ANNOUNCE_SEQ_FILENAME,
+        PROVIDER_FLOOR_FILENAME,
+        STATE_INITIALIZED_FILENAME,
+    ] {
+        let state_dir = std::env::temp_dir().join(format!(
+            "nix-p2p-init-marker-{victim}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        {
+            let first = Libp2pFabric::start_durable(
+                NodeConfig::new([10u8; 32])
+                    .with_network_scope("init-marker-bite")
+                    .with_admit_all_publication(),
+                state_dir.clone(),
+            )
+            .expect("first durable boot initializes marker and empty sidecars");
+            drop(first);
+        }
+
+        std::fs::remove_file(state_dir.join(victim)).expect("remove sidecar");
+
+        let restart = Libp2pFabric::start_durable(
+            NodeConfig::new([10u8; 32])
+                .with_network_scope("init-marker-bite")
+                .with_admit_all_publication(),
+            state_dir.clone(),
+        );
+        match restart {
+            Err(NodeError::StateInconsistent(why)) => assert!(
+                why.contains("INCONSISTENT") && why.contains(victim),
+                "expected inconsistency naming {victim}, got: {why}"
+            ),
+            Ok(_) => panic!("start_durable must fail closed when {victim} is deleted"),
+            Err(other) => panic!("expected NodeError::StateInconsistent, got: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -80,15 +80,33 @@ pub(crate) fn admit(
     assertion: ProviderAssertion,
     now: u64,
 ) -> Admitted {
-    // AC#4: bind the signed record's provider to the index entry it was fetched under -
-    // reject a peer that re-stored a THIRD party's record at its own composite key (index
-    // spoofing). The forward derivation (verifying key -> PeerId) is always available.
-    // Done BEFORE apply so a spoof never even reaches the durable floor.
+    // Bind the signed record's provider to the index entry it was fetched under:
+    // reject a peer that re-stored a third party's record at its own composite key.
+    // Checked before apply so a spoof never reaches the durable floor.
     if peer_id_of_provider(assertion.provider()) != Some(peer) {
         tracing::warn!(
             %peer, provider = %assertion.provider(),
             "record provider does not derive to the index PeerId; \
              rejecting (possible index spoof)"
+        );
+        return Admitted {
+            record: None,
+            floor_advanced: false,
+        };
+    }
+    // Consumer-side TTL cap: reject any assertion (positive record or withdrawal tombstone)
+    // whose remaining TTL exceeds MAX_RECORD_TTL_SECS. Expiry is inside the signed preimage,
+    // so clamping would invalidate the signature and break durable reload; rejecting ensures
+    // a malicious provider cannot mint a >24h record that outlives honest tombstones or an
+    // immortal tombstone that permanently pins a bounded floor slot.
+    let expiry = assertion.expiry();
+    if expiry > now.saturating_add(crate::announcer::MAX_RECORD_TTL_SECS) {
+        tracing::warn!(
+            %peer,
+            expiry,
+            now,
+            cap_secs = crate::announcer::MAX_RECORD_TTL_SECS,
+            "rejecting provider assertion whose TTL exceeds the consumer cap"
         );
         return Admitted {
             record: None,
@@ -686,5 +704,60 @@ mod tests {
                 .is_some(),
             "an idempotent refresh stays live"
         );
+    }
+
+    #[test]
+    fn admit_rejects_over_cap_ttl_for_provide_and_withdraw_but_accepts_exact_cap() {
+        let mut store = ProviderRecordSet::new();
+        let sk = signer(9);
+        let peer = peer_of(&sk);
+        let key = a_key();
+        let now = 1_000_000u64;
+        let cap = crate::announcer::MAX_RECORD_TTL_SECS;
+
+        // 1 second over the 24h cap: rejected without advancing the floor.
+        let over_cap_provide = admit(
+            &mut store,
+            peer,
+            signed_provide(&sk, key, 10, now + cap + 1),
+            now,
+        );
+        assert!(
+            over_cap_provide.record.is_none(),
+            "consumer must reject a positive record whose TTL exceeds MAX_RECORD_TTL_SECS"
+        );
+        assert!(
+            !over_cap_provide.floor_advanced,
+            "a rejected over-cap provide must not advance the floor"
+        );
+        assert_eq!(store.slot_count(), 0);
+
+        // Over-cap withdrawal tombstone is likewise rejected so an attacker cannot pin a slot
+        // with an immortal tombstone.
+        let over_cap_withdraw = admit(
+            &mut store,
+            peer,
+            signed_withdraw(&sk, key, 11, now + cap + 1),
+            now,
+        );
+        assert!(over_cap_withdraw.record.is_none());
+        assert!(
+            !over_cap_withdraw.floor_advanced,
+            "a rejected over-cap withdrawal must not advance the floor"
+        );
+        assert_eq!(store.slot_count(), 0);
+
+        // Exact boundary (expiry == now + MAX_RECORD_TTL_SECS) is admitted normally.
+        let at_cap = admit(
+            &mut store,
+            peer,
+            signed_provide(&sk, key, 1, now + cap),
+            now,
+        );
+        assert!(
+            at_cap.record.is_some(),
+            "a record expiring exactly at the TTL cap must be admitted"
+        );
+        assert!(at_cap.floor_advanced);
     }
 }

@@ -120,7 +120,9 @@ mod transport;
 
 pub use announcer::{Libp2pAvailabilityAnnouncer, MAX_RECORD_TTL_SECS};
 pub use directory::Libp2pProviderDirectory;
-pub use fabric::{ANNOUNCE_SEQ_FILENAME, Libp2pFabric, PROVIDER_FLOOR_FILENAME};
+pub use fabric::{
+    ANNOUNCE_SEQ_FILENAME, Libp2pFabric, PROVIDER_FLOOR_FILENAME, STATE_INITIALIZED_FILENAME,
+};
 pub use keys::{
     RelayHintDerivationError, VALUE_KEY_CONTEXT, node_id_of_peer_id,
     relay_hints_from_circuit_addresses,
@@ -136,6 +138,11 @@ pub use nar::{
     raw_nar_helper_authorized,
 };
 pub use nar_v4::NarV4WireAccounting;
+pub use persist::{
+    StateDirInit, check_state_dir_trichotomy, init_empty_floor_sidecars,
+    validate_floor_sidecar_headers, validate_state_initialized_marker,
+    write_state_initialized_marker,
+};
 pub use server::Libp2pServer;
 pub use swarm::{
     ConnPath, DEFAULT_KAD_QUERY_TIMEOUT, DEFAULT_LISTEN_READY_TIMEOUT, FetchOutcome, Node,

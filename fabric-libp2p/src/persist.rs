@@ -18,19 +18,195 @@
 //! from a read failure) and the durable caller ([`crate::floor_store::FloorStore`])
 //! fail-closes rather than silently restarting from an empty floor.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use peer_fabric::{
     ContentKey, NodeId, ProviderAssertion, SlotFloor, decode_provider_assertion,
     encode_provider_record,
 };
 
-/// The schema line every floor/sequence file opens with; a version bump lands old files
-/// on the SKIP path (unknown format -> start fresh), never a mis-parse.
+/// Advisory lock filename held inside a durable `state_dir` for the lifetime of a running node.
+pub const STATE_LOCK_FILENAME: &str = ".state.lock";
+
+/// Exclusive advisory lock on `<state_dir>/.state.lock` held for the lifetime of a durable node.
+/// Dropping the guard closes the file descriptor and releases the OS lock.
+pub struct StateDirLock {
+    _file: fs::File,
+}
+
+impl StateDirLock {
+    /// Ensure `state_dir` exists and acquire a non-blocking exclusive advisory lock on
+    /// `<state_dir>/.state.lock`. Fails loud if another live node already holds it.
+    pub fn acquire(state_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(state_dir)
+            .map_err(|e| format!("creating durable state dir {}: {e}", state_dir.display()))?;
+        let lock_path = state_dir.join(STATE_LOCK_FILENAME);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("opening state_dir lock {}: {e}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(StateDirLock { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(format!(
+                "durable state_dir {} is already locked by another running node ({}); \
+                 two nodes must not share one state_dir",
+                state_dir.display(),
+                lock_path.display()
+            )),
+            Err(fs::TryLockError::Error(e)) => Err(format!(
+                "acquiring advisory lock on {}: {e}",
+                lock_path.display()
+            )),
+        }
+    }
+}
+
+/// Schema header lines every durable state file opens with.
 const FLOOR_HEADER: &str = "# nix-p2p fabric-libp2p directory-floor v1";
 const SEQ_HEADER: &str = "# nix-p2p fabric-libp2p announce-seq v1";
+const STATE_INIT_HEADER: &str = "# nix-p2p fabric-libp2p state-initialized v1";
+
+/// Classification of a durable `state_dir` under the atomic initialization trichotomy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateDirInit {
+    /// None of the required durable files exist: genuine first boot.
+    Fresh,
+    /// All required durable files exist: initialized state dir ready to validate and load.
+    Initialized,
+}
+
+/// Enforce the durable `state_dir` initialization trichotomy over `required`:
+///   (a) all required files exist -> `Ok(StateDirInit::Initialized)`;
+///   (b) none of the required files exist -> `Ok(StateDirInit::Fresh)`;
+///   (c) any partial subset -> `Err(...)` naming the present and missing files (fail-closed).
+pub fn check_state_dir_trichotomy(
+    dir: &Path,
+    required: &[&'static str],
+) -> Result<StateDirInit, String> {
+    let mut present = Vec::new();
+    let mut missing = Vec::new();
+    for &name in required {
+        if dir.join(name).exists() {
+            present.push(name);
+        } else {
+            missing.push(name);
+        }
+    }
+    if present.is_empty() {
+        Ok(StateDirInit::Fresh)
+    } else if missing.is_empty() {
+        Ok(StateDirInit::Initialized)
+    } else {
+        Err(format!(
+            "libp2p state dir {} is INCONSISTENT: present={present:?}, missing={missing:?}. \
+             Partial state loss can silently rekey this node or roll back its monotonic \
+             anti-rollback/sequence floors. Refusing to start: restore the missing file(s), \
+             or wipe the state dir to start fresh.",
+            dir.display()
+        ))
+    }
+}
+
+/// Eagerly write valid empty `announce-seq-v1.txt` and `provider-floor-v1.txt` sidecars at
+/// first boot so subsequent boots can distinguish genuine first boot from partial deletion.
+pub fn init_empty_floor_sidecars(dir: &Path) -> Result<(), String> {
+    save_seqs_checked(&dir.join(crate::ANNOUNCE_SEQ_FILENAME), &[]).map_err(|e| {
+        format!(
+            "initializing durable sequence file in {}: {e}",
+            dir.display()
+        )
+    })?;
+    save_floors(&dir.join(crate::PROVIDER_FLOOR_FILENAME), &[]).map_err(|e| {
+        format!(
+            "initializing durable provider-floor file in {}: {e}",
+            dir.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Atomically write the eager `state-initialized-v1` commit marker last during first boot,
+/// fsyncing the marker, `dir`, and `dir`'s parent directory so first-time directory creation
+/// is durable across power loss.
+pub fn write_state_initialized_marker(dir: &Path) -> Result<(), String> {
+    let marker_path = dir.join(crate::STATE_INITIALIZED_FILENAME);
+    let mut text = String::from(STATE_INIT_HEADER);
+    text.push('\n');
+    write_atomic(&marker_path, &text).map_err(|e| {
+        format!(
+            "writing durable state-initialized marker {}: {e}",
+            marker_path.display()
+        )
+    })?;
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fsync_dir(parent).map_err(|e| {
+            format!(
+                "fsyncing parent of durable state dir {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Verify that `state-initialized-v1` exists, is readable, and carries the expected header.
+pub fn validate_state_initialized_marker(dir: &Path) -> Result<(), String> {
+    let marker_path = dir.join(crate::STATE_INITIALIZED_FILENAME);
+    let text = fs::read_to_string(&marker_path).map_err(|e| {
+        format!(
+            "reading durable state-initialized marker {}: {e}",
+            marker_path.display()
+        )
+    })?;
+    match text.lines().next() {
+        Some(STATE_INIT_HEADER) => Ok(()),
+        other => Err(format!(
+            "durable state-initialized marker {} is malformed (header={other:?})",
+            marker_path.display()
+        )),
+    }
+}
+
+/// Verify that both durable floor/sequence sidecars are readable and carry valid headers.
+pub fn validate_floor_sidecar_headers(dir: &Path) -> Result<(), String> {
+    let seq_path = dir.join(crate::ANNOUNCE_SEQ_FILENAME);
+    let seq_text = fs::read_to_string(&seq_path).map_err(|e| {
+        format!(
+            "reading durable announce-seq file {}: {e}",
+            seq_path.display()
+        )
+    })?;
+    if seq_text.lines().next() != Some(SEQ_HEADER) {
+        return Err(format!(
+            "durable announce-seq file {} has an invalid or corrupt header",
+            seq_path.display()
+        ));
+    }
+
+    let floor_path = dir.join(crate::PROVIDER_FLOOR_FILENAME);
+    let floor_text = fs::read_to_string(&floor_path).map_err(|e| {
+        format!(
+            "reading durable provider-floor file {}: {e}",
+            floor_path.display()
+        )
+    })?;
+    if floor_text.lines().next() != Some(FLOOR_HEADER) {
+        return Err(format!(
+            "durable provider-floor file {} has an invalid or corrupt header",
+            floor_path.display()
+        ));
+    }
+    Ok(())
+}
 
 /// Lowercase-hex encode (the same canonical form the seam's identities use).
 fn to_hex(bytes: &[u8]) -> String {
@@ -64,45 +240,62 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
     from_hex(s)?.try_into().ok()
 }
 
-/// Atomically replace `path`'s contents with `text` (write a sibling temp, then rename).
-/// A rename within a directory is atomic on POSIX, so a reader/crash sees either the old
-/// or the new file, never a partial one.
-///
-/// DURABILITY (TASK-185, AC#3): after the rename we fsync the CONTAINING DIRECTORY. A POSIX
-/// rename is not guaranteed persisted until the directory entry itself is fsynced, so
-/// without this a crash right after a successful `announce` could lose the just-persisted
-/// sequence even though this function returned `Ok` - reopening exactly the post-restart
-/// rollback window the durable floor exists to close. The temp file's own contents are
-/// fsynced (`sync_all`) before the rename, so the rename can only ever expose fully-written
-/// bytes.
-///
-/// CONCURRENCY: this function is a SINGLE atomic write (temp + rename); it is NOT itself a
-/// serialized snapshot+write. If a caller took its snapshot under one lock and then called
-/// `write_atomic` OUTSIDE it, two concurrent savers could race the `rename` - a writer holding an
-/// OLDER snapshot could land AFTER a newer one and DROP the newer key's durable advance, a
-/// lost-update / restart-rollback even though its save returned `Ok`. That is exactly the hazard the
-/// periodic seed re-sign (TASK-285) introduced by making concurrent savers real (re-sign + the
-/// detached announce-after-fetch dispatch + the initial announce). It is CLOSED at the caller: the
-/// announcer's [`crate::announcer::DurableSeqFloor`] holds a persistence mutex across BOTH its
-/// snapshot AND this write, so the snapshot+rename is one serialized critical section and no save can
-/// clobber a newer one (TASK-285 HIGH-1, subsuming TASK-188's serialized-save portion; the
-/// shared-`state_dir` cross-process advisory lock stays TASK-188). `write_atomic` keeps only its own
-/// guarantee: a reader/crash sees either the whole old file or the whole new one, never a torn write.
+/// Build a unique sibling temp path in the same directory as `path` so concurrent writes
+/// never collide on a shared `.tmp` filename.
+fn unique_temp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// Fsync a directory entry so renames/creations inside it are durable across power loss.
+fn fsync_dir(dir: &Path) -> std::io::Result<()> {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    fs::File::open(target)?.sync_all()
+}
+
+/// Atomically replace `path`'s contents with `text` (write a unique sibling temp, fsync it,
+/// rename into place, then fsync the containing directory). A rename within a directory is
+/// atomic on POSIX, so a reader/crash sees either the whole old file or the whole new file,
+/// never a torn write, and distinct per-write temp names prevent concurrent writers from
+/// clobbering each other's temp file.
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let parent = path.parent();
-    if let Some(parent) = parent {
+    if let Some(parent) = parent
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp)?;
+    let tmp = unique_temp_path(path);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path)?;
-    // fsync the parent directory so the rename (the file's new identity) is itself durable.
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    // Fsync the parent directory so the rename (the file's new identity) is itself durable.
     if let Some(parent) = parent {
-        fs::File::open(parent)?.sync_all()?;
+        fsync_dir(parent)?;
     }
     Ok(())
 }
@@ -151,19 +344,20 @@ pub fn serialize_floors(floors: &[(ContentKey, NodeId, SlotFloor)]) -> String {
     out
 }
 
-/// Parse the durable text form back into floors. Skips (with a warning) any line that is
-/// malformed, unknown, or - for an Active line - fails the FROZEN decode, so a poisoned
-/// line degrades only its own slot. `now` gates the reload of active records at the
-/// codec's expiry check; pass `0` to reload every non-degenerate record (the store's own
-/// TTL sweep drops any that are already expired).
-pub fn deserialize_floors(text: &str) -> Vec<(ContentKey, NodeId, SlotFloor)> {
+/// Parse the durable text form back into floors. Fails closed (`Err`) on an unknown or
+/// corrupt header line so a damaged file never silently empties the anti-rollback floor.
+/// Individual malformed data lines are logged and skipped so one bad line degrades only
+/// its own slot.
+pub fn deserialize_floors(text: &str) -> std::io::Result<Vec<(ContentKey, NodeId, SlotFloor)>> {
     let mut out = Vec::new();
     let mut lines = text.lines();
     match lines.next() {
         Some(FLOOR_HEADER) => {}
         other => {
-            tracing::warn!(?other, "unknown provider-floor header; ignoring the file");
-            return out;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown or corrupt provider-floor header: {other:?}"),
+            ));
         }
     }
     for line in lines {
@@ -175,7 +369,7 @@ pub fn deserialize_floors(text: &str) -> Vec<(ContentKey, NodeId, SlotFloor)> {
             None => tracing::warn!(line, "skipping malformed provider-floor line"),
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_floor_line(line: &str) -> Option<(ContentKey, NodeId, SlotFloor)> {
@@ -222,15 +416,13 @@ pub fn save_floors(path: &Path, floors: &[(ContentKey, NodeId, SlotFloor)]) -> s
     write_atomic(path, &serialize_floors(floors))
 }
 
-/// Load floors from `path`. An ABSENT file is first creation - `Ok` with an empty floor
-/// (and a schema-version bump lands there too, via the unknown-header SKIP path, never a
-/// mis-parse). Any OTHER read failure (unreadable, or non-UTF-8 bytes on disk) is a floor
-/// the consumer CANNOT establish, so it is PROPAGATED: a durable caller must not silently
-/// accept an empty floor that reopens the restart rollback window this module exists to
-/// close.
+/// Load floors from `path`. An ABSENT file is first creation - `Ok` with an empty floor.
+/// Any OTHER read or header error (unreadable, non-UTF-8 bytes, or corrupt header) is
+/// PROPAGATED so a durable caller fails closed rather than silently restarting from an
+/// empty floor.
 pub fn load_floors(path: &Path) -> std::io::Result<Vec<(ContentKey, NodeId, SlotFloor)>> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(deserialize_floors(&text)),
+        Ok(text) => deserialize_floors(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(why) => Err(why),
     }
@@ -255,15 +447,18 @@ pub fn serialize_seqs(seqs: &[(ContentKey, u64, u64)]) -> String {
     out
 }
 
-/// Parse the announcer's per-key `(sequence, expiry)` floor. Skips malformed lines.
-pub fn deserialize_seqs(text: &str) -> Vec<(ContentKey, u64, u64)> {
+/// Parse the announcer's per-key `(sequence, expiry)` floor. Fails closed (`Err`) on an
+/// unknown or corrupt header line; skips individual malformed data lines with a warning.
+pub fn deserialize_seqs(text: &str) -> std::io::Result<Vec<(ContentKey, u64, u64)>> {
     let mut out = Vec::new();
     let mut lines = text.lines();
     match lines.next() {
         Some(SEQ_HEADER) => {}
         other => {
-            tracing::warn!(?other, "unknown announce-seq header; ignoring the file");
-            return out;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown or corrupt announce-seq header: {other:?}"),
+            ));
         }
     }
     for line in lines {
@@ -275,7 +470,7 @@ pub fn deserialize_seqs(text: &str) -> Vec<(ContentKey, u64, u64)> {
             None => tracing::warn!(line, "skipping malformed announce-seq line"),
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_seq_line(line: &str) -> Option<(ContentKey, u64, u64)> {
@@ -289,33 +484,95 @@ fn parse_seq_line(line: &str) -> Option<(ContentKey, u64, u64)> {
     Some((key, sequence, expiry))
 }
 
-/// Persist the announcer's per-key sequence floor to `path` (atomic; errors logged).
-pub fn save_seqs(path: &Path, seqs: &[(ContentKey, u64, u64)]) {
-    let text = serialize_seqs(seqs);
-    if let Err(why) = write_atomic(path, &text) {
-        tracing::error!(%why, path = %path.display(), "could not persist announce sequence");
-    }
-}
-
-/// Persist the announcer's per-key sequence floor to `path`, PROPAGATING any I/O error
-/// (TASK-185, AC#3). The announce path uses THIS - not the logging [`save_seqs`] - so a save
-/// failure can FAIL-CLOSED the announce (no DHT publish) rather than silently degrading to
-/// non-durable. Includes the parent-dir fsync of [`write_atomic`], so on `Ok` the sequence
-/// is durably on disk before the caller publishes.
+/// Persist the announcer's per-key sequence floor to `path`, PROPAGATING any I/O error.
+/// Both announce and withdraw use this fail-closed path (save-before-publish) so a save
+/// failure refuses the DHT publish rather than silently degrading to non-durable. Includes
+/// the parent-dir fsync of [`write_atomic`], so on `Ok` the sequence is durably on disk.
 pub fn save_seqs_checked(path: &Path, seqs: &[(ContentKey, u64, u64)]) -> std::io::Result<()> {
     write_atomic(path, &serialize_seqs(seqs))
 }
 
-/// Load the announcer's per-key sequence floor (absent/error -> empty).
-pub fn load_seqs(path: &Path) -> Vec<(ContentKey, u64, u64)> {
-    match fs::read_to_string(path) {
-        Ok(text) => deserialize_seqs(&text),
+/// Sweep expired sequence entries (`expiry <= now`), deduplicate by key keeping the highest
+/// monotonic `(sequence, expiry)`, and enforce `cap` so an oversized file on disk cannot
+/// bypass the in-session bound at startup.
+pub fn sweep_and_cap_seqs(
+    entries: Vec<(ContentKey, u64, u64)>,
+    now: u64,
+    cap: usize,
+) -> Vec<(ContentKey, u64, u64)> {
+    let cap = cap.max(1);
+    let mut dedup: HashMap<ContentKey, (u64, u64)> = HashMap::new();
+    for (key, sequence, expiry) in entries {
+        if expiry <= now {
+            continue;
+        }
+        dedup
+            .entry(key)
+            .and_modify(|cur| {
+                if sequence > cur.0 || (sequence == cur.0 && expiry > cur.1) {
+                    *cur = (sequence, expiry);
+                }
+            })
+            .or_insert((sequence, expiry));
+    }
+    let mut live: Vec<(ContentKey, u64, u64)> = dedup
+        .into_iter()
+        .map(|(k, (seq, exp))| (k, seq, exp))
+        .collect();
+    if live.len() > cap {
+        let dropped = live.len() - cap;
+        tracing::warn!(
+            total = live.len(),
+            cap,
+            dropped,
+            "durable announce-seq file exceeded entry cap on reload; retaining longest-lived entries"
+        );
+        live.sort_unstable_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+        });
+        live.truncate(cap);
+    }
+    live
+}
+
+/// Load the announcer's per-key sequence floor with explicit `now` and `cap` for TTL sweep
+/// and startup bound enforcement. Propagates read/header errors (fail-closed) while treating
+/// an absent file as an empty floor.
+pub fn load_seqs_checked(
+    path: &Path,
+    now: u64,
+    cap: usize,
+) -> std::io::Result<Vec<(ContentKey, u64, u64)>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(text) => deserialize_seqs(&text)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(why) => return Err(why),
+    };
+    Ok(sweep_and_cap_seqs(raw, now, cap))
+}
+
+/// Load the announcer's per-key sequence floor with explicit `now` and `cap` for TTL sweep
+/// and startup bound enforcement.
+pub fn load_seqs_bounded(path: &Path, now: u64, cap: usize) -> Vec<(ContentKey, u64, u64)> {
+    match load_seqs_checked(path, now, cap) {
+        Ok(entries) => entries,
         Err(why) => {
-            tracing::error!(%why, path = %path.display(), "could not read announce sequence; starting fresh");
+            tracing::error!(%why, path = %path.display(), "could not read announce sequence");
             Vec::new()
         }
     }
+}
+
+/// Load the announcer's per-key sequence floor, sweeping expired entries and enforcing
+/// [`crate::floor_store::DEFAULT_STORE_CAP`] at startup.
+pub fn load_seqs(path: &Path) -> Vec<(ContentKey, u64, u64)> {
+    load_seqs_bounded(
+        path,
+        crate::unix_now(),
+        crate::floor_store::DEFAULT_STORE_CAP,
+    )
 }
 
 #[cfg(test)]
@@ -343,13 +600,10 @@ mod tests {
 
     #[test]
     fn active_floor_round_trips_through_the_frozen_wire() {
-        // BITE: an active floor serialized and re-parsed yields the SAME record (frozen
-        // wire, signature re-verified). Corrupt one hex nibble and the decode fails, so
-        // the line is skipped - the round-trip loses the slot.
         let (key, provider, record) = a_record(9, 5, 1_000_000);
         let floors = vec![(key, provider, SlotFloor::Active(record.clone()))];
         let text = serialize_floors(&floors);
-        let back = deserialize_floors(&text);
+        let back = deserialize_floors(&text).expect("valid floor header");
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].0, key);
         assert_eq!(back[0].1, provider);
@@ -368,7 +622,7 @@ mod tests {
             },
         )];
         let text = serialize_floors(&floors);
-        let back = deserialize_floors(&text);
+        let back = deserialize_floors(&text).expect("valid floor header");
         assert_eq!(back.len(), 1);
         assert_eq!(
             back[0].2,
@@ -381,25 +635,148 @@ mod tests {
 
     #[test]
     fn a_corrupt_line_is_skipped_not_fatal() {
-        // A good line, a garbage line, and an unknown-kind line: only the good one loads.
         let (key, provider, record) = a_record(11, 3, 1_000_000);
         let mut text = serialize_floors(&[(key, provider, SlotFloor::Active(record))]);
         text.push_str("Z not a real line\n");
         text.push_str("A deadbeef zzzz\n");
-        assert_eq!(deserialize_floors(&text).len(), 1);
+        assert_eq!(deserialize_floors(&text).expect("valid header").len(), 1);
     }
 
     #[test]
     fn seq_floor_round_trips() {
         let key = ContentKey::derive_from_signed_nar_hash(&[3; 32]);
         let text = serialize_seqs(&[(key, 12, 9_999)]);
-        let back = deserialize_seqs(&text);
+        let back = deserialize_seqs(&text).expect("valid seq header");
         assert_eq!(back, vec![(key, 12, 9_999)]);
     }
 
     #[test]
-    fn unknown_header_is_ignored() {
-        assert!(deserialize_floors("garbage header\nA x y\n").is_empty());
-        assert!(deserialize_seqs("garbage\nx 1 2\n").is_empty());
+    fn unknown_header_fails_closed() {
+        assert!(deserialize_floors("garbage header\nA x y\n").is_err());
+        assert!(deserialize_seqs("garbage\nx 1 2\n").is_err());
+    }
+
+    #[test]
+    fn unique_temp_path_differs_per_write_and_concurrent_writes_never_clobber() {
+        let dir = std::env::temp_dir().join(format!(
+            "nix-p2p-atomic-unique-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("announce-seq-v1.txt");
+
+        let t1 = unique_temp_path(&target);
+        let t2 = unique_temp_path(&target);
+        assert_ne!(t1, t2, "each write must allocate a distinct temp filename");
+        assert_eq!(t1.parent(), Some(dir.as_path()));
+        assert_eq!(t2.parent(), Some(dir.as_path()));
+
+        let handles: Vec<_> = (0..8u64)
+            .map(|worker| {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25u64 {
+                        let key = ContentKey::from_bytes([worker as u8; 32]);
+                        let payload = serialize_seqs(&[(key, i + 1, 10_000)]);
+                        write_atomic(&target, &payload)
+                            .expect("concurrent write_atomic must not collide on temp file");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("writer thread joined");
+        }
+        let final_text = fs::read_to_string(&target).expect("target file exists");
+        let parsed = deserialize_seqs(&final_text).expect("valid seq header");
+        assert_eq!(
+            parsed.len(),
+            1,
+            "final file must be a whole, valid snapshot"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_dir_lock_fails_loud_while_held_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "nix-p2p-state-lock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let guard = StateDirLock::acquire(&dir).expect("first lock acquisition succeeds");
+        assert!(
+            dir.join(STATE_LOCK_FILENAME).exists(),
+            "lock file is created under state_dir"
+        );
+        let err = StateDirLock::acquire(&dir)
+            .err()
+            .expect("second concurrent lock acquisition on same state_dir must fail loud");
+        assert!(
+            err.contains("already locked"),
+            "error must clearly report lock contention, got: {err}"
+        );
+
+        drop(guard);
+        let _reacquired =
+            StateDirLock::acquire(&dir).expect("lock can be reacquired after prior holder drops");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_seqs_bounded_sweeps_expired_deduplicates_and_enforces_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "nix-p2p-seq-bound-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("announce-seq-v1.txt");
+
+        let now = 1_000u64;
+        let mut entries = Vec::new();
+        // 5 expired entries that must be swept on reload.
+        for i in 0..5u8 {
+            entries.push((ContentKey::from_bytes([i; 32]), 10, now - u64::from(i)));
+        }
+        // 8 live entries exceeding cap=4, plus a lower-seq duplicate for one key.
+        for i in 10..18u8 {
+            entries.push((
+                ContentKey::from_bytes([i; 32]),
+                u64::from(i),
+                now + u64::from(i) * 100,
+            ));
+        }
+        // Stale duplicate for key 17 with lower sequence: must NOT regress seq 17 -> 2.
+        entries.push((ContentKey::from_bytes([17u8; 32]), 2, now + 9_999));
+
+        save_seqs_checked(&path, &entries).unwrap();
+        let loaded = load_seqs_bounded(&path, now, 4);
+        assert_eq!(
+            loaded.len(),
+            4,
+            "oversized announce-seq file must be capped at startup"
+        );
+        assert!(
+            loaded.iter().all(|(_, _, exp)| *exp > now),
+            "no expired sequence entry may survive reload"
+        );
+        let key17 = loaded
+            .iter()
+            .find(|(k, _, _)| *k == ContentKey::from_bytes([17u8; 32]))
+            .expect("longest-lived live key 17 retained");
+        assert_eq!(
+            key17.1, 17,
+            "duplicate lower-sequence line must not regress the higher floor"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

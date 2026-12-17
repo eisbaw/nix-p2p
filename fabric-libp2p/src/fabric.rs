@@ -24,6 +24,11 @@ use crate::directory::Libp2pProviderDirectory;
 use crate::keys::{RelayHintDerivationError, relay_hints_from_circuit_addresses};
 use crate::locator::Libp2pNodeLocator;
 use crate::nar::Libp2pNarSupplier;
+use crate::persist::{
+    StateDirInit, StateDirLock, check_state_dir_trichotomy, init_empty_floor_sidecars,
+    validate_floor_sidecar_headers, validate_state_initialized_marker,
+    write_state_initialized_marker,
+};
 use crate::server::Libp2pServer;
 use crate::swarm::{Node, NodeConfig, NodeError, SwarmHandle};
 use crate::transport::{LegacyIrohTagLibp2pAdapter, Libp2pTransport};
@@ -71,13 +76,14 @@ where
     }
 }
 
-/// The durable sidecar filenames a fabric writes under its `state_dir` (TASK-185). Exposed as
-/// the SINGLE SOURCE for these names so the composition root can enforce STATE-DIR CONSISTENCY
-/// (a floor/sequence file present without its identity sidecar is corruption, not a first
-/// boot) without re-hardcoding the strings and drifting from what the fabric actually writes.
+/// The durable sidecar filenames a fabric writes under its `state_dir`. Exposed as the
+/// single source for these names so the composition root and fabric enforce the same
+/// atomic-initialization trichotomy without string drift.
 pub const PROVIDER_FLOOR_FILENAME: &str = "provider-floor-v1.txt";
 /// See [`PROVIDER_FLOOR_FILENAME`].
 pub const ANNOUNCE_SEQ_FILENAME: &str = "announce-seq-v1.txt";
+/// Eager commit marker written last on genuine first boot once all durable files exist.
+pub const STATE_INITIALIZED_FILENAME: &str = "state-initialized-v1";
 
 /// The libp2p [`PeerFabric`]. Holds the running [`Node`] (its worker stays alive as
 /// long as the fabric does) and the kad-backed capabilities.
@@ -108,6 +114,9 @@ pub struct Libp2pFabric {
     /// production group (RAII cancellation-safety; TASK-193). `None` for a pure consumer.
     _serve_supervisor: Option<TaskSupervisor>,
     _node: Node,
+    /// Exclusive advisory lock on `<state_dir>/.state.lock` held for the lifetime of a durable
+    /// fabric. Declared after `_node` so the swarm worker stops before the lock releases.
+    _state_lock: Option<StateDirLock>,
 }
 
 impl Libp2pFabric {
@@ -175,6 +184,47 @@ impl Libp2pFabric {
         supplier: Option<Arc<dyn Libp2pNarSupplier>>,
         state_dir: Option<PathBuf>,
     ) -> Result<Libp2pFabric, NodeError> {
+        // Acquire the cross-process advisory lock BEFORE spawning the swarm or touching
+        // durable state files, so two nodes sharing one state_dir fail loud at startup.
+        // Then enforce the durable initialization trichotomy:
+        //   (a) marker + all fabric sidecars present and valid -> load;
+        //   (b) none present (and no orphaned identity file) -> genuine first boot;
+        //   (c) any partial/inconsistent subset -> fail closed naming the inconsistency.
+        let state_lock = match &state_dir {
+            Some(dir) => {
+                let lock = StateDirLock::acquire(dir).map_err(NodeError::StateLock)?;
+                let required = [
+                    STATE_INITIALIZED_FILENAME,
+                    ANNOUNCE_SEQ_FILENAME,
+                    PROVIDER_FLOOR_FILENAME,
+                ];
+                match check_state_dir_trichotomy(dir, &required)
+                    .map_err(NodeError::StateInconsistent)?
+                {
+                    StateDirInit::Fresh => {
+                        if dir.join("identity-seed-v1").exists() {
+                            return Err(NodeError::StateInconsistent(format!(
+                                "libp2p state dir {} is INCONSISTENT: identity-seed-v1 exists \
+                                 but {STATE_INITIALIZED_FILENAME}, {ANNOUNCE_SEQ_FILENAME}, and \
+                                 {PROVIDER_FLOOR_FILENAME} are missing",
+                                dir.display()
+                            )));
+                        }
+                        init_empty_floor_sidecars(dir).map_err(NodeError::StateInconsistent)?;
+                        write_state_initialized_marker(dir)
+                            .map_err(NodeError::StateInconsistent)?;
+                    }
+                    StateDirInit::Initialized => {
+                        validate_state_initialized_marker(dir)
+                            .map_err(NodeError::StateInconsistent)?;
+                        validate_floor_sidecar_headers(dir)
+                            .map_err(NodeError::StateInconsistent)?;
+                    }
+                }
+                Some(lock)
+            }
+            None => None,
+        };
         // The node identity IS the record-signing secret (self-serve v1). Capture it
         // BEFORE `Node::start` consumes `config`, so the announcer can sign its own
         // withdrawal tombstones (TASK-152, AC#1) with the same key `node_id` derives from.
@@ -319,6 +369,7 @@ impl Libp2pFabric {
             provider_server,
             _serve_supervisor: serve_supervisor,
             _node: node,
+            _state_lock: state_lock,
         })
     }
 

@@ -4150,12 +4150,20 @@ impl NodeConfig {
 pub enum NodeError {
     /// The transport/swarm could not be constructed.
     Build(String),
+    /// The durable `state_dir` advisory lock could not be acquired (e.g. another node holds it).
+    StateLock(String),
+    /// The durable `state_dir` failed initialization-marker or sidecar consistency checks.
+    StateInconsistent(String),
 }
 
 impl std::fmt::Display for NodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NodeError::Build(why) => write!(f, "libp2p swarm build failed: {why}"),
+            NodeError::StateLock(why) => write!(f, "durable state_dir lock failed: {why}"),
+            NodeError::StateInconsistent(why) => {
+                write!(f, "durable state_dir is inconsistent or unreadable: {why}")
+            }
         }
     }
 }
