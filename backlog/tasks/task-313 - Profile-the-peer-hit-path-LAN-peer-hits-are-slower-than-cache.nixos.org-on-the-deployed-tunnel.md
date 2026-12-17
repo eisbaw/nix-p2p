@@ -3,10 +3,10 @@ id: TASK-313
 title: >-
   Profile the peer-hit path: LAN peer hits are slower than cache.nixos.org on
   the deployed tunnel
-status: To Do
+status: In Progress
 assignee: []
 created_date: 2026-10-07 05:18
-updated_date: '2026-12-16T17:02:00Z'
+updated_date: '2026-12-17T03:20:00Z'
 labels:
   - performance
   - lan
@@ -44,4 +44,6 @@ Goal: a hit should never be slower than the CDN on a link at least as fast as th
 
 <!-- SECTION:NOTES:BEGIN -->
 2026-12-16: AC#1 effectively satisfied by log-based attribution (no code change needed) - the boundary timings already present in the logs isolated the warm hiccup to a decline->kad-recovery hole; see TASK-311 notes for the chain. AC#2: docs/profiling.md still needs the breakdown write-up; the dominant cost identified is the ~250ms kad get_providers on decline recovery (not lookup/dial/compress/transfer, which read 1-18ms each).
+
+Landed at 7615221 (merge of a095aa7): (1) eliminated redundant Pass-2 nix-store --dump spawn for bounded process-backed NARs (declared_size <= INLINE_PASS1_BUFFER_MAX = 4 MiB, lazy BoundedCaptureReader capped at declared_size; >4 MiB keeps bounded-RAM two-pass streaming; bite-proven spawn count=1 for <=4 MiB and 2 for >threshold); (2) added integer-ms peer-hit phase tracing (provider pass1_ms, encode_transfer_ms, single_pass; consumer lookup_ms, dial_and_headers_ms, body_ms). All gates green (92 suites/1383 passed, 7/7 Kani, fuzz-check, check-proptest, check-no-floats). just lan-overhead PASSES all 4 arms with every nix-p2p arm faster than direct both cold and warm (unreachable@0 669/685 cold & 305/320 warm; healthy@0 469/685 & 223/320; full@0 169/685 & 74/320). Remaining for full TASK-313 closure: re-run two-host tunnel profiling + update docs/profiling.md once nuc7/t460s are rebuilt.
 <!-- SECTION:NOTES:END -->
