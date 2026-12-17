@@ -2446,7 +2446,7 @@ const FAST_LAN_SRTT_MAX: Duration = Duration::from_millis(5);
 /// long enough for a fast LAN peer holding a path in `/nix/store` to finish
 /// on-demand admission and serve the NAR over LAN, while still delegating 404
 /// quickly to Nix's warm upstream pool if the peer does not answer.
-const FAST_LAN_PUBLIC_WINDOW: Duration = Duration::from_millis(60);
+const FAST_LAN_PUBLIC_WINDOW: Duration = Duration::from_millis(25);
 
 /// Fast local-LAN public path: take a valid `Use` LAN answer inside `window`; otherwise
 /// delegate 404 so Nix fetches from its own warm upstream pool.
