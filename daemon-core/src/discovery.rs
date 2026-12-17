@@ -1226,6 +1226,7 @@ impl Discovery for DirectDiscovery {
 /// resolves on) AND the exact upstream token (which the HTTP secondary fetches on),
 /// so no key rewriting is needed at the fallback boundary.
 pub struct FallbackNarSource {
+    diagnostics: bool,
     primary: Arc<dyn NarSource>,
     secondary: Arc<dyn NarSource>,
     /// The runtime metrics registry (TASK-240 AC#5). The SINGLE serve-source boundary for the
@@ -1241,8 +1242,14 @@ impl FallbackNarSource {
         Self {
             primary,
             secondary,
+            diagnostics: false,
             metrics: None,
         }
+    }
+
+    pub(crate) fn with_diagnostics(mut self, diagnostics: bool) -> Self {
+        self.diagnostics = diagnostics;
+        self
     }
 
     /// Attach the runtime metrics registry so an upstream fallback records a `hit_upstream` serve
@@ -1304,7 +1311,11 @@ impl NarSource for FallbackNarSource {
                         if transport.compression == crate::source::NarCompression::Raw
                 );
                 if raw_key {
-                    eprintln!("daemon: p2p miss ({err}); falling back to upstream");
+                    if self.diagnostics {
+                        eprintln!("daemon: p2p miss ({err}); falling back to upstream");
+                    } else {
+                        eprintln!("daemon: p2p miss (redacted); falling back to upstream");
+                    }
                 }
                 // Forward the budget MINUS what the primary attempt consumed. `None`
                 // (chain entry) stays `None` so the secondary seeds from its own

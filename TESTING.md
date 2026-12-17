@@ -347,11 +347,12 @@ HTTP status/bytes) and the testproxy — never daemon self-narration.
 Each cell contrasts against a fault-off baseline (so a cell that could
 not tell faulted from clean is not a passing cell): mode 1 latency
 (sub-timeout) stays 200; mode 2 HTTP-503 forwards verbatim; modes 3/7
-(reset, unreachable) become a fast clean **502**; mode 4 truncate yields
-a short body (Content-Length full, bytes fewer); mode 5 corrupt yields
-same-length different bytes (the daemon does **not** mask corruption —
-Nix is the arbiter, proven separately by the real-build
-`chain-corrupt-bite`); mode 6 wrong-narinfo forwards mutated metadata.
+(reset, unreachable) become a fast clean **502**; modes 4 and 5 inject truncation and corruption.
+Both must leave an incomplete transfer with the original Content-Length.
+The verifier withholds the final chunk, which may contain the entire body.
+The proxy must record one injection per depth. `chain-corrupt-bite` checks
+the daemon’s hash rejection and `corrupt-nar` also verifies Nix’s rejection
+directly against the origin. In mode 6 wrong-narinfo forwards mutated metadata.
 Mode 8 (throttle) paces NAR egress; Mode 9 (`hold_nar_at_bytes`) stops one NAR
 stream at a byte offset until the fault is cleared so mid-NAR kill/freeze cases
 land mid-body however loaded the host is; Mode 10 (`hold_narinfo`) holds one

@@ -3208,6 +3208,15 @@ async fn main() -> ExitCode {
         Arc::new(move |hash: &str| handle.lan_holdings().known_custom_store(hash))
             as daemon_core::raw_fallback::KnownCustom
     });
+    // Raw requests also need the upstream file descriptor. Reuse the same
+    // cached upstream narinfo as the frontend, including for Compression: none.
+    // A LAN-combined cache can instead contain a peer's raw URL, which cannot
+    // describe the upstream file. Keep that lookup strictly upstream-only.
+    let file_narinfo: Arc<dyn NarinfoSource> = if cfg.lan_trusted_public_keys.is_empty() {
+        narinfo.clone()
+    } else {
+        upstream.clone()
+    };
     let run_cfg = RunConfig {
         listener,
         upstream: nar_upstream,
@@ -3240,7 +3249,7 @@ async fn main() -> ExitCode {
         observability: Some(observability),
         admin_listener,
         upstream_files: Some(daemon_core::raw_fallback::UpstreamFiles {
-            narinfo: upstream.clone() as Arc<dyn NarinfoSource>,
+            narinfo: file_narinfo,
             nar: upstream.clone() as Arc<dyn NarSource>,
             known_custom,
         }),

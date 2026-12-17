@@ -2244,6 +2244,7 @@ class Libp2pNetnsTopology:
                 self.IP_CONSUMER,
                 self.ctx.image,
                 "/bin/daemon-libp2p",
+                "--diagnostics",  # Distinguish resolution failure from discovery miss.
                 "--listen",
                 f"0.0.0.0:{DAEMON_PORT}",
                 "--upstream",
@@ -4913,8 +4914,8 @@ def scenario_corrupt_nar(ctx: Ctx, expect) -> None:
     CONTENT corruption. Serves `lib` with a pristine, validly signed narinfo but
     a NAR whose content bytes are corrupted (a mid-payload flip that survives
     framing) - so the signature passes and only the content hash can catch it.
-    Routed through the daemon, proving the daemon passes corruption through
-    rather than masking it. Distinct from tamper-narhash (which mutates the
+    Check the daemon verifier and Nix independently.
+    Distinct from tamper-narhash (which mutates the
     narinfo): here the narinfo is untouched and the BYTES are wrong.
     """
     fixtures = ctx.fixtures
@@ -4937,13 +4938,22 @@ def scenario_corrupt_nar(ctx: Ctx, expect) -> None:
             "corrupt-NAR: the corrupt path was NOT imported into the store",
             "",
         )
-        # SPECIFICALLY the hash gate, not any failure: a NAR-parse error would
-        # prove nix rejects garbage, not that it verifies content.
+        # The daemon withholds the last chunk on mismatch. Nix only sees
+        # an incomplete transfer, which by itself cannot prove the cause.
         expect(
-            HASH_REJECT_NEEDLE in result.stderr,
-            f"corrupt-NAR: rejected as {HASH_REJECT_NEEDLE!r} (the content-hash "
-            "gate, not a NAR-parse error)",
+            "daemon: raw NAR: content hash mismatch" in pod.logs("daemon"),
+            "corrupt-NAR: daemon rejects the body on its content hash",
             f"stderr tail: {result.stderr[-400:]}",
+        )
+        direct = pod.client_run(
+            [lib], ctx.substituter_origin_only(), fixtures.public_key
+        )
+        expect(
+            direct.exit_code != 0
+            and direct.narhash(lib) is None
+            and HASH_REJECT_NEEDLE in direct.stderr,
+            "corrupt-NAR: Nix independently rejects the same bytes on hash mismatch",
+            f"stderr tail: {direct.stderr[-400:]}",
         )
 
 
@@ -5175,7 +5185,6 @@ def scenario_crash_kill_during_narinfo(ctx: Ctx, expect) -> None:
     recovers via the fallback substituter."""
     fixtures = ctx.fixtures
     big = fixtures.store_path(BIG_ATTR)
-    big_url = fixtures.entry(BIG_ATTR)["url"]
     with Pod(
         ctx, "crash-narinfo", fixtures.cache, with_daemon=True, expect=expect
     ) as pod:
@@ -5204,7 +5213,7 @@ def scenario_crash_kill_during_narinfo(ctx: Ctx, expect) -> None:
         # before the NAR' a real, biting assertion rather than a timing hope.
         daemon_log = pod.logs("daemon")
         expect(
-            big_url not in daemon_log,
+            "daemon: substituted path=/nar/" not in daemon_log,
             "crash(c): the daemon served NO NAR before dying (kill was pre-NAR)",
             f"daemon log tail: {daemon_log[-300:]!r}",
         )
@@ -5566,6 +5575,7 @@ def scenario_chain_s1_and_counts(ctx: Ctx, expect) -> None:
         fixtures.cache,
         with_daemon=False,
         expect=expect,
+        daemon_extra_args=("--diagnostics",),  # Match exact per-hop NAR paths.
         daemon_chain=CHAIN_DEPTH,
     ) as pod:
         pod.proxy_reset()
@@ -5656,9 +5666,9 @@ def scenario_chain_corrupt_bite(ctx: Ctx, expect) -> None:
             "",
         )
         expect(
-            HASH_REJECT_NEEDLE in result.stderr,
-            f"chain S1 BITE: rejected as {HASH_REJECT_NEEDLE!r} (content-hash "
-            "gate holds at depth, not a NAR-parse error)",
+            "daemon: raw NAR: content hash mismatch"
+            in pod.logs(f"daemon-{CHAIN_DEPTH}"),
+            "chain S1 BITE: the origin-facing daemon detects the content hash mismatch",
             f"stderr tail: {result.stderr[-400:]}",
         )
 
@@ -6146,34 +6156,34 @@ def scenario_fault_depth_matrix(ctx: Ctx, expect) -> None:
             "matrix mode3 proxy bite: every depth reached the reset fault exactly once",
         )
 
-        # -- mode 4: truncated NAR - short body survives the chain ------------
-        pod.proxy_faults("truncate_pct=50")
-        for d in depths:
-            r = _raw_get(ports[d], nar_url)
-            expect(
-                (not r["complete"]) and 0 < len(r["body"]) < len(clean_nar_bytes),
-                f"matrix mode4 truncate depth {d}: client sees a SHORT NAR body "
-                "(Content-Length full, bytes fewer) through the chain",
-                f"len={len(r['body'])} full={len(clean_nar_bytes)} "
-                f"complete={r['complete']}",
+        # The verifier holds the last chunk until the digest matches.
+        # With one chunk this can leave zero bytes at the client. Require
+        # the full promised length AND proof of each fault at the proxy.
+        for mode, setting, fault in (
+            (4, "truncate_pct=50", "truncated-nar"),
+            (5, "corrupt_nar=1", "corrupt-nar"),
+        ):
+            pod.proxy_reset()
+            pod.proxy_faults(setting)
+            for d in depths:
+                r = _raw_get(ports[d], nar_url)
+                expect(
+                    r["status"] == 200
+                    and r["content_length"] == len(clean_nar_bytes)
+                    and not r["complete"]
+                    and len(r["body"]) < len(clean_nar_bytes),
+                    f"matrix mode{mode} {fault} depth {d}: incomplete NAR transfer",
+                    f"status={r['status']} len={len(r['body'])} "
+                    f"declared={r['content_length']} full={len(clean_nar_bytes)}",
+                )
+            pod.proxy_faults("")
+            _expect_exact_proxy_fault_count(
+                pod,
+                fault,
+                len(depths),
+                expect,
+                f"matrix mode{mode}: one {fault} injection per depth",
             )
-        pod.proxy_faults("")
-        pod.proxy_reset()  # drop any short cache residue before the next mode
-
-        # -- mode 5: corrupted NAR - bytes differ, length preserved -----------
-        pod.proxy_faults("corrupt_nar=1")
-        for d in depths:
-            r = _raw_get(ports[d], nar_url)
-            expect(
-                r["status"] == 200
-                and len(r["body"]) == len(clean_nar_bytes)
-                and r["body"] != clean_nar_bytes,
-                f"matrix mode5 corrupt depth {d}: same-length DIFFERENT bytes "
-                "reach the client (daemon does not mask corruption; nix is the arbiter)",
-                f"status={r['status']} len={len(r['body'])} "
-                f"differs={r['body'] != clean_nar_bytes}",
-            )
-        pod.proxy_faults("")
 
         # -- mode 6: wrong/stale narinfo - mutated metadata survives ----------
         pod.proxy_reset()
@@ -7597,8 +7607,8 @@ def scenario_s9_libp2p_grow(ctx: Ctx, expect) -> None:
         while time.time() < deadline:
             plog = pod.logs("lp-provider")
             if (
-                "LIBP2P-ANNOUNCE-AFTER-FETCH narhash=" in plog
-                and target_nar_hash in plog
+                f"LIBP2P-ANNOUNCE-AFTER-FETCH narhash={target_nar_hash} content="
+                in plog
             ):
                 announced = True
                 break
@@ -7696,12 +7706,13 @@ def scenario_libp2p_seed_and_grow(ctx: Ctx, expect) -> None:
     the genuine cross-node serve of the seed leg - not by A fetching S from itself.
     """
     fixtures = ctx.fixtures
-    # S = the STATIC seed (attr "lib"); P' = a DISTINCT growth target (attr "app"), so the growth
-    # leg cannot be answered by the seed leg (different content) and vice-versa.
+    # A pure Kademlia consumer has no certified LAN holdings authorizing a
+    # compressed-to-raw rewrite. Use two distinct raw paths so both legs
+    # actually exercise peer transport. The LAN suite covers compressed URLs.
     seed_dir, prov_seeds, seed_sp = _s7_seeds(ctx, "seed-and-grow", S7_TARGET)
     seed_nar_hash = fixtures.nar_hash(S7_TARGET)
-    grow_sp = fixtures.store_path(S7_DECOY)
-    grow_nar_hash = fixtures.nar_hash(S7_DECOY)
+    grow_sp = fixtures.store_path(BIG_ATTR)
+    grow_nar_hash = fixtures.nar_hash(BIG_ATTR)
     a_daemon = f"http://127.0.0.1:{DAEMON_PORT + 1}"
 
     with Pod(
@@ -7820,7 +7831,7 @@ def scenario_libp2p_seed_and_grow(ctx: Ctx, expect) -> None:
         deadline = time.time() + READY_TIMEOUT_S
         while time.time() < deadline:
             plog = pod.logs("lp-provider")
-            if "LIBP2P-ANNOUNCE-AFTER-FETCH narhash=" in plog and grow_nar_hash in plog:
+            if f"LIBP2P-ANNOUNCE-AFTER-FETCH narhash={grow_nar_hash} content=" in plog:
                 announced = True
                 break
             time.sleep(0.5)
@@ -7845,7 +7856,7 @@ def scenario_libp2p_seed_and_grow(ctx: Ctx, expect) -> None:
         got2 = res2.narhash(grow_sp)
         expect(
             got2 == grow_nar_hash,
-            f"S10 GROWTH byte-identity: {S7_DECOY} NarHash from A matches the signed upstream",
+            f"S10 GROWTH byte-identity: {BIG_ATTR} NarHash from A matches the signed upstream",
             f"got={got2} want={grow_nar_hash}",
         )
         p_nar_up = pod.proxy_stats()["upstream"].get("nar", 0)
@@ -8274,8 +8285,8 @@ def scenario_libp2p_mdns_bootstrap(ctx: Ctx, expect) -> None:
         # (content discovery stayed kad-exclusive) rather than a bare miss.
         clog = topo.logs("lp-consumer")
         expect(
-            "libp2p-kad miss" not in clog,
-            "mdns positive: the consumer did not log a kad discovery miss (it resolved the peer)",
+            "provider record(s) for requested NAR via kad" in clog,
+            "mdns positive: the consumer discovered a provider via kad",
             f"consumer log tail: {clog[-500:]!r}",
         )
 
@@ -9349,6 +9360,7 @@ def scenario_libp2p_dead_holder(ctx: Ctx, expect) -> None:
         fixtures.cache,
         with_daemon=False,
         expect=expect,
+        daemon_extra_args=("--diagnostics",),  # Inspect detailed peer failures.
         libp2p_seed_dir=seed_dir,
         libp2p_provider_seeds=prov_seeds,
         libp2p_trusted_key=fixtures.public_key,
@@ -9575,6 +9587,7 @@ def scenario_libp2p_peer_kill_mid_nar(ctx: Ctx, expect) -> None:
         fixtures.cache,
         with_daemon=False,
         expect=expect,
+        daemon_extra_args=("--diagnostics",),  # Inspect detailed peer failures.
         libp2p_seed_dir=narinfo_dir,
         libp2p_provider_seeds=prov_seeds,
         libp2p_trusted_key=fixtures.public_key,
@@ -9937,6 +9950,7 @@ def scenario_libp2p_peer_stall_mid_body(ctx: Ctx, expect) -> None:
         fixtures.cache,
         with_daemon=False,
         expect=expect,
+        daemon_extra_args=("--diagnostics",),  # Inspect detailed peer failures.
         libp2p_seed_dir=narinfo_dir,
         libp2p_provider_seeds=prov_seeds,
         libp2p_trusted_key=fixtures.public_key,

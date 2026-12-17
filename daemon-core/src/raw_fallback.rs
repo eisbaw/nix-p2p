@@ -392,7 +392,7 @@ struct VerifiedRawBody {
 impl VerifiedRawBody {
     /// End the body with `why`; the held chunk is never released.
     fn fail(&mut self, why: String) -> io::Error {
-        eprintln!("daemon: raw NAR {}: {why}", self.want);
+        eprintln!("daemon: raw NAR: {why}");
         self.done = true;
         self.held = None;
         io::Error::new(io::ErrorKind::InvalidData, why)
@@ -439,7 +439,7 @@ impl Body for VerifiedRawBody {
                         std::mem::take(&mut this.hasher).finalize().into(),
                     );
                     if got != this.want {
-                        let why = format!("body hashes to {got}, narinfo promised {}", this.want);
+                        let why = "content hash mismatch".to_owned();
                         return Poll::Ready(Some(Err(this.fail(why))));
                     }
                     return Poll::Ready(this.held.take().map(|last| Ok(Frame::data(last))));
@@ -501,8 +501,8 @@ pub struct UpstreamFiles {
     pub known_custom: Option<KnownCustom>,
 }
 
-/// Whether a store hash is KNOWN CUSTOM from the LAN holdings exchange: every pushed set
-/// that names it lists it custom, so the upstream has no copy (PRD: a custom path's hash
+/// Whether any certified LAN holder explicitly marks a store hash custom.
+/// A conflicting public hint must never disclose it upstream (a custom hash
 /// stays in the pool). `None`-wired daemons (tests, no holdings exchange) never refuse.
 pub type KnownCustom = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
@@ -516,7 +516,7 @@ pub type HedgeRtt = Arc<dyn Fn(&[u8; 32]) -> Option<Duration> + Send + Sync>;
 /// fallback behind the p2p source: a raw key is served here, any other key by `other` (the
 /// upstream proxy or redirect, unchanged).
 pub struct UpstreamRawNar {
-    /// The upstream's narinfos (no LAN, no disk cache: the upstream's own answer).
+    /// Upstream-only narinfos, optionally cached separately from LAN metadata.
     narinfo: Arc<dyn NarinfoSource>,
     /// The upstream's files, proxied (never redirected: the bytes are decoded here).
     files: Arc<dyn NarSource>,
@@ -608,11 +608,7 @@ impl UpstreamRawNar {
             .as_ref()
             .is_some_and(|known| known(store_hash.as_str()))
         {
-            eprintln!(
-                "daemon: raw NAR {want}: {} is a LAN-only custom build; \
-                 the upstream is not asked",
-                store_hash.as_str()
-            );
+            eprintln!("daemon: LAN-only custom build, skipping upstream");
             return Err(SourceError::Unreachable(
                 "custom path: no upstream copy exists (LAN holdings)".to_owned(),
             ));
@@ -620,9 +616,7 @@ impl UpstreamRawNar {
         let narinfo = self.narinfo.fetch_within(store_hash, budget).await?;
         if narinfo.status != 200 {
             eprintln!(
-                "daemon: raw NAR {want}: upstream narinfo for {} is {}; answering {}",
-                store_hash.as_str(),
-                narinfo.status,
+                "daemon: raw NAR: upstream narinfo status {}",
                 narinfo.status
             );
             return Ok(status_only(narinfo.status));
@@ -634,10 +628,8 @@ impl UpstreamRawNar {
             .to_bytes();
         let file = match upstream_file(&narinfo, &want, nar_size.get()) {
             Ok(file) => file,
-            Err(why) => {
-                eprintln!(
-                    "daemon: raw NAR {want}: the upstream cannot back it ({why:?}); answering 404"
-                );
+            Err(_) => {
+                eprintln!("daemon: raw NAR: incompatible upstream narinfo, answering 404");
                 return Ok(status_only(404));
             }
         };
@@ -657,16 +649,11 @@ impl UpstreamRawNar {
             .resolve_within(&file_key, Some(nar_size), budget)
             .await?;
         if response.status != 200 {
-            eprintln!(
-                "daemon: raw NAR {want}: upstream file nar/{} is {}",
-                file.token.as_str(),
-                response.status
-            );
+            eprintln!("daemon: raw NAR: upstream file status {}", response.status);
             return Ok(status_only(response.status));
         }
         println!(
-            "daemon: raw NAR {want} served from upstream nar/{} ({:?}), skipping {skip} bytes",
-            file.token.as_str(),
+            "daemon: raw NAR served from upstream ({:?}), skipping {skip} bytes",
             file.codec
         );
         // Meter the COMPRESSED file body (the wire bytes), once, before decoding: the
@@ -679,14 +666,13 @@ impl UpstreamRawNar {
             file_started,
             self.stats,
         );
-        Ok(self.decoded(metered.body, file.codec, want, nar_size.get(), skip))
+        Ok(self.decoded(metered.body, file.codec, nar_size.get(), skip))
     }
 
     fn decoded(
         &self,
         mut compressed: NarBody,
         codec: Codec,
-        want: NarHashKey,
         nar_size: u64,
         skip: u64,
     ) -> UpstreamResponse {
@@ -730,7 +716,7 @@ impl UpstreamRawNar {
             };
             if let Err(error) = decode(codec, reader, sink) {
                 if error.kind() != io::ErrorKind::BrokenPipe {
-                    eprintln!("daemon: raw NAR {want} from upstream failed: {error}");
+                    eprintln!("daemon: raw NAR from upstream failed: {:?}", error.kind());
                 }
                 let _ = out_tx.blocking_send(Err(error));
             }
@@ -954,7 +940,7 @@ impl BoundedRawPeer {
                         }
                         _ => {}
                     },
-                    Some(Err(error)) => break error.to_string(),
+                    Some(Err(_)) => break "peer body error".to_owned(),
                 }
             };
             drop(peer_body);
@@ -1051,9 +1037,7 @@ impl NarSource for BoundedRawPeer {
         let peer = self.peer.resolve_within(key, expected_size, budget);
         tokio::pin!(peer);
         if usable == Some(0) {
-            eprintln!(
-                "daemon: raw NAR {want}: every known holder is down; asking the upstream at once"
-            );
+            eprintln!("daemon: raw NAR: every known holder is down; asking the upstream at once");
             return self
                 .hedged(key, want, nar_size, expected_size, budget, peer)
                 .await;
@@ -1769,7 +1753,7 @@ mod tests {
             .await
             .expect("headers");
         let error = body_of(response).await.expect_err("hash mismatch");
-        assert!(error.to_string().contains("narinfo promised"), "{error}");
+        assert_eq!(error.to_string(), "content hash mismatch");
     }
 
     /// A peer that never commits headers is left after the bound. No holder RTT
@@ -2082,7 +2066,7 @@ mod tests {
             .expect("headers");
         let (got, end) = delivered(response).await;
         let error = end.expect_err("hash mismatch");
-        assert!(error.to_string().contains("narinfo promised"), "{error}");
+        assert_eq!(error.to_string(), "content hash mismatch");
         assert!(got.len() < raw.len(), "{} bytes delivered", got.len());
     }
 
@@ -2102,7 +2086,7 @@ mod tests {
             .expect("headers");
         let (got, end) = delivered(response).await;
         let error = end.expect_err("hash mismatch");
-        assert!(error.to_string().contains("narinfo promised"), "{error}");
+        assert_eq!(error.to_string(), "content hash mismatch");
         assert!(got.len() < raw.len(), "{} bytes delivered", got.len());
     }
 

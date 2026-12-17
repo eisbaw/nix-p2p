@@ -986,7 +986,13 @@ fn must_fail_closed(headers: &HeaderMap) -> bool {
 /// Preserve transport failure as a gateway error, not a cache miss.
 /// Trying another substituter depends on the Nix client version and fallback policy.
 fn gateway_error(err: &SourceError) -> Response<NarBody> {
-    eprintln!("daemon: {err}");
+    // Source errors can carry request URLs and peer-supplied strings.
+    let reason = match err {
+        SourceError::Unreachable(_) => "upstream unreachable",
+        SourceError::TooLarge { .. } => "upstream size exceeds bound",
+        SourceError::Upstream(_) => "upstream error",
+    };
+    eprintln!("daemon: {reason}");
     text_status(StatusCode::BAD_GATEWAY, "upstream unavailable")
 }
 

@@ -194,7 +194,11 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
         }
         None => (p2p_source, cfg.upstream.clone()),
     };
-    let mut fallback = FallbackNarSource::new(primary, secondary);
+    let diagnostics = cfg
+        .observability
+        .as_ref()
+        .is_some_and(|o| o.contract.privacy.diagnostics_opt_in);
+    let mut fallback = FallbackNarSource::new(primary, secondary).with_diagnostics(diagnostics);
     if let Some(m) = &metrics {
         fallback = fallback.with_metrics(m.clone());
     }
@@ -267,16 +271,9 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
         }
     }
 
-    serve_with_diagnostics(
-        cfg.listener,
-        app,
-        supervisor.handle(),
-        cfg.observability
-            .as_ref()
-            .is_some_and(|o| o.contract.privacy.diagnostics_opt_in),
-    )
-    .await
-    .map_err(|error| format!("HTTP serve loop ended with error: {error}"))
+    serve_with_diagnostics(cfg.listener, app, supervisor.handle(), diagnostics)
+        .await
+        .map_err(|error| format!("HTTP serve loop ended with error: {error}"))
 }
 
 #[cfg(test)]
