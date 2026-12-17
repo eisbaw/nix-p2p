@@ -213,12 +213,382 @@ struct Config {
     /// that serves would be a backdoor), enforced fail-fast in `parse_config` and again by
     /// `SharingProfile::derive`. Threads to `NodeConfig::with_kad_server(true)` + the relay server.
     libp2p_router: bool,
-    /// TASK-240 AC#4/#5: the DEDICATED admin listener address for the operator observability
-    /// surfaces (`/nix-p2p/status`, `/nix-p2p/metrics`). `None` (the DEFAULT) = no admin surface at
-    /// all — the fail-safe posture. An operator opts in with `--status-listen <addr>` and SHOULD
-    /// bind a loopback address (`127.0.0.1:<port>`): the surface is served on its OWN listener, NEVER
-    /// on the peer-facing cache listener, so the trust boundary is structural, not redaction alone.
+    /// Opt-in admin listener address for `/nix-p2p/status` and `/nix-p2p/metrics`.
     status_listen: Option<std::net::SocketAddr>,
+    /// Print CLI usage and accepted flags to stdout and exit 0 (`--help` / `-h`).
+    help: bool,
+}
+
+struct FlagHelp {
+    flag: &'static str,
+    alias: Option<&'static str>,
+    value: Option<&'static str>,
+    default: &'static str,
+    summary: &'static str,
+}
+
+const DAEMON_FLAGS: &[FlagHelp] = &[
+    FlagHelp {
+        flag: "--help",
+        alias: Some("-h"),
+        value: None,
+        default: "off",
+        summary: "Print usage and accepted flags to stdout and exit 0",
+    },
+    FlagHelp {
+        flag: "--listen",
+        alias: None,
+        value: Some("<addr>"),
+        default: "127.0.0.1:0",
+        summary: "HTTP substituter listen address",
+    },
+    FlagHelp {
+        flag: "--upstream",
+        alias: None,
+        value: Some("<url>"),
+        default: "https://cache.nixos.org",
+        summary: "Upstream binary cache URL",
+    },
+    FlagHelp {
+        flag: "--header-timeout-ms",
+        alias: None,
+        value: Some("<ms>"),
+        default: "30000",
+        summary: "Upstream HTTP response header timeout in milliseconds",
+    },
+    FlagHelp {
+        flag: "--narinfo-cache-dir",
+        alias: None,
+        value: Some("<dir>"),
+        default: "platform cache dir",
+        summary: "Directory for the on-disk narinfo cache",
+    },
+    FlagHelp {
+        flag: "--no-narinfo-cache",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Disable the on-disk narinfo cache",
+    },
+    FlagHelp {
+        flag: "--no-nar-redirect",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Proxy upstream NARs instead of redirecting Nix",
+    },
+    FlagHelp {
+        flag: "--store-dir",
+        alias: None,
+        value: Some("<dir>"),
+        default: "/nix/store",
+        summary: "Local Nix store directory",
+    },
+    FlagHelp {
+        flag: "--priority",
+        alias: None,
+        value: Some("<n>"),
+        default: "{DEFAULT_PRIORITY}",
+        summary: "Substituter priority advertised in /nix-cache-info",
+    },
+    FlagHelp {
+        flag: "--profile",
+        alias: None,
+        value: Some("<name>"),
+        default: "derived (upstream-only)",
+        summary: "Sharing profile (upstream-only|consume-only|lan-share|public-share|router)",
+    },
+    FlagHelp {
+        flag: "--preflight",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Print the operator preflight contract and exit",
+    },
+    FlagHelp {
+        flag: "--diagnostics",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Enable verbose diagnostics with unredacted identifiers",
+    },
+    FlagHelp {
+        flag: "--status-listen",
+        alias: None,
+        value: Some("<addr>"),
+        default: "none",
+        summary: "Dedicated admin listener for /nix-p2p/status and /nix-p2p/metrics",
+    },
+    FlagHelp {
+        flag: "--lan-share-custom-builds",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Share locally signed custom store paths over LAN",
+    },
+    FlagHelp {
+        flag: "--lan-holdings-encoding",
+        alias: None,
+        value: Some("exact|bloom"),
+        default: "exact",
+        summary: "Encoding used for LAN holdings exchange",
+    },
+    FlagHelp {
+        flag: "--lan-min-peer-bandwidth",
+        alias: None,
+        value: Some("<bytes/s>"),
+        default: "0",
+        summary: "Minimum measured LAN peer bandwidth in bytes/s (0 disables)",
+    },
+    FlagHelp {
+        flag: "--lan-signing-key-file",
+        alias: None,
+        value: Some("<path>"),
+        default: "none",
+        summary: "Secret signing key file for custom LAN builds",
+    },
+    FlagHelp {
+        flag: "--lan-trusted-public-key",
+        alias: None,
+        value: Some("<name:base64>"),
+        default: "none",
+        summary: "Trusted public key for custom LAN narinfos (repeatable)",
+    },
+    FlagHelp {
+        flag: "--libp2p-bootstrap",
+        alias: None,
+        value: Some("<PeerId>@<multiaddr>"),
+        default: "none",
+        summary: "Bootstrap peer for libp2p Kademlia discovery (repeatable)",
+    },
+    FlagHelp {
+        flag: "--libp2p-provider-addr",
+        alias: None,
+        value: Some("<PeerId>@<multiaddr>"),
+        default: "none",
+        summary: "Direct dial hint for a known libp2p provider (repeatable)",
+    },
+    FlagHelp {
+        flag: "--libp2p-listen",
+        alias: None,
+        value: Some("<multiaddr>"),
+        default: "none",
+        summary: "libp2p swarm listen multiaddr (repeatable)",
+    },
+    FlagHelp {
+        flag: "--libp2p-external-address",
+        alias: None,
+        value: Some("<multiaddr>"),
+        default: "none",
+        summary: "Self-advertised reachable multiaddr (repeatable)",
+    },
+    FlagHelp {
+        flag: "--libp2p-scope",
+        alias: None,
+        value: Some("<scope>"),
+        default: "profile default",
+        summary: "Override the libp2p protocol/network scope token",
+    },
+    FlagHelp {
+        flag: "--libp2p-mdns",
+        alias: None,
+        value: None,
+        default: "profile default",
+        summary: "Enable LAN mDNS peer-address discovery",
+    },
+    FlagHelp {
+        flag: "--libp2p-no-mdns",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Disable LAN mDNS peer-address discovery",
+    },
+    FlagHelp {
+        flag: "--libp2p-mainline-rendezvous",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Enable BitTorrent Mainline DHT peer-address rendezvous",
+    },
+    FlagHelp {
+        flag: "--libp2p-mainline-bootstrap",
+        alias: None,
+        value: Some("<host:port>"),
+        default: "none",
+        summary: "Mainline DHT bootstrap IPv4 socket address (repeatable)",
+    },
+    FlagHelp {
+        flag: "--libp2p-identity-seed",
+        alias: None,
+        value: Some("<64-hex>"),
+        default: "ephemeral",
+        summary: "32-byte hex seed pinning the ed25519 node identity",
+    },
+    FlagHelp {
+        flag: "--libp2p-identity-seed-file",
+        alias: None,
+        value: Some("<path>"),
+        default: "none",
+        summary: "File containing the 64-hex ed25519 identity seed",
+    },
+    FlagHelp {
+        flag: "--libp2p-provider",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Run as a libp2p NAR provider",
+    },
+    FlagHelp {
+        flag: "--libp2p-state-dir",
+        alias: None,
+        value: Some("<dir>"),
+        default: "none",
+        summary: "Durable state directory for announce sequence and supply",
+    },
+    FlagHelp {
+        flag: "--libp2p-seed-nar",
+        alias: None,
+        value: Some("<narhash>=<file>"),
+        default: "none",
+        summary: "Pre-built NAR file to verify and serve (repeatable)",
+    },
+    FlagHelp {
+        flag: "--libp2p-provide-store",
+        alias: None,
+        value: Some("<narhash>=<storepath>"),
+        default: "none",
+        summary: "Local store path to dump and serve on demand (repeatable)",
+    },
+    FlagHelp {
+        flag: "--libp2p-print-peer-address",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Print this node's PeerId@multiaddr lines on startup",
+    },
+    FlagHelp {
+        flag: "--libp2p-no-relay-server",
+        alias: None,
+        value: None,
+        default: "relay server on",
+        summary: "Disable the circuit-v2 relay server",
+    },
+    FlagHelp {
+        flag: "--libp2p-trusted-public-key",
+        alias: None,
+        value: Some("<name:base64>"),
+        default: "none",
+        summary: "Trusted narinfo key for public-announce proofs (repeatable)",
+    },
+    FlagHelp {
+        flag: "--libp2p-public-allowlist-path",
+        alias: None,
+        value: Some("<path>"),
+        default: "none",
+        summary: "MAC-protected public-NAR allowlist file for public-share",
+    },
+    FlagHelp {
+        flag: "--libp2p-prove-public-narinfo",
+        alias: None,
+        value: Some("<hash>=<path>"),
+        default: "none",
+        summary: "Verify a signed narinfo at startup into the allowlist (repeatable)",
+    },
+    FlagHelp {
+        flag: "--libp2p-announce-after-fetch",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Announce fetched store paths after local verification",
+    },
+    FlagHelp {
+        flag: "--libp2p-announce-budget",
+        alias: None,
+        value: Some("<n>"),
+        default: "{DEFAULT_ANNOUNCE_BUDGET}",
+        summary: "Maximum distinct fetched paths announced per process",
+    },
+    FlagHelp {
+        flag: "--libp2p-record-ttl-secs",
+        alias: None,
+        value: Some("<secs>"),
+        default: "{DEFAULT_RECORD_TTL_SECS}",
+        summary: "Signed provider-record TTL in seconds (2..={MAX_RECORD_TTL_SECS})",
+    },
+    FlagHelp {
+        flag: "--libp2p-leech",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Run consume-only with serve and announce axes masked",
+    },
+    FlagHelp {
+        flag: "--libp2p-router",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Run as a Kademlia server and relay carrying no content",
+    },
+];
+
+const ADMIN_QUERY_FLAGS: &[FlagHelp] = &[
+    FlagHelp {
+        flag: "--status",
+        alias: None,
+        value: Some("<addr>"),
+        default: "n/a",
+        summary: "Query /nix-p2p/status on a running --status-listen address and exit",
+    },
+    FlagHelp {
+        flag: "--metrics",
+        alias: None,
+        value: Some("<addr>"),
+        default: "n/a",
+        summary: "Query /nix-p2p/metrics on a running --status-listen address and exit",
+    },
+];
+
+fn expand_help_tokens(template: &str) -> String {
+    template
+        .replace("{DEFAULT_PRIORITY}", &DEFAULT_PRIORITY.to_string())
+        .replace(
+            "{DEFAULT_ANNOUNCE_BUDGET}",
+            &default_libp2p_announce_budget().to_string(),
+        )
+        .replace(
+            "{DEFAULT_RECORD_TTL_SECS}",
+            &DEFAULT_LIBP2P_RECORD_TTL_SECS.to_string(),
+        )
+        .replace("{MAX_RECORD_TTL_SECS}", &MAX_RECORD_TTL_SECS.to_string())
+}
+
+fn format_flag_line(entry: &FlagHelp) -> String {
+    let mut spec = match entry.alias {
+        Some(short) => format!("{short}, {}", entry.flag),
+        None => entry.flag.to_string(),
+    };
+    if let Some(value) = entry.value {
+        spec.push(' ');
+        spec.push_str(value);
+    }
+    let default = expand_help_tokens(entry.default);
+    let summary = expand_help_tokens(entry.summary);
+    format!("  {spec:<50} {summary} [default: {default}]\n")
+}
+
+fn render_help() -> String {
+    let mut out = String::new();
+    out.push_str("Usage: daemon-libp2p [OPTIONS]\n");
+    out.push_str("       daemon-libp2p --status <addr> | --metrics <addr>\n\n");
+    out.push_str("Options:\n");
+    for entry in DAEMON_FLAGS {
+        out.push_str(&format_flag_line(entry));
+    }
+    out.push_str("\nAdmin client queries:\n");
+    for entry in ADMIN_QUERY_FLAGS {
+        out.push_str(&format_flag_line(entry));
+    }
+    out
 }
 
 /// TASK-273 (#8): `--libp2p-mdns` and `--libp2p-no-mdns` are contradictory; passing both is
@@ -515,6 +885,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         libp2p_leech: false,
         libp2p_router: false,
         status_listen: None,
+        help: false,
         preflight: false,
         diagnostics: false,
         explicit_profile: None,
@@ -534,6 +905,10 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
                 .ok_or_else(|| format!("flag {flag} requires a value"))
         };
         match flag.as_str() {
+            "-h" | "--help" => {
+                cfg.help = true;
+                return Ok(cfg);
+            }
             "--listen" => {
                 cfg.listen = value()?.parse().map_err(|e| format!("bad --listen: {e}"))?
             }
@@ -2108,6 +2483,10 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if cfg.help {
+        print!("{}", render_help());
+        return ExitCode::SUCCESS;
+    }
 
     // TASK-120: build the ONE authoritative operator contract and validate it FAIL-CLOSED. The
     // profile was already derived + cross-checked against `--profile` in parse_config.
@@ -3132,6 +3511,7 @@ mod bootstrap_guard_tests {
             diagnostics: false,
             explicit_profile: None,
             status_listen: None,
+            help: false,
             // This helper constructs a PROVIDER config directly for the lan_share_or_refuse guard
             // tests; those tests never consult `profile`, so lan-share is a faithful placeholder.
             profile: SharingProfile::LanShare,
@@ -4876,6 +5256,7 @@ mod additive_supply_tests {
             diagnostics: false,
             explicit_profile: None,
             status_listen: None,
+            help: false,
             profile: SharingProfile::LanShare,
         }
     }
@@ -5233,5 +5614,194 @@ Sig: k:AAAA==\n";
         );
         cache.settled().await;
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod help_flag_tests {
+    use super::{DAEMON_FLAGS, parse_config, render_help};
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// Extract every `"-..."` / `"--..."` pattern literal from `parse_config`'s
+    /// `match flag.as_str() { ... }` block so adding a flag to `parse_config` without adding a
+    /// corresponding help line immediately breaks the parity test.
+    fn extract_parse_config_flags(source: &str) -> std::collections::BTreeSet<String> {
+        let fn_start = source
+            .find("fn parse_config<")
+            .expect("parse_config definition present in main.rs");
+        let after_fn = &source[fn_start..];
+        let match_hdr = "match flag.as_str() {";
+        let match_start = after_fn
+            .find(match_hdr)
+            .expect("match flag.as_str() present in parse_config")
+            + match_hdr.len();
+        let bytes = &after_fn.as_bytes()[match_start..];
+
+        let mut flags = std::collections::BTreeSet::new();
+        let mut i = 0;
+        let mut brace_depth: usize = 1;
+        let mut paren_depth: usize = 0;
+        let mut in_pattern = true;
+
+        while i < bytes.len() && brace_depth > 0 {
+            let b = bytes[i];
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'"' {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if in_pattern && brace_depth == 1 && paren_depth == 0 {
+                    let lit = std::str::from_utf8(&bytes[start..i]).expect("valid utf-8 literal");
+                    if lit.starts_with('-') {
+                        flags.insert(lit.to_string());
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\\' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'\'' {
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'=' && i + 1 < bytes.len() && bytes[i + 1] == b'>' && brace_depth == 1 {
+                in_pattern = false;
+                i += 2;
+                continue;
+            }
+            match b {
+                b'{' => brace_depth += 1,
+                b'}' => {
+                    brace_depth -= 1;
+                    if brace_depth == 1 && paren_depth == 0 {
+                        in_pattern = true;
+                    }
+                }
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b',' if brace_depth == 1 && paren_depth == 0 => {
+                    in_pattern = true;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        assert_eq!(brace_depth, 0, "unterminated match flag.as_str() block");
+        flags
+    }
+
+    #[test]
+    fn help_flag_parses_long_and_short_forms() {
+        for flag in ["--help", "-h"] {
+            let cfg = parse_config(args(&[flag])).expect("help flag parses");
+            assert!(cfg.help, "{flag} sets cfg.help");
+        }
+        let with_other = parse_config(args(&["--libp2p-leech", "--help"]))
+            .expect("--help short-circuits cleanly even after other flags");
+        assert!(with_other.help);
+    }
+
+    #[test]
+    fn help_lists_every_flag_accepted_by_parse_config() {
+        let parsed_flags = extract_parse_config_flags(include_str!("main.rs"));
+        assert!(
+            parsed_flags.len() >= 40,
+            "expected all parse_config flags to be extracted, found only {}",
+            parsed_flags.len()
+        );
+
+        let help = render_help();
+        assert!(
+            !help.contains('{') && !help.contains('}'),
+            "help output must not contain unexpanded placeholder tokens:\n{help}"
+        );
+
+        let mut documented = std::collections::BTreeSet::new();
+        for entry in DAEMON_FLAGS {
+            assert!(
+                !entry.summary.trim().is_empty(),
+                "flag {} must have a non-empty summary",
+                entry.flag
+            );
+            assert!(
+                !entry.default.trim().is_empty(),
+                "flag {} must document its default",
+                entry.flag
+            );
+            assert!(
+                documented.insert(entry.flag.to_string()),
+                "duplicate DAEMON_FLAGS entry: {}",
+                entry.flag
+            );
+            if let Some(alias) = entry.alias {
+                assert!(
+                    documented.insert(alias.to_string()),
+                    "duplicate DAEMON_FLAGS alias: {alias}"
+                );
+            }
+        }
+
+        let missing_from_help: Vec<_> = parsed_flags.difference(&documented).cloned().collect();
+        assert!(
+            missing_from_help.is_empty(),
+            "flag(s) accepted in parse_config without a help line in DAEMON_FLAGS: {missing_from_help:?}"
+        );
+
+        let stale_in_help: Vec<_> = documented.difference(&parsed_flags).cloned().collect();
+        assert!(
+            stale_in_help.is_empty(),
+            "flag(s) listed in DAEMON_FLAGS but not matched in parse_config: {stale_in_help:?}"
+        );
+
+        // Self-bite: inserting an undocumented flag arm into parse_config must be caught.
+        let mutated = include_str!("main.rs").replacen(
+            "\"--listen\" => {",
+            "\"--undocumented-sentinel-flag\" => {}\n            \"--listen\" => {",
+            1,
+        );
+        let mutated_flags = extract_parse_config_flags(&mutated);
+        let missing_after_mutation: Vec<_> =
+            mutated_flags.difference(&documented).cloned().collect();
+        assert_eq!(
+            missing_after_mutation,
+            vec!["--undocumented-sentinel-flag".to_string()],
+            "adding a flag to parse_config without a help line must be detected"
+        );
+
+        for flag in &parsed_flags {
+            assert!(
+                help.lines().any(|line| {
+                    line.split(|c: char| c.is_whitespace() || c == ',')
+                        .any(|token| token == flag)
+                }),
+                "rendered --help output is missing flag {flag}"
+            );
+            if let Err(err) = parse_config(args(&[flag.as_str()])) {
+                assert!(
+                    !err.starts_with("unknown flag"),
+                    "parse_config rejected documented flag {flag} as unknown: {err}"
+                );
+            }
+        }
     }
 }
