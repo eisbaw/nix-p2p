@@ -913,13 +913,13 @@ fn save_identity_seed(path: &Path, seed: &[u8; 32]) -> Result<(), String> {
 ///
 /// Enforces an atomic durable initialization trichotomy over the complete state-dir set
 /// (`state-initialized-v1`, `identity-seed-v1`, `announce-seq-v1.txt`, `provider-floor-v1.txt`):
-///   * (a) marker + all pieces present and valid -> validate and load (checking any explicit
-///         seed for consistency);
-///   * (b) nothing present -> genuine first boot: atomically write identity, eager empty
-///         floor/sequence sidecars, and finally the `state-initialized-v1` commit marker
-///         (fsynced including parent dir);
-///   * (c) any partial/inconsistent subset (identity lost OR sequence/floor/marker deleted)
-///         -> FAIL CLOSED naming the present and missing files.
+/// * (a) marker + all pieces present and valid -> validate and load (checking any explicit
+///   seed for consistency);
+/// * (b) nothing present -> genuine first boot: atomically write identity, eager empty
+///   floor/sequence sidecars, and finally the `state-initialized-v1` commit marker
+///   (fsynced including parent dir);
+/// * (c) any partial/inconsistent subset (identity lost OR sequence/floor/marker deleted)
+///   -> FAIL CLOSED naming the present and missing files.
 pub fn resolve_durable_identity_seed(
     state_dir: Option<&Path>,
     explicit: Option<[u8; 32]>,
