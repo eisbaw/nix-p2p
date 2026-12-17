@@ -4172,6 +4172,195 @@ mod operator_contract_tests {
         assert!(p.contains("frozen profile-budget artifact"));
         assert!(p.contains("serves_bytes: false"));
     }
+
+    /// Drive `build_contract` across every profile (serving, leech/consume-only, router, and
+    /// upstream-only) and assert both the per-axis libp2p install flags and the rendered operator
+    /// preflight summary reflect each axis. Flipping either `libp2p_serve_installed` or
+    /// `libp2p_announce_installed` in `build_contract` fails both the field assertions and the
+    /// rendered summary assertions.
+    #[test]
+    fn build_contract_wires_per_axis_libp2p_install_flags_into_summary() {
+        struct AxisCase {
+            label: &'static str,
+            argv: Vec<String>,
+            profile: SharingProfile,
+            serve: bool,
+            announce: bool,
+            discover: bool,
+        }
+
+        let seed_nar = format!("{APP_NAR_HASH}=/tmp/app.nar");
+        let cases = [
+            AxisCase {
+                label: "upstream-only",
+                argv: args(&[]),
+                profile: SharingProfile::UpstreamOnly,
+                serve: false,
+                announce: false,
+                discover: false,
+            },
+            AxisCase {
+                label: "consume-only plain",
+                argv: args(&["--libp2p-bootstrap", BOOT]),
+                profile: SharingProfile::ConsumeOnly,
+                serve: false,
+                announce: false,
+                discover: true,
+            },
+            AxisCase {
+                label: "consume-only leech",
+                argv: args(&["--libp2p-leech", "--libp2p-bootstrap", BOOT]),
+                profile: SharingProfile::ConsumeOnly,
+                serve: false,
+                announce: false,
+                discover: true,
+            },
+            AxisCase {
+                label: "router",
+                argv: args(&[
+                    "--libp2p-router",
+                    "--libp2p-listen",
+                    "/ip4/127.0.0.1/tcp/0",
+                    "--libp2p-bootstrap",
+                    BOOT,
+                ]),
+                profile: SharingProfile::Router,
+                serve: false,
+                announce: false,
+                discover: true,
+            },
+            AxisCase {
+                label: "lan-share",
+                argv: args(&[
+                    "--libp2p-provider",
+                    "--libp2p-listen",
+                    "/ip4/127.0.0.1/tcp/0",
+                    "--libp2p-seed-nar",
+                    &seed_nar,
+                ]),
+                profile: SharingProfile::LanShare,
+                serve: true,
+                announce: true,
+                discover: true,
+            },
+            AxisCase {
+                label: "public-share",
+                argv: args(&[
+                    "--libp2p-provider",
+                    "--libp2p-listen",
+                    "/ip4/127.0.0.1/tcp/0",
+                    "--libp2p-bootstrap",
+                    BOOT,
+                    "--libp2p-public-allowlist-path",
+                    "/tmp/allowlist",
+                    "--libp2p-trusted-public-key",
+                    FIXTURE_PUBKEY,
+                    "--libp2p-seed-nar",
+                    &seed_nar,
+                ]),
+                profile: SharingProfile::PublicShare,
+                serve: true,
+                announce: true,
+                discover: true,
+            },
+        ];
+
+        for case in &cases {
+            let label = case.label;
+            let cfg = parse_config(case.argv.clone())
+                .unwrap_or_else(|e| panic!("{label} failed to parse: {e}"));
+            assert_eq!(cfg.profile, case.profile, "{label}: profile mismatch");
+
+            let contract = build_contract(&cfg)
+                .unwrap_or_else(|e| panic!("{label} failed to build contract: {e}"));
+            assert_eq!(
+                contract.libp2p_serve_installed, case.serve,
+                "{label}: libp2p_serve_installed mismatch"
+            );
+            assert_eq!(
+                contract.libp2p_announce_installed, case.announce,
+                "{label}: libp2p_announce_installed mismatch"
+            );
+            assert_eq!(
+                contract.libp2p_participating(),
+                case.discover,
+                "{label}: libp2p_participating mismatch"
+            );
+
+            let preflight = contract.preflight();
+            let line_of = |field: &str| -> String {
+                preflight
+                    .lines()
+                    .find(|l| l.trim_start().starts_with(field))
+                    .unwrap_or_else(|| panic!("{label}: missing {field} line:\n{preflight}"))
+                    .to_string()
+            };
+
+            for field in [
+                "upload_rate_bytes_compressed_wire_per_window",
+                "upload_rate_window_ns",
+            ] {
+                let line = line_of(field);
+                if case.serve {
+                    assert!(
+                        line.contains("[enforced on libp2p /nar serve-body egress")
+                            && !line.contains("[not applicable"),
+                        "{label}: {field} should render enforced on serve axis: {line}"
+                    );
+                } else {
+                    assert!(
+                        line.contains("[not applicable for this profile")
+                            && !line.contains("[enforced"),
+                        "{label}: {field} should render not-installed on serve axis: {line}"
+                    );
+                }
+            }
+
+            let serves = line_of("concurrent_serves_count");
+            if case.serve {
+                assert!(
+                    serves.contains("[enforced at stream ACCEPT")
+                        && !serves.contains("[not applicable"),
+                    "{label}: concurrent_serves_count should render enforced on serve axis: {serves}"
+                );
+            } else {
+                assert!(
+                    serves.contains("[not applicable for this profile")
+                        && !serves.contains("[enforced"),
+                    "{label}: concurrent_serves_count should render not-installed on serve axis: {serves}"
+                );
+            }
+
+            let announce = line_of("announce_count");
+            if case.announce {
+                assert!(
+                    announce.contains("[operator-overridable announce-after-fetch budget")
+                        && !announce.contains("[not applicable"),
+                    "{label}: announce_count should render installed on announce axis: {announce}"
+                );
+            } else {
+                assert!(
+                    announce.contains("[not applicable for this profile")
+                        && !announce.contains("[operator-overridable"),
+                    "{label}: announce_count should render not-installed on announce axis: {announce}"
+                );
+            }
+
+            let disc = line_of("discovery_deadline_ns");
+            if case.discover {
+                assert!(
+                    disc.contains("[enforced") && !disc.contains("[not applicable"),
+                    "{label}: discovery_deadline_ns should render enforced on discover axis: {disc}"
+                );
+            } else {
+                assert!(
+                    disc.contains("[not applicable for this profile")
+                        && !disc.contains("[enforced"),
+                    "{label}: discovery_deadline_ns should render not-installed on discover axis: {disc}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
