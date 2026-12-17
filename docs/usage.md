@@ -55,3 +55,12 @@ startup. Opting into `lan-share` additionally turns on LAN mDNS by default: the 
 multicasts its presence, NodeId, and libp2p listen multiaddrs to the local link so same-pin
 peers find it with zero config — decline that LAN presence disclosure with
 `services.nix-p2p.libp2p.mdns = false` (`--libp2p-no-mdns`).
+
+**Lone `lan-share` provider with `consume-only` peers.** A `consume-only` node runs
+Kademlia strictly in client mode (it serves nothing and never stores DHT records). If a
+`lan-share` provider starts alone on a LAN — or when its only LAN peers are
+`consume-only` — initial DHT announcement has no Kademlia server peer for put quorum. The
+`lan-share` node stays running instead of exiting, continues serving its local HTTP proxy,
+`/nar`, and LAN holdings, and retries DHT announcement in the background so its records
+publish automatically as soon as a second `lan-share` or `router` node joins the LAN.
+Content verification, eligibility, and configuration errors still fail startup closed.

@@ -1120,6 +1120,31 @@ async fn announce_seed_records(
     Ok(records)
 }
 
+/// Allocate the next durable sequence, sign, and authorize one content-verified seed record.
+fn build_verified_seed_witness(
+    fabric: &Libp2pFabric,
+    relay_hints: RelayHints,
+    config: &InitialAnnounceConfig<'_>,
+    nar_hash: &NarHashKey,
+    bytes: &[u8],
+    witness_authority: &dyn PublicationEligibility,
+) -> Result<(ProviderRecord, peer_fabric::PublicationWitness), String> {
+    let sequence = fabric.next_announce_sequence(&provider_content_key(nar_hash));
+    let record = sign_libp2p_provider_record(
+        config.identity_seed,
+        nar_hash,
+        bytes,
+        relay_hints,
+        config.ttl_secs,
+        config.now,
+        sequence,
+    );
+    let witness = witness_authority.authorize(record.clone()).map_err(|e| {
+        format!("publication eligibility refused libp2p seed record for {nar_hash}: {e}")
+    })?;
+    Ok((record, witness))
+}
+
 /// Allocate the durable sequence, sign, mint the eligibility witness, and announce ONE
 /// already-content-verified seed - the shared per-seed body of both the INITIAL announce
 /// ([`announce_seed_records`], all-or-nothing) and the periodic RE-SIGN
@@ -1136,25 +1161,14 @@ async fn announce_one_verified_seed(
     bytes: &[u8],
     witness_authority: &dyn PublicationEligibility,
 ) -> Result<ProviderRecord, String> {
-    // Allocate the durable sequence, then sign, then announce - in that order, per key
-    // (the allocation is a non-reserving read finalised by announce's save-before-publish).
-    let sequence = fabric.next_announce_sequence(&provider_content_key(nar_hash));
-    let record = sign_libp2p_provider_record(
-        config.identity_seed,
+    let (record, witness) = build_verified_seed_witness(
+        fabric,
+        relay_hints,
+        config,
         nar_hash,
         bytes,
-        relay_hints,
-        config.ttl_secs,
-        config.now,
-        sequence,
-    );
-    // TASK-231 (AC#1): mint the eligibility witness for THIS path's authority (AdmitAll for
-    // the LAN door, the allowlist for the public door), then hand it to `announce`. The
-    // announcer ALSO re-checks with its own per-fabric authority, so a public node still
-    // refuses an unallowlisted record even if this witness is permissive.
-    let witness = witness_authority.authorize(record.clone()).map_err(|e| {
-        format!("publication eligibility refused libp2p seed record for {nar_hash}: {e}")
-    })?;
+        witness_authority,
+    )?;
     announce_with_quorum_retry(
         fabric,
         announcer,
@@ -1747,6 +1761,33 @@ fn allowlist_admits(
     }
 }
 
+/// Allocate the next durable sequence, sign, and authorize one verified store-provision record.
+fn build_store_provision_witness(
+    fabric: &Libp2pFabric,
+    relay_hints: RelayHints,
+    config: &InitialAnnounceConfig<'_>,
+    provision: &StoreProvision,
+    witness_authority: &dyn PublicationEligibility,
+) -> Result<(ProviderRecord, peer_fabric::PublicationWitness), String> {
+    let sequence = fabric.next_announce_sequence(&provider_content_key(&provision.nar_hash));
+    let record = sign_libp2p_store_record(
+        config.identity_seed,
+        &provision.nar_hash,
+        provision.content,
+        relay_hints,
+        config.ttl_secs,
+        config.now,
+        sequence,
+    );
+    let witness = witness_authority.authorize(record.clone()).map_err(|e| {
+        format!(
+            "publication eligibility refused libp2p store record for {}: {e}",
+            provision.nar_hash
+        )
+    })?;
+    Ok((record, witness))
+}
+
 /// The shared record-signing announce loop. PRIVATE to this module: neither the public nor the
 /// private door is a bare-provision entry point reachable from outside. For each provision it
 /// durably allocates the announce sequence, signs a record whose `content` is the verified digest
@@ -1766,23 +1807,13 @@ async fn announce_store_records(
     let relay_hints = readiness.capture(fabric).await?;
     let mut records = Vec::with_capacity(provisions.len());
     for provision in provisions {
-        let sequence = fabric.next_announce_sequence(&provider_content_key(&provision.nar_hash));
-        let record = sign_libp2p_store_record(
-            config.identity_seed,
-            &provision.nar_hash,
-            provision.content,
+        let (record, witness) = build_store_provision_witness(
+            fabric,
             relay_hints,
-            config.ttl_secs,
-            config.now,
-            sequence,
-        );
-        // TASK-231 (AC#1): mint this path's eligibility witness (see `announce_seed_records`).
-        let witness = witness_authority.authorize(record.clone()).map_err(|e| {
-            format!(
-                "publication eligibility refused libp2p store record for {}: {e}",
-                provision.nar_hash
-            )
-        })?;
+            &config,
+            provision,
+            witness_authority,
+        )?;
         announce_with_quorum_retry(
             fabric,
             &**announcer,
@@ -1795,6 +1826,349 @@ async fn announce_store_records(
         records.push(record);
     }
     Ok(records)
+}
+
+/// Grace window for synchronous initial LAN DHT publication before deferring remaining
+/// records to background retry when no kad server peer exists yet on the LAN.
+pub const LAN_INITIAL_ANNOUNCE_GRACE_WINDOW: Duration = Duration::from_secs(3);
+
+/// Interval between background retries for deferred initial LAN DHT records.
+pub const LAN_DEFERRED_ANNOUNCE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Configuration for [`announce_lan_initial_supply`].
+#[derive(Debug, Clone)]
+pub struct LanInitialAnnounceConfig {
+    pub identity_seed: [u8; 32],
+    pub ttl_secs: u64,
+    pub budget: AnnounceBudget,
+    pub initial_grace_window: Duration,
+    pub retry_interval: Duration,
+}
+
+/// One LAN supply record that finished publishing to the DHT.
+#[derive(Debug, Clone)]
+pub enum LanAnnounced {
+    Seed {
+        nar_hash: NarHashKey,
+        bytes: usize,
+        record: ProviderRecord,
+    },
+    Provision {
+        provision: StoreProvision,
+        record: ProviderRecord,
+    },
+}
+
+/// Background task retrying deferred initial LAN DHT publications until a kad server peer
+/// joins the LAN. Dropping the handle aborts the loop.
+pub struct LanAnnounceRetryTask {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LanAnnounceRetryTask {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Outcome of initial LAN supply publication (`--profile lan-share`).
+pub struct InitialLanAnnounce {
+    /// Seeds announced synchronously before startup finished.
+    pub seed_records: Vec<ProviderRecord>,
+    /// Verified store provisions announced synchronously before startup finished.
+    pub provision_records: Vec<ProviderRecord>,
+    /// Present when no kad server peer was reachable yet (for example, a lone LAN provider
+    /// or a LAN whose only other peers are consume-only kad clients). The provider keeps
+    /// running to serve HTTP, `/nar`, and LAN holdings while this task retries DHT
+    /// publication until a kad server peer joins.
+    pub deferred_retry: Option<LanAnnounceRetryTask>,
+}
+
+/// Announce initial seeds and verified store provisions on a confined LAN (`--profile lan-share`).
+///
+/// Content verification (`verify_provider_seeds`), relay readiness, eligibility, persistence, and
+/// non-quorum record errors remain fail-closed and return `Err` immediately. If publication fails
+/// only with `AnnounceError::Unreachable` (for example, a lone LAN provider whose only peers are
+/// consume-only kad clients), the remaining records are deferred to a background retry task so the
+/// provider stays up and continues serving HTTP, `/nar`, and LAN holdings until a kad server joins.
+pub async fn announce_lan_initial_supply<F>(
+    fabric: Arc<Libp2pFabric>,
+    readiness: ProviderRelayReadiness,
+    config: LanInitialAnnounceConfig,
+    seeds: &[(NarHashKey, Vec<u8>)],
+    provisions: &[StoreProvision],
+    _lan: LanShare,
+    on_announced: F,
+) -> Result<InitialLanAnnounce, String>
+where
+    F: Fn(LanAnnounced) + Send + Sync + 'static,
+{
+    verify_provider_seeds(seeds).map_err(|e| e.to_string())?;
+    let announcer = fabric
+        .announcer()
+        .ok_or_else(|| "internal: libp2p provider fabric exposes no announcer".to_string())?;
+    let relay_hints = readiness.capture(&fabric).await?;
+    if seeds.is_empty() && provisions.is_empty() {
+        return Ok(InitialLanAnnounce {
+            seed_records: Vec::new(),
+            provision_records: Vec::new(),
+            deferred_retry: None,
+        });
+    }
+
+    let handle = fabric.handle();
+    let mut seed_records = Vec::with_capacity(seeds.len());
+    let mut provision_records = Vec::with_capacity(provisions.len());
+    let mut pending_seeds: Vec<(NarHashKey, Vec<u8>)> = Vec::new();
+    let mut pending_provisions: Vec<StoreProvision> = Vec::new();
+    let mut unreachable_reason: Option<String> = None;
+
+    for (idx, (nar_hash, bytes)) in seeds.iter().enumerate() {
+        let initial_cfg = InitialAnnounceConfig::new(
+            config.identity_seed,
+            config.ttl_secs,
+            now_unix_secs(),
+            &config.budget,
+        );
+        let (record, witness) = build_verified_seed_witness(
+            &fabric,
+            relay_hints,
+            &initial_cfg,
+            nar_hash,
+            bytes,
+            &AdmitAllPublication,
+        )?;
+        match retry_announce_on_unreachable(
+            &**announcer,
+            &witness,
+            &config.budget,
+            config.initial_grace_window,
+            ANNOUNCE_QUORUM_RETRY_INTERVAL,
+            || async { handle.routing_peers().await },
+        )
+        .await
+        {
+            Ok(()) => {
+                on_announced(LanAnnounced::Seed {
+                    nar_hash: *nar_hash,
+                    bytes: bytes.len(),
+                    record: record.clone(),
+                });
+                seed_records.push(record);
+            }
+            Err(AnnounceError::Unreachable(why)) => {
+                unreachable_reason = Some(why);
+                pending_seeds.extend_from_slice(&seeds[idx..]);
+                break;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "announcing libp2p provider record for {nar_hash}: {e}"
+                ));
+            }
+        }
+    }
+
+    if unreachable_reason.is_some() {
+        pending_provisions.extend_from_slice(provisions);
+    } else {
+        for (idx, provision) in provisions.iter().enumerate() {
+            let initial_cfg = InitialAnnounceConfig::new(
+                config.identity_seed,
+                config.ttl_secs,
+                now_unix_secs(),
+                &config.budget,
+            );
+            let (record, witness) = build_store_provision_witness(
+                &fabric,
+                relay_hints,
+                &initial_cfg,
+                provision,
+                &AdmitAllPublication,
+            )?;
+            match retry_announce_on_unreachable(
+                &**announcer,
+                &witness,
+                &config.budget,
+                config.initial_grace_window,
+                ANNOUNCE_QUORUM_RETRY_INTERVAL,
+                || async { handle.routing_peers().await },
+            )
+            .await
+            {
+                Ok(()) => {
+                    on_announced(LanAnnounced::Provision {
+                        provision: provision.clone(),
+                        record: record.clone(),
+                    });
+                    provision_records.push(record);
+                }
+                Err(AnnounceError::Unreachable(why)) => {
+                    unreachable_reason = Some(why);
+                    pending_provisions.extend_from_slice(&provisions[idx..]);
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "announcing libp2p store provider record for {}: {e}",
+                        provision.nar_hash
+                    ));
+                }
+            }
+        }
+    }
+
+    let deferred_retry = if pending_seeds.is_empty() && pending_provisions.is_empty() {
+        None
+    } else {
+        tracing::warn!(
+            pending_seeds = pending_seeds.len(),
+            pending_provisions = pending_provisions.len(),
+            reason = unreachable_reason
+                .as_deref()
+                .unwrap_or("quorum unreachable"),
+            "LAN DHT initial announce deferred: no kad server peer is reachable yet \
+             (consume-only peers run kad in client mode and cannot store DHT records); \
+             continuing to serve HTTP, /nar, and LAN holdings while retrying DHT publication \
+             in the background"
+        );
+        let task = tokio::spawn(run_deferred_lan_announce(
+            fabric,
+            readiness,
+            config,
+            pending_seeds,
+            pending_provisions,
+            on_announced,
+        ));
+        Some(LanAnnounceRetryTask { task })
+    };
+
+    Ok(InitialLanAnnounce {
+        seed_records,
+        provision_records,
+        deferred_retry,
+    })
+}
+
+async fn run_deferred_lan_announce<F>(
+    fabric: Arc<Libp2pFabric>,
+    readiness: ProviderRelayReadiness,
+    config: LanInitialAnnounceConfig,
+    mut pending_seeds: Vec<(NarHashKey, Vec<u8>)>,
+    mut pending_provisions: Vec<StoreProvision>,
+    on_announced: F,
+) where
+    F: Fn(LanAnnounced) + Send + Sync + 'static,
+{
+    let Some(announcer) = fabric.announcer() else {
+        return;
+    };
+    while !pending_seeds.is_empty() || !pending_provisions.is_empty() {
+        tokio::time::sleep(config.retry_interval).await;
+        let relay_hints = match readiness.capture(&fabric).await {
+            Ok(hints) => hints,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "deferred LAN DHT announce could not capture relay hints; retrying"
+                );
+                continue;
+            }
+        };
+
+        let mut hit_unreachable = false;
+        while let Some((nar_hash, bytes)) = pending_seeds.first() {
+            let initial_cfg = InitialAnnounceConfig::new(
+                config.identity_seed,
+                config.ttl_secs,
+                now_unix_secs(),
+                &config.budget,
+            );
+            let (record, witness) = match build_verified_seed_witness(
+                &fabric,
+                relay_hints,
+                &initial_cfg,
+                nar_hash,
+                bytes,
+                &AdmitAllPublication,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!(error = %e, "deferred LAN seed witness failed; retrying");
+                    hit_unreachable = true;
+                    break;
+                }
+            };
+            match announcer.announce(&witness, &config.budget).await {
+                Ok(_receipt) => {
+                    let (nar_hash, bytes) = pending_seeds.remove(0);
+                    on_announced(LanAnnounced::Seed {
+                        nar_hash,
+                        bytes: bytes.len(),
+                        record,
+                    });
+                }
+                Err(AnnounceError::Unreachable(_)) => {
+                    hit_unreachable = true;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "deferred LAN seed announce failed; retrying"
+                    );
+                    hit_unreachable = true;
+                    break;
+                }
+            }
+        }
+
+        if hit_unreachable {
+            continue;
+        }
+
+        while let Some(provision) = pending_provisions.first() {
+            let initial_cfg = InitialAnnounceConfig::new(
+                config.identity_seed,
+                config.ttl_secs,
+                now_unix_secs(),
+                &config.budget,
+            );
+            let (record, witness) = match build_store_provision_witness(
+                &fabric,
+                relay_hints,
+                &initial_cfg,
+                provision,
+                &AdmitAllPublication,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "deferred LAN store provision witness failed; retrying"
+                    );
+                    break;
+                }
+            };
+            match announcer.announce(&witness, &config.budget).await {
+                Ok(_receipt) => {
+                    let provision = pending_provisions.remove(0);
+                    on_announced(LanAnnounced::Provision { provision, record });
+                }
+                Err(AnnounceError::Unreachable(_)) => {
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "deferred LAN store provision announce failed; retrying"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    tracing::info!("deferred LAN DHT initial announce completed");
 }
 
 /// Announce a signed [`ProviderRecord`] for each VERIFIED store [`StoreProvision`] this node serves

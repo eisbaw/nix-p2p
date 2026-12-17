@@ -29,14 +29,15 @@ use daemon_core::{
 };
 use daemon_libp2p::mainline_bootstrap::{MainlineRendezvousConfig, spawn_mainline_rendezvous};
 use daemon_libp2p::{
-    AnnounceAfterFetchDoor, InitialAnnounceConfig, LAN_SHARE_SCOPE_HINT, LanReachability, LanShare,
-    Libp2pAnnounceAfterFetch, Libp2pCatalogProbe, Libp2pSourceConfig, PublicationPlan,
-    SeedResignAuthority, SeedResignTask, StoreProvision, SwarmStatusFacts, announce_provider_seeds,
-    announce_public_supply, announce_store_provisions, build_libp2p_nar_source,
-    build_libp2p_provider_source, effective_network_scope, lan_isolation_or_refuse,
-    lan_serving_disclosures, libp2p_leg_consume_capable, open_public_allowlist,
-    resolve_durable_identity_seed, should_hint_lan_share_scope, spawn_seed_resign,
-    verify_store_provisions, wire_disclose_serve_provider,
+    AnnounceAfterFetchDoor, InitialAnnounceConfig, LAN_DEFERRED_ANNOUNCE_RETRY_INTERVAL,
+    LAN_INITIAL_ANNOUNCE_GRACE_WINDOW, LAN_SHARE_SCOPE_HINT, LanAnnounceRetryTask, LanAnnounced,
+    LanInitialAnnounceConfig, LanReachability, LanShare, Libp2pAnnounceAfterFetch,
+    Libp2pCatalogProbe, Libp2pSourceConfig, PublicationPlan, SeedResignAuthority, SeedResignTask,
+    StoreProvision, SwarmStatusFacts, announce_lan_initial_supply, announce_public_supply,
+    build_libp2p_nar_source, build_libp2p_provider_source, effective_network_scope,
+    lan_isolation_or_refuse, lan_serving_disclosures, libp2p_leg_consume_capable,
+    open_public_allowlist, resolve_durable_identity_seed, should_hint_lan_share_scope,
+    spawn_seed_resign, verify_store_provisions, wire_disclose_serve_provider,
 };
 use ed25519_dalek::SigningKey;
 use fabric_libp2p::{
@@ -1205,6 +1206,9 @@ struct ProviderGuard {
     /// The periodic seed RE-SIGN task (TASK-285), present when a durable seed leg was announced. Held
     /// so the loop lives for the process; dropping the guard aborts it.
     _seed_resign: Option<SeedResignTask>,
+    /// Background retry for deferred initial LAN DHT records when no kad server peer was
+    /// reachable at startup (for example, a lone LAN provider whose only peers are consume-only).
+    _lan_announce_retry: Option<LanAnnounceRetryTask>,
     /// The per-authenticated-PeerId regenerate AMPLIFICATION ledger (TASK-297/229) this provider
     /// wired onto its serve gate. `Some` for every serving provider; carried here so `fn main`
     /// threads the SAME `Arc` into the observability bundle for the live `--status` derive-budget
@@ -1581,9 +1585,40 @@ async fn install_provider(
     // authorized the provision leg (leaving seed records to linger to TTL on a provision refusal).
     // The LAN plan has no allowlist refusal (AdmitAll) and each leg's only announce-time failure is a
     // network error, so it stays per-leg (nothing to be non-atomic about).
-    let (seed_records, provision_records) = match &plan {
+    let emit_announced = |privacy: PrivacyPolicy, announced: &LanAnnounced| {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        match announced {
+            LanAnnounced::Seed {
+                nar_hash,
+                bytes,
+                record,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "LIBP2P-SEED narhash={} content={} content_key={} bytes={}",
+                    privacy.content_id(&nar_hash.to_string()),
+                    privacy.content_id(&record.content.to_hex()),
+                    privacy.content_id(&record.key.to_string()),
+                    bytes
+                );
+            }
+            LanAnnounced::Provision { provision, record } => {
+                let _ = writeln!(
+                    out,
+                    "LIBP2P-PROVIDE-STORE narhash={} content={} content_key={} nar_size={}",
+                    privacy.content_id(&provision.nar_hash().to_string()),
+                    privacy.content_id(&record.content.to_hex()),
+                    privacy.content_id(&record.key.to_string()),
+                    provision.declared_size(),
+                );
+            }
+        }
+    };
+
+    let lan_announce_retry = match &plan {
         PublicationPlan::Allowlist => {
-            announce_public_supply(
+            let (seed_records, provision_records) = announce_public_supply(
                 &fabric,
                 &readiness,
                 announce_config,
@@ -1591,45 +1626,56 @@ async fn install_provider(
                 &provisions,
                 allowlist,
             )
-            .await?
+            .await?;
+            for (record, (nar_hash, bytes)) in seed_records.iter().zip(&seeds) {
+                emit_announced(
+                    *privacy,
+                    &LanAnnounced::Seed {
+                        nar_hash: *nar_hash,
+                        bytes: bytes.len(),
+                        record: record.clone(),
+                    },
+                );
+            }
+            for (record, provision) in provision_records.iter().zip(&provisions) {
+                emit_announced(
+                    *privacy,
+                    &LanAnnounced::Provision {
+                        provision: provision.clone(),
+                        record: record.clone(),
+                    },
+                );
+            }
+            None
         }
         PublicationPlan::Lan(lan) => {
-            let seed_records = if seeds.is_empty() {
-                Vec::new()
-            } else {
-                announce_provider_seeds(&fabric, &readiness, announce_config, &seeds, *lan).await?
-            };
-            // The parse-time #3 dedup guarantees every provision's NarHash differs from every seed's,
-            // so no per-ContentKey durable-sequence collision against the same fabric/identity.
-            let provision_records = if provisions.is_empty() {
-                Vec::new()
-            } else {
-                announce_store_provisions(&fabric, &readiness, announce_config, &provisions, *lan)
-                    .await?
-            };
-            (seed_records, provision_records)
+            let privacy_copy = *privacy;
+            let initial = announce_lan_initial_supply(
+                Arc::clone(&fabric),
+                readiness.clone(),
+                LanInitialAnnounceConfig {
+                    identity_seed,
+                    ttl_secs,
+                    budget: announce_budget,
+                    initial_grace_window: LAN_INITIAL_ANNOUNCE_GRACE_WINDOW,
+                    retry_interval: LAN_DEFERRED_ANNOUNCE_RETRY_INTERVAL,
+                },
+                &seeds,
+                &provisions,
+                *lan,
+                move |announced| emit_announced(privacy_copy, &announced),
+            )
+            .await?;
+            if initial.deferred_retry.is_some() {
+                eprintln!(
+                    "daemon-libp2p: LAN DHT announce deferred (no kad server peer reachable yet; \
+                     consume-only peers run kad in client mode); continuing to serve HTTP, /nar, \
+                     and LAN holdings while retrying in the background"
+                );
+            }
+            initial.deferred_retry
         }
     };
-    for (record, (nar_hash, bytes)) in seed_records.iter().zip(&seeds) {
-        // TASK-120 fix #6: content-identity fields routed through the privacy policy (marker +
-        // keys stay for machine oracles; secret values masked unless --diagnostics).
-        println!(
-            "LIBP2P-SEED narhash={} content={} content_key={} bytes={}",
-            privacy.content_id(&nar_hash.to_string()),
-            privacy.content_id(&record.content.to_hex()),
-            privacy.content_id(&record.key.to_string()),
-            bytes.len()
-        );
-    }
-    for (record, provision) in provision_records.iter().zip(&provisions) {
-        println!(
-            "LIBP2P-PROVIDE-STORE narhash={} content={} content_key={} nar_size={}",
-            privacy.content_id(&provision.nar_hash().to_string()),
-            privacy.content_id(&record.content.to_hex()),
-            privacy.content_id(&record.key.to_string()),
-            provision.declared_size(),
-        );
-    }
 
     // ANNOUNCE-AFTER-FETCH (TASK-77): build the hook over the SAME store index + fabric + identity so
     // a fetched path it registers is servable and every announce it makes goes through this node's
@@ -1845,6 +1891,7 @@ async fn install_provider(
             _index: index,
             post_fetch_announce,
             _seed_resign: seed_resign,
+            _lan_announce_retry: lan_announce_retry,
             derive_ledger: Some(derive_ledger),
             upload_ledger: Some(upload_ledger),
         },
