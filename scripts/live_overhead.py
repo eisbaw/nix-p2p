@@ -30,9 +30,8 @@ Limits, stated so results are not over-read:
     and control reuse upstream connections. daemon-vs-control is like-for-like
     (both plain HTTP on loopback); direct-vs-daemon is indicative only.
   * Provenance counters read the daemon journal over the run's time window, so other
-    traffic through the daemon in that window is counted too. Peer-served NARs are
-    currently logged as `substitution-aborted ... .nar` (TASK-308.7); that is what is
-    counted as a peer hit.
+    traffic through the daemon in that window is counted too. Completed peer-served
+    NARs are counted from `daemon: substituted ... source=peer...` lines.
   * The private store substitutes in the calling process, not via nix-daemon; the
     substitution code is the same.
 
@@ -312,13 +311,13 @@ def journal(unit: str, since: str, until: str | None = None) -> list[str]:
     return lines
 
 
+PEER_SUBST_RE = re.compile(r"daemon: substituted path=/nar/\S+ source=peer(?::\S+)? ")
+
+
 def provenance(lines: list[str], nix_err: str) -> dict:
     return {
         "provider_found": sum("daemon: discovered" in line for line in lines),
-        "peer_served": sum(
-            bool(re.search(r"substitution-aborted path=/nar/\S+\.nar ", line))
-            for line in lines
-        ),
+        "peer_served": sum(bool(PEER_SUBST_RE.search(line)) for line in lines),
         "declined_busy": sum(
             "in-flight budget is full); falling" in line for line in lines
         ),
@@ -459,8 +458,8 @@ def cmd_hitrate(a: argparse.Namespace) -> None:
         + (f" until {a.until}" if a.until else "")
     )
     print(f"  NAR fetches completed or aborted : {len(fetched)}")
-    peer = sum(bool(re.search(r"path=/nar/[0-9a-z]+\.nar ", x)) for x in fetched)
-    print(f"  served by a peer (.nar, TASK-308.7 label): {peer}")
+    peer = sum(bool(PEER_SUBST_RE.search(x)) for x in fetched)
+    print(f"  served by a peer (completed)      : {peer}")
     print(
         f"  provider found by lookup          : {sum('daemon: discovered' in x for x in lines)}"
     )

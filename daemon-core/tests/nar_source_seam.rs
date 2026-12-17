@@ -100,6 +100,7 @@ impl NarSource for FakeP2pNar {
                     body: Full::new(Bytes::from(bytes.clone()))
                         .map_err(|never| match never {})
                         .boxed(),
+                    source: None,
                 })
             }
             NarKey::UpstreamPath(token) => {
@@ -136,6 +137,7 @@ impl NarinfoSource for FakeNarinfo {
             body: Full::new(Bytes::from(self.body.clone()))
                 .map_err(|never| match never {})
                 .boxed(),
+            source: None,
         })
     }
 }

@@ -2592,6 +2592,7 @@ mod tests {
                 body: Full::new(Bytes::from(self.body.clone()))
                     .map_err(|never| match never {})
                     .boxed(),
+                source: None,
             })
         }
     }
@@ -2650,6 +2651,7 @@ mod tests {
                 body: Full::new(Bytes::new())
                     .map_err(|never| match never {})
                     .boxed(),
+                source: None,
             })
         }
     }

@@ -2384,6 +2384,7 @@ fn not_found() -> UpstreamResponse {
         body: Full::new(bytes::Bytes::new())
             .map_err(|never| match never {})
             .boxed(),
+        source: None,
     }
 }
 
@@ -2395,6 +2396,7 @@ fn lan_response(bytes: Vec<u8>) -> UpstreamResponse {
         body: Full::new(bytes::Bytes::from(bytes))
             .map_err(|never| match never {})
             .boxed(),
+        source: None,
     }
 }
 
@@ -2780,6 +2782,7 @@ mod tests {
             body: Full::new(bytes::Bytes::from_static(b"upstream"))
                 .map_err(|never| match never {})
                 .boxed(),
+            source: None,
         })
     }
 

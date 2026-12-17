@@ -323,6 +323,7 @@ pub fn count_upstream_transfer(
         status,
         headers,
         body,
+        source,
     } = response;
     UpstreamResponse {
         status,
@@ -335,6 +336,7 @@ pub fn count_upstream_transfer(
             counted: false,
         }
         .boxed(),
+        source,
     }
 }
 
@@ -729,6 +731,7 @@ mod tests {
                 status: 200,
                 headers: content_length(10),
                 body: crate::body::full(Bytes::from_static(b"0123456789")),
+                source: None,
             },
             &metrics,
         );
@@ -746,6 +749,7 @@ mod tests {
                 status: 200,
                 headers: content_length(10),
                 body: crate::body::full(Bytes::from_static(b"0123456789")),
+                source: None,
             },
             &metrics,
         );
@@ -763,6 +767,7 @@ mod tests {
                 status: 302,
                 headers: http::HeaderMap::new(),
                 body: crate::body::full(Bytes::new()),
+                source: None,
             },
             &metrics,
         );

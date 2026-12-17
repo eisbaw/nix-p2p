@@ -161,6 +161,7 @@ impl NarinfoSource for TwoNarinfos {
             body: Full::new(Bytes::from(body))
                 .map_err(|never| match never {})
                 .boxed(),
+            source: None,
         })
     }
 }
@@ -188,6 +189,7 @@ impl NarSource for CountingUpstreamNar {
             body: Full::new(Bytes::from(self.body.clone()))
                 .map_err(|never| match never {})
                 .boxed(),
+            source: None,
         })
     }
 }

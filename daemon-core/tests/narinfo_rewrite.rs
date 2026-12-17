@@ -106,6 +106,7 @@ impl NarSource for FakeRawNar {
                             body: Full::new(Bytes::from(bytes.clone()))
                                 .map_err(|never| match never {})
                                 .boxed(),
+                            source: None,
                         })
                     }
                     // Peer failed mid-transfer: a transport error -> fast 502.
@@ -135,6 +136,7 @@ impl NarinfoSource for FixedNarinfo {
             body: Full::new(Bytes::from(self.0.clone()))
                 .map_err(|never| match never {})
                 .boxed(),
+            source: None,
         })
     }
 }

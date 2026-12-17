@@ -152,28 +152,55 @@ const DAEMON_BODY_FORWARD_DEPTH: usize = 1;
 /// guard on that teardown, so `meter.current()` returns to 0 (the release oracle for
 /// HEAD/disconnect/abort lives with the fabric-libp2p streaming oracles).
 struct NarStreamBody {
-    rx: tokio::sync::mpsc::Receiver<Result<Bytes, io::Error>>,
+    rx: tokio::sync::mpsc::Receiver<Result<(Bytes, bool), io::Error>>,
+    ended: bool,
 }
 
 impl NarStreamBody {
     fn new(mut stream: NarStream) -> Self {
         let (tx, rx) = tokio::sync::mpsc::channel(DAEMON_BODY_FORWARD_DEPTH);
         tokio::spawn(async move {
-            while let Some(chunk) = stream.next_chunk().await {
-                let terminal = chunk.is_err();
-                if tx.send(chunk).await.is_err() {
-                    // The body was dropped (HEAD / client disconnect / cancellation): stop
-                    // pulling. Dropping `stream` here aborts the peer producer (AC#7 teardown).
-                    break;
-                }
-                if terminal {
-                    // A terminal error was delivered; the stream yields nothing more.
-                    break;
+            // Hold one verified chunk so clean EOF from `NarStream` marks that
+            // final chunk authoritatively, without inferring completion from
+            // declared length. A pending `Err` flushes the held verified prefix
+            // with `is_last = false` and then delivers the error.
+            let mut pending: Option<Bytes> = None;
+            loop {
+                let next = tokio::select! {
+                    _ = tx.closed() => return,
+                    chunk = stream.next_chunk() => chunk,
+                };
+                match next {
+                    Some(Ok(data)) if data.is_empty() => continue,
+                    Some(Ok(data)) => {
+                        if let Some(prev) = pending.replace(data)
+                            && tx.send(Ok((prev, false))).await.is_err()
+                        {
+                            // The body was dropped (HEAD / client disconnect / cancellation): stop
+                            // pulling. Dropping `stream` here aborts the peer producer (AC#7 teardown).
+                            return;
+                        }
+                    }
+                    Some(Err(err)) => {
+                        if let Some(prev) = pending.take()
+                            && tx.send(Ok((prev, false))).await.is_err()
+                        {
+                            return;
+                        }
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                    None => {
+                        if let Some(last) = pending.take() {
+                            let _ = tx.send(Ok((last, true))).await;
+                        }
+                        return;
+                    }
                 }
             }
             // `stream` drops here on every exit path -> the backend producer is aborted.
         });
-        Self { rx }
+        Self { rx, ended: false }
     }
 }
 
@@ -185,15 +212,34 @@ impl Body for NarStreamBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
-        match self.get_mut().rx.poll_recv(cx) {
+        let this = self.get_mut();
+        if this.ended {
+            return Poll::Ready(None);
+        }
+        match this.rx.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
             // A verified leaf, or a TERMINAL mid-body error (Nix then retries the next
             // substituter); either is forwarded verbatim to the HTTP body.
-            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
+            Poll::Ready(Some(Ok((bytes, is_last)))) => {
+                if is_last {
+                    this.ended = true;
+                }
+                Poll::Ready(Some(Ok(Frame::data(bytes))))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.ended = true;
+                Poll::Ready(Some(Err(error)))
+            }
             // Clean EOF (driver finished and dropped the sender).
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(None) => {
+                this.ended = true;
+                Poll::Ready(None)
+            }
         }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.ended
     }
 }
 
@@ -205,7 +251,11 @@ impl Body for NarStreamBody {
 /// known and the header already agreed with it) the response carries `Content-Length ==` the
 /// declared RawNarV1 size; on the cold-start `None` path there is NO `Content-Length`, so the
 /// body is chunked. `declared_size` is UNCOMPRESSED RawNarV1 bytes, never a compressed FileSize.
-fn streaming_response(stream: NarStream, expected_size: Option<u64>) -> UpstreamResponse {
+fn streaming_response(
+    stream: NarStream,
+    expected_size: Option<u64>,
+    source: String,
+) -> UpstreamResponse {
     let mut headers = HeaderMap::new();
     if let Some(signed_size) = expected_size {
         // AC#4 (correlated path): Content-Length is the SIGNED NarSize (the authoritative
@@ -222,6 +272,7 @@ fn streaming_response(stream: NarStream, expected_size: Option<u64>) -> Upstream
         status: 200,
         headers,
         body: NarStreamBody::new(stream).boxed(),
+        source: Some(source),
     }
 }
 
@@ -415,8 +466,9 @@ impl NarSource for PeerFabricNarSource {
                         if let Some(m) = &self.metrics {
                             m.record_peer_serve();
                         }
+                        let peer_source = format!("peer:{source}");
                         return Ok(crate::stats_body::measured(
-                            streaming_response(stream, expected_size),
+                            streaming_response(stream, expected_size, peer_source),
                             source,
                             attempt,
                         ));
@@ -1144,6 +1196,11 @@ mod shipped_path_tests {
             .resolve(&signed_key(), Some(8))
             .await
             .expect("the second known holder serves after the first dropped the stream");
+        assert_eq!(
+            resp.source.as_deref(),
+            Some(format!("peer:{}", live.to_hex()).as_str()),
+            "peer resolve must carry the selected provider's source label"
+        );
         assert_eq!(body_of(resp).await, b"live nar");
         assert_eq!(*served.lock().unwrap(), vec![live]);
         assert_eq!(
@@ -1288,6 +1345,7 @@ mod shipped_path_tests {
                     body: http_body_util::Full::new(bytes::Bytes::from_static(b"upstream"))
                         .map_err(|never| match never {})
                         .boxed(),
+                    source: None,
                 })
             }
         }
@@ -1325,6 +1383,46 @@ mod shipped_path_tests {
             metrics.lookup_totals(),
             (0, 1, 0),
             "a raw-transport key still consults the peer directory first"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_resolve_carries_peer_source_and_authoritative_eof_through_stats_body() {
+        let holder = NodeId::from_bytes([0x61; 32]);
+        let other = NodeId::from_bytes([0x62; 32]);
+        let source = two_holder_source(
+            holder,
+            other,
+            PerProviderTransfer {
+                frozen: None,
+                dropped: None,
+                oversized: None,
+                nar: b"peer payload",
+                down: Arc::default(),
+                served: Arc::default(),
+            },
+        );
+        let mut resp = source
+            .resolve(&signed_key(), Some(12))
+            .await
+            .expect("peer serves");
+        assert_eq!(
+            resp.source,
+            Some(format!("peer:{}", holder.to_hex())),
+            "resolved peer response carries selected provider identity"
+        );
+        use http_body::Body;
+        use http_body_util::BodyExt;
+        let frame = resp
+            .body
+            .frame()
+            .await
+            .expect("data frame")
+            .expect("ok frame");
+        assert_eq!(frame.data_ref().map(|b| &b[..]), Some(&b"peer payload"[..]));
+        assert!(
+            resp.body.is_end_stream(),
+            "authoritative EOF on final verified leaf must survive StatsBody without an extra poll"
         );
     }
 
@@ -1437,12 +1535,63 @@ mod narstreambody_tests {
     }
 
     #[tokio::test]
+    async fn nar_stream_body_ends_authoritatively_at_final_chunk_without_extra_poll() {
+        use http_body::Body;
+
+        struct TwoChunks(u8);
+        #[async_trait::async_trait]
+        impl NarChunkSource for TwoChunks {
+            async fn next_chunk(&mut self) -> Option<Result<Bytes, io::Error>> {
+                let step = self.0;
+                self.0 += 1;
+                match step {
+                    0 => Some(Ok(Bytes::from_static(b"abc"))),
+                    1 => Some(Ok(Bytes::from_static(b"de"))),
+                    _ => None,
+                }
+            }
+        }
+
+        let stream = NarStream::new(5, Box::new(TwoChunks(0)));
+        let mut body = NarStreamBody::new(stream);
+        let first = body.frame().await.expect("first").expect("ok");
+        assert_eq!(first.data_ref().map(|b| &b[..]), Some(&b"abc"[..]));
+        assert!(!body.is_end_stream(), "not ended before final chunk");
+        let second = body.frame().await.expect("second").expect("ok");
+        assert_eq!(second.data_ref().map(|b| &b[..]), Some(&b"de"[..]));
+        assert!(
+            body.is_end_stream(),
+            "clean stream EOF must mark final chunk authoritatively without another poll"
+        );
+    }
+
+    #[tokio::test]
+    async fn nar_stream_body_with_pending_error_at_declared_size_is_not_end_stream() {
+        use http_body::Body;
+
+        // 3 + 2 == declared_size (5), followed by a terminal error: must NOT report is_end_stream.
+        let leaves = vec![Bytes::from_static(b"abc"), Bytes::from_static(b"de")];
+        let stream = NarStream::new(5, Box::new(GoodThenFail { leaves, idx: 0 }));
+        let mut body = NarStreamBody::new(stream);
+        let first = body.frame().await.expect("first").expect("ok");
+        assert_eq!(first.data_ref().map(|b| &b[..]), Some(&b"abc"[..]));
+        assert!(!body.is_end_stream());
+        let second = body.frame().await.expect("second").expect("ok");
+        assert_eq!(second.data_ref().map(|b| &b[..]), Some(&b"de"[..]));
+        assert!(
+            !body.is_end_stream(),
+            "matching declared size must NOT mark end-of-stream when an error is pending"
+        );
+        assert!(body.frame().await.expect("error frame").is_err());
+    }
+
+    #[tokio::test]
     async fn correlated_path_content_length_is_the_signed_size_not_the_collected_len() {
         // AC#4 / MED-6: on the correlated path the Content-Length is the SIGNED expected_size,
         // even for a buffering `from_collected` adapter whose body is shorter (Nix then sees a
         // truncation and refetches; gate-2 backstops correctness).
         let stream = NarStream::from_collected(vec![0u8; 50]); // declared/collected = 50
-        let resp = streaming_response(stream, Some(100)); // signed size = 100
+        let resp = streaming_response(stream, Some(100), "peer:test".to_string()); // signed size = 100
         assert_eq!(
             resp.headers
                 .get(http::header::CONTENT_LENGTH)
@@ -1453,7 +1602,7 @@ mod narstreambody_tests {
 
         // Cold-start None path: no Content-Length (chunked).
         let stream2 = NarStream::from_collected(vec![0u8; 50]);
-        let resp2 = streaming_response(stream2, None);
+        let resp2 = streaming_response(stream2, None, "peer:test".to_string());
         assert!(
             resp2.headers.get(http::header::CONTENT_LENGTH).is_none(),
             "the cold-start None path is chunked (no Content-Length)"

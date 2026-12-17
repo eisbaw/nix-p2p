@@ -58,6 +58,9 @@ impl Body for StatsBody {
                 if let Some(data) = frame.data_ref() {
                     self.bytes += data.len() as u64;
                 }
+                if self.inner.is_end_stream() {
+                    self.record();
+                }
             }
             Poll::Ready(None) => self.record(),
             _ => {}
@@ -108,6 +111,7 @@ pub fn measured_at(
         status,
         headers,
         body,
+        source: response_source,
     } = response;
     UpstreamResponse {
         status,
@@ -123,6 +127,7 @@ pub fn measured_at(
             recorded: false,
         }
         .boxed(),
+        source: response_source,
     }
 }
 
@@ -178,6 +183,7 @@ mod tests {
                 status: 200,
                 headers: headers.clone(),
                 body,
+                source: None,
             },
             key.clone(),
             Instant::now(),
@@ -193,6 +199,7 @@ mod tests {
                 status: 200,
                 headers,
                 body: crate::body::full(Bytes::from_static(b"0123456789")),
+                source: None,
             },
             key.clone(),
             Instant::now(),

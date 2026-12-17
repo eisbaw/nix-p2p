@@ -54,10 +54,11 @@ pub struct App {
     /// across the seam.
     pub catalog: Arc<NarCatalog>,
     /// The daemon's CONFIGURED upstream, echoed verbatim as `source=` in the
-    /// per-substitution log line. Presentation-only (never used to build a
-    /// request), so the server layer keeps depending on the trait objects alone
-    /// and not on a concrete HTTP client. This is the `--upstream` string as
-    /// given; in wave-1 (no redirects) it is also the host actually dialed.
+    /// per-substitution log line when the response carries no explicit selected
+    /// source override (e.g. a peer serve). Presentation-only (never used to
+    /// build a request), so the server layer keeps depending on the trait objects
+    /// alone and not on a concrete HTTP client. This is the `--upstream` string
+    /// as given; in wave-1 (no redirects) it is also the host actually dialed.
     pub upstream_label: String,
     /// The upstream as Nix can reach it; narinfos served as the upstream's own get an
     /// absolute NAR URL from it (Nix then fetches the file itself). `None` keeps the
@@ -785,7 +786,7 @@ impl<B> Drop for LoggingBody<B> {
 fn forward_nar(
     result: Result<UpstreamResponse, SourceError>,
     is_head: bool,
-    source: &str,
+    default_source: &str,
     nar_token: &str,
     started: Instant,
     sink: SubstitutionSink,
@@ -802,19 +803,14 @@ fn forward_nar(
         status,
         headers,
         body,
+        source,
     } = resp;
+    let source = source.unwrap_or_else(|| default_source.to_string());
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let body = if is_head {
         empty()
     } else if status == 200 {
-        LoggingBody::new(
-            body,
-            started,
-            source.to_string(),
-            nar_token.to_string(),
-            sink,
-        )
-        .boxed()
+        LoggingBody::new(body, started, source, nar_token.to_string(), sink).boxed()
     } else {
         // A non-200 body forwards verbatim; it is not a substitution to account.
         body
@@ -845,6 +841,7 @@ fn forward(result: Result<UpstreamResponse, SourceError>, is_head: bool) -> Resp
         status,
         headers,
         body,
+        ..
     } = resp;
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut response = Response::builder()
@@ -1016,6 +1013,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
             status: 200,
             headers,
             body: full(bytes::Bytes::from(body.into_bytes())),
+            source: None,
         };
 
         let catalog = NarCatalog::new();
@@ -1248,9 +1246,10 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
                     status: 200,
                     headers,
                     body: inner.boxed(),
+                    source: Some("peer:0123".to_string()),
                 }),
                 false,
-                "peer",
+                "http://upstream.example",
                 "pending.nar",
                 Instant::now(),
                 sink,
@@ -1278,11 +1277,464 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
             drop(response);
             let records = records.lock().unwrap();
             assert_eq!(records.len(), 1);
+            assert_eq!(records[0].0, "peer:0123");
             assert!(matches!(
                 records[0].2,
                 SubstitutionOutcome::Aborted { bytes: 6, .. }
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn peer_substitution_logs_complete_with_selected_peer_source_not_upstream() {
+        let (sink, records) = capturing_sink();
+        let peer_id = "peer:0123456789abcdef";
+        let payload = Bytes::from_static(b"peer-nar");
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::CONTENT_LENGTH, payload.len().into());
+        let mut response = forward_nar(
+            Ok(UpstreamResponse {
+                status: 200,
+                headers,
+                body: full(payload.clone()),
+                source: Some(peer_id.to_string()),
+            }),
+            false,
+            "http://127.0.0.1:8081",
+            "0abc.nar",
+            Instant::now(),
+            sink,
+        );
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.data_ref(), Some(&payload));
+        assert!(response.body().is_end_stream());
+        // Drop immediately after the final fixed-length frame without an extra None poll.
+        drop(response);
+
+        let rec = records.lock().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(
+            rec[0].0, peer_id,
+            "peer substitution must report selected peer source, not upstream_label"
+        );
+        assert!(matches!(
+            rec[0].2,
+            SubstitutionOutcome::Complete { bytes: 8, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn upstream_substitution_without_source_override_logs_upstream_label() {
+        let (sink, records) = capturing_sink();
+        let payload = Bytes::from_static(b"up-nar");
+        let mut headers = HeaderMap::new();
+        headers.insert(http::header::CONTENT_LENGTH, payload.len().into());
+        let mut response = forward_nar(
+            Ok(UpstreamResponse {
+                status: 200,
+                headers,
+                body: full(payload.clone()),
+                source: None,
+            }),
+            false,
+            "http://127.0.0.1:8081",
+            "0abc.nar.zst",
+            Instant::now(),
+            sink,
+        );
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.data_ref(), Some(&payload));
+        drop(response);
+
+        let rec = records.lock().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].0, "http://127.0.0.1:8081");
+        assert!(matches!(
+            rec[0].2,
+            SubstitutionOutcome::Complete { bytes: 6, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_truncation_and_disconnect_log_aborted_with_peer_source() {
+        let peer_id = "peer:deadbeef";
+
+        // Truncated peer stream: partial data followed by terminal stream error.
+        let (sink, records) = capturing_sink();
+        let inner = StepBody::new(
+            vec![
+                Step::Data(vec![0u8; 4]),
+                Step::Fail("peer stream truncated".to_string()),
+            ],
+            Duration::ZERO,
+        );
+        let response = forward_nar(
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: inner.boxed(),
+                source: Some(peer_id.to_string()),
+            }),
+            false,
+            "http://127.0.0.1:8081",
+            "trunc.nar",
+            Instant::now(),
+            sink,
+        );
+        assert!(drain(response.into_body()).await.is_err());
+        {
+            let rec = records.lock().unwrap();
+            assert_eq!(rec.len(), 1);
+            assert_eq!(rec[0].0, peer_id);
+            assert!(matches!(
+                rec[0].2,
+                SubstitutionOutcome::Aborted { bytes: 4, .. }
+            ));
+        }
+
+        // Client disconnect before EOF: body dropped after first chunk.
+        let (sink, records) = capturing_sink();
+        let inner = StepBody::new(
+            vec![Step::Data(vec![0u8; 5]), Step::Data(vec![0u8; 5])],
+            Duration::ZERO,
+        );
+        let mut response = forward_nar(
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: inner.boxed(),
+                source: Some(peer_id.to_string()),
+            }),
+            false,
+            "http://127.0.0.1:8081",
+            "disconnect.nar",
+            Instant::now(),
+            sink,
+        );
+        assert_eq!(
+            response
+                .body_mut()
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .data_ref()
+                .unwrap()
+                .len(),
+            5
+        );
+        drop(response);
+        let rec = records.lock().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].0, peer_id);
+        assert!(matches!(
+            rec[0].2,
+            SubstitutionOutcome::Aborted { bytes: 5, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn bounded_raw_peer_through_forward_nar_accounts_peer_completion_and_hash_failure() {
+        use crate::claim::NarHashKey;
+        use crate::raw_fallback::{BoundedRawPeer, UpstreamRawNar};
+
+        struct FixedPeer {
+            chunks: Vec<Vec<u8>>,
+            source: Option<String>,
+        }
+        #[async_trait::async_trait]
+        impl NarSource for FixedPeer {
+            async fn resolve(
+                &self,
+                _: &NarKey,
+                _: Option<u64>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                let steps = self.chunks.iter().cloned().map(Step::Data).collect();
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: HeaderMap::new(),
+                    body: StepBody::new(steps, Duration::ZERO).boxed(),
+                    source: self.source.clone(),
+                })
+            }
+        }
+        struct MissingUpstream;
+        #[async_trait::async_trait]
+        impl NarinfoSource for MissingUpstream {
+            async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                Ok(UpstreamResponse {
+                    status: 404,
+                    headers: HeaderMap::new(),
+                    body: empty(),
+                    source: None,
+                })
+            }
+        }
+        #[async_trait::async_trait]
+        impl NarSource for MissingUpstream {
+            async fn resolve(
+                &self,
+                _: &NarKey,
+                _: Option<u64>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                Ok(UpstreamResponse {
+                    status: 404,
+                    headers: HeaderMap::new(),
+                    body: empty(),
+                    source: None,
+                })
+            }
+        }
+
+        let raw: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let want = NarHashKey::from_raw_nar(&raw);
+        let key = NarKey::SignedNarHash {
+            hash: want.to_nar_hash(),
+            upstream_hint: NarPathToken::new("custom.nar"),
+            transport: NarinfoTransport {
+                compression: NarCompression::Raw,
+            },
+        };
+        static PRIVATE_STATS: std::sync::LazyLock<peer_fabric::transfer_stats::TransferStats> =
+            std::sync::LazyLock::new(peer_fabric::transfer_stats::TransferStats::new);
+        let upstream = Arc::new(
+            UpstreamRawNar::new(
+                Arc::new(MissingUpstream),
+                Arc::new(MissingUpstream),
+                Arc::new(NarCatalog::new()),
+                Arc::new(MissingUpstream),
+            )
+            .with_stats(&PRIVATE_STATS),
+        );
+
+        // Positive: full peer NAR completes at the final verified chunk without a trailing poll
+        // and reports the peer source rather than the configured upstream label.
+        let peer_source = "peer:1111111111111111111111111111111111111111111111111111111111111111";
+        let peer = Arc::new(FixedPeer {
+            chunks: vec![raw[..2048].to_vec(), raw[2048..].to_vec()],
+            source: Some(peer_source.to_string()),
+        });
+        let bounded = BoundedRawPeer::new(peer, Arc::clone(&upstream));
+        let (sink, records) = capturing_sink();
+        let mut response = forward_nar(
+            bounded.resolve(&key, Some(raw.len() as u64)).await,
+            false,
+            "http://127.0.0.1:8081",
+            "custom.nar",
+            Instant::now(),
+            sink,
+        );
+        let mut received = 0usize;
+        while received < raw.len() {
+            let frame = response
+                .body_mut()
+                .frame()
+                .await
+                .expect("verified frame")
+                .expect("ok frame");
+            received += frame.data_ref().expect("data").len();
+        }
+        assert!(
+            response.body().is_end_stream(),
+            "peer body must end authoritatively at final verified chunk"
+        );
+        drop(response);
+        {
+            let rec = records.lock().unwrap();
+            assert_eq!(rec.len(), 1);
+            assert_eq!(rec[0].0, peer_source);
+            assert!(matches!(
+                rec[0].2,
+                SubstitutionOutcome::Complete { bytes, .. } if bytes == raw.len() as u64
+            ));
+        }
+
+        // Negative: corrupted peer bytes fail verification before the final chunk is released
+        // and log Aborted with the peer source, never Complete.
+        let mut corrupted = raw.clone();
+        corrupted[123] ^= 1;
+        let bad_peer = Arc::new(FixedPeer {
+            chunks: vec![corrupted[..2048].to_vec(), corrupted[2048..].to_vec()],
+            source: Some(peer_source.to_string()),
+        });
+        let bounded_bad = BoundedRawPeer::new(bad_peer, upstream);
+        let (sink, records) = capturing_sink();
+        let response = forward_nar(
+            bounded_bad.resolve(&key, Some(raw.len() as u64)).await,
+            false,
+            "http://127.0.0.1:8081",
+            "custom.nar",
+            Instant::now(),
+            sink,
+        );
+        assert!(drain(response.into_body()).await.is_err());
+        let rec = records.lock().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].0, peer_source);
+        assert!(matches!(
+            rec[0].2,
+            SubstitutionOutcome::Aborted { bytes, .. } if bytes < raw.len() as u64
+        ));
+    }
+
+    #[tokio::test]
+    async fn peer_fabric_nar_source_through_forward_nar_completes_and_rejects_pending_err() {
+        use crate::claim::NarHashKey;
+        use crate::peer_source::PeerFabricNarSource;
+        use peer_fabric::{
+            Blake3Digest, ContentKey, DiscoveryBudget, ExposureLedger, ExposureSurface, FakeFabric,
+            FakeProviderDirectory, Lookup, NarChunkSource, NarStream, NarTransfer, NodeId,
+            ProviderRecord, SafetyEnvelope, TransferError, TransportOffer, TransportTag,
+        };
+
+        struct ScriptedTransfer {
+            fail_after_bytes: bool,
+        }
+        #[async_trait::async_trait]
+        impl NarTransfer for ScriptedTransfer {
+            fn tag(&self) -> TransportTag {
+                TransportTag::Iroh
+            }
+            async fn fetch(
+                &self,
+                _: &Blake3Digest,
+                _: &TransportOffer,
+                _: Option<u64>,
+                _: &SafetyEnvelope,
+            ) -> Result<Vec<u8>, TransferError> {
+                unreachable!("streaming path calls fetch_stream")
+            }
+            async fn fetch_stream(
+                &self,
+                _: &Blake3Digest,
+                _: &TransportOffer,
+                _: Option<u64>,
+                _: &SafetyEnvelope,
+            ) -> Result<NarStream, TransferError> {
+                struct Chunks {
+                    step: u8,
+                    fail: bool,
+                }
+                #[async_trait::async_trait]
+                impl NarChunkSource for Chunks {
+                    async fn next_chunk(&mut self) -> Option<Result<Bytes, std::io::Error>> {
+                        let s = self.step;
+                        self.step += 1;
+                        match s {
+                            0 => Some(Ok(Bytes::from_static(b"abc"))),
+                            1 => Some(Ok(Bytes::from_static(b"def"))),
+                            2 if self.fail => {
+                                Some(Err(std::io::Error::other("pending verification failure")))
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+                Ok(NarStream::new(
+                    6,
+                    Box::new(Chunks {
+                        step: 0,
+                        fail: self.fail_after_bytes,
+                    }),
+                ))
+            }
+        }
+
+        let local = NodeId::from_bytes([0x01; 32]);
+        let provider = NodeId::from_bytes([0x22; 32]);
+        let raw_hash = [0x33; 32];
+        let nar_hash = NarHashKey::from_sha256_bytes(raw_hash);
+        let key = NarKey::SignedNarHash {
+            hash: nar_hash.to_nar_hash(),
+            upstream_hint: NarPathToken::new("direct.nar"),
+            transport: NarinfoTransport {
+                compression: NarCompression::Raw,
+            },
+        };
+        let record = ProviderRecord {
+            key: ContentKey::derive_from_signed_nar_hash(&raw_hash),
+            content: Blake3Digest::from_bytes([0x44; 32]),
+            provider,
+            offers: vec![TransportOffer::Iroh { node: provider }],
+            sequence: 1,
+            issued_at: 1,
+            expiry: u64::MAX,
+            signature: [0u8; peer_fabric::PROVIDER_SIGNATURE_LEN],
+        };
+        let expected_source = format!("peer:{}", provider.to_hex());
+
+        let make_source = |fail_after_bytes| {
+            let dir = FakeProviderDirectory::new(
+                Lookup::Found(vec![record.clone()]),
+                Vec::new(),
+                ExposureSurface::none(),
+                Arc::new(ExposureLedger::new()),
+            );
+            let fabric = FakeFabric::upstream_only(local)
+                .with_provider_directory(Arc::new(dir))
+                .with_transfer(Arc::new(ScriptedTransfer { fail_after_bytes }));
+            PeerFabricNarSource::new(
+                Arc::new(fabric),
+                DiscoveryBudget::default(),
+                SafetyEnvelope::default(),
+            )
+        };
+
+        // Clean peer stream: authoritative EOF on the final chunk completes without a trailing poll.
+        let (sink, records) = capturing_sink();
+        let mut response = forward_nar(
+            make_source(false).resolve(&key, Some(6)).await,
+            false,
+            "http://127.0.0.1:8081",
+            "direct.nar",
+            Instant::now(),
+            sink,
+        );
+        let mut got = 0usize;
+        while got < 6 {
+            let frame = response.body_mut().frame().await.unwrap().unwrap();
+            got += frame.data_ref().unwrap().len();
+        }
+        assert!(response.body().is_end_stream());
+        drop(response);
+        {
+            let rec = records.lock().unwrap();
+            assert_eq!(rec.len(), 1);
+            assert_eq!(rec[0].0, expected_source);
+            assert!(matches!(
+                rec[0].2,
+                SubstitutionOutcome::Complete { bytes: 6, .. }
+            ));
+        }
+
+        // Pending verification error right after declared_size (6) bytes: dropping without another
+        // poll MUST log Aborted with the peer source, NEVER Complete.
+        let (sink, records) = capturing_sink();
+        let mut response = forward_nar(
+            make_source(true).resolve(&key, Some(6)).await,
+            false,
+            "http://127.0.0.1:8081",
+            "direct.nar",
+            Instant::now(),
+            sink,
+        );
+        let mut got = 0usize;
+        while got < 6 {
+            let frame = response.body_mut().frame().await.unwrap().unwrap();
+            got += frame.data_ref().unwrap().len();
+        }
+        assert!(
+            !response.body().is_end_stream(),
+            "declared length equality must not mask a pending stream error"
+        );
+        drop(response);
+        let rec = records.lock().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].0, expected_source);
+        assert!(matches!(
+            rec[0].2,
+            SubstitutionOutcome::Aborted { bytes: 6, .. }
+        ));
     }
 
     // AC#1 BITE: with NO Content-Length in play, the logged byte count is the

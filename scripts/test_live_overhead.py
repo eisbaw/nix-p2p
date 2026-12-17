@@ -266,6 +266,32 @@ def test_empty_journal_window_warns_and_returns_zero_counts() -> None:
             raise AssertionError("non-zero journalctl exit must abort")
 
 
+def test_provenance_counts_completed_peer_substitutions_only() -> None:
+    lines = [
+        "daemon: discovered 1 provider record(s) for abc via kad",
+        "daemon: substituted path=/nar/0abc.nar source=peer:0123456789abcdef bytes=1024 duration_ms=12",
+        "daemon: substituted path=/nar/1def.nar source=peer bytes=2048 duration_ms=15",
+        "daemon: substituted path=/nar/2ghi.nar.zst source=http://127.0.0.1:8083 bytes=512 duration_ms=40",
+        "daemon: substitution-aborted path=/nar/3jkl.nar source=peer:0123456789abcdef bytes=256 duration_ms=5 reason=truncated",
+    ]
+    assert lo.provenance(lines, "") == {
+        "provider_found": 1,
+        "peer_served": 2,
+        "declined_busy": 0,
+        "nix_404_retries": 0,
+    }
+    out = io.StringIO()
+    with (
+        mock.patch.object(lo, "journal", return_value=lines),
+        contextlib.redirect_stdout(out),
+    ):
+        ns = mock.Mock(unit="nix-p2p-daemon", since="-1h", until=None)
+        lo.cmd_hitrate(ns)
+    text = out.getvalue()
+    assert "NAR fetches completed or aborted : 4" in text
+    assert "served by a peer (completed)      : 2" in text
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in sorted(globals().items()):

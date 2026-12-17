@@ -335,6 +335,7 @@ impl NarinfoSource for PrefetchingNarinfoSource {
                     status: p.status,
                     headers: p.headers,
                     body: crate::body::full(p.body),
+                    source: None,
                 },
                 String::new(),
                 None,
@@ -359,6 +360,7 @@ impl NarinfoSource for PrefetchingNarinfoSource {
                             status: p.status,
                             headers: p.headers,
                             body: crate::body::full(p.body),
+                            source: None,
                         },
                         String::new(),
                         None,
@@ -407,6 +409,7 @@ impl NarinfoSource for PrefetchingNarinfoSource {
             status,
             headers,
             body: crate::body::full(bytes),
+            source: None,
         })
     }
 }
@@ -537,12 +540,14 @@ mod tests {
                     status: 404,
                     headers: http::HeaderMap::new(),
                     body: crate::body::empty(),
+                    source: None,
                 });
             };
             Ok(UpstreamResponse {
                 status: 200,
                 headers: http::HeaderMap::new(),
                 body: crate::body::full(narinfo(h.as_str(), refs).into()),
+                source: None,
             })
         }
     }
@@ -612,6 +617,7 @@ mod tests {
                     status: 200,
                     headers: http::HeaderMap::new(),
                     body: crate::body::full(Bytes::from(narinfo(B, &[C]))),
+                    source: None,
                 })
             }
         }
@@ -693,6 +699,7 @@ mod tests {
                     status: 200,
                     headers: http::HeaderMap::new(),
                     body: crate::body::full(narinfo(&self.root, &refs).into()),
+                    source: None,
                 });
             }
             if first {
@@ -702,6 +709,7 @@ mod tests {
                 status: 404,
                 headers: http::HeaderMap::new(),
                 body: crate::body::empty(),
+                source: None,
             })
         }
     }

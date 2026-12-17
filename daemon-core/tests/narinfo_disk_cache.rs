@@ -116,6 +116,7 @@ impl NarinfoSource for FakeUpstream {
                 status: 404,
                 headers: HeaderMap::new(),
                 body: full(b"not found\n".to_vec()),
+                source: None,
             }),
             Behavior::Delegated404 => {
                 let mut headers = HeaderMap::new();
@@ -127,6 +128,7 @@ impl NarinfoSource for FakeUpstream {
                     status: 404,
                     headers,
                     body: full(b"not found\n".to_vec()),
+                    source: None,
                 })
             }
             Behavior::Body(bytes) => {
@@ -139,6 +141,7 @@ impl NarinfoSource for FakeUpstream {
                     status: 200,
                     headers,
                     body: full(bytes),
+                    source: None,
                 })
             }
         }
@@ -694,6 +697,7 @@ impl NarSource for FakeP2pNar {
                     status: 200,
                     headers,
                     body: full(self.bytes.clone()),
+                    source: None,
                 })
             }
             NarKey::UpstreamPath(token) => {
@@ -993,6 +997,7 @@ impl NarinfoSource for TeSource {
             status: 200,
             headers,
             body: full(self.body.clone()),
+            source: None,
         })
     }
 }
@@ -1102,6 +1107,7 @@ impl NarinfoSource for BadConnSource {
             status: 200,
             headers,
             body: full(self.body.clone()),
+            source: None,
         })
     }
 }
@@ -1636,12 +1642,14 @@ impl NarSource for FakeUpstreamFiles {
                 status: 200,
                 headers,
                 body: full(self.compressed.clone()),
+                source: None,
             })
         } else {
             Ok(UpstreamResponse {
                 status: 404,
                 headers: HeaderMap::new(),
                 body: full(b"not found\n".to_vec()),
+                source: None,
             })
         }
     }
@@ -1704,6 +1712,7 @@ impl NarSource for RawOnlyPeer {
                     status: 200,
                     headers,
                     body: full(self.bytes.clone()),
+                    source: None,
                 })
             }
             _ => Err(SourceError::Unreachable("not a correlated raw key".into())),
