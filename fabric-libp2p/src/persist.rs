@@ -68,10 +68,145 @@ impl StateDirLock {
     }
 }
 
-/// The schema line every floor/sequence file opens with; a version bump lands old files
-/// on the SKIP path (unknown format -> start fresh), never a mis-parse.
+/// Schema header lines every durable state file opens with.
 const FLOOR_HEADER: &str = "# nix-p2p fabric-libp2p directory-floor v1";
 const SEQ_HEADER: &str = "# nix-p2p fabric-libp2p announce-seq v1";
+const STATE_INIT_HEADER: &str = "# nix-p2p fabric-libp2p state-initialized v1";
+
+/// Classification of a durable `state_dir` under the atomic initialization trichotomy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateDirInit {
+    /// None of the required durable files exist: genuine first boot.
+    Fresh,
+    /// All required durable files exist: initialized state dir ready to validate and load.
+    Initialized,
+}
+
+/// Enforce the durable `state_dir` initialization trichotomy over `required`:
+///   (a) all required files exist -> `Ok(StateDirInit::Initialized)`;
+///   (b) none of the required files exist -> `Ok(StateDirInit::Fresh)`;
+///   (c) any partial subset -> `Err(...)` naming the present and missing files (fail-closed).
+pub fn check_state_dir_trichotomy(
+    dir: &Path,
+    required: &[&'static str],
+) -> Result<StateDirInit, String> {
+    let mut present = Vec::new();
+    let mut missing = Vec::new();
+    for &name in required {
+        if dir.join(name).exists() {
+            present.push(name);
+        } else {
+            missing.push(name);
+        }
+    }
+    if present.is_empty() {
+        Ok(StateDirInit::Fresh)
+    } else if missing.is_empty() {
+        Ok(StateDirInit::Initialized)
+    } else {
+        Err(format!(
+            "libp2p state dir {} is INCONSISTENT: present={present:?}, missing={missing:?}. \
+             Partial state loss can silently rekey this node or roll back its monotonic \
+             anti-rollback/sequence floors. Refusing to start: restore the missing file(s), \
+             or wipe the state dir to start fresh.",
+            dir.display()
+        ))
+    }
+}
+
+/// Eagerly write valid empty `announce-seq-v1.txt` and `provider-floor-v1.txt` sidecars at
+/// first boot so subsequent boots can distinguish genuine first boot from partial deletion.
+pub fn init_empty_floor_sidecars(dir: &Path) -> Result<(), String> {
+    save_seqs_checked(&dir.join(crate::ANNOUNCE_SEQ_FILENAME), &[]).map_err(|e| {
+        format!(
+            "initializing durable sequence file in {}: {e}",
+            dir.display()
+        )
+    })?;
+    save_floors(&dir.join(crate::PROVIDER_FLOOR_FILENAME), &[]).map_err(|e| {
+        format!(
+            "initializing durable provider-floor file in {}: {e}",
+            dir.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Atomically write the eager `state-initialized-v1` commit marker last during first boot,
+/// fsyncing the marker, `dir`, and `dir`'s parent directory so first-time directory creation
+/// is durable across power loss.
+pub fn write_state_initialized_marker(dir: &Path) -> Result<(), String> {
+    let marker_path = dir.join(crate::STATE_INITIALIZED_FILENAME);
+    let mut text = String::from(STATE_INIT_HEADER);
+    text.push('\n');
+    write_atomic(&marker_path, &text).map_err(|e| {
+        format!(
+            "writing durable state-initialized marker {}: {e}",
+            marker_path.display()
+        )
+    })?;
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fsync_dir(parent).map_err(|e| {
+            format!(
+                "fsyncing parent of durable state dir {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Verify that `state-initialized-v1` exists, is readable, and carries the expected header.
+pub fn validate_state_initialized_marker(dir: &Path) -> Result<(), String> {
+    let marker_path = dir.join(crate::STATE_INITIALIZED_FILENAME);
+    let text = fs::read_to_string(&marker_path).map_err(|e| {
+        format!(
+            "reading durable state-initialized marker {}: {e}",
+            marker_path.display()
+        )
+    })?;
+    match text.lines().next() {
+        Some(STATE_INIT_HEADER) => Ok(()),
+        other => Err(format!(
+            "durable state-initialized marker {} is malformed (header={other:?})",
+            marker_path.display()
+        )),
+    }
+}
+
+/// Verify that both durable floor/sequence sidecars are readable and carry valid headers.
+pub fn validate_floor_sidecar_headers(dir: &Path) -> Result<(), String> {
+    let seq_path = dir.join(crate::ANNOUNCE_SEQ_FILENAME);
+    let seq_text = fs::read_to_string(&seq_path).map_err(|e| {
+        format!(
+            "reading durable announce-seq file {}: {e}",
+            seq_path.display()
+        )
+    })?;
+    if seq_text.lines().next() != Some(SEQ_HEADER) {
+        return Err(format!(
+            "durable announce-seq file {} has an invalid or corrupt header",
+            seq_path.display()
+        ));
+    }
+
+    let floor_path = dir.join(crate::PROVIDER_FLOOR_FILENAME);
+    let floor_text = fs::read_to_string(&floor_path).map_err(|e| {
+        format!(
+            "reading durable provider-floor file {}: {e}",
+            floor_path.display()
+        )
+    })?;
+    if floor_text.lines().next() != Some(FLOOR_HEADER) {
+        return Err(format!(
+            "durable provider-floor file {} has an invalid or corrupt header",
+            floor_path.display()
+        ));
+    }
+    Ok(())
+}
 
 /// Lowercase-hex encode (the same canonical form the seam's identities use).
 fn to_hex(bytes: &[u8]) -> String {
@@ -209,19 +344,20 @@ pub fn serialize_floors(floors: &[(ContentKey, NodeId, SlotFloor)]) -> String {
     out
 }
 
-/// Parse the durable text form back into floors. Skips (with a warning) any line that is
-/// malformed, unknown, or - for an Active line - fails the FROZEN decode, so a poisoned
-/// line degrades only its own slot. `now` gates the reload of active records at the
-/// codec's expiry check; pass `0` to reload every non-degenerate record (the store's own
-/// TTL sweep drops any that are already expired).
-pub fn deserialize_floors(text: &str) -> Vec<(ContentKey, NodeId, SlotFloor)> {
+/// Parse the durable text form back into floors. Fails closed (`Err`) on an unknown or
+/// corrupt header line so a damaged file never silently empties the anti-rollback floor.
+/// Individual malformed data lines are logged and skipped so one bad line degrades only
+/// its own slot.
+pub fn deserialize_floors(text: &str) -> std::io::Result<Vec<(ContentKey, NodeId, SlotFloor)>> {
     let mut out = Vec::new();
     let mut lines = text.lines();
     match lines.next() {
         Some(FLOOR_HEADER) => {}
         other => {
-            tracing::warn!(?other, "unknown provider-floor header; ignoring the file");
-            return out;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown or corrupt provider-floor header: {other:?}"),
+            ));
         }
     }
     for line in lines {
@@ -233,7 +369,7 @@ pub fn deserialize_floors(text: &str) -> Vec<(ContentKey, NodeId, SlotFloor)> {
             None => tracing::warn!(line, "skipping malformed provider-floor line"),
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_floor_line(line: &str) -> Option<(ContentKey, NodeId, SlotFloor)> {
@@ -280,15 +416,13 @@ pub fn save_floors(path: &Path, floors: &[(ContentKey, NodeId, SlotFloor)]) -> s
     write_atomic(path, &serialize_floors(floors))
 }
 
-/// Load floors from `path`. An ABSENT file is first creation - `Ok` with an empty floor
-/// (and a schema-version bump lands there too, via the unknown-header SKIP path, never a
-/// mis-parse). Any OTHER read failure (unreadable, or non-UTF-8 bytes on disk) is a floor
-/// the consumer CANNOT establish, so it is PROPAGATED: a durable caller must not silently
-/// accept an empty floor that reopens the restart rollback window this module exists to
-/// close.
+/// Load floors from `path`. An ABSENT file is first creation - `Ok` with an empty floor.
+/// Any OTHER read or header error (unreadable, non-UTF-8 bytes, or corrupt header) is
+/// PROPAGATED so a durable caller fails closed rather than silently restarting from an
+/// empty floor.
 pub fn load_floors(path: &Path) -> std::io::Result<Vec<(ContentKey, NodeId, SlotFloor)>> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(deserialize_floors(&text)),
+        Ok(text) => deserialize_floors(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(why) => Err(why),
     }
@@ -313,15 +447,18 @@ pub fn serialize_seqs(seqs: &[(ContentKey, u64, u64)]) -> String {
     out
 }
 
-/// Parse the announcer's per-key `(sequence, expiry)` floor. Skips malformed lines.
-pub fn deserialize_seqs(text: &str) -> Vec<(ContentKey, u64, u64)> {
+/// Parse the announcer's per-key `(sequence, expiry)` floor. Fails closed (`Err`) on an
+/// unknown or corrupt header line; skips individual malformed data lines with a warning.
+pub fn deserialize_seqs(text: &str) -> std::io::Result<Vec<(ContentKey, u64, u64)>> {
     let mut out = Vec::new();
     let mut lines = text.lines();
     match lines.next() {
         Some(SEQ_HEADER) => {}
         other => {
-            tracing::warn!(?other, "unknown announce-seq header; ignoring the file");
-            return out;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unknown or corrupt announce-seq header: {other:?}"),
+            ));
         }
     }
     for line in lines {
@@ -333,7 +470,7 @@ pub fn deserialize_seqs(text: &str) -> Vec<(ContentKey, u64, u64)> {
             None => tracing::warn!(line, "skipping malformed announce-seq line"),
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_seq_line(line: &str) -> Option<(ContentKey, u64, u64)> {
@@ -401,17 +538,31 @@ pub fn sweep_and_cap_seqs(
 }
 
 /// Load the announcer's per-key sequence floor with explicit `now` and `cap` for TTL sweep
+/// and startup bound enforcement. Propagates read/header errors (fail-closed) while treating
+/// an absent file as an empty floor.
+pub fn load_seqs_checked(
+    path: &Path,
+    now: u64,
+    cap: usize,
+) -> std::io::Result<Vec<(ContentKey, u64, u64)>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(text) => deserialize_seqs(&text)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(why) => return Err(why),
+    };
+    Ok(sweep_and_cap_seqs(raw, now, cap))
+}
+
+/// Load the announcer's per-key sequence floor with explicit `now` and `cap` for TTL sweep
 /// and startup bound enforcement.
 pub fn load_seqs_bounded(path: &Path, now: u64, cap: usize) -> Vec<(ContentKey, u64, u64)> {
-    let raw = match fs::read_to_string(path) {
-        Ok(text) => deserialize_seqs(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    match load_seqs_checked(path, now, cap) {
+        Ok(entries) => entries,
         Err(why) => {
-            tracing::error!(%why, path = %path.display(), "could not read announce sequence; starting fresh");
+            tracing::error!(%why, path = %path.display(), "could not read announce sequence");
             Vec::new()
         }
-    };
-    sweep_and_cap_seqs(raw, now, cap)
+    }
 }
 
 /// Load the announcer's per-key sequence floor, sweeping expired entries and enforcing
@@ -449,13 +600,10 @@ mod tests {
 
     #[test]
     fn active_floor_round_trips_through_the_frozen_wire() {
-        // BITE: an active floor serialized and re-parsed yields the SAME record (frozen
-        // wire, signature re-verified). Corrupt one hex nibble and the decode fails, so
-        // the line is skipped - the round-trip loses the slot.
         let (key, provider, record) = a_record(9, 5, 1_000_000);
         let floors = vec![(key, provider, SlotFloor::Active(record.clone()))];
         let text = serialize_floors(&floors);
-        let back = deserialize_floors(&text);
+        let back = deserialize_floors(&text).expect("valid floor header");
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].0, key);
         assert_eq!(back[0].1, provider);
@@ -474,7 +622,7 @@ mod tests {
             },
         )];
         let text = serialize_floors(&floors);
-        let back = deserialize_floors(&text);
+        let back = deserialize_floors(&text).expect("valid floor header");
         assert_eq!(back.len(), 1);
         assert_eq!(
             back[0].2,
@@ -487,26 +635,25 @@ mod tests {
 
     #[test]
     fn a_corrupt_line_is_skipped_not_fatal() {
-        // A good line, a garbage line, and an unknown-kind line: only the good one loads.
         let (key, provider, record) = a_record(11, 3, 1_000_000);
         let mut text = serialize_floors(&[(key, provider, SlotFloor::Active(record))]);
         text.push_str("Z not a real line\n");
         text.push_str("A deadbeef zzzz\n");
-        assert_eq!(deserialize_floors(&text).len(), 1);
+        assert_eq!(deserialize_floors(&text).expect("valid header").len(), 1);
     }
 
     #[test]
     fn seq_floor_round_trips() {
         let key = ContentKey::derive_from_signed_nar_hash(&[3; 32]);
         let text = serialize_seqs(&[(key, 12, 9_999)]);
-        let back = deserialize_seqs(&text);
+        let back = deserialize_seqs(&text).expect("valid seq header");
         assert_eq!(back, vec![(key, 12, 9_999)]);
     }
 
     #[test]
-    fn unknown_header_is_ignored() {
-        assert!(deserialize_floors("garbage header\nA x y\n").is_empty());
-        assert!(deserialize_seqs("garbage\nx 1 2\n").is_empty());
+    fn unknown_header_fails_closed() {
+        assert!(deserialize_floors("garbage header\nA x y\n").is_err());
+        assert!(deserialize_seqs("garbage\nx 1 2\n").is_err());
     }
 
     #[test]
@@ -543,7 +690,7 @@ mod tests {
             h.join().expect("writer thread joined");
         }
         let final_text = fs::read_to_string(&target).expect("target file exists");
-        let parsed = deserialize_seqs(&final_text);
+        let parsed = deserialize_seqs(&final_text).expect("valid seq header");
         assert_eq!(
             parsed.len(),
             1,

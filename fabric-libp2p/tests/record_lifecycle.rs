@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ed25519_dalek::SigningKey;
 use fabric_libp2p::{
     ANNOUNCE_SEQ_FILENAME, Libp2pFabric, MAX_RECORD_TTL_SECS, Multiaddr, NodeConfig, NodeError,
-    PeerId,
+    PROVIDER_FLOOR_FILENAME, PeerId, STATE_INITIALIZED_FILENAME,
 };
 use peer_fabric::{
     AdmitAllPublication, AnnounceBudget, AnnounceError, Blake3Digest, ContentKey, DiscoveryBudget,
@@ -422,6 +422,54 @@ async fn second_durable_node_on_same_state_dir_fails_loud_until_first_drops() {
     .expect("restarted durable node succeeds once prior holder drops");
     drop(restarted);
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_fabric_startup_fails_closed_when_any_initialized_sidecar_is_missing() {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    for victim in [
+        ANNOUNCE_SEQ_FILENAME,
+        PROVIDER_FLOOR_FILENAME,
+        STATE_INITIALIZED_FILENAME,
+    ] {
+        let state_dir = std::env::temp_dir().join(format!(
+            "nix-p2p-init-marker-{victim}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        {
+            let first = Libp2pFabric::start_durable(
+                NodeConfig::new([10u8; 32])
+                    .with_network_scope("init-marker-bite")
+                    .with_admit_all_publication(),
+                state_dir.clone(),
+            )
+            .expect("first durable boot initializes marker and empty sidecars");
+            drop(first);
+        }
+
+        std::fs::remove_file(state_dir.join(victim)).expect("remove sidecar");
+
+        let restart = Libp2pFabric::start_durable(
+            NodeConfig::new([10u8; 32])
+                .with_network_scope("init-marker-bite")
+                .with_admit_all_publication(),
+            state_dir.clone(),
+        );
+        match restart {
+            Err(NodeError::StateInconsistent(why)) => assert!(
+                why.contains("INCONSISTENT") && why.contains(victim),
+                "expected inconsistency naming {victim}, got: {why}"
+            ),
+            Ok(_) => panic!("start_durable must fail closed when {victim} is deleted"),
+            Err(other) => panic!("expected NodeError::StateInconsistent, got: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

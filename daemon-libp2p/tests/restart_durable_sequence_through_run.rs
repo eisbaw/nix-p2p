@@ -58,7 +58,8 @@ use daemon_libp2p::{
 };
 use fabric_libp2p::holdings::{HoldingsEncoding, HoldingsSource, LocalHoldings, nar_fingerprint};
 use fabric_libp2p::{
-    ANNOUNCE_SEQ_FILENAME, Libp2pFabric, MemoryNarSupplier, Multiaddr, NodeConfig, PeerId,
+    ANNOUNCE_SEQ_FILENAME, Libp2pFabric, MemoryNarSupplier, Multiaddr, NodeConfig, NodeError,
+    PROVIDER_FLOOR_FILENAME, PeerId, STATE_INITIALIZED_FILENAME,
 };
 use http::HeaderMap;
 use http_body_util::{BodyExt, Full};
@@ -677,6 +678,116 @@ async fn a_partial_state_dir_with_lost_identity_fails_closed() {
         err.contains("INCONSISTENT"),
         "the corruption error must name the inconsistency, got: {err}"
     );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+/// Symmetric partial-corruption bite: identity and init marker survive, but `announce-seq-v1.txt`
+/// or `provider-floor-v1.txt` is deleted. Restart MUST fail closed at BOTH identity resolution
+/// (`resolve_durable_identity_seed`) AND direct fabric startup (`Libp2pFabric::start_durable`)
+/// rather than silently restarting from sequence 1 or an empty anti-rollback floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partial_state_dir_with_lost_seq_or_floor_fails_closed() {
+    let scope = "durable-partial-lost-seq-floor";
+    let state_dir = std::env::temp_dir().join(format!(
+        "nix-p2p-lost-seq-floor-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+
+    let nar = b"nix-archive-1 raw NAR for symmetric partial-corruption oracle".to_vec();
+    let nar_hash = NarHashKey::from_raw_nar(&nar);
+
+    let (bootstrap, boot_addr) = start_fabric(
+        Libp2pFabric::start(
+            NodeConfig::new([2u8; 32])
+                .with_network_scope(scope)
+                .with_lan_confinement(true),
+        )
+        .expect("bootstrap starts"),
+    )
+    .await;
+    let boot_peer = bootstrap.peer_id();
+
+    struct EmptyHoldings;
+    impl HoldingsSource for EmptyHoldings {
+        fn holdings(&self) -> Option<LocalHoldings> {
+            Some(LocalHoldings::default())
+        }
+    }
+    let _bootstrap_holdings = bootstrap
+        .handle()
+        .run_lan_holdings(Some((
+            HoldingsEncoding::Exact,
+            Arc::new(EmptyHoldings) as Arc<dyn HoldingsSource>,
+        )))
+        .expect("bootstrap runs holdings exchange");
+
+    // Genuine first durable boot: persists init marker, identity, announce-seq, and provider-floor.
+    let saved_seed = {
+        let cfg = durable_provider_cfg(scope, (boot_peer, boot_addr.clone()), &state_dir);
+        let seed = cfg.identity_seed;
+        let (p1, _serve1, _record1, _p1_holdings) =
+            start_provider_and_announce(cfg, &nar, &nar_hash).await;
+        drop(p1);
+        seed
+    };
+    for expected in [
+        STATE_INITIALIZED_FILENAME,
+        IDENTITY_SEED_FILENAME,
+        ANNOUNCE_SEQ_FILENAME,
+        PROVIDER_FLOOR_FILENAME,
+    ] {
+        assert!(
+            state_dir.join(expected).exists(),
+            "durable boot must persist {expected}"
+        );
+    }
+
+    // Direction 1: identity kept, announce-seq deleted -> MUST fail closed.
+    let seq_backup = std::fs::read(state_dir.join(ANNOUNCE_SEQ_FILENAME)).expect("read seq backup");
+    std::fs::remove_file(state_dir.join(ANNOUNCE_SEQ_FILENAME)).expect("delete announce-seq");
+
+    let err = resolve_durable_identity_seed(Some(&state_dir), None)
+        .expect_err("identity kept with deleted announce-seq must fail closed");
+    assert!(
+        err.contains("INCONSISTENT") && err.contains(ANNOUNCE_SEQ_FILENAME),
+        "error must name inconsistency and missing seq file, got: {err}"
+    );
+    match Libp2pFabric::start_durable(
+        NodeConfig::new(saved_seed).with_network_scope(scope),
+        state_dir.clone(),
+    ) {
+        Err(NodeError::StateInconsistent(why)) => assert!(
+            why.contains("INCONSISTENT") && why.contains(ANNOUNCE_SEQ_FILENAME),
+            "fabric start_durable must fail closed on missing seq file, got: {why}"
+        ),
+        Ok(_) => panic!("start_durable must not start with deleted announce-seq"),
+        Err(other) => panic!("expected NodeError::StateInconsistent, got: {other:?}"),
+    }
+
+    // Restore announce-seq, then Direction 2: identity kept, provider-floor deleted -> MUST fail closed.
+    std::fs::write(state_dir.join(ANNOUNCE_SEQ_FILENAME), &seq_backup).expect("restore seq");
+    std::fs::remove_file(state_dir.join(PROVIDER_FLOOR_FILENAME)).expect("delete provider-floor");
+
+    let err = resolve_durable_identity_seed(Some(&state_dir), None)
+        .expect_err("identity kept with deleted provider-floor must fail closed");
+    assert!(
+        err.contains("INCONSISTENT") && err.contains(PROVIDER_FLOOR_FILENAME),
+        "error must name inconsistency and missing floor file, got: {err}"
+    );
+    match Libp2pFabric::start_durable(
+        NodeConfig::new(saved_seed).with_network_scope(scope),
+        state_dir.clone(),
+    ) {
+        Err(NodeError::StateInconsistent(why)) => assert!(
+            why.contains("INCONSISTENT") && why.contains(PROVIDER_FLOOR_FILENAME),
+            "fabric start_durable must fail closed on missing floor file, got: {why}"
+        ),
+        Ok(_) => panic!("start_durable must not start with deleted provider-floor"),
+        Err(other) => panic!("expected NodeError::StateInconsistent, got: {other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }

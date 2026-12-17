@@ -37,7 +37,10 @@ use async_trait::async_trait;
 
 use fabric_libp2p::{
     ANNOUNCE_SEQ_FILENAME, ConnPath, DEFAULT_LISTEN_READY_TIMEOUT, Libp2pNarSupplier, Multiaddr,
-    NodeConfig, PROVIDER_FLOOR_FILENAME, PeerId, SwarmHandle, relay_hints_from_circuit_addresses,
+    NodeConfig, PROVIDER_FLOOR_FILENAME, PeerId, STATE_INITIALIZED_FILENAME, StateDirInit,
+    SwarmHandle, check_state_dir_trichotomy, init_empty_floor_sidecars,
+    relay_hints_from_circuit_addresses, validate_floor_sidecar_headers,
+    validate_state_initialized_marker, write_state_initialized_marker,
 };
 // `Libp2pFabric` is used in several places under its bare name; keep it a separate line so the
 // status-facts wiring above can re-order without churn.
@@ -842,79 +845,81 @@ fn load_identity_seed(path: &Path) -> Result<Option<[u8; 32]>, String> {
     }
 }
 
-/// Persist `seed` to `path` as 64 lowercase-hex chars, mode 0600, with the SAME atomic +
-/// fsync discipline the sequence floor uses (write a sibling temp, fsync it, rename, fsync the
-/// parent directory) so a crash right after first announce cannot leave a torn or lost
-/// identity file.
+/// Persist `seed` to `path` as 64 lowercase-hex chars, mode 0600, using a unique sibling
+/// temp file (`create_new`), fsyncing temp, renaming into place, and fsyncing the containing
+/// directory so a crash cannot leave a torn or lost identity file.
 fn save_identity_seed(path: &Path, seed: &[u8; 32]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let parent = path.parent();
-    if let Some(parent) = parent {
+    if let Some(parent) = parent
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating libp2p state dir {}: {e}", parent.display()))?;
     }
     let hex: String = seed.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = path.with_extension("tmp");
-    {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(IDENTITY_SEED_FILENAME);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp = match parent {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("creating identity-seed temp {}: {e}", tmp.display()))?;
-        f.write_all(hex.as_bytes())
-            .and_then(|()| f.write_all(b"\n"))
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("writing identity-seed temp {}: {e}", tmp.display()))?;
+            .open(&tmp)?;
+        f.write_all(hex.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("writing identity-seed temp {}: {e}", tmp.display()));
     }
-    std::fs::rename(&tmp, path)
-        .map_err(|e| format!("renaming identity-seed into place {}: {e}", path.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "renaming identity-seed into place {}: {e}",
+            path.display()
+        ));
+    }
     if let Some(parent) = parent {
-        std::fs::File::open(parent)
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        std::fs::File::open(dir)
             .and_then(|d| d.sync_all())
-            .map_err(|e| format!("fsync libp2p state dir {}: {e}", parent.display()))?;
+            .map_err(|e| format!("fsync libp2p state dir {}: {e}", dir.display()))?;
     }
     Ok(())
 }
 
-/// The durable floor/sequence sidecars a fabric writes under a state dir - the pieces that,
-/// if present while the identity file is ABSENT, mean the state dir is inconsistent (see
-/// [`resolve_durable_identity_seed`]). Returns which of them exist under `dir`.
-fn orphaned_floor_sidecars(dir: &Path) -> Vec<&'static str> {
-    [ANNOUNCE_SEQ_FILENAME, PROVIDER_FLOOR_FILENAME]
-        .into_iter()
-        .filter(|name| dir.join(name).exists())
-        .collect()
-}
-
 /// Resolve this node's 32-byte libp2p identity seed, anchoring it to `state_dir` when given
-/// (TASK-185 GB1) so a plain identical-argv restart with only `--libp2p-state-dir` yields a
-/// STABLE identity - and therefore a usable durable sequence floor (both are keyed to the
-/// same directory). Precedence, fail-safe:
-///   * No `state_dir`: `explicit` if given, else a fresh `/dev/urandom` seed - the historical
-///     session-scoped behaviour (the caller warns that a provider here is non-durable).
-///   * `state_dir`, no `explicit`: load the persisted seed if present, else generate one and
-///     PERSIST it so the next restart reloads the SAME identity.
-///   * `state_dir` AND `explicit`: the explicit seed WINS but must be CONSISTENT with any
-///     persisted seed - a mismatch is a hard ERROR (fail-safe), because an explicit seed that
-///     disagrees with the dir's identity would silently orphan that dir's floor. When nothing
-///     is persisted yet, the explicit seed is persisted so later state-dir-only restarts match.
+/// so a plain identical-argv restart yields a stable identity and durable monotonic floors.
 ///
-/// STATE-DIR CONSISTENCY (TASK-185 re-gate): the identity file is created EAGERLY (before any
-/// floor/sequence file), so a floor/sequence sidecar present while the identity is ABSENT can
-/// ONLY mean the identity was lost under partial corruption. Generating a fresh identity there
-/// would silently REKEY this node and orphan the records the surviving floor is bound to - the
-/// GB1 failure class, re-opened via partial loss. That direction is fail-closed here.
-///
-/// HONEST LIMIT (the symmetric direction is NOT cleanly detectable, and is deliberately NOT
-/// special-cased here - TASK-189): the floor/sequence files are created LAZILY (a pure consumer
-/// never writes an announce-seq file; a provider writes it only on its first announce), so
-/// "identity present, floor absent" is INDISTINGUISHABLE from a legitimate first boot / pure
-/// consumer / pre-first-announce provider. Fail-closing on it would break normal operation.
-/// Fully closing that direction (and the whole partial-corruption space) needs a single atomic
-/// durable-state file with an init marker, tracked as TASK-189.
+/// Enforces an atomic durable initialization trichotomy over the complete state-dir set
+/// (`state-initialized-v1`, `identity-seed-v1`, `announce-seq-v1.txt`, `provider-floor-v1.txt`):
+///   * (a) marker + all pieces present and valid -> validate and load (checking any explicit
+///         seed for consistency);
+///   * (b) nothing present -> genuine first boot: atomically write identity, eager empty
+///         floor/sequence sidecars, and finally the `state-initialized-v1` commit marker
+///         (fsynced including parent dir);
+///   * (c) any partial/inconsistent subset (identity lost OR sequence/floor/marker deleted)
+///         -> FAIL CLOSED naming the present and missing files.
 pub fn resolve_durable_identity_seed(
     state_dir: Option<&Path>,
     explicit: Option<[u8; 32]>,
@@ -925,41 +930,46 @@ pub fn resolve_durable_identity_seed(
             None => random_identity_seed(),
         };
     };
+    let required = [
+        STATE_INITIALIZED_FILENAME,
+        IDENTITY_SEED_FILENAME,
+        ANNOUNCE_SEQ_FILENAME,
+        PROVIDER_FLOOR_FILENAME,
+    ];
     let path = dir.join(IDENTITY_SEED_FILENAME);
-    let persisted = load_identity_seed(&path)?;
-    if persisted.is_none() {
-        // Identity absent: refuse to (re)generate one while a durable floor it would NOT own
-        // survives on disk. A false positive is impossible - the identity is written before any
-        // floor, so a floor without an identity is always loss, never a legitimate first boot.
-        let orphaned = orphaned_floor_sidecars(dir);
-        if !orphaned.is_empty() {
-            return Err(format!(
-                "libp2p state dir {} is INCONSISTENT: durable floor/sequence file(s) {orphaned:?} \
-                 exist but the identity file {IDENTITY_SEED_FILENAME} is missing. Regenerating an \
-                 identity would silently rekey this node and orphan its existing records. Refusing \
-                 to start: restore {IDENTITY_SEED_FILENAME}, or wipe the state dir to start fresh.",
-                dir.display()
-            ));
-        }
-    }
-    match (explicit, persisted) {
-        (Some(seed), Some(disk)) if seed != disk => Err(format!(
-            "--libp2p-identity-seed disagrees with the identity already persisted in {}; \
-             refusing to start (an explicit seed that differs from the state dir's identity \
-             would orphan its anti-rollback floor). Remove the flag to use the persisted \
-             identity, or point --libp2p-state-dir at a fresh directory.",
-            path.display()
-        )),
-        (Some(seed), Some(_consistent)) => Ok(seed),
-        (Some(seed), None) => {
+    match check_state_dir_trichotomy(dir, &required)? {
+        StateDirInit::Fresh => {
+            let seed = match explicit {
+                Some(seed) => seed,
+                None => random_identity_seed()?,
+            };
             save_identity_seed(&path, &seed)?;
+            init_empty_floor_sidecars(dir)?;
+            // Commit marker written LAST so an interrupted first boot leaves a partial
+            // subset that fails closed on the next start.
+            write_state_initialized_marker(dir)?;
             Ok(seed)
         }
-        (None, Some(disk)) => Ok(disk),
-        (None, None) => {
-            let seed = random_identity_seed()?;
-            save_identity_seed(&path, &seed)?;
-            Ok(seed)
+        StateDirInit::Initialized => {
+            validate_state_initialized_marker(dir)?;
+            validate_floor_sidecar_headers(dir)?;
+            let persisted = load_identity_seed(&path)?.ok_or_else(|| {
+                format!(
+                    "libp2p state dir {} is INCONSISTENT: {IDENTITY_SEED_FILENAME} vanished during load",
+                    dir.display()
+                )
+            })?;
+            match explicit {
+                Some(seed) if seed != persisted => Err(format!(
+                    "--libp2p-identity-seed disagrees with the identity already persisted in {}; \
+                     refusing to start (an explicit seed that differs from the state dir's identity \
+                     would orphan its anti-rollback floor). Remove the flag to use the persisted \
+                     identity, or point --libp2p-state-dir at a fresh directory.",
+                    path.display()
+                )),
+                Some(seed) => Ok(seed),
+                None => Ok(persisted),
+            }
         }
     }
 }
@@ -4085,14 +4095,22 @@ mod identity_seed_tests {
 
     #[test]
     fn state_dir_only_is_stable_across_boots() {
-        // The GB1 property: two boots with only a state dir resolve the SAME identity, and it
-        // is persisted. If persistence were a no-op these would differ.
+        use fabric_libp2p::{
+            ANNOUNCE_SEQ_FILENAME, PROVIDER_FLOOR_FILENAME, STATE_INITIALIZED_FILENAME,
+        };
         let dir = fresh_dir("stable");
         let first = resolve_durable_identity_seed(Some(&dir), None).expect("first boot");
-        assert!(
-            dir.join(IDENTITY_SEED_FILENAME).exists(),
-            "the identity seed must be persisted under the state dir"
-        );
+        for expected in [
+            STATE_INITIALIZED_FILENAME,
+            IDENTITY_SEED_FILENAME,
+            ANNOUNCE_SEQ_FILENAME,
+            PROVIDER_FLOOR_FILENAME,
+        ] {
+            assert!(
+                dir.join(expected).exists(),
+                "first boot must eagerly persist {expected} under the state dir"
+            );
+        }
         let second = resolve_durable_identity_seed(Some(&dir), None).expect("second boot");
         assert_eq!(
             first, second,
@@ -4189,18 +4207,65 @@ mod identity_seed_tests {
     }
 
     #[test]
-    fn identity_present_without_a_floor_is_a_normal_boot_not_corruption() {
-        // The AMBIGUOUS direction is deliberately NOT fail-closed (TASK-189): a pure consumer or
-        // a pre-first-announce provider legitimately has an identity but no floor file yet, so a
-        // restart there is a normal SAME-identity boot, not corruption.
-        let dir = fresh_dir("ident-no-floor");
+    fn identity_kept_but_seq_floor_or_marker_deleted_fails_closed() {
+        // Closes the symmetric partial-corruption direction: after first boot initializes
+        // marker + identity + eager empty seq/floor files, deleting ANY one piece while
+        // keeping identity MUST fail closed naming the inconsistency (never silently restart
+        // with sequence 1 or an empty anti-rollback floor).
+        use fabric_libp2p::{
+            ANNOUNCE_SEQ_FILENAME, PROVIDER_FLOOR_FILENAME, STATE_INITIALIZED_FILENAME,
+        };
+        for victim in [
+            ANNOUNCE_SEQ_FILENAME,
+            PROVIDER_FLOOR_FILENAME,
+            STATE_INITIALIZED_FILENAME,
+        ] {
+            let dir = fresh_dir("lost-sidecar");
+            resolve_durable_identity_seed(Some(&dir), None).expect("first boot initializes all 4");
+            std::fs::remove_file(dir.join(victim)).expect("delete victim file");
+            let err = resolve_durable_identity_seed(Some(&dir), None).expect_err(
+                "deleting seq, floor, or init marker while keeping identity must fail closed",
+            );
+            assert!(
+                err.contains("INCONSISTENT") && err.contains(victim),
+                "error must name the inconsistency and missing {victim}: {err}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn corrupt_init_marker_or_sidecar_header_fails_closed() {
+        use fabric_libp2p::{
+            ANNOUNCE_SEQ_FILENAME, PROVIDER_FLOOR_FILENAME, STATE_INITIALIZED_FILENAME,
+        };
+        for victim in [
+            STATE_INITIALIZED_FILENAME,
+            ANNOUNCE_SEQ_FILENAME,
+            PROVIDER_FLOOR_FILENAME,
+        ] {
+            let dir = fresh_dir("corrupt-header");
+            resolve_durable_identity_seed(Some(&dir), None).expect("first boot initializes all 4");
+            std::fs::write(dir.join(victim), b"# corrupted header\n").expect("corrupt header");
+            let err = resolve_durable_identity_seed(Some(&dir), None)
+                .expect_err("corrupt marker or sidecar header must fail closed");
+            assert!(
+                err.contains(victim) || err.contains("header") || err.contains("malformed"),
+                "error must identify the corrupt file ({victim}): {err}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn pre_first_announce_boot_restarts_cleanly_with_eager_empty_sidecars() {
+        // Because first boot writes eager empty seq/floor sidecars + init marker alongside
+        // identity, a pure consumer or pre-first-announce provider still restarts cleanly.
+        let dir = fresh_dir("ident-eager-empty");
         let first = resolve_durable_identity_seed(Some(&dir), None).expect("first boot");
-        let second =
-            resolve_durable_identity_seed(Some(&dir), None).expect("restart with no floor yet");
-        assert_eq!(
-            first, second,
-            "identity-present + floor-absent is a normal boot, not corruption"
-        );
+        let second = resolve_durable_identity_seed(Some(&dir), None)
+            .expect("restart with eager empty sidecars succeeds");
+        assert_eq!(first, second);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
