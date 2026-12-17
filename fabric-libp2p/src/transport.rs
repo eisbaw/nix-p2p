@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use libp2p::PeerId;
 use peer_fabric::{
     Blake3Digest, InflightMeter, Lookup, NarStream, NarTransfer, NodeId, RelayHints,
-    SafetyEnvelope, TransferError, TransportOffer, TransportTag,
+    SafetyEnvelope, SignedNarSize, TransferError, TransportOffer, TransportTag,
 };
 
 use crate::keys::peer_id_of_provider;
@@ -173,7 +173,7 @@ impl NarTransfer for Libp2pTransport {
         &self,
         content: &Blake3Digest,
         offer: &TransportOffer,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         envelope: &SafetyEnvelope,
     ) -> Result<Vec<u8>, TransferError> {
         // The locator is the provider's ed25519 NodeId; derive its libp2p PeerId.
@@ -293,7 +293,7 @@ impl NarTransfer for Libp2pTransport {
         &self,
         content: &Blake3Digest,
         offer: &TransportOffer,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         envelope: &SafetyEnvelope,
     ) -> Result<NarStream, TransferError> {
         let (node, relay_hints) = match offer {
@@ -403,7 +403,7 @@ struct StreamFetch {
     relay_hints: RelayHints,
     peer: PeerId,
     content: Blake3Digest,
-    expected_size: Option<u64>,
+    expected_size: Option<SignedNarSize>,
     meter: Arc<InflightMeter>,
     dial_timeout: Duration,
     body_idle_timeout: Duration,
@@ -547,7 +547,7 @@ impl NarTransfer for LegacyIrohTagLibp2pAdapter {
         &self,
         content: &Blake3Digest,
         offer: &TransportOffer,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         envelope: &SafetyEnvelope,
     ) -> Result<Vec<u8>, TransferError> {
         let translated = Self::translate_offer(offer)?;
@@ -560,7 +560,7 @@ impl NarTransfer for LegacyIrohTagLibp2pAdapter {
         &self,
         content: &Blake3Digest,
         offer: &TransportOffer,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         envelope: &SafetyEnvelope,
     ) -> Result<NarStream, TransferError> {
         let translated = Self::translate_offer(offer)?;
@@ -782,7 +782,7 @@ mod tests {
             .fetch_stream(
                 &content,
                 &TransportOffer::libp2p(provider.node_id()),
-                Some(body.len() as u64),
+                Some(SignedNarSize::from_verified_narinfo(body.len() as u64)),
                 &envelope,
             )
             .await;
@@ -828,7 +828,12 @@ mod tests {
         // the trait default collects the entire NAR and deadlocks here until timeout.
         let mut stream = tokio::time::timeout(
             Duration::from_secs(5),
-            legacy_reader.fetch_stream(&content, &offer, Some(body.len() as u64), &envelope),
+            legacy_reader.fetch_stream(
+                &content,
+                &offer,
+                Some(SignedNarSize::from_verified_narinfo(body.len() as u64)),
+                &envelope,
+            ),
         )
         .await
         .expect("compat fetch_stream must return headers before pass 2 completes")

@@ -119,7 +119,9 @@ async fn direct_fetch(
         .fetch_nar_streaming(
             provider_peer,
             content,
-            Some(expected_size),
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                expected_size,
+            )),
             Duration::from_secs(5),
             Duration::from_secs(5),
         )

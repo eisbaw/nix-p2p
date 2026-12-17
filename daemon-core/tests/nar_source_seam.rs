@@ -74,7 +74,7 @@ impl NarSource for FakeP2pNar {
     async fn resolve(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<daemon_core::SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         match key {
             NarKey::SignedNarHash {
@@ -85,7 +85,7 @@ impl NarSource for FakeP2pNar {
                 self.seen.lock().unwrap().push(SeenKey::Signed {
                     hash: hash.as_str().to_string(),
                     hint: upstream_hint.as_str().to_string(),
-                    size: expected_size,
+                    size: expected_size.map(|size| size.get()),
                 });
                 // Keys on the HASH only - the hint is a transport detail a p2p
                 // source has no use for.

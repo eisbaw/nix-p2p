@@ -334,9 +334,11 @@ fn check_fetch(
     case.mutation.apply(&mut wire);
     let stall_at = case.stall.as_ref().map(|at| at.index(wire.len() + 1));
     let expected_size = match case.expected {
-        Expected::Signed => Some(case.raw.len() as u64),
+        Expected::Signed => Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+            case.raw.len() as u64,
+        )),
         Expected::Unknown => None,
-        Expected::Wrong(size) => Some(size),
+        Expected::Wrong(size) => Some(peer_fabric::SignedNarSize::from_verified_narinfo(size)),
     };
     let mut reader = ScriptedReader::new(wire.clone(), case.schedule.clone(), stall_at);
 
@@ -382,7 +384,7 @@ fn check_fetch(
         }
         // A declared size that disagrees with the signed NarSize fails.
         if let Some(signed) = expected_size
-            && signed != case.raw.len() as u64
+            && signed.get() != case.raw.len() as u64
         {
             return Err(format!(
                 "Ok although signed NarSize {signed} != {}",
@@ -636,7 +638,9 @@ fn check_serve(
             let mut reader = futures::io::Cursor::new(wire);
             let decoded = rt.block_on(read_response_streamed_since(
                 &mut reader,
-                Some(held.len() as u64),
+                Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                    held.len() as u64,
+                )),
                 timing.idle,
                 &held_id,
                 std::time::Instant::now(),

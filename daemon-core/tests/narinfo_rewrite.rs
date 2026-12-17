@@ -91,7 +91,7 @@ impl NarSource for FakeRawNar {
     async fn resolve(
         &self,
         key: &NarKey,
-        _expected_size: Option<u64>,
+        _expected_size: Option<daemon_core::SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         match key {
             NarKey::SignedNarHash { hash, .. } => {

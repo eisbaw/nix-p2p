@@ -775,28 +775,24 @@ fn run_worker_inner(
             .launch
             .lock()
             .map_err(|_| ProcessJobError::operational("process-job launch mutex poisoned"))?;
-        if launch.cancelled {
+        let stdout_closed =
+            matches!(&stdout_mode, StdoutMode::Stream(sender) if sender.is_closed());
+        if launch.cancelled || stdout_closed {
             return Err(ProcessJobError::cancelled(format!(
                 "{} cancelled before subprocess spawn",
                 control.label
             )));
         }
-        // TASK-297 HIGH-A: consult the pre-spawn gate ATOMICALLY with the spawn, inside the SAME
-        // launch-mutex critical section that serialises cancel-vs-spawn. It runs strictly AFTER the
-        // cancel check (so a cancel that reaches THIS worker before the check returns above and the
-        // gate - hence any amplification charge - is never consulted) and strictly BEFORE
-        // `Command::spawn` (so an over-cap decline provably prevents the spawn). Once past this point a
-        // later cancel can only kill an already-charged process (no refund) - the intended
-        // charge-at-spawn semantics.
+        // Consult the pre-spawn gate atomically with the spawn, inside the same
+        // launch-mutex critical section that serialises cancel-vs-spawn. It runs
+        // strictly after the cancel/closed-stream check (so a cancel or abandoned
+        // consumer observed before this point returns without consulting the gate)
+        // and strictly before `Command::spawn` (so an over-cap decline prevents
+        // the spawn). Once past this point a later cancel kills an already-charged
+        // process with no refund.
         //
-        // HONEST CAVEATS (TASK-302, global-backstop residual - NOT the per-peer bound):
-        //   * The charge lands just before the FALLIBLE `command.spawn()` below, so a spawn that then
-        //     fails node-side is charged with NO process created - it is NOT literally "iff a process
-        //     exists".
-        //   * A JOB-level cancellation racing this worker is not perfectly atomic: the supervisor
-        //     creates this worker before it polls the job's cancel channels, so an early peer
-        //     half-close can LOSE the race and still reach this charge (spawn is then killed early -
-        //     charged full for brief work). Bounded per-peer; a global-backstop pressure vector only.
+        // Caveat: the gate runs just before the fallible `command.spawn()` below,
+        // so a node-side exec failure can still be charged with no process created.
         if let Some(gate) = pre_spawn
             && !gate()
         {
@@ -1211,6 +1207,63 @@ mod tests {
         assert!(
             !marker.exists(),
             "the subprocess must never spawn when cancelled before spawn"
+        );
+    }
+
+    /// Closing the streaming stdout receiver before the worker enters the launch
+    /// mutex MUST NOT consult `PreSpawnGate` or spawn a subprocess.
+    #[test]
+    fn a_closed_stdout_receiver_before_spawn_never_consults_the_pre_spawn_gate() {
+        let label = "closed-stdout-before-spawn-gate";
+        let (reached_rx, proceed_tx) = arm_pre_launch_barrier(label);
+        let gate_calls = Arc::new(AtomicUsize::new(0));
+        let gate_calls_worker = Arc::clone(&gate_calls);
+        let marker = unique_marker("closed-stdout-before-spawn-marker");
+        let _ = std::fs::remove_file(&marker);
+
+        let registry = ProcessJobRegistry::default();
+        let (stdout_tx, stdout_rx) = mpsc::channel(1);
+        let job = registry
+            .start_streaming(
+                label,
+                ProcessJobSpec {
+                    program: PathBuf::from("sh"),
+                    args: vec![
+                        OsString::from("-c"),
+                        OsString::from(format!("touch {}", marker.display())),
+                    ],
+                    environment: Vec::new(),
+                    stdout_limit: Some(1024),
+                    stderr_limit: 1024,
+                },
+                stdout_tx,
+                Some(Box::new(move || {
+                    gate_calls_worker.fetch_add(1, Ordering::SeqCst);
+                    true
+                })),
+            )
+            .expect("start streaming job");
+
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker reached the pre-launch barrier");
+        // Abandon the consumer without calling job.cancel().
+        drop(stdout_rx);
+        proceed_tx.send(()).expect("release the parked worker");
+
+        let result = job.wait();
+        assert!(
+            result.is_err(),
+            "a streaming job with a closed stdout receiver before spawn must return an error"
+        );
+        assert_eq!(
+            gate_calls.load(Ordering::SeqCst),
+            0,
+            "the pre-spawn gate must not be consulted when stdout receiver is already closed"
+        );
+        assert!(
+            !marker.exists(),
+            "the subprocess must never spawn when stdout receiver is already closed"
         );
     }
 

@@ -73,7 +73,7 @@ impl NarSource for DeadNar {
     async fn resolve(
         &self,
         _key: &NarKey,
-        _expected_size: Option<u64>,
+        _expected_size: Option<daemon_core::SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         Err(SourceError::Unreachable("unused".into()))
     }

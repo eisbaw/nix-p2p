@@ -97,7 +97,7 @@ impl NarSource for FixedNar {
     async fn resolve(
         &self,
         _key: &NarKey,
-        _expected_size: Option<u64>,
+        _expected_size: Option<daemon_core::SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         Ok(ok(NAR_BYTES.to_vec(), None))
     }

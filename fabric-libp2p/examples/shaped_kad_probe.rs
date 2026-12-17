@@ -460,7 +460,14 @@ async fn fetch_dht_mode(args: &[String]) {
         .expect("transport present");
     let t1 = Instant::now();
     let bytes = transport
-        .fetch(&content, &offer, Some(nar_bytes as u64), &envelope)
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar_bytes as u64,
+            )),
+            &envelope,
+        )
         .await
         .expect("fetch over shaped link succeeds using DHT-resolved address");
     let fetch_elapsed_ns = t1.elapsed().as_nanos();

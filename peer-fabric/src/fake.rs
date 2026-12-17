@@ -19,7 +19,7 @@ use crate::capabilities::{
     NodeLocator, PeerHoldQuery, PeerHoldReply, PeerHoldRequest, ProviderDirectory, Receipt,
     ServeError, ServeHandle, TransferError,
 };
-use crate::content::{ContentKey, DialInfo, ProviderRecord, ResolutionPolicy};
+use crate::content::{ContentKey, DialInfo, ProviderRecord, ResolutionPolicy, SignedNarSize};
 use crate::eligibility::{AdmitAllPublication, PublicationEligibility};
 use crate::exposure::{Exposure, ExposureLedger, ExposureSurface};
 use crate::fabric::{PeerFabric, TransferRegistry};
@@ -267,7 +267,7 @@ impl NarTransfer for FakeNarTransfer {
         &self,
         content: &Blake3Digest,
         offer: &TransportOffer,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         _envelope: &SafetyEnvelope,
     ) -> Result<Vec<u8>, TransferError> {
         let got = offer.tag();
@@ -288,6 +288,7 @@ impl NarTransfer for FakeNarTransfer {
         // (`expected_size` reaches the transport and produces `TooLarge`); the real
         // mid-stream abort lives in the iroh backend.
         if let Some(limit) = expected_size {
+            let limit = limit.get();
             let streamed = bytes.len() as u64;
             if streamed > limit {
                 return Err(TransferError::TooLarge { limit, streamed });
@@ -704,7 +705,12 @@ mod tests {
         let bytes = fabric
             .transfer(TransportTag::Iroh)
             .unwrap()
-            .fetch(&content, &offer, Some(64), &SafetyEnvelope::default())
+            .fetch(
+                &content,
+                &offer,
+                Some(SignedNarSize::from_verified_narinfo(64)),
+                &SafetyEnvelope::default(),
+            )
             .await
             .expect("held content within the size bound fetches");
         assert_eq!(bytes, b"raw nar bytes");
@@ -715,7 +721,12 @@ mod tests {
         let aborted = fabric
             .transfer(TransportTag::Iroh)
             .unwrap()
-            .fetch(&content, &offer, Some(4), &SafetyEnvelope::default())
+            .fetch(
+                &content,
+                &offer,
+                Some(SignedNarSize::from_verified_narinfo(4)),
+                &SafetyEnvelope::default(),
+            )
             .await;
         assert!(
             matches!(aborted, Err(TransferError::TooLarge { limit: 4, streamed }) if streamed == 13),

@@ -86,6 +86,7 @@ use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use peer_fabric::SignedNarSize;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
@@ -1052,7 +1053,7 @@ impl UpstreamHttp {
     async fn fetch_streaming(
         &self,
         path: &str,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         transport: NarinfoTransport,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
@@ -1121,7 +1122,7 @@ impl UpstreamHttp {
 fn compute_transport_cap(
     headers: &http::HeaderMap,
     transport: NarinfoTransport,
-    expected_size: Option<u64>,
+    expected_size: Option<SignedNarSize>,
 ) -> Option<u64> {
     let content_length = content_length_of(headers);
     let http_encoded = is_content_encoded(headers);
@@ -1129,7 +1130,7 @@ fn compute_transport_cap(
 
     if narinfo_raw && !http_encoded {
         // ON-WIRE == raw NAR (unit NarSize == FileSize). NarSize is like-for-like.
-        min_opt(content_length, expected_size)
+        min_opt(content_length, expected_size.map(|size| size.get()))
     } else {
         // ON-WIRE == a COMPRESSED archive and/or HTTP-encoded form (transport unit).
         // Bound ONLY by the on-wire Content-Length; NEVER the uncompressed NarSize, and
@@ -1443,7 +1444,7 @@ impl NarSource for UpstreamHttp {
     async fn resolve(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         self.resolve_within(key, expected_size, None).await
     }
@@ -1451,7 +1452,7 @@ impl NarSource for UpstreamHttp {
     async fn resolve_within(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
         // The content identity becomes an upstream URL HERE and nowhere else -
@@ -1803,12 +1804,13 @@ mod tests {
 
     #[test]
     fn transport_cap_never_uses_narsize_on_a_compressed_body() {
+        let nar_100 = Some(SignedNarSize::from_verified_narinfo(100));
         // THE 6th-recurrence ANTI-TRAP: the on-wire body is COMPRESSED per the
         // AUTHORITATIVE narinfo `Compression` (NOT the URL suffix). Its FileSize (300)
         // EXCEEDS the signed NarSize (100). NarSize must NEVER bound it.
         let h = headers_with(&[("content-length", "300")]);
         assert_eq!(
-            compute_transport_cap(&h, compressed_transport(), Some(100)),
+            compute_transport_cap(&h, compressed_transport(), nar_100),
             Some(300),
             "a compressed body is bounded by its on-wire Content-Length, never the uncompressed NarSize"
         );
@@ -1817,14 +1819,14 @@ mod tests {
         // Content-Length (300) must NOT tighten the cap and abort a valid transfer.
         let h = headers_with(&[("content-length", "300")]);
         assert_eq!(
-            compute_transport_cap(&h, compressed_transport(), Some(100)),
+            compute_transport_cap(&h, compressed_transport(), nar_100),
             Some(300),
             "narinfo FileSize must not override the on-wire Content-Length (nar_hash_collision regression)"
         );
         // No Content-Length (chunked, compressed): NO cap - NarSize is the wrong unit,
         // and FileSize is NOT used as a lone cap (Nix + fabric cover a runaway).
         assert_eq!(
-            compute_transport_cap(&http::HeaderMap::new(), compressed_transport(), Some(100)),
+            compute_transport_cap(&http::HeaderMap::new(), compressed_transport(), nar_100),
             None
         );
         // `Unknown` compression (uncorrelated / ambiguous) is treated as NOT raw too.
@@ -1832,7 +1834,7 @@ mod tests {
             compute_transport_cap(
                 &http::HeaderMap::new(),
                 NarinfoTransport::default(),
-                Some(100)
+                nar_100
             ),
             None
         );
@@ -1840,48 +1842,50 @@ mod tests {
 
     #[test]
     fn transport_cap_admits_narsize_only_for_a_raw_body() {
+        let nar_100 = Some(SignedNarSize::from_verified_narinfo(100));
         // Compression: none (raw): FileSize == NarSize, so the signed NarSize IS a
         // like-for-like bound. With no Content-Length (chunked raw) the NarSize is
         // the cap - this is where the SIGNED bound bites at the HTTP layer.
         assert_eq!(
-            compute_transport_cap(&http::HeaderMap::new(), raw_transport(), Some(100)),
+            compute_transport_cap(&http::HeaderMap::new(), raw_transport(), nar_100),
             Some(100)
         );
         // With BOTH present the tighter wins (both are the on-wire unit here).
         let h = headers_with(&[("content-length", "120")]);
         assert_eq!(
-            compute_transport_cap(&h, raw_transport(), Some(100)),
+            compute_transport_cap(&h, raw_transport(), nar_100),
             Some(100)
         );
         let h = headers_with(&[("content-length", "80")]);
         assert_eq!(
-            compute_transport_cap(&h, raw_transport(), Some(100)),
+            compute_transport_cap(&h, raw_transport(), nar_100),
             Some(80)
         );
     }
 
     #[test]
     fn transport_cap_rejects_narsize_when_a_raw_narinfo_is_http_content_encoded() {
+        let nar_100 = Some(SignedNarSize::from_verified_narinfo(100));
         // A `Compression: none` narinfo but the upstream slapped an HTTP Content-Encoding
         // on the wire -> the on-wire bytes are NO LONGER raw NAR bytes (they are the
         // HTTP-encoded form), so NarSize is not their unit. Only Content-Length may bound.
         let h = headers_with(&[("content-length", "50"), ("content-encoding", "gzip")]);
         assert_eq!(
-            compute_transport_cap(&h, raw_transport(), Some(100)),
+            compute_transport_cap(&h, raw_transport(), nar_100),
             Some(50)
         );
         let h = headers_with(&[("content-encoding", "gzip")]);
-        assert_eq!(compute_transport_cap(&h, raw_transport(), Some(100)), None);
+        assert_eq!(compute_transport_cap(&h, raw_transport(), nar_100), None);
         // `identity` is the RFC no-op coding: the body is STILL raw, so the NarSize
         // bound is KEPT (a real like-for-like bound must not be discarded).
         let h = headers_with(&[("content-encoding", "identity")]);
         assert_eq!(
-            compute_transport_cap(&h, raw_transport(), Some(100)),
+            compute_transport_cap(&h, raw_transport(), nar_100),
             Some(100)
         );
         // A comma list containing a real coding is encoded -> bound dropped.
         let h = headers_with(&[("content-encoding", "identity, gzip")]);
-        assert_eq!(compute_transport_cap(&h, raw_transport(), Some(100)), None);
+        assert_eq!(compute_transport_cap(&h, raw_transport(), nar_100), None);
     }
 }
 
@@ -3617,7 +3621,12 @@ mod streaming_bounds_tests {
         let (addr, server) = spawn_checked_chunked_body(body.clone()).await;
         let client = plain_client(addr, Duration::from_secs(30));
         let fetched = client
-            .fetch_streaming("/nar/deadbeef.nar", Some(nar_size), raw_t(), None)
+            .fetch_streaming(
+                "/nar/deadbeef.nar",
+                Some(SignedNarSize::from_verified_narinfo(nar_size)),
+                raw_t(),
+                None,
+            )
             .await;
         let resp = finish_checked_fetch(fetched, server)
             .await
@@ -3686,7 +3695,12 @@ mod streaming_bounds_tests {
         let addr = spawn_chunked_bytes(on_wire).await;
         let client = plain_client(addr, Duration::from_secs(30));
         let resp = client
-            .fetch_streaming("/nar/deadbeef.nar.xz", Some(nar_size), compressed_t(), None)
+            .fetch_streaming(
+                "/nar/deadbeef.nar.xz",
+                Some(SignedNarSize::from_verified_narinfo(nar_size)),
+                compressed_t(),
+                None,
+            )
             .await
             .expect("headers arrive");
         let n = drain(resp.body)
@@ -3712,7 +3726,12 @@ mod streaming_bounds_tests {
         let client = plain_client(addr, Duration::from_secs(30));
         let resp = client
             // Compression: xz carried in the transport, DESPITE the `.nar` URL suffix.
-            .fetch_streaming("/nar/deadbeef.nar", Some(nar_size), compressed_t(), None)
+            .fetch_streaming(
+                "/nar/deadbeef.nar",
+                Some(SignedNarSize::from_verified_narinfo(nar_size)),
+                compressed_t(),
+                None,
+            )
             .await
             .expect("headers arrive");
         let n = drain(resp.body)
@@ -3739,7 +3758,12 @@ mod streaming_bounds_tests {
         let addr = spawn_chunked_frames(vec![400, 400, 400], Duration::from_millis(10)).await;
         let client = plain_client(addr, Duration::from_secs(30));
         let resp = client
-            .fetch_streaming("/nar/deadbeef.nar", Some(cap), raw_t(), None)
+            .fetch_streaming(
+                "/nar/deadbeef.nar",
+                Some(SignedNarSize::from_verified_narinfo(cap)),
+                raw_t(),
+                None,
+            )
             .await
             .expect("headers arrive");
         let (delivered, err) = drain_counting(resp.body).await;

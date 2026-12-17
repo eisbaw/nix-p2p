@@ -275,7 +275,14 @@ async fn node_locator_resolves_dial_address_via_kad_and_fetches_without_injectio
         .expect("transport present");
     let offer = TransportOffer::libp2p(provider_node);
     let bytes = transport
-        .fetch(&content, &offer, Some(nar.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
+            &envelope(),
+        )
         .await
         .expect("fetch succeeds using the DHT-resolved dial address (no injected address)");
     assert_eq!(
@@ -296,7 +303,14 @@ async fn node_locator_resolves_dial_address_via_kad_and_fetches_without_injectio
         node: provider_node,
     };
     let legacy_bytes = legacy_reader
-        .fetch(&content, &legacy_offer, Some(nar.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &legacy_offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
+            &envelope(),
+        )
         .await
         .expect("legacy Iroh-tag record is translated to the native libp2p transport");
     assert_eq!(legacy_bytes, nar);

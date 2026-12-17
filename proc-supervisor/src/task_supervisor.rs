@@ -711,6 +711,24 @@ impl TaskSupervisorHandle {
             name.into(),
             async move {
                 let result = async {
+                    // Poll every cancellation signal BEFORE creating the OS worker thread
+                    // so a job cancelled while queued never enters the launch mutex, never
+                    // invokes `pre_spawn`, and never spawns a subprocess.
+                    let already_cancelled = supervisor_inner
+                        .upgrade()
+                        .is_none_or(|inner| inner.closing.load(Ordering::Acquire))
+                        || *cancelled.borrow()
+                        || completion_tx.is_closed()
+                        || stdout_tx.is_closed()
+                        || *cleanup_cancel_rx.borrow()
+                        || !matches!(
+                            cancel_rx.try_recv(),
+                            Err(oneshot::error::TryRecvError::Empty)
+                        );
+                    if already_cancelled {
+                        reaped_tx.send_replace(true);
+                        return Err(SupervisorError::Closed);
+                    }
                     let job = match process_jobs.start_streaming(
                             format!("{} (supervised streaming supplier)", program.display()),
                             ProcessJobSpec {
@@ -933,5 +951,166 @@ mod streaming_process_tests {
         .expect("child-free job is removed from the registry after result publication");
         drop(stream);
         let _ = std::fs::remove_file(marker);
+    }
+
+    fn unique_test_marker(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "nix-p2p-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    /// Cancelling a queued streaming job BEFORE the supervisor task creates the
+    /// OS worker MUST NOT invoke `PreSpawnGate` or spawn a subprocess.
+    ///
+    /// On the single-threaded test runtime, `stream_process` enqueues the spawn
+    /// command synchronously; cancelling before the first `.await` guarantees the
+    /// job is already cancelled when its task begins executing. Using
+    /// `ticket.cancel()` + `stream.finish()` kills any mutation that deletes the
+    /// pre-spawn poll across both OS-thread scheduling outcomes: either the
+    /// worker enters the launch mutex first (`gate_calls == 1`) or `job.cancel()`
+    /// wins and surfaces a worker-cancelled `Poisoned` error instead of `Closed`.
+    #[tokio::test]
+    async fn cancel_before_worker_creation_never_invokes_pre_spawn_gate_or_spawns() {
+        // Case 1: cleanup ticket cancelled before worker creation.
+        {
+            let marker = unique_test_marker("pre-worker-ticket-cancel");
+            let _ = std::fs::remove_file(&marker);
+            let gate_calls = Arc::new(AtomicUsize::new(0));
+            let gate_calls_worker = Arc::clone(&gate_calls);
+
+            let supervisor = TaskSupervisor::new();
+            let mut stream = supervisor
+                .handle()
+                .stream_process(
+                    "pre-worker-ticket-cancel",
+                    PathBuf::from("sh"),
+                    vec![
+                        OsString::from("-c"),
+                        OsString::from("touch \"$1\""),
+                        OsString::from("pre-worker-ticket-cancel"),
+                        marker.clone().into_os_string(),
+                    ],
+                    Vec::new(),
+                    1024,
+                    Some(Box::new(move || {
+                        gate_calls_worker.fetch_add(1, Ordering::SeqCst);
+                        true
+                    })),
+                )
+                .unwrap();
+
+            let ticket = stream.cleanup_ticket();
+            ticket.cancel();
+
+            assert!(
+                stream.next_chunk().await.is_none(),
+                "cancelled pre-spawn stream produces no stdout"
+            );
+            let err = stream
+                .finish()
+                .await
+                .expect_err("cancelled pre-spawn stream returns Closed");
+            assert_eq!(err, SupervisorError::Closed);
+            ticket
+                .wait_reaped()
+                .await
+                .expect("pre-spawn cancel still marks cleanup ticket reaped");
+            assert_eq!(
+                gate_calls.load(Ordering::SeqCst),
+                0,
+                "PreSpawnGate must never be invoked when cancelled before worker creation"
+            );
+            assert!(
+                !marker.exists(),
+                "subprocess must never spawn when cancelled before worker creation"
+            );
+            assert_eq!(supervisor.process_jobs().active_len(), 0);
+        }
+
+        // Case 2: explicit cancel_and_wait before worker creation.
+        {
+            let marker = unique_test_marker("pre-worker-cancel-and-wait");
+            let _ = std::fs::remove_file(&marker);
+            let gate_calls = Arc::new(AtomicUsize::new(0));
+            let gate_calls_worker = Arc::clone(&gate_calls);
+
+            let supervisor = TaskSupervisor::new();
+            let stream = supervisor
+                .handle()
+                .stream_process(
+                    "pre-worker-cancel-and-wait",
+                    PathBuf::from("sh"),
+                    vec![
+                        OsString::from("-c"),
+                        OsString::from("touch \"$1\""),
+                        OsString::from("pre-worker-cancel-and-wait"),
+                        marker.clone().into_os_string(),
+                    ],
+                    Vec::new(),
+                    1024,
+                    Some(Box::new(move || {
+                        gate_calls_worker.fetch_add(1, Ordering::SeqCst);
+                        true
+                    })),
+                )
+                .unwrap();
+
+            let ticket = stream.cleanup_ticket();
+            stream
+                .cancel_and_wait()
+                .await
+                .expect("cancel_and_wait completes cleanly");
+            ticket
+                .wait_reaped()
+                .await
+                .expect("cleanup ticket resolves after pre-spawn cancel_and_wait");
+            assert_eq!(gate_calls.load(Ordering::SeqCst), 0);
+            assert!(!marker.exists());
+            assert_eq!(supervisor.process_jobs().active_len(), 0);
+        }
+
+        // Case 3: caller drops stream before worker creation.
+        {
+            let marker = unique_test_marker("pre-worker-drop-cancel");
+            let _ = std::fs::remove_file(&marker);
+            let gate_calls = Arc::new(AtomicUsize::new(0));
+            let gate_calls_worker = Arc::clone(&gate_calls);
+
+            let supervisor = TaskSupervisor::new();
+            let stream = supervisor
+                .handle()
+                .stream_process(
+                    "pre-worker-drop-cancel",
+                    PathBuf::from("sh"),
+                    vec![
+                        OsString::from("-c"),
+                        OsString::from("touch \"$1\""),
+                        OsString::from("pre-worker-drop-cancel"),
+                        marker.clone().into_os_string(),
+                    ],
+                    Vec::new(),
+                    1024,
+                    Some(Box::new(move || {
+                        gate_calls_worker.fetch_add(1, Ordering::SeqCst);
+                        true
+                    })),
+                )
+                .unwrap();
+
+            let ticket = stream.cleanup_ticket();
+            drop(stream);
+            ticket
+                .wait_reaped()
+                .await
+                .expect("dropping stream before worker creation resolves cleanup ticket");
+            assert_eq!(gate_calls.load(Ordering::SeqCst), 0);
+            assert!(!marker.exists());
+            assert_eq!(supervisor.process_jobs().active_len(), 0);
+        }
     }
 }

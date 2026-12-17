@@ -101,6 +101,7 @@ pub use operator::{
     MechanismState, MetricLabel, OperatorContract, PeerPath, PrivacyPolicy, ResourceCaps,
     SharingProfile, StatusInputs,
 };
+pub use peer_fabric::SignedNarSize;
 pub use peer_fabric::nar_dump;
 pub use profile_budget::{
     BudgetError, ENVELOPE_MAX_INFLIGHT_NAR_BYTES, ENVELOPE_MAX_SERVE_DURATION_NS,

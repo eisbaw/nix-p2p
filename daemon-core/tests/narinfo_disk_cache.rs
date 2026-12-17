@@ -675,7 +675,7 @@ impl NarSource for FakeP2pNar {
     async fn resolve(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<daemon_core::SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         match key {
             NarKey::SignedNarHash {
@@ -686,7 +686,7 @@ impl NarSource for FakeP2pNar {
                 self.seen.lock().unwrap().push(SeenKey::Signed {
                     hash: hash.as_str().to_string(),
                     hint: upstream_hint.as_str().to_string(),
-                    size: expected_size,
+                    size: expected_size.map(|size| size.get()),
                 });
                 if hash.as_str() != self.hash {
                     return Err(SourceError::Unreachable("unknown hash".into()));
@@ -1629,7 +1629,7 @@ impl NarSource for FakeUpstreamFiles {
     async fn resolve(
         &self,
         key: &NarKey,
-        _expected_size: Option<u64>,
+        _expected_size: Option<daemon_core::SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         let token = match key {
             NarKey::SignedNarHash { upstream_hint, .. } => upstream_hint.as_str(),
@@ -1663,7 +1663,7 @@ impl NarSource for FailingPeer {
     async fn resolve(
         &self,
         _key: &NarKey,
-        _expected_size: Option<u64>,
+        _expected_size: Option<daemon_core::SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         Err(SourceError::Unreachable("peer unreachable".into()))
     }
@@ -1689,7 +1689,7 @@ impl NarSource for RawOnlyPeer {
     async fn resolve(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<daemon_core::SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         match key {
             NarKey::SignedNarHash {
@@ -1700,7 +1700,7 @@ impl NarSource for RawOnlyPeer {
                 self.seen.lock().unwrap().push(SeenRawRequest {
                     hash: hash.as_str().to_string(),
                     hint: upstream_hint.as_str().to_string(),
-                    size: expected_size,
+                    size: expected_size.map(|size| size.get()),
                     compression: transport.compression,
                 });
                 if hash.as_str() != self.hash {

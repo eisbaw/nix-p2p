@@ -123,6 +123,54 @@ impl std::fmt::Display for ContentKey {
     }
 }
 
+/// An uncompressed RawNarV1 byte count (`NarSize`) minted at the trusted-narinfo
+/// boundary.
+///
+/// The over-size abort in peer NAR transfers is only sound because its ceiling
+/// comes from a trusted, signature-covered narinfo rather than an untrusted peer
+/// header or offer, and because its unit is uncompressed `NarSize` (never a
+/// compressed `FileSize`). Carrying this newtype across the fetch seam enforces
+/// that provenance at compile time: a bare `u64` cannot be passed as the abort
+/// ceiling.
+///
+/// ```compile_fail,E0308
+/// use peer_fabric::{Blake3Digest, FakeNarTransfer, NarTransfer, NodeId, SafetyEnvelope, TransportOffer, TransportTag};
+///
+/// async fn rejects_bare_u64() {
+///     let transfer = FakeNarTransfer::new(TransportTag::Libp2p);
+///     let content = Blake3Digest::from_bytes([0u8; 32]);
+///     let offer = TransportOffer::Iroh { node: NodeId::from_bytes([1u8; 32]) };
+///     let untrusted_peer_size: u64 = 1024;
+///     let _ = transfer
+///         .fetch(&content, &offer, Some(untrusted_peer_size), &SafetyEnvelope::default())
+///         .await;
+/// }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SignedNarSize(u64);
+
+impl SignedNarSize {
+    /// Mint a [`SignedNarSize`] at the trusted-narinfo boundary from a
+    /// signature-covered narinfo's uncompressed `NarSize` field.
+    ///
+    /// Callers MUST only pass an uncompressed `NarSize` obtained from a trusted
+    /// narinfo - never an untrusted peer-declared size or compressed `FileSize`.
+    pub const fn from_verified_narinfo(nar_size_bytes: u64) -> Self {
+        Self(nar_size_bytes)
+    }
+
+    /// The underlying uncompressed `NarSize` in bytes.
+    pub const fn get(&self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SignedNarSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 /// Length in bytes of a [`ProviderRecord`] signature (ed25519).
 pub const PROVIDER_SIGNATURE_LEN: usize = 64;
 
@@ -334,5 +382,12 @@ mod tests {
     fn dial_info_is_opaque_locations() {
         let d = DialInfo::new(["direct:1.2.3.4:9000".to_string(), "relay:eu".to_string()]);
         assert_eq!(d.locations.len(), 2);
+    }
+
+    #[test]
+    fn signed_nar_size_preserves_verified_value() {
+        let size = SignedNarSize::from_verified_narinfo(4096);
+        assert_eq!(size.get(), 4096);
+        assert_eq!(size.to_string(), "4096");
     }
 }

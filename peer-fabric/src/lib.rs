@@ -76,7 +76,7 @@ pub use codec::{
 };
 pub use content::{
     CONTENT_KEY_CONTEXT, CONTENT_KEY_LEN, CONTENT_KEY_PREFIX, ContentKey, DialInfo, NAR_HASH_LEN,
-    PROVIDER_SIGNATURE_LEN, ProviderRecord, ResolutionPolicy,
+    PROVIDER_SIGNATURE_LEN, ProviderRecord, ResolutionPolicy, SignedNarSize,
 };
 pub use eligibility::{
     AdmitAllPublication, IneligibleReason, PublicationEligibility, PublicationWitness,

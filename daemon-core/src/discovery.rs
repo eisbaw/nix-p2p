@@ -83,6 +83,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use peer_fabric::SignedNarSize;
 
 use crate::availability::AvailabilityIndex;
 use crate::claim::{
@@ -1257,7 +1258,7 @@ impl NarSource for FallbackNarSource {
     async fn resolve(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         // Single source of truth for the fallback policy: the no-budget (chain
         // ENTRY / lone-daemon) path is just `resolve_within` with `None`, which
@@ -1277,7 +1278,7 @@ impl NarSource for FallbackNarSource {
     async fn resolve_within(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
         // Anchor the shared end-to-end clock at the START of the primary attempt so
@@ -2582,7 +2583,7 @@ mod tests {
         async fn resolve(
             &self,
             _key: &NarKey,
-            _expected_size: Option<u64>,
+            _expected_size: Option<SignedNarSize>,
         ) -> Result<UpstreamResponse, SourceError> {
             let mut headers = HeaderMap::new();
             headers.insert(http::header::CONTENT_LENGTH, self.body.len().into());
@@ -2604,7 +2605,7 @@ mod tests {
         async fn resolve(
             &self,
             _key: &NarKey,
-            _expected_size: Option<u64>,
+            _expected_size: Option<SignedNarSize>,
         ) -> Result<UpstreamResponse, SourceError> {
             Err(SourceError::Unreachable("discovery miss".into()))
         }
@@ -2643,7 +2644,7 @@ mod tests {
         async fn resolve(
             &self,
             _key: &NarKey,
-            _expected_size: Option<u64>,
+            _expected_size: Option<SignedNarSize>,
         ) -> Result<UpstreamResponse, SourceError> {
             Ok(UpstreamResponse {
                 status: self.0,
@@ -2738,7 +2739,7 @@ mod tests {
             async fn resolve(
                 &self,
                 _key: &NarKey,
-                _expected_size: Option<u64>,
+                _expected_size: Option<SignedNarSize>,
             ) -> Result<UpstreamResponse, SourceError> {
                 Err(SourceError::TooLarge {
                     limit: 10,

@@ -170,11 +170,11 @@ pub(crate) fn unix_now() -> u64 {
 pub mod fuzz_support {
     use std::io;
 
-    use peer_fabric::{TransferError, WireCodec};
+    use peer_fabric::{SignedNarSize, TransferError, WireCodec};
 
     pub fn parse_nar_v4_header(
         bytes: &[u8],
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         accept: u8,
     ) -> Result<(WireCodec, u64, usize), TransferError> {
         crate::nar::parse_nar_header_bytes(bytes, expected_size, accept)

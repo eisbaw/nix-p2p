@@ -47,6 +47,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::HeaderMap;
 use http_body_util::combinators::BoxBody;
+use peer_fabric::SignedNarSize;
 
 /// Streaming body type shared by upstream responses and client responses.
 ///
@@ -380,7 +381,7 @@ pub trait NarSource: Send + Sync {
     async fn resolve(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError>;
 
     /// Budget-aware variant (TASK-33); see [`NarinfoSource::fetch_within`] for the
@@ -391,7 +392,7 @@ pub trait NarSource: Send + Sync {
     async fn resolve_within(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
         let _ = budget;
