@@ -245,7 +245,7 @@ impl NarTransfer for Libp2pTransport {
                 .await
             {
                 FetchOutcome::Ok(fetch) => Ok(fetch.bytes),
-                FetchOutcome::NotOpened(err) => {
+                FetchOutcome::NotOpened(err) | FetchOutcome::DroppedBeforeRequest(err) => {
                     tracing::warn!(
                         provider = %node, %peer, error = %err,
                         connection = %connection.id,
