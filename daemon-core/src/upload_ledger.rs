@@ -105,6 +105,14 @@ impl Window {
             *self = Window::opened_at(now);
         }
     }
+
+    fn admits(&self, cap: u64) -> bool {
+        self.bytes < cap
+    }
+
+    fn charge(&mut self, octets: u64) {
+        self.bytes = self.bytes.saturating_add(octets);
+    }
 }
 
 /// The stateful node-wide egress shaper (TASK-299). Constructed once per serving node from an
@@ -189,7 +197,7 @@ impl UploadRateLedger {
         let mut state = self.state.lock().expect("upload-ledger mutex");
         let window = state.get_or_insert_with(|| Window::opened_at(now));
         window.roll_if_expired(now, window_millis);
-        window.bytes < self.budget.max_bytes_per_window
+        window.admits(self.budget.max_bytes_per_window)
     }
 
     /// Charge `octets` of ACTUAL compressed-wire egress to the current window (rolling an
@@ -205,7 +213,7 @@ impl UploadRateLedger {
         let mut state = self.state.lock().expect("upload-ledger mutex");
         let window = state.get_or_insert_with(|| Window::opened_at(now));
         window.roll_if_expired(now, window_millis);
-        window.bytes = window.bytes.saturating_add(octets);
+        window.charge(octets);
     }
 
     /// The current window's emitted octets for the operator surface (used/CAP), rolling an
@@ -350,5 +358,40 @@ mod tests {
             ledger.charge_wire_octets(u64::MAX / 2);
         }
         assert_eq!(ledger.window_bytes_used(), 0);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::window::MIN_WINDOW_MS;
+
+    #[kani::proof]
+    fn proof_upload_window_saturating_charge_never_reopens_spent_gate() {
+        let start_millis: u64 = kani::any();
+        let now: u64 = kani::any();
+        let window_millis: u64 = kani::any();
+        let used: u64 = kani::any();
+        let cap: u64 = kani::any();
+        let charge1: u64 = kani::any();
+        let charge2: u64 = kani::any();
+
+        kani::assume(window_millis >= MIN_WINDOW_MS);
+        kani::assume(!window_expired(start_millis, now, window_millis));
+
+        let mut window = Window {
+            start_millis,
+            bytes: used,
+        };
+        let was_spent = !window.admits(cap);
+
+        window.roll_if_expired(now, window_millis);
+        window.charge(charge1);
+        window.charge(charge2);
+
+        assert!(window.bytes >= used);
+        if was_spent {
+            assert!(!window.admits(cap));
+        }
     }
 }

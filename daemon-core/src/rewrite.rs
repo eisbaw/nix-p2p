@@ -328,17 +328,18 @@ pub fn to_raw(body: &[u8]) -> Result<RawRewrite, RewriteError> {
         // decorative constant. A line whose name is not allowlisted (StorePath,
         // NarHash, References, Deriver, CA, Sig, unknown X-* fields, blanks) is
         // copied byte-for-byte.
-        let replacement = field_key(line)
-            .filter(|key| REWRITE_ALLOWLIST.iter().any(|f| f.as_bytes() == *key))
-            .and_then(|key| match key {
-                b"URL" => Some(format!("URL: nar/{url_token}")),
-                b"Compression" => Some("Compression: none".to_string()),
-                b"FileHash" => Some(format!("FileHash: {nar_hash}")),
-                b"FileSize" => Some(format!("FileSize: {nar_size}")),
-                // Allowlisted but with no raw-form rule: leave verbatim rather than
-                // drop it. Unreachable while the allowlist is exactly the four above.
-                _ => None,
-            });
+        let replacement =
+            field_key(line)
+                .filter(|key| is_allowlisted(key))
+                .and_then(|key| match key {
+                    b"URL" => Some(format!("URL: nar/{url_token}")),
+                    b"Compression" => Some("Compression: none".to_string()),
+                    b"FileHash" => Some(format!("FileHash: {nar_hash}")),
+                    b"FileSize" => Some(format!("FileSize: {nar_size}")),
+                    // Allowlisted but with no raw-form rule: leave verbatim rather than
+                    // drop it. Unreachable while the allowlist is exactly the four above.
+                    _ => None,
+                });
         match replacement {
             Some(new_line) => {
                 out.extend_from_slice(new_line.as_bytes());
@@ -354,6 +355,12 @@ pub fn to_raw(body: &[u8]) -> Result<RawRewrite, RewriteError> {
         nar_hash,
         nar_size,
     })
+}
+
+/// True iff `key` is in [`REWRITE_ALLOWLIST`], the single gate controlling
+/// which narinfo fields [`to_raw`] may rewrite.
+fn is_allowlisted(key: &[u8]) -> bool {
+    REWRITE_ALLOWLIST.iter().any(|f| f.as_bytes() == key)
 }
 
 /// True if `line` is exactly `Key:...` (the field name followed by a colon).
@@ -953,5 +960,51 @@ FileHash: sha256:a\nFileSize: 1\nNarHash: sha256:abc\nNarSize: not-a-number\nRef
         let padded = b"URL:   nar/1abc.nar.xz\n";
         let out = absolute_url(padded, "http://u");
         assert!(out.starts_with(b"URL: http://u/nar/1abc.nar.xz"), "{out:?}");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    // Allocation-free proof over the gating line-key parser and allowlist predicate.
+    // `to_raw`'s full `Vec`/`format!` assembly is covered by the unit tests above and
+    // `scripts/check-rewrite-realnix.py`; Kani proves here that no signed field line can
+    // ever match `is_allowlisted` or enter the pass-2 replacement branch.
+    #[kani::proof]
+    #[kani::unwind(24)]
+    fn proof_rewrite_allowlist_never_admits_signed_field_lines() {
+        let idx: usize = kani::any();
+        kani::assume(idx < SIGNED_FIELDS.len());
+        let signed_key = SIGNED_FIELDS[idx].as_bytes();
+
+        let val: [u8; 4] = kani::any();
+        kani::assume(val[0] != b'\n' && val[0] != b'\r');
+        kani::assume(val[1] != b'\n' && val[1] != b'\r');
+        kani::assume(val[2] != b'\n' && val[2] != b'\r');
+        kani::assume(val[3] != b'\n' && val[3] != b'\r');
+
+        // Build `<SignedField>:<val>` on the stack (max signed key len is 10: "References").
+        let mut buf = [0u8; 16];
+        let klen = signed_key.len();
+        buf[..klen].copy_from_slice(signed_key);
+        buf[klen] = b':';
+        buf[klen + 1..klen + 5].copy_from_slice(&val);
+        let line = &buf[..klen + 5];
+
+        let parsed_key = field_key(line);
+        assert_eq!(parsed_key, Some(signed_key));
+        assert!(!is_allowlisted(parsed_key.unwrap()));
+        assert_eq!(field_value(line, signed_key), Some(val.as_slice()));
+
+        // Arbitrary symbolic key bytes of length <= 11 only pass `is_allowlisted`
+        // when they equal one of the four unsigned transport field names.
+        let key_buf: [u8; 11] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= key_buf.len());
+        let key = &key_buf[..len];
+        let expected =
+            key == b"Compression" || key == b"URL" || key == b"FileHash" || key == b"FileSize";
+        assert_eq!(is_allowlisted(key), expected);
     }
 }

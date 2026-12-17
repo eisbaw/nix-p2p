@@ -656,3 +656,58 @@ mod tests {
         assert_eq!(LAN_SHARE_NETWORK_SCOPE, "lan-share.v1");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    // Allocation-free exhaustive proofs over the IP bitmask classifiers.
+    // `multiaddr_lan_provenance` parses `libp2p::Multiaddr` (heap `BytesMut` + varint
+    // decoding, which explodes CBMC loop unwinding) and is covered by `fuzz_lan_provenance`
+    // and the unit tests above.
+    #[kani::proof]
+    fn proof_ipv4_lan_classifiers_match_rfc() {
+        let octets: [u8; 4] = kani::any();
+        let ip = IpAddr::V4(Ipv4Addr::from(octets));
+
+        let expected_private = octets[0] == 10
+            || (octets[0] == 172 && (octets[1] & 0xf0) == 16)
+            || (octets[0] == 192 && octets[1] == 168);
+        let expected_loopback = octets[0] == 127;
+        let expected_link_local = octets[0] == 169 && octets[1] == 254;
+        let expected_lan = expected_private || expected_loopback || expected_link_local;
+
+        assert_eq!(ip_is_provably_private(&ip), expected_private);
+        assert_eq!(ip_is_lan_literal(&ip), expected_lan);
+
+        // Public, unspecified, and CGNAT (100.64.0.0/10) addresses never classify as LAN.
+        let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+        if is_cgnat || octets == [0, 0, 0, 0] || octets == [8, 8, 8, 8] || octets == [1, 1, 1, 1] {
+            assert!(!ip_is_provably_private(&ip));
+            assert!(!ip_is_lan_literal(&ip));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_ipv6_lan_classifiers_match_rfc() {
+        let bytes: [u8; 16] = kani::any();
+        let ip = IpAddr::V6(Ipv6Addr::from(bytes));
+
+        let expected_ula = (bytes[0] & 0xfe) == 0xfc;
+        let expected_link_local = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80;
+        let expected_loopback = bytes == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let expected_lan = expected_ula || expected_link_local || expected_loopback;
+
+        assert_eq!(ip_is_provably_private(&ip), expected_ula);
+        assert_eq!(ip_is_lan_literal(&ip), expected_lan);
+
+        // Documentation (2001:db8::/32), site-local (fec0::/10), and unspecified never classify as LAN.
+        let is_doc = bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x0d && bytes[3] == 0xb8;
+        let is_site_local = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0xc0;
+        if is_doc || is_site_local || bytes == [0; 16] {
+            assert!(!ip_is_provably_private(&ip));
+            assert!(!ip_is_lan_literal(&ip));
+        }
+    }
+}

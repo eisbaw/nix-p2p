@@ -111,6 +111,19 @@ fmt-check: _toolchain
 fuzz-check: _toolchain
     cd fuzz && cargo check --locked --bins
 
+# Run all Kani formal-verification harnesses across the workspace (pinned Kani
+# + CBMC in `devShells.kani`; default dev shell stays on stable).
+kani:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "${NIX_P2P_KANI:-}" ]; then
+        for pkg in fabric-libp2p daemon-core daemon-libp2p; do
+            cargo-kani kani --lib -p "${pkg}"
+        done
+    else
+        nix develop .#kani -c bash -c 'for pkg in fabric-libp2p daemon-core daemon-libp2p; do cargo-kani kani --lib -p "${pkg}"; done'
+    fi
+
 # Ruff lint over scripts/: the gate scripts are safety-critical and the repo gates at -D warnings.
 ruff-check: _python
     ruff check scripts

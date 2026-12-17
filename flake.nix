@@ -11,10 +11,14 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    fenix = {
+      url = "github:nix-community/fenix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     crane.url = "github:ipetkov/crane";
   };
 
-  outputs = { self, nixpkgs, nixpkgs-compat, rust-overlay, crane }:
+  outputs = { self, nixpkgs, nixpkgs-compat, rust-overlay, fenix, crane }:
     let
       # Linux-first per PRD scope; the NixOS VM tests (task-10) are
       # x86_64-linux only anyway. Widen deliberately, not speculatively.
@@ -24,6 +28,8 @@
         inherit system;
         overlays = [ (import rust-overlay) ];
       };
+      fenixPkgs = fenix.packages.${system};
+      kani = import ./nix/kani.nix { inherit pkgs fenixPkgs; };
 
       # rust-toolchain.toml is the single source of truth. rustc, cargo, clippy
       # and rustfmt therefore all come from ONE derivation - a clippy built
@@ -537,6 +543,8 @@
 
         mainline-rendezvous = mainlineRendezvous;
 
+        inherit kani;
+
         default = self.packages.${system}.daemon;
       }
       # Both fixture families as packages.fixture-<name>, so `nix flake check`
@@ -720,6 +728,23 @@
               export CARGO_TARGET_DIR="''${NIX_P2P_FUZZ_TARGET_DIR:-$HOME/.cache/nix-p2p-fuzz-target}"
             '';
           };
+        # Kani formal-verification shell: exposes the pinned Kani 0.68.0 model
+        # checker (with its own private nightly + CBMC) without putting any
+        # nightly on PATH in the default dev shell. Uses its own target dir so
+        # Kani artifacts never collide with stable cargo builds.
+        kani = pkgs.mkShell {
+          packages = [
+            kani
+            rustToolchain
+            pkgs.just
+            pkgs.pkg-config
+            pkgs.openssl
+          ];
+          NIX_P2P_KANI = "${kani}";
+          shellHook = ''
+            export CARGO_TARGET_DIR="''${NIX_P2P_KANI_TARGET_DIR:-$HOME/.cache/nix-p2p-kani-target}"
+          '';
+        };
       };
     };
 }
