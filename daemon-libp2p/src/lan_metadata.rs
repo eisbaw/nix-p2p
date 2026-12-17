@@ -510,6 +510,7 @@ impl LanAliases {
 /// All authority is supplied at construction by the LAN-only composition root.
 pub struct LocalLanMetadata {
     pub signer: LanSigningKey,
+    pub diagnostics: bool,
     pub fabric: Arc<Libp2pFabric>,
     pub readiness: ProviderRelayReadiness,
     pub index: Arc<AvailabilityIndex>,
@@ -1040,6 +1041,7 @@ fn indexable_name(name: &str) -> Option<&str> {
 
 pub struct LocalLanMetadataConfig {
     pub signer: LanSigningKey,
+    pub diagnostics: bool,
     pub fabric: Arc<Libp2pFabric>,
     pub readiness: ProviderRelayReadiness,
     pub index: Arc<AvailabilityIndex>,
@@ -1060,6 +1062,7 @@ impl LocalLanMetadata {
     pub fn new(config: LocalLanMetadataConfig) -> Result<Self, String> {
         let LocalLanMetadataConfig {
             signer,
+            diagnostics,
             fabric,
             readiness,
             index,
@@ -1097,6 +1100,7 @@ impl LocalLanMetadata {
         let answer_limit = path_limit.saturating_add(excluded.len());
         Ok(Self {
             signer,
+            diagnostics,
             fabric,
             readiness,
             index,
@@ -1742,6 +1746,11 @@ impl LocalLanMetadata {
         .await
         .map_err(|_| tracing::warn!("LAN publication failed"))
         .ok()?;
+        if self.diagnostics {
+            for provision in provisions {
+                tracing::debug!(target: "lan_publication", nar_hash = %provision.nar_hash(), "LAN provider published");
+            }
+        }
         Some(())
     }
 
@@ -4500,6 +4509,7 @@ mod tests {
             let metadata = Arc::new(
                 LocalLanMetadata::new(LocalLanMetadataConfig {
                     signer,
+                    diagnostics: false,
                     fabric,
                     readiness,
                     index,

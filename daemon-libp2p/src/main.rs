@@ -2136,6 +2136,7 @@ async fn install_provider(
             daemon_libp2p::lan_metadata::LocalLanMetadata::new(
                 daemon_libp2p::lan_metadata::LocalLanMetadataConfig {
                     signer,
+                    diagnostics: cfg.diagnostics,
                     fabric: fabric.clone(),
                     readiness: readiness.clone(),
                     index: index.clone().ok_or("missing LAN store index")?,
