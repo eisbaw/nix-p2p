@@ -579,11 +579,18 @@ impl UpstreamRawNar {
         budget: Option<Duration>,
     ) -> Option<Result<UpstreamResponse, SourceError>> {
         let (hash, token) = raw_key(key)?;
-        let store_hash = self
-            .catalog
-            .meta_for_token(token.as_str())
-            .and_then(|meta| meta.store_path)
-            .and_then(|path| store_hash_of(&path))?;
+        if key.lan_only() {
+            return Some(Err(SourceError::Unreachable(
+                "custom path: LAN-only metadata".to_owned(),
+            )));
+        }
+        let meta = self.catalog.meta_for_token(token.as_str())?;
+        if meta.lan_only {
+            return Some(Err(SourceError::Unreachable(
+                "custom path: LAN-only metadata".to_owned(),
+            )));
+        }
+        let store_hash = store_hash_of(&meta.store_path?)?;
         Some(
             self.open_store_hash(hash, want, &store_hash, nar_size, skip, budget)
                 .await,
@@ -1293,6 +1300,34 @@ mod tests {
             Arc::new(BoundedRawPeer::new(Arc::new(peer), upstream.clone())),
             upstream,
         )
+    }
+
+    #[tokio::test]
+    async fn security_sec19_eviction_cannot_unpin_a_private_request() {
+        let raw = b"private";
+        let mut key = raw_key_for(raw);
+        let NarKey::SignedNarHash { upstream_hint, .. } = &mut key else {
+            unreachable!()
+        };
+        *upstream_hint = upstream_hint.clone().restrict_to_lan(true);
+        // No catalog entry survives the peer wait. An ordinary fallback would
+        // now reach Peer::Fails and return "peer declined".
+        let upstream = UpstreamRawNar::new(
+            Arc::new(Narinfos {
+                body: None,
+                asked: Mutex::new(Vec::new()),
+            }),
+            Arc::new(Peer::Fails),
+            Arc::new(NarCatalog::new()),
+            Arc::new(Peer::Fails),
+        );
+        let answer = upstream
+            .resolve(
+                &key,
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
+            .await;
+        assert!(matches!(answer, Err(SourceError::Unreachable(why)) if why.contains("LAN-only")));
     }
 
     /// A raw NAR whose store path the LAN holdings prove custom never reaches the

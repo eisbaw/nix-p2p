@@ -1360,9 +1360,10 @@ impl PublicNarAllowlist {
         self: &std::sync::Arc<Self>,
         requested: &StoreHash,
         narinfo: &bytes::Bytes,
-    ) -> LearnOutcome {
-        if self.trusted.is_empty() {
-            return self.learn(requested, narinfo);
+        classifier: Option<crate::source::LanClassifier>,
+    ) -> (LearnOutcome, bool) {
+        if self.trusted.is_empty() && classifier.is_none() {
+            return (self.learn(requested, narinfo), false);
         }
         let permit = self
             .admission
@@ -1375,7 +1376,8 @@ impl PublicNarAllowlist {
         let narinfo = narinfo.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            list.learn(&requested, &narinfo)
+            let lan_only = classifier.is_some_and(|classify| classify(&narinfo));
+            (list.learn(&requested, &narinfo), lan_only)
         })
         .await
         .expect("allowlist worker panicked")
