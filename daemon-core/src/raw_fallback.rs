@@ -879,7 +879,8 @@ impl BoundedRawPeer {
         tokio::spawn(async move {
             let upstream_ms = upstream_estimate_ms(upstream.stats, &want, nar_size);
             let mut sent: u64 = 0;
-            let mut since_bytes = tokio::time::Instant::now();
+            let body_started = tokio::time::Instant::now();
+            let mut since_bytes = body_started;
             let mut first_byte: Option<tokio::time::Instant> = None;
             let why = loop {
                 // The response body owns cancellation: the client hanging up drops the
@@ -896,7 +897,18 @@ impl BoundedRawPeer {
                     },
                 };
                 match frame {
-                    None => return,
+                    None => {
+                        let body_ms =
+                            u64::try_from(body_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        tracing::debug!(
+                            target: "request_timing",
+                            bytes = sent,
+                            nar_size,
+                            body_ms,
+                            "RAW-PEER-BODY"
+                        );
+                        return;
+                    }
                     Some(Ok(frame)) => match frame.into_data() {
                         Ok(data) if !data.is_empty() => {
                             let body = first_byte.get_or_insert_with(tokio::time::Instant::now);
@@ -924,6 +936,15 @@ impl BoundedRawPeer {
                             // could not add anything).
                             if tx.send(Ok(data)).await.is_err() || sent >= nar_size {
                                 if sent == nar_size {
+                                    let body_ms = u64::try_from(body_started.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX);
+                                    tracing::debug!(
+                                        target: "request_timing",
+                                        bytes = sent,
+                                        nar_size,
+                                        body_ms,
+                                        "RAW-PEER-BODY"
+                                    );
                                     let _ = tx.send(end_marker()).await;
                                 }
                                 return;
@@ -1053,7 +1074,8 @@ impl NarSource for BoundedRawPeer {
             Ok(response) if response.status == 200 => {
                 tracing::debug!(
                     target: "request_timing",
-                    headers_ms = started.elapsed().as_millis() as u64,
+                    headers_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    nar_size,
                     "RAW-PEER-HEADERS"
                 );
                 Ok(self.continued(response, key.clone(), want, nar_size))

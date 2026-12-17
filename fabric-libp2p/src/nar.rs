@@ -8,11 +8,12 @@
 //! completion until `N4OK` plus clean FIN. Only v4 is registered; falling back to v3 would drop
 //! this security property.
 //!
-//! Process-backed serving is bounded two-pass regeneration, not literal one-pass passthrough:
-//! pass 1 creates a declared-size-derived ephemeral outboard and verifies exact EOF, exit zero,
-//! and the requested root; pass 2 regenerates and authenticates every leaf against that outboard
-//! before socket write. Neither pass retains the whole NAR. This preserves roughly the prior
-//! proof-preparation delay and performs a second dump, so it is not an absolute-TTFB improvement.
+//! Process-backed serving avoids a second child spawn when the declared NAR fits within
+//! [`INLINE_PASS1_BUFFER_MAX`] (4 MiB): pass 1 computes the declared-size-derived ephemeral
+//! outboard while teeing stdout into an exact-sized in-memory buffer, verifies exact EOF,
+//! exit zero, and the requested root before `STATUS_NAR`, and pass 2 authenticates and frames
+//! directly from that buffer. Larger process-backed NARs stay on bounded two-pass streaming
+//! regeneration (pass 2 replays the source without retaining the whole NAR in memory).
 //! One absolute serve deadline covers request parsing, both passes, socket backpressure,
 //! COMPLETE, and FIN; cancellation kills and reaps owned process groups under a separately
 //! bounded measured tail.
@@ -73,6 +74,11 @@ use crate::nar_v4;
 /// explicitly configured larger serve remains fetchable when its signed size is known.
 /// Only a cold-start `expected_size == None` fetch above this fallback hard-fails.
 pub const MAX_NAR_RESPONSE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum declared raw NAR size for which a process-backed serve tees Pass-1 stdout into
+/// an exact-sized in-memory buffer so Pass 2 encodes directly from memory without spawning
+/// the producer process a second time. Larger NARs stay on two-pass streaming regeneration.
+pub(crate) const INLINE_PASS1_BUFFER_MAX: u64 = 4 * 1024 * 1024;
 
 // Response status bytes.
 const STATUS_NOT_HELD: u8 = 0;
@@ -319,6 +325,44 @@ impl io::Read for BlockingChunkReader {
                 None => return Ok(0),
             }
         }
+    }
+}
+
+/// Tees bytes read during Pass-1 outboard creation into an in-memory buffer strictly capped
+/// at `limit` (`declared_size`), allocating lazily on the first non-empty read so a declined
+/// spawn allocates nothing and an overrunning child can never grow the buffer past `limit`.
+struct BoundedCaptureReader<R> {
+    inner: R,
+    captured: Vec<u8>,
+    limit: usize,
+}
+
+impl<R> BoundedCaptureReader<R> {
+    fn new(inner: R, limit: usize) -> Self {
+        Self {
+            inner,
+            captured: Vec::new(),
+            limit,
+        }
+    }
+
+    fn into_captured(self) -> Vec<u8> {
+        self.captured
+    }
+}
+
+impl<R: io::Read> io::Read for BoundedCaptureReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            if self.captured.capacity() == 0 && self.limit > 0 {
+                self.captured.reserve_exact(self.limit);
+            }
+            let remaining = self.limit.saturating_sub(self.captured.len());
+            let take = n.min(remaining);
+            self.captured.extend_from_slice(&buf[..take]);
+        }
+        Ok(n)
     }
 }
 
@@ -1280,6 +1324,7 @@ where
         )));
     }
     let proof_preparation_ns = proof_started.elapsed().as_nanos();
+    let encode_started = std::time::Instant::now();
     let raw_size = bytes.len() as u64;
     writer
         .write_all(&[&[STATUS_NAR, codec.wire()][..], &raw_size.to_le_bytes()].concat())
@@ -1335,9 +1380,16 @@ where
             .map_err(|error| {
                 ResponseWriteError::Supply(format!("/nar/4 byte accounting failed: {error}"))
             })?;
+    let encode_transfer_ns = encode_started.elapsed().as_nanos();
+    let pass1_ms = u64::try_from(proof_preparation_ns / 1_000_000).unwrap_or(u64::MAX);
+    let encode_transfer_ms = u64::try_from(encode_transfer_ns / 1_000_000).unwrap_or(u64::MAX);
     tracing::debug!(
         %content,
+        single_pass = true,
+        pass1_ms,
+        encode_transfer_ms,
         proof_preparation_ns,
+        encode_transfer_ns,
         pass1_bytes = raw_size,
         pass2_bytes,
         proof_bytes = wire.proof_bytes,
@@ -1415,6 +1467,14 @@ struct ProcessServeContext<'a> {
     supervisor: &'a TaskSupervisorHandle,
     cleanup: &'a ServeProcessCleanup,
     pools: &'a BaoWorkerPools,
+    inline_buffer_max: Option<u64>,
+}
+
+struct PreparedProcessOutboard {
+    outboard: bao_tree::io::outboard::PreOrderOutboard<Vec<u8>>,
+    pass1_bytes: u64,
+    proof_preparation_ns: u128,
+    buffered_body: Option<Vec<u8>>,
 }
 
 async fn prepare_process_outboard(
@@ -1422,7 +1482,7 @@ async fn prepare_process_outboard(
     content: &Blake3Digest,
     charge_gate: Option<PreSpawnGate>,
     declined: &Arc<AtomicBool>,
-) -> Result<(bao_tree::io::outboard::PreOrderOutboard<Vec<u8>>, u64, u128), PrepareError> {
+) -> Result<PreparedProcessOutboard, PrepareError> {
     let started = std::time::Instant::now();
     // TASK-297 HIGH-2 + HIGH-A (charge ATOMIC with the spawn): a Bao permit is held and codec
     // negotiation has succeeded, so the regenerate is ABOUT TO RUN. The per-authenticated-PeerId
@@ -1443,10 +1503,22 @@ async fn prepare_process_outboard(
         .map_err(PrepareError::Supply)?;
     let (data_tx, data_rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(1);
     let raw_size = context.source.declared_size;
+    let capture_limit = context
+        .inline_buffer_max
+        .filter(|&max| raw_size <= max)
+        .and_then(|_| usize::try_from(raw_size).ok());
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut reader = BlockingChunkReader::new(data_rx);
-        nar_v4::create_outboard(&mut reader, raw_size)
+        let reader = BlockingChunkReader::new(data_rx);
+        if let Some(limit) = capture_limit {
+            let mut tee = BoundedCaptureReader::new(reader, limit);
+            let outboard = nar_v4::create_outboard(&mut tee, raw_size)?;
+            Ok::<_, io::Error>((outboard, Some(tee.into_captured())))
+        } else {
+            let mut reader = reader;
+            let outboard = nar_v4::create_outboard(&mut reader, raw_size)?;
+            Ok::<_, io::Error>((outboard, None))
+        }
     });
     let (process_result, outboard_result) = tokio::join!(
         pump_process_stdout(process, data_tx, context.source, "pass1"),
@@ -1459,11 +1531,19 @@ async fn prepare_process_outboard(
         return Err(PrepareError::Declined);
     }
     let pass1_bytes = process_result.map_err(PrepareError::Supply)?;
-    let outboard = outboard_result
+    let (outboard, buffered_body) = outboard_result
         .map_err(|error| PrepareError::Supply(format!("pass1 Bao proof worker failed: {error}")))?
         .map_err(|error| {
             PrepareError::Supply(format!("pass1 Bao proof creation failed: {error}"))
         })?;
+    if let Some(buf) = &buffered_body
+        && buf.len() as u64 != raw_size
+    {
+        return Err(PrepareError::Supply(format!(
+            "pass1 buffered byte-accounting mismatch: captured {} B, declared {raw_size} B",
+            buf.len()
+        )));
+    }
     let requested = bao_tree::blake3::Hash::from(*content.as_bytes());
     if outboard.root != requested {
         return Err(PrepareError::Supply(format!(
@@ -1472,7 +1552,87 @@ async fn prepare_process_outboard(
             outboard.root.to_hex()
         )));
     }
-    Ok((outboard, pass1_bytes, started.elapsed().as_nanos()))
+    Ok(PreparedProcessOutboard {
+        outboard,
+        pass1_bytes,
+        proof_preparation_ns: started.elapsed().as_nanos(),
+        buffered_body,
+    })
+}
+
+async fn drain_nar_v4_wire<W>(
+    writer: &mut W,
+    mut wire_rx: tokio::sync::mpsc::Receiver<OwnedWireChunk>,
+) -> Result<(), ProcessServeError>
+where
+    W: AsyncWrite + Unpin,
+{
+    while let Some(item) = wire_rx.recv().await {
+        let OwnedWireChunk { mut bytes, recycle } = item;
+        if let Err(error) = writer.write_all(&bytes).await {
+            // This future owns `wire_rx`; returning without closing it would
+            // leave the receiver open until the surrounding join completed.
+            // Closing it and dropping this ownership acknowledgement makes
+            // both the encoder and any process-input pump unwind promptly.
+            wire_rx.close();
+            drop(recycle);
+            return Err(ProcessServeError::Transport(format!(
+                "writing authenticated pass2 bytes: {error}"
+            )));
+        }
+        bytes.clear();
+        let _ = recycle.send(bytes);
+    }
+    Ok(())
+}
+
+async fn write_buffered_nar_v4<W>(
+    writer: &mut W,
+    declared_size: u64,
+    pools: &BaoWorkerPools,
+    outboard: bao_tree::io::outboard::PreOrderOutboard<Vec<u8>>,
+    buffered_body: Vec<u8>,
+    codec: WireCodec,
+    level: i32,
+) -> Result<(u64, nar_v4::NarV4WireAccounting), ProcessServeError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let permit = pools.acquire_serve().await;
+    let (wire_tx, wire_rx) = tokio::sync::mpsc::channel::<OwnedWireChunk>(1);
+    let encoder = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut reader = io::Cursor::new(buffered_body);
+        let (sink, raw_bytes, framed_bao_bytes) = nar_v4::encode_validated_reader(
+            &mut reader,
+            &outboard,
+            BlockingChunkWriter::new(wire_tx),
+            codec,
+            level,
+        )?;
+        drop(sink);
+        Ok::<_, io::Error>((raw_bytes, framed_bao_bytes))
+    });
+    let (wire_result, encode_result) = tokio::join!(drain_nar_v4_wire(writer, wire_rx), encoder);
+    wire_result?;
+    let (encoded_raw_bytes, framed_bao_bytes) = encode_result
+        .map_err(|error| {
+            ProcessServeError::Supply(format!("pass2 Bao encoder worker failed: {error}"))
+        })?
+        .map_err(|error| {
+            ProcessServeError::Supply(format!("pass2 Bao authentication/framing failed: {error}"))
+        })?;
+    if encoded_raw_bytes != declared_size {
+        return Err(ProcessServeError::Supply(format!(
+            "pass2 byte-accounting mismatch: Bao {encoded_raw_bytes} B, declared {declared_size} B"
+        )));
+    }
+    let wire =
+        nar_v4::NarV4WireAccounting::from_framed_bao_bytes(declared_size, codec, framed_bao_bytes)
+            .map_err(|error| {
+                ProcessServeError::Supply(format!("pass2 /nar/4 byte accounting failed: {error}"))
+            })?;
+    Ok((encoded_raw_bytes, wire))
 }
 
 async fn write_process_nar_v4<W>(
@@ -1495,7 +1655,7 @@ where
         .start(context.supervisor, context.cleanup, "pass2", None)
         .map_err(ProcessServeError::Supply)?;
     let (data_tx, data_rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(1);
-    let (wire_tx, mut wire_rx) = tokio::sync::mpsc::channel::<OwnedWireChunk>(1);
+    let (wire_tx, wire_rx) = tokio::sync::mpsc::channel::<OwnedWireChunk>(1);
     let encoder = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut reader = BlockingChunkReader::new(data_rx);
@@ -1509,29 +1669,10 @@ where
         drop(sink);
         Ok::<_, io::Error>((raw_bytes, framed_bao_bytes))
     });
-    let drain_wire = async {
-        while let Some(item) = wire_rx.recv().await {
-            let OwnedWireChunk { mut bytes, recycle } = item;
-            if let Err(error) = writer.write_all(&bytes).await {
-                // This future borrows `wire_rx`; simply returning would leave
-                // the receiver open until the surrounding join completed.
-                // Closing it and dropping this ownership acknowledgement
-                // makes both the encoder and its process-input pump unwind.
-                wire_rx.close();
-                drop(recycle);
-                return Err(ProcessServeError::Transport(format!(
-                    "writing authenticated pass2 bytes: {error}"
-                )));
-            }
-            bytes.clear();
-            let _ = recycle.send(bytes);
-        }
-        Ok::<(), ProcessServeError>(())
-    };
     let (process_result, wire_result, encode_result) = tokio::join!(
         // pass-2: the peer was already charged at the pass-1 spawn (one charge covers both passes).
         pump_process_stdout(process, data_tx, context.source, "pass2"),
-        drain_wire,
+        drain_nar_v4_wire(writer, wire_rx),
         encoder
     );
     // Prefer the actual socket error over the secondary broken-pipe errors it
@@ -2019,6 +2160,7 @@ async fn serve_stream_with_process_pools<S>(
                 supervisor: &gate.supervisor,
                 cleanup: &exchange_cleanup,
                 pools,
+                inline_buffer_max: gate.inline_pass1_buffer_max,
             };
             // The amplification charge rides a pre-spawn gate consulted ATOMICALLY with the OS spawn
             // (HIGH-A). `declined` is flipped by that gate iff it declines, so the caller can tell an
@@ -2026,27 +2168,32 @@ async fn serve_stream_with_process_pools<S>(
             let declined = Arc::new(AtomicBool::new(false));
             let charge_gate =
                 gate.serve_regenerate_pre_spawn_gate(&peer, source.declared_size, &declined);
-            let (outboard, pass1_bytes, proof_preparation_ns) =
-                match prepare_process_outboard(process_context, &content, charge_gate, &declined)
-                    .await
-                {
-                    Ok(prepared) => prepared,
-                    Err(PrepareError::Declined) => {
-                        // Over cap at the spawn point: write the coalesced Busy decline HERE (this
-                        // future already holds `write_half`, and the outer `timeout_at` bounds it), so
-                        // nothing was produced. The result match only accounts it.
-                        let _ = write_response(
-                            &mut write_half,
-                            NarResponse::Declined(DeclineReason::Busy),
-                            WireCodec::Raw,
-                            codec_policy.level,
-                            &content,
-                        )
-                        .await;
-                        return Err(ProcessServeError::AmplificationDeclined);
-                    }
-                    Err(PrepareError::Supply(why)) => return Err(ProcessServeError::Supply(why)),
-                };
+            let PreparedProcessOutboard {
+                outboard,
+                pass1_bytes,
+                proof_preparation_ns,
+                buffered_body,
+            } = match prepare_process_outboard(process_context, &content, charge_gate, &declined)
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(PrepareError::Declined) => {
+                    // Over cap at the spawn point: write the coalesced Busy decline HERE (this
+                    // future already holds `write_half`, and the outer `timeout_at` bounds it), so
+                    // nothing was produced. The result match only accounts it.
+                    let _ = write_response(
+                        &mut write_half,
+                        NarResponse::Declined(DeclineReason::Busy),
+                        WireCodec::Raw,
+                        codec_policy.level,
+                        &content,
+                    )
+                    .await;
+                    return Err(ProcessServeError::AmplificationDeclined);
+                }
+                Err(PrepareError::Supply(why)) => return Err(ProcessServeError::Supply(why)),
+            };
+            let encode_started = std::time::Instant::now();
             write_half
                 .write_all(
                     &[
@@ -2059,14 +2206,31 @@ async fn serve_stream_with_process_pools<S>(
                 .map_err(|error| {
                     ProcessServeError::Transport(format!("writing /nar/4 response header: {error}"))
                 })?;
-            let (pass2_bytes, wire) = write_process_nar_v4(
-                &mut write_half,
-                process_context,
-                outboard,
-                codec,
-                codec_policy.level,
-            )
-            .await?;
+            let single_pass = buffered_body.is_some();
+            let (pass2_bytes, wire) = match buffered_body {
+                Some(buffered_body) => {
+                    write_buffered_nar_v4(
+                        &mut write_half,
+                        source.declared_size,
+                        pools,
+                        outboard,
+                        buffered_body,
+                        codec,
+                        codec_policy.level,
+                    )
+                    .await?
+                }
+                None => {
+                    write_process_nar_v4(
+                        &mut write_half,
+                        process_context,
+                        outboard,
+                        codec,
+                        codec_policy.level,
+                    )
+                    .await?
+                }
+            };
             write_half
                 .write_all(nar_v4::COMPLETE_MARKER)
                 .await
@@ -2080,7 +2244,15 @@ async fn serve_stream_with_process_pools<S>(
             write_half.close().await.map_err(|error| {
                 ProcessServeError::Transport(format!("closing /nar/4 response: {error}"))
             })?;
-            Ok::<_, ProcessServeError>((pass1_bytes, pass2_bytes, wire, proof_preparation_ns))
+            let encode_transfer_ns = encode_started.elapsed().as_nanos();
+            Ok::<_, ProcessServeError>((
+                pass1_bytes,
+                pass2_bytes,
+                wire,
+                proof_preparation_ns,
+                encode_transfer_ns,
+                single_pass,
+            ))
         };
         let exchange = tokio::time::timeout_at(deadline_at, exchange);
         tokio::pin!(exchange);
@@ -2101,11 +2273,25 @@ async fn serve_stream_with_process_pools<S>(
         };
         match result {
             Some(result) => match result {
-                Ok(Ok((pass1_bytes, pass2_bytes, wire, proof_preparation_ns))) => {
+                Ok(Ok((
+                    pass1_bytes,
+                    pass2_bytes,
+                    wire,
+                    proof_preparation_ns,
+                    encode_transfer_ns,
+                    single_pass,
+                ))) => {
                     gate.admitted.fetch_add(1, Ordering::Relaxed);
                     let total_serve_ns = serve_started.elapsed().as_nanos();
+                    let pass1_ms =
+                        u64::try_from(proof_preparation_ns / 1_000_000).unwrap_or(u64::MAX);
+                    let encode_transfer_ms =
+                        u64::try_from(encode_transfer_ns / 1_000_000).unwrap_or(u64::MAX);
                     tracing::info!(
                         %content,
+                        single_pass,
+                        pass1_ms,
+                        encode_transfer_ms,
                         pass1_bytes,
                         pass2_bytes,
                         proof_bytes = wire.proof_bytes,
@@ -2115,6 +2301,7 @@ async fn serve_stream_with_process_pools<S>(
                         response_protocol_bytes = wire.response_protocol_bytes,
                         exchange_protocol_bytes = wire.exchange_protocol_bytes,
                         proof_preparation_ns,
+                        encode_transfer_ns,
                         total_serve_ns,
                         "libp2p serve: two-pass bounded Bao regeneration completed"
                     );
@@ -2872,6 +3059,7 @@ pub struct ServeGate {
     /// admit time. Distinct from `declined_busy` (the in-flight uncompressed-NAR-BYTE ceiling) so the
     /// operator surface — and the biting test — honestly names WHICH bound fired.
     declined_concurrency: AtomicU64,
+    inline_pass1_buffer_max: Option<u64>,
     observations: Option<tokio::sync::mpsc::Sender<ServeObservation>>,
 }
 
@@ -2913,8 +3101,15 @@ impl ServeGate {
             refused_amplification: AtomicU64::new(0),
             refused_upload_rate: AtomicU64::new(0),
             declined_concurrency: AtomicU64::new(0),
+            inline_pass1_buffer_max: Some(INLINE_PASS1_BUFFER_MAX),
             observations: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_inline_pass1_buffer_max(mut self, max: Option<u64>) -> Self {
+        self.inline_pass1_buffer_max = max;
+        self
     }
 
     /// Wire the per-profile CONCURRENT-SERVE COUNT ceiling (TASK-303, tightening TASK-120 AC#3): at
@@ -5456,6 +5651,30 @@ mod tests {
         close_completion_race: bool,
         fail_after_response_bytes: Option<usize>,
     ) -> ProcessServeProbe {
+        run_process_serve_configured(
+            announced,
+            pass1,
+            pass2,
+            nonzero_pass,
+            close_completion_race,
+            fail_after_response_bytes,
+            peer_fabric::ACCEPT_RAW,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_process_serve_configured(
+        announced: &[u8],
+        pass1: &[u8],
+        pass2: &[u8],
+        nonzero_pass: Option<u64>,
+        close_completion_race: bool,
+        fail_after_response_bytes: Option<usize>,
+        accept: u8,
+        inline_buffer_max: Option<u64>,
+    ) -> ProcessServeProbe {
         let counter = unique_temp("nar4-pass-counter");
         let pass1_path = unique_temp("nar4-pass1");
         let pass2_path = unique_temp("nar4-pass2");
@@ -5490,19 +5709,21 @@ mod tests {
         };
         let supervisor = TaskSupervisor::new();
         let (observation_tx, mut observation_rx) = tokio::sync::mpsc::channel(2);
+        let max_nar = (announced.len() as u64).max(1 << 20);
         let gate = Arc::new(
             ServeGate::new(
                 ServeBudget {
-                    max_nar_bytes_uncompressed_nar: 1 << 20,
+                    max_nar_bytes_uncompressed_nar: max_nar,
                     max_inflight_bytes_uncompressed_nar: 1 << 30,
                     max_serve_duration: TWO_PASS_SERVE_DEADLINE,
                 },
                 Arc::new(CatalogNarSupplier::new(probe, "unused-helper")),
                 supervisor.handle(),
             )
+            .with_inline_pass1_buffer_max(inline_buffer_max)
             .with_observations(observation_tx),
         );
-        let mut mock = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
+        let mut mock = RequestThenCapture::new(&content, accept);
         if close_completion_race {
             mock = mock.with_close_completion_race();
         }
@@ -5517,7 +5738,7 @@ mod tests {
         )
         .await
         .expect(
-            "two-pass serve must end on its own outcome; it is still running long before its \
+            "process serve must end on its own outcome; it is still running long before its \
              absolute deadline, so a terminal path is waiting for the deadline instead of unwinding",
         );
         let serve_elapsed = serve_started.elapsed();
@@ -5605,7 +5826,7 @@ mod tests {
         let counter = unique_temp("nar4-backpressure-counter");
         let pass2_pid = unique_temp("nar4-backpressure-pass2-pid");
         let pass2_grandchild = unique_temp("nar4-backpressure-pass2-grandchild");
-        let body = (0..(4 * 1024 * 1024))
+        let body = (0..((INLINE_PASS1_BUFFER_MAX as usize) + (64 * 1024)))
             .map(|index| (index as u8).wrapping_mul(17))
             .collect::<Vec<_>>();
         std::fs::write(&body_path, &body).unwrap();
@@ -5688,6 +5909,198 @@ mod tests {
         })
         .await
         .expect("pass 2 reaches measured socket backpressure with live descendants")
+    }
+
+    #[tokio::test]
+    async fn bounded_process_serve_spawns_once_and_delivers_authenticated_nar() {
+        assert_eq!(INLINE_PASS1_BUFFER_MAX, 4 * 1024 * 1024);
+
+        // Multi-leaf NAR well under 4 MiB, tested with both raw and negotiated zstd codecs.
+        let small: Vec<u8> = (0..((2 * 64 * 1024) + 19))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        for (accept, expected_codec) in [
+            (peer_fabric::ACCEPT_RAW, WireCodec::Raw),
+            (ACCEPT_RAW_AND_ZSTD, WireCodec::Zstd),
+        ] {
+            let result = run_process_serve_configured(
+                &small,
+                &small,
+                &small,
+                None,
+                false,
+                None,
+                accept,
+                Some(INLINE_PASS1_BUFFER_MAX),
+            )
+            .await;
+            assert_eq!(
+                result.invocations, 1,
+                "a process source <= INLINE_PASS1_BUFFER_MAX must spawn the child exactly once"
+            );
+            assert_eq!(result.wire.first(), Some(&STATUS_NAR));
+            assert_eq!(result.wire.get(1), Some(&expected_codec.wire()));
+            let content = Blake3Digest::from_raw_nar(&small);
+            let mut wire = futures::io::Cursor::new(result.wire.clone());
+            assert_eq!(
+                read_response_streamed(&mut wire, Some(small.len() as u64), IDLE, &content)
+                    .await
+                    .expect("single-pass buffered /nar/4 response authenticates"),
+                small
+            );
+            let [observation] = result.observations.as_slice() else {
+                panic!(
+                    "expected one observation, got {}",
+                    result.observations.len()
+                );
+            };
+            assert_eq!(observation.pass1_bytes, small.len() as u64);
+            assert_eq!(observation.pass2_bytes, small.len() as u64);
+            assert_eq!(observation.selected_codec, expected_codec);
+            observation.wire.validate().unwrap();
+            assert_eq!(result.counters.admitted, 1);
+            assert_process_serve_cleaned(&result);
+        }
+
+        // Exact-boundary 4 MiB NAR still takes the single-pass buffered path (1 spawn).
+        let at_limit: Vec<u8> = (0..(INLINE_PASS1_BUFFER_MAX as usize))
+            .map(|i| (i as u8).wrapping_mul(13))
+            .collect();
+        let boundary = run_process_serve_configured(
+            &at_limit,
+            &at_limit,
+            &at_limit,
+            None,
+            false,
+            None,
+            peer_fabric::ACCEPT_RAW,
+            Some(INLINE_PASS1_BUFFER_MAX),
+        )
+        .await;
+        assert_eq!(
+            boundary.invocations, 1,
+            "an exact-boundary 4 MiB process source must spawn exactly once"
+        );
+        let boundary_content = Blake3Digest::from_raw_nar(&at_limit);
+        let mut boundary_wire = futures::io::Cursor::new(boundary.wire.clone());
+        assert_eq!(
+            read_response_streamed(
+                &mut boundary_wire,
+                Some(at_limit.len() as u64),
+                IDLE,
+                &boundary_content,
+            )
+            .await
+            .expect("exact-boundary 4 MiB response authenticates"),
+            at_limit
+        );
+        assert_process_serve_cleaned(&boundary);
+
+        // Pass-1 overrun on a buffered serve fails closed before STATUS_NAR with 1 spawn.
+        let mut overrun = small.clone();
+        overrun.push(0xff);
+        let failed = run_process_serve_configured(
+            &small,
+            &overrun,
+            &small,
+            None,
+            false,
+            None,
+            peer_fabric::ACCEPT_RAW,
+            Some(INLINE_PASS1_BUFFER_MAX),
+        )
+        .await;
+        assert_eq!(failed.invocations, 1);
+        assert!(
+            failed.wire.is_empty(),
+            "buffered pass1 overrun must fail before STATUS_NAR"
+        );
+        assert!(failed.observations.is_empty());
+        assert_process_serve_cleaned(&failed);
+    }
+
+    #[tokio::test]
+    async fn process_serve_above_inline_buffer_max_spawns_twice_and_catches_pass2_divergence() {
+        let threshold: u64 = 64 * 1024;
+
+        // Above threshold with honest replay -> 2 spawns and exact authenticated delivery.
+        let over: Vec<u8> = (0..((threshold as usize) + 17))
+            .map(|i| (i as u8).wrapping_mul(29))
+            .collect();
+        let honest = run_process_serve_configured(
+            &over,
+            &over,
+            &over,
+            None,
+            false,
+            None,
+            peer_fabric::ACCEPT_RAW,
+            Some(threshold),
+        )
+        .await;
+        assert_eq!(
+            honest.invocations, 2,
+            "a process source > inline_buffer_max must use two-pass streaming (2 spawns)"
+        );
+        let content = Blake3Digest::from_raw_nar(&over);
+        let mut wire = futures::io::Cursor::new(honest.wire.clone());
+        assert_eq!(
+            read_response_streamed(&mut wire, Some(over.len() as u64), IDLE, &content)
+                .await
+                .expect("two-pass response above threshold authenticates"),
+            over
+        );
+        assert_process_serve_cleaned(&honest);
+
+        // Above threshold with Pass-2 divergence -> 2 spawns and Bao catches the mutation.
+        let mut diverged = over.clone();
+        diverged[threshold as usize] ^= 1;
+        let caught = run_process_serve_configured(
+            &over,
+            &over,
+            &diverged,
+            None,
+            false,
+            None,
+            peer_fabric::ACCEPT_RAW,
+            Some(threshold),
+        )
+        .await;
+        assert_eq!(caught.invocations, 2);
+        assert_eq!(caught.wire.first(), Some(&STATUS_NAR));
+        assert!(
+            !caught.wire.ends_with(nar_v4::COMPLETE_MARKER),
+            "pass2 divergence above threshold must never emit COMPLETE"
+        );
+        let mut bad_wire = futures::io::Cursor::new(caught.wire.clone());
+        assert!(
+            read_response_streamed(&mut bad_wire, Some(over.len() as u64), IDLE, &content)
+                .await
+                .is_err(),
+            "client must reject diverged pass2 stream"
+        );
+        assert_process_serve_cleaned(&caught);
+
+        // Real default threshold boundary: 4 MiB + 1 byte spawns twice.
+        let over_default: Vec<u8> = (0..((INLINE_PASS1_BUFFER_MAX as usize) + 1))
+            .map(|i| (i as u8).wrapping_mul(7))
+            .collect();
+        let real_boundary = run_process_serve_configured(
+            &over_default,
+            &over_default,
+            &over_default,
+            None,
+            false,
+            None,
+            peer_fabric::ACCEPT_RAW,
+            Some(INLINE_PASS1_BUFFER_MAX),
+        )
+        .await;
+        assert_eq!(
+            real_boundary.invocations, 2,
+            "a process source of INLINE_PASS1_BUFFER_MAX + 1 must spawn twice"
+        );
+        assert_process_serve_cleaned(&real_boundary);
     }
 
     #[tokio::test]

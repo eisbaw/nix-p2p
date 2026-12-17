@@ -6416,15 +6416,19 @@ mod tests {
             },
             "unused-helper",
         ));
-        let gate = Arc::new(ServeGate::new(
-            peer_fabric::ServeBudget {
-                max_nar_bytes_uncompressed_nar: 1 << 20,
-                max_inflight_bytes_uncompressed_nar: 1 << 20,
-                max_serve_duration: Duration::from_secs(10),
-            },
-            supplier,
-            supervisor.handle(),
-        ));
+        let gate = Arc::new(
+            ServeGate::new(
+                peer_fabric::ServeBudget {
+                    max_nar_bytes_uncompressed_nar: 1 << 20,
+                    max_inflight_bytes_uncompressed_nar: 1 << 20,
+                    max_serve_duration: Duration::from_secs(10),
+                },
+                supplier,
+                supervisor.handle(),
+            )
+            // Force the two-pass streaming path so this small-fixture test exercises Pass 2.
+            .with_inline_pass1_buffer_max(None),
+        );
         provider.handle.install_serve(Arc::clone(&gate)).await;
 
         consumer
