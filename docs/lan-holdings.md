@@ -173,24 +173,26 @@ have a measured bandwidth and
 latency_p + NarSize / bandwidth_p  >=  latency_u + FileSize / bandwidth_u
 ```
 
-* Peer: median NAR TTFB and the best rate among its bulk transfers (at least
-  512 KiB; smaller bodies arrive from socket buffers in one burst) in its last 64
-  transfers; before any, its calibration bandwidth and 3 x its ping RTT (provider
-  lookup, request, first chunk). RTT alone never makes a peer known slower (it is
-  no measure of bandwidth).
+* Peer: median NAR TTFB and the aged/decayed peak rate (`5/8` per newer bulk transfer)
+  among its bulk transfers (at least 512 KiB; smaller bodies arrive from socket buffers in
+  one burst) in its last 64 transfers; before any, its calibration bandwidth and 3 x its
+  ping RTT (provider lookup, request, first chunk). RTT alone never makes a peer known
+  slower (it is no measure of bandwidth).
 * Calibration (`/nix-p2p/<scope>/lan-bandwidth/1`, `fabric-libp2p/src/calibration.rs`):
   each lan-share node pulls 1 MB of pseudo-random bytes from every LAN peer within
   250 ms of connecting and then every 60 s, so the bandwidth is known before the first
   narinfo. Cost: 1 MB per peer per minute and direction (~17 KB/s), logged as
   `LAN-CALIBRATION`. LAN-confined and LAN-provenance only, like this exchange.
-* Upstream: median TTFB and best bulk rate of real NAR fetches. With
+* Upstream: median TTFB and aged/decayed peak bulk rate of real NAR fetches. With
   `--libp2p-state-dir`, that estimate and the FileSize/NarSize ratio are written to
   `<state>/link-memory` (checked every 2 s, written when changed) and restored at
   startup, because a restarted daemon decides a closure's narinfos before its first
   NAR arrives.
 * FileSize: the upstream narinfo's, remembered per NarHash from every compressed
   upstream narinfo served or prefetched (at most 65 536, then cleared); otherwise NarSize
-  x the running FileSize/NarSize ratio of those narinfos; NarSize before any.
+  x the running FileSize/NarSize ratio of those narinfos; before any upstream narinfo is
+  observed, the cold codec-family prior (`NarSize / 3` for compressed codecs, `NarSize`
+  for raw).
 
 Where it applies:
 

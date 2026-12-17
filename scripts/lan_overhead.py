@@ -2,7 +2,8 @@
 """`just lan-overhead`: what does a lan-share daemon-libp2p cost when Nix puts it FIRST?
 
 Gates vs direct (TASK-332): exits 1 when an arm is slower than direct beyond
-max(5%, 10 ms, the spread of direct's own repeats), or when direct or any grid point is
+max(5%, 10 ms, the spread of direct's own repeats), when upstream shaping fails
+verification at the start or end of the run, or when direct or any grid point is
 missing, invalid, or has a failed cold or warm realise. An `--arm` subset is diagnostic,
 never a qualification pass. Reproduces, in rootless podman and offline, the stalls the
 owner sees with lan-share as the first-priority substituter, and splits them into numbers
@@ -809,12 +810,18 @@ def verdict(points: list[dict], realise_c: str, small: int, large: int) -> dict:
 DEAD_PEER_LEARNING_MS = 1500
 
 
-def gate_vs_direct(points: list[dict], realise_c: str, required: list[str]) -> dict:
+def gate_vs_direct(
+    points: list[dict],
+    realise_c: str,
+    required: list[str],
+    shaping_violations: list[str] | tuple[str, ...] = (),
+) -> dict:
     """TASK-332: compare every non-direct point with direct. Pure, integers only.
 
-    Fails closed: direct@0 and every `required` point must be measured, valid (no
-    `problems`) and have completed every cold and warm realisation; anything else is listed
-    in `not_comparable` and in `failed`. Without a valid direct baseline nothing passes.
+    Fails closed: upstream shaping must have zero violations (start and end), and direct@0
+    and every `required` point must be measured, valid (no `problems`) and have completed
+    every cold and warm realisation; anything else is listed in `not_comparable` and in
+    `failed`. Without a valid direct baseline or verified shaping nothing passes.
 
     A metric fails when it exceeds direct by more than max(GATE_SLACK_PCT %, GATE_SLACK_MS,
     noise). Noise is the spread (max - min) of direct's own repeats of that metric: only a
@@ -832,6 +839,8 @@ def gate_vs_direct(points: list[dict], realise_c: str, required: list[str]) -> d
         "noise_ms": {},
         "fixed_margin_only": [],
     }
+    if shaping_violations:
+        out["not_comparable"]["shaping"] = list(shaping_violations)
     for key in dict.fromkeys(["direct@0", *required, *by]):
         p = by.get(key)
         reasons = (
@@ -1625,7 +1634,10 @@ def _run_grid(args) -> int:
     report["loaded_cpus"] = args.load
     report["qualification"] = not args.arm
     report["gate"] = gate_vs_direct(
-        points, realise_key, [f"{a}@{s}" for a, s in grid.points]
+        points,
+        realise_key,
+        [f"{a}@{s}" for a, s in grid.points],
+        shaping_violations=report["shaping"]["violations"],
     )
     floats = report_float_paths(report)
     if floats:
@@ -1636,9 +1648,11 @@ def _run_grid(args) -> int:
     print("\n" + summary)
     print(f"\nlan-overhead: report {artifacts / 'report.json'}")
     if report["gate"]["failed"]:
+        reasons = report["gate"]["not_comparable"]
+        detail = f" ({reasons})" if reasons else ""
         print(
             "lan-overhead: GATE FAILED (slower than direct, or not comparable): "
-            f"{report['gate']['failed']}"
+            f"{report['gate']['failed']}{detail}"
         )
         return 1
     if not report["qualification"]:
@@ -2054,6 +2068,54 @@ def run_self_test() -> int:  # noqa: C901 - a flat list of checks reads best
         "gate: pass" in text and "qualification" not in text,
         "summary: qualification pass",
         text,
+    )
+    # End-of-run shaping violation turns an otherwise-passing report into a FAIL with the reason.
+    passing_pts = [gp("direct", 100, 1000), gp("full", 100, 1000)]
+    end_violations = [f"end: {v}" for v in pp.shaping_violations(never, shaping)]
+    check(bool(end_violations), "self-test fixture produces end shaping violations")
+    broken_shaping = gate_vs_direct(
+        passing_pts,
+        "j16",
+        ["direct@0", "full@0"],
+        shaping_violations=end_violations,
+    )
+    check(
+        broken_shaping["failed"] == ["shaping"]
+        and broken_shaping["not_comparable"] == {"shaping": end_violations}
+        and broken_shaping["arms"]["full@0"]["fail"] == [],
+        "gate: end-of-run shaping violation fails an otherwise-passing run with reason",
+        broken_shaping,
+    )
+    check(
+        report_float_paths(broken_shaping) == [],
+        "gate: shaping failure output is integer-only",
+    )
+    broken_report = dict(
+        report,
+        shaping=dict(report["shaping"], violations=end_violations),
+        gate=broken_shaping,
+        qualification=True,
+    )
+    text = "\n".join(human_summary(broken_report))
+    check(
+        "shaping VIOLATED" in text
+        and "gate: FAIL shaping" in text
+        and "end: " in text
+        and "NOT recovered" in text,
+        "summary: end-of-run shaping violation fails gate with reason",
+        text,
+    )
+    broken_no_direct = gate_vs_direct(
+        [gp("full", 100, 1000)],
+        "j16",
+        ["full@0"],
+        shaping_violations=end_violations,
+    )
+    check(
+        broken_no_direct["failed"] == ["shaping", "direct@0"]
+        and broken_no_direct["not_comparable"]["shaping"] == end_violations,
+        "gate: shaping violation is reported even when direct baseline is missing",
+        broken_no_direct,
     )
 
     # The driver is valid Python.

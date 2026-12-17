@@ -23,12 +23,13 @@
 //! upstream; without a bandwidth measurement a peer is not known slower (RTT alone is no
 //! measure of bandwidth). Inputs ([`LinkEstimate`]): peer latency is its median NAR TTFB,
 //! else [`PEER_FETCH_ROUND_TRIPS`] x its ping RTT (or x its calibration TTFB); peer
-//! bandwidth is its best rate among bulk NAR transfers in the window (link capacity; see
-//! [`LinkEstimate`]), else its calibrated rate (a 1 MB probe alone on the link,
-//! `fabric_libp2p::calibration`); the upstream's come from real NAR fetches, restored across restarts by
-//! [`TransferStats::memory`]. FileSize comes from the upstream narinfo when one was seen
-//! for that NarHash, else the raw size scaled by the compression ratio of the upstream
-//! narinfos seen so far ([`TransferStats::upstream_wire_bytes`]).
+//! bandwidth is its aged/decayed peak rate among recent bulk NAR transfers (link capacity;
+//! see [`LinkEstimate`]), else its calibrated rate (a 1 MB probe alone on the link,
+//! `fabric_libp2p::calibration`); the upstream's come from real NAR fetches, restored
+//! across restarts by [`TransferStats::memory`]. FileSize comes from the upstream narinfo
+//! when one was seen for that NarHash, else the raw size scaled by the compression ratio
+//! of the upstream narinfos seen so far, or the cold codec-family prior before any
+//! upstream narinfo is observed ([`TransferStats::upstream_wire_bytes`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -45,12 +46,62 @@ pub const MAX_SOURCES: usize = 1024;
 /// tournament: 17 MB/s "upstream" on a 9.3 MB/s link), which made a 1 ms LAN peer look
 /// slower than the upstream for the largest NARs. The 1 MB calibration probe is above it.
 pub const BULK_SAMPLE_BYTES: u64 = 512 * 1024;
+/// Per-bulk-sample integer decay applied to an older peak rate (`5/8` per newer bulk
+/// transfer). A single slow concurrent transfer dips the estimate gently and a fast solo
+/// transfer restores full capacity immediately, while a link that degrades from 100 MB/s
+/// to 2 MB/s follows below 2.5 MB/s within 8 bulk transfers (exact 2 MB/s at 9) instead
+/// of staying pinned at the old peak for the full 64-sample window.
+pub const BULK_PEAK_DECAY_NUM: u64 = 5;
+pub const BULK_PEAK_DECAY_DEN: u64 = 8;
 /// Round trips before a peer NAR's first byte, for a peer with an RTT but no transfer
 /// sample yet: provider lookup, stream open and request, first verified chunk.
 pub const PEER_FETCH_ROUND_TRIPS: u64 = 3;
 /// Most NarHashes whose upstream FileSize is remembered; past this the map is cleared and
 /// the compression ratio estimate stands in (an estimate input, never a decision).
 pub const MAX_WIRE_SIZES: usize = 65_536;
+
+/// Upstream NAR compression codec family, used only as a cold wire-size prior before any
+/// upstream narinfo `FileSize`/`NarSize` ratio has been observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecFamily {
+    /// Compressed upstream archive (`xz`, `zstd`, `bzip2`, `gzip`, `br`/`brotli`, ...):
+    /// cold prior is `1/3` of raw `NarSize`.
+    Compressed,
+    /// Uncompressed raw upstream archive (`none`): cold prior is `1/1` of raw `NarSize`.
+    Raw,
+}
+
+impl CodecFamily {
+    /// Classify a narinfo `Compression:` field value. `none` is [`Self::Raw`]; any
+    /// compressed codec (`xz`, `zstd`, `bzip2`, `gzip`, `br`, `brotli`, ...) is
+    /// [`Self::Compressed`].
+    pub fn from_narinfo_compression(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("none") {
+            Self::Raw
+        } else {
+            Self::Compressed
+        }
+    }
+
+    /// Cold `(numerator, denominator)` prior for `FileSize / NarSize` before any upstream
+    /// narinfo has been observed.
+    pub const fn cold_wire_ratio(self) -> (u64, u64) {
+        match self {
+            Self::Compressed => (1, 3),
+            Self::Raw => (1, 1),
+        }
+    }
+
+    /// Apply the cold wire-size prior to `nar_size` using integer arithmetic.
+    /// Non-zero inputs keep at least 1 wire byte so tiny NARs do not round down to zero.
+    pub fn prior_wire_bytes(self, nar_size: u64) -> u64 {
+        if nar_size == 0 {
+            return 0;
+        }
+        let (num, den) = self.cold_wire_ratio();
+        ((u128::from(nar_size) * u128::from(num)) / u128::from(den)).max(1) as u64
+    }
+}
 
 /// What one source is predicted to cost: latency to the first byte and, once measured,
 /// body bandwidth.
@@ -102,10 +153,11 @@ impl LinkEstimate {
         transfers.map(LinkEstimate::of)
     }
 
-    /// Latency is the median TTFB. Bandwidth is the best rate among bulk transfers (at
-    /// least [`BULK_SAMPLE_BYTES`]): the link's capacity, comparable with a calibration
-    /// (which runs alone) and with the other side (concurrent transfers share either link);
-    /// 0 when most transfers failed; `None` (not measured) with no bulk transfer.
+    /// Latency is the median TTFB. Bandwidth is the aged/decayed peak rate among bulk
+    /// transfers (at least [`BULK_SAMPLE_BYTES`]): the link's recent capacity, comparable
+    /// with a calibration (which runs alone) and with the other side (concurrent transfers
+    /// share either link); 0 when most transfers failed; `None` (not measured) with no bulk
+    /// transfer.
     fn of(s: &Summary) -> LinkEstimate {
         let bytes_per_s = if s.bytes_per_s.median == 0 {
             Some(0)
@@ -206,7 +258,8 @@ pub struct Summary {
     pub samples: usize,
     pub ttfb_ms: Spread,
     pub bytes_per_s: Spread,
-    /// Best rate among transfers of at least [`BULK_SAMPLE_BYTES`]; `None` without one.
+    /// Aged/decayed peak rate among transfers of at least [`BULK_SAMPLE_BYTES`]; `None`
+    /// without one.
     pub bulk_bytes_per_s: Option<u64>,
 }
 
@@ -312,8 +365,8 @@ impl TransferStats {
     }
 
     /// The upstream's wire bytes for a NAR of `nar_size`: the FileSize its upstream narinfo
-    /// declared, else `nar_size` scaled by the ratio seen so far, else `nar_size` (no
-    /// compression assumed before any upstream narinfo).
+    /// declared, else `nar_size` scaled by the ratio seen so far, else the cold compressed
+    /// prior (`1/3` of `nar_size`) before any upstream narinfo is observed.
     pub fn upstream_wire_bytes(&self, nar_hash_sha256: &[u8; 32], nar_size: u64) -> u64 {
         let known = self
             .wire
@@ -326,11 +379,18 @@ impl TransferStats {
     }
 
     /// `nar_size` scaled by the FileSize/NarSize ratio of the upstream narinfos seen;
-    /// `nar_size` before any.
+    /// before any, uses the cold [`CodecFamily::Compressed`] prior (`1/3` of `nar_size`).
     pub fn estimated_wire_bytes(&self, nar_size: u64) -> u64 {
+        self.estimated_wire_bytes_for_codec(nar_size, CodecFamily::Compressed)
+    }
+
+    /// `nar_size` scaled by the observed upstream FileSize/NarSize ratio; before any
+    /// upstream narinfo is observed, uses `codec`'s cold prior (`1/3` for
+    /// [`CodecFamily::Compressed`], `1/1` for [`CodecFamily::Raw`]).
+    pub fn estimated_wire_bytes_for_codec(&self, nar_size: u64, codec: CodecFamily) -> u64 {
         let wire = self.wire.lock().expect("transfer stats poisoned");
         if wire.nar_total == 0 {
-            return nar_size;
+            return codec.prior_wire_bytes(nar_size);
         }
         (u128::from(nar_size) * wire.file_total / wire.nar_total) as u64
     }
@@ -454,6 +514,23 @@ fn push(table: &Mutex<HashMap<String, VecDeque<Sample>>>, source: &str, sample: 
     window.push_back(sample);
 }
 
+fn decayed_bulk_bytes_per_s(window: &VecDeque<Sample>) -> Option<u64> {
+    window
+        .iter()
+        .filter(|s| s.bytes >= BULK_SAMPLE_BYTES)
+        .map(Sample::bytes_per_s)
+        .fold(None, |acc, rate| {
+            Some(match acc {
+                None => rate,
+                Some(prev) => {
+                    let decayed = ((u128::from(prev) * u128::from(BULK_PEAK_DECAY_NUM))
+                        / u128::from(BULK_PEAK_DECAY_DEN)) as u64;
+                    rate.max(decayed)
+                }
+            })
+        })
+}
+
 fn summarize(table: &Mutex<HashMap<String, VecDeque<Sample>>>, source: &str) -> Option<Summary> {
     let sources = table.lock().expect("transfer stats poisoned");
     let window = sources.get(source).filter(|w| !w.is_empty())?;
@@ -461,11 +538,7 @@ fn summarize(table: &Mutex<HashMap<String, VecDeque<Sample>>>, source: &str) -> 
         samples: window.len(),
         ttfb_ms: Spread::of(window.iter().map(|s| s.ttfb_ms).collect()),
         bytes_per_s: Spread::of(window.iter().map(Sample::bytes_per_s).collect()),
-        bulk_bytes_per_s: window
-            .iter()
-            .filter(|s| s.bytes >= BULK_SAMPLE_BYTES)
-            .map(Sample::bytes_per_s)
-            .max(),
+        bulk_bytes_per_s: decayed_bulk_bytes_per_s(window),
     })
 }
 
@@ -686,11 +759,11 @@ mod tests {
     }
 
     /// FileSize: exact for a NarHash whose upstream narinfo was seen, else the running
-    /// ratio, else the raw size.
+    /// ratio, else the cold compressed prior.
     #[test]
     fn upstream_wire_bytes_from_narinfos_seen() {
         let stats = TransferStats::new();
-        assert_eq!(stats.upstream_wire_bytes(&NAR, 3_000), 3_000);
+        assert_eq!(stats.upstream_wire_bytes(&NAR, 3_000), 1_000);
         stats.observe_upstream_narinfo(NAR, 3_000, 1_000);
         stats.observe_upstream_narinfo([8; 32], 1_000, 1_000);
         assert_eq!(stats.upstream_wire_bytes(&NAR, 3_000), 1_000);
@@ -699,6 +772,99 @@ mod tests {
         // A repeat does not count twice.
         stats.observe_upstream_narinfo(NAR, 3_000, 1_000);
         assert_eq!(stats.upstream_wire_bytes(&[9; 32], 4_000), 2_000);
+    }
+
+    /// A link that degrades from 100 MB/s to 2 MB/s must not stay pinned at 100 MB/s for
+    /// 63 transfers: the aged peak decays into the degraded band within 8 bulk samples
+    /// (and reaches exact 2 MB/s by sample 9) while staying resilient to a single slow
+    /// concurrent transfer.
+    #[test]
+    fn degraded_link_bulk_bandwidth_decays_within_n_samples() {
+        let stats = TransferStats::new();
+        // Upstream: 50 ms + 20 MB/s (wire ~= 1/3 raw -> 60 MB/s raw equivalent).
+        stats.record(UPSTREAM, sample(50, 20_000_000, 1050));
+
+        // Prime peer at 100 MB/s (1 MB in 10 ms body).
+        stats.record("p", sample(5, 1_000_000, 15));
+        assert_eq!(stats.peer_bytes_per_s("p"), Some(100_000_000));
+        assert!(!stats.peer_known_slower("p", Some(1), &NAR, 20_000_000));
+
+        // Burst resilience: one slow concurrent transfer (10 MB/s) does not collapse
+        // capacity to 10 MB/s, and the next fast transfer restores full capacity.
+        stats.record("p", sample(5, 1_000_000, 105));
+        let after_one_slow = stats.peer_bytes_per_s("p").unwrap();
+        assert!(
+            after_one_slow >= 50_000_000,
+            "one slow sample should not collapse capacity, got {after_one_slow}"
+        );
+        stats.record("p", sample(5, 1_000_000, 15));
+        assert_eq!(stats.peer_bytes_per_s("p"), Some(100_000_000));
+
+        // Degrade the link to 2 MB/s (1 MB in 500 ms body).
+        for _ in 0..8 {
+            stats.record("p", sample(5, 1_000_000, 505));
+        }
+        let after_8 = stats.peer_bytes_per_s("p").unwrap();
+        assert!(
+            after_8 <= 2_500_000,
+            "expected estimate to converge near 2 MB/s within 8 samples, got {after_8}"
+        );
+        assert!(
+            stats.peer_known_slower("p", Some(1), &NAR, 20_000_000),
+            "degraded 2 MB/s peer must be known slower than 20 MB/s upstream"
+        );
+
+        // One more sample reaches the exact degraded rate.
+        stats.record("p", sample(5, 1_000_000, 505));
+        assert_eq!(stats.peer_bytes_per_s("p"), Some(2_000_000));
+    }
+
+    /// Before any upstream narinfo is observed, wire bytes use the codec-family prior
+    /// (~1/3 for compressed codecs, 1/1 for raw) rather than a 1.0x default; observed
+    /// upstream narinfo ratios take over as soon as they arrive.
+    #[test]
+    fn cold_compression_ratio_prior_uses_codec_family_until_observed() {
+        let stats = TransferStats::new();
+        assert_eq!(stats.estimated_wire_bytes(30_000_000), 10_000_000);
+        assert_eq!(stats.upstream_wire_bytes(&NAR, 30_000_000), 10_000_000);
+        assert_eq!(stats.estimated_wire_bytes(0), 0);
+        assert_eq!(stats.estimated_wire_bytes(1), 1);
+
+        for codec in ["xz", "zstd", "bzip2", "gzip", "br", "brotli"] {
+            assert_eq!(
+                stats.estimated_wire_bytes_for_codec(
+                    30_000_000,
+                    CodecFamily::from_narinfo_compression(codec),
+                ),
+                10_000_000,
+                "compressed codec {codec} should use 1/3 cold prior"
+            );
+        }
+        assert_eq!(
+            stats.estimated_wire_bytes_for_codec(
+                30_000_000,
+                CodecFamily::from_narinfo_compression("none"),
+            ),
+            30_000_000,
+            "uncompressed codec should use 1/1 cold prior"
+        );
+
+        // Cold decision bite: upstream 50 ms + 10 MB/s, peer 5 ms + 20 MB/s.
+        // At 1.0x (old default) peer looks faster for 30 MB (1505 ms vs 3050 ms),
+        // but under the 1/3 compressed prior upstream is 1050 ms -> peer is known slower.
+        stats.record(UPSTREAM, sample(50, 10_000_000, 1050));
+        stats.record("p", sample(5, 20_000_000, 1005));
+        assert!(stats.peer_known_slower("p", Some(1), &NAR, 30_000_000));
+
+        // Once real upstream narinfos are observed (here incompressible 9/10), the observed
+        // ratio supersedes the cold prior.
+        stats.observe_upstream_narinfo([9; 32], 10_000_000, 9_000_000);
+        assert_eq!(stats.estimated_wire_bytes(30_000_000), 27_000_000);
+        assert_eq!(
+            stats.estimated_wire_bytes_for_codec(30_000_000, CodecFamily::Compressed),
+            27_000_000
+        );
+        assert!(!stats.peer_known_slower("p", Some(1), &NAR, 30_000_000));
     }
 
     #[test]
