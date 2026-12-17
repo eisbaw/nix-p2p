@@ -314,11 +314,9 @@ pub fn count_upstream_transfer(
     if !(200..300).contains(&response.status) {
         return response;
     }
-    let expected = response
-        .headers
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
+    let expected = crate::source::strict_content_length(&response.headers)
+        .ok()
+        .flatten();
     let UpstreamResponse {
         status,
         headers,

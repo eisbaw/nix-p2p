@@ -225,6 +225,157 @@ pub(crate) fn ascii_lower_trim(bytes: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Parse a strict RFC 7230 `Content-Length` value (`1*DIGIT`, ASCII digits only).
+/// Rejects empty values, signs (`+`/`-`), whitespace, commas, control characters,
+/// non-ASCII bytes, and `u64` overflow.
+pub(crate) fn parse_content_length(raw: &[u8]) -> Option<u64> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in raw {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+/// Parse and validate every `Content-Length` header per RFC 7230 §3.3.2-§3.3.3.
+/// Returns `Ok(None)` when absent, `Ok(Some(len))` when every present value is a valid
+/// strict `1*DIGIT` `u64` agreeing on `len`, and `Err(())` when any value is malformed
+/// or two values disagree.
+pub(crate) fn strict_content_length(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+    let mut seen: Option<u64> = None;
+    for value in headers.get_all(http::header::CONTENT_LENGTH) {
+        let parsed = parse_content_length(value.as_bytes()).ok_or(())?;
+        if let Some(prev) = seen
+            && prev != parsed
+        {
+            return Err(());
+        }
+        seen = Some(parsed);
+    }
+    Ok(seen)
+}
+
+/// True if any `Content-Length` header is malformed or multiple `Content-Length`
+/// headers carry conflicting values (fail closed against response-smuggling desync).
+pub(crate) fn has_invalid_content_length(headers: &HeaderMap) -> bool {
+    strict_content_length(headers).is_err()
+}
+
+/// Validate one raw `Transfer-Encoding` header value slice in a single allocation-free
+/// O(n) pass. Returns `Some(count)` with the number of supported (`chunked`/`identity`)
+/// tokens if every comma-separated member is non-empty and matches `chunked` or
+/// `identity` (ASCII case-insensitive after trimming outer ASCII whitespace); returns
+/// `None` on any empty member (such as `chunked,`), unsupported coding, or internal
+/// whitespace smuggling.
+pub(crate) fn count_supported_transfer_codings(value: &[u8]) -> Option<usize> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Before,
+        Inside {
+            len: usize,
+            maybe_chunked: bool,
+            maybe_identity: bool,
+        },
+        After,
+    }
+
+    const CHUNKED: &[u8; 7] = b"chunked";
+    const IDENTITY: &[u8; 8] = b"identity";
+
+    let mut state = State::Before;
+    let mut count = 0usize;
+
+    for &b in value {
+        match state {
+            State::Before => {
+                if b.is_ascii_whitespace() {
+                    // Skip leading ASCII whitespace before a member token.
+                } else if b == b',' {
+                    return None;
+                } else {
+                    let lo = b.to_ascii_lowercase();
+                    let maybe_chunked = lo == CHUNKED[0];
+                    let maybe_identity = lo == IDENTITY[0];
+                    if !maybe_chunked && !maybe_identity {
+                        return None;
+                    }
+                    state = State::Inside {
+                        len: 1,
+                        maybe_chunked,
+                        maybe_identity,
+                    };
+                }
+            }
+            State::Inside {
+                len,
+                maybe_chunked,
+                maybe_identity,
+            } => {
+                if b == b',' {
+                    if !((maybe_chunked && len == CHUNKED.len())
+                        || (maybe_identity && len == IDENTITY.len()))
+                    {
+                        return None;
+                    }
+                    count += 1;
+                    state = State::Before;
+                } else if b.is_ascii_whitespace() {
+                    if !((maybe_chunked && len == CHUNKED.len())
+                        || (maybe_identity && len == IDENTITY.len()))
+                    {
+                        return None;
+                    }
+                    count += 1;
+                    state = State::After;
+                } else {
+                    let lo = b.to_ascii_lowercase();
+                    let mc = maybe_chunked && len < CHUNKED.len() && CHUNKED[len] == lo;
+                    let mi = maybe_identity && len < IDENTITY.len() && IDENTITY[len] == lo;
+                    if !mc && !mi {
+                        return None;
+                    }
+                    state = State::Inside {
+                        len: len + 1,
+                        maybe_chunked: mc,
+                        maybe_identity: mi,
+                    };
+                }
+            }
+            State::After => {
+                if b.is_ascii_whitespace() {
+                    // Skip trailing ASCII whitespace before `,` or end.
+                } else if b == b',' {
+                    state = State::Before;
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+
+    match state {
+        State::Before => None,
+        State::Inside {
+            len,
+            maybe_chunked,
+            maybe_identity,
+        } => {
+            if (maybe_chunked && len == CHUNKED.len()) || (maybe_identity && len == IDENTITY.len())
+            {
+                Some(count + 1)
+            } else {
+                None
+            }
+        }
+        State::After => Some(count),
+    }
+}
+
 /// True unless the response's `Transfer-Encoding` is ABSENT or EXACTLY a single
 /// `chunked`/`identity` token (codex re-gate #2b). hyper strips only ONE final
 /// `chunked` framing, so ANY additional coding - a non-chunked token like `gzip`,
@@ -237,23 +388,17 @@ pub(crate) fn ascii_lower_trim(bytes: &[u8]) -> Vec<u8> {
 /// NEVER be cached (see `narinfo_cache`). Absent TE, or a lone
 /// `chunked`/`identity`, is fine.
 pub(crate) fn has_unsupported_transfer_coding(headers: &HeaderMap) -> bool {
-    let mut tokens = Vec::new();
+    let mut total = 0usize;
     for value in headers.get_all(http::header::TRANSFER_ENCODING) {
-        for tok in value.as_bytes().split(|&b| b == b',') {
-            let t = ascii_lower_trim(tok);
-            if t.is_empty() {
-                // An empty member is a malformed coding list, never a lone
-                // `chunked` with trailing noise: fail closed on it.
-                return true;
-            }
-            tokens.push(t);
+        let Some(n) = count_supported_transfer_codings(value.as_bytes()) else {
+            return true;
+        };
+        total = total.saturating_add(n);
+        if total > 1 {
+            return true;
         }
     }
-    match tokens.as_slice() {
-        [] => false,
-        [one] => one.as_slice() != b"chunked" && one.as_slice() != b"identity",
-        _ => true, // more than one coding: fail closed (incl. `chunked, chunked`)
-    }
+    false
 }
 
 /// True if the response carries BOTH `Transfer-Encoding` and `Content-Length`
@@ -268,6 +413,55 @@ pub(crate) fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
         && headers.contains_key(http::header::CONTENT_LENGTH)
 }
 
+/// True if one raw `Connection` header value slice contains any comma-separated member
+/// that, after outer ASCII whitespace trimming, includes a non-`tchar` byte (internal
+/// whitespace smuggling, control bytes, or obs-text). Single-pass O(n) state machine.
+pub(crate) fn connection_value_is_malformed(value: &[u8]) -> bool {
+    #[derive(Clone, Copy)]
+    enum State {
+        Before,
+        Inside,
+        After,
+    }
+    let mut state = State::Before;
+    for &b in value {
+        match state {
+            State::Before => {
+                if b == b',' || b.is_ascii_whitespace() {
+                    // Empty comma member or leading whitespace before a token.
+                } else if is_http_token_char(b) {
+                    state = State::Inside;
+                } else {
+                    return true;
+                }
+            }
+            State::Inside => {
+                if b == b',' {
+                    state = State::Before;
+                } else if b.is_ascii_whitespace() {
+                    state = State::After;
+                } else if is_http_token_char(b) {
+                    // Continue current token.
+                } else {
+                    return true;
+                }
+            }
+            State::After => {
+                if b == b',' {
+                    state = State::Before;
+                } else if b.is_ascii_whitespace() {
+                    // Trailing whitespace after token before comma or end.
+                } else {
+                    // Non-whitespace after whitespace inside one comma member: internal
+                    // whitespace smuggling (e.g. `X-Hop X-Other`) or invalid byte.
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// True if any `Connection` header value is not a clean comma-separated list of
 /// TOKENS (RFC 7230 §6.1): split on commas, each member may carry surrounding
 /// whitespace, but a member with INTERNAL whitespace is not one token - it is two
@@ -279,21 +473,43 @@ pub(crate) fn has_ambiguous_framing(headers: &HeaderMap) -> bool {
 /// forward-verbatim on a parse anomaly. A well-formed `Connection` (all token
 /// chars) is parsed normally and its listed fields stripped.
 pub(crate) fn connection_header_is_malformed(headers: &HeaderMap) -> bool {
-    for value in headers.get_all(http::header::CONNECTION) {
-        for member in value.as_bytes().split(|&b| b == b',') {
-            for b in ascii_lower_trim(member) {
-                if !is_http_token_char(b) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .any(|value| connection_value_is_malformed(value.as_bytes()))
+}
+
+/// Single fail-closed response-header gate shared by the serving layer and the
+/// narinfo disk cache: reject unsupported transfer codings, malformed `Connection`
+/// tokens, dual `Transfer-Encoding` + `Content-Length` framing, and malformed or
+/// conflicting `Content-Length` headers.
+pub(crate) fn headers_must_fail_closed(headers: &HeaderMap) -> bool {
+    has_unsupported_transfer_coding(headers)
+        || connection_header_is_malformed(headers)
+        || has_ambiguous_framing(headers)
+        || has_invalid_content_length(headers)
 }
 
 /// RFC 7230 `tchar`: the characters allowed in an HTTP token (field name).
 fn is_http_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 /// Why an upstream access could not produce a response at all.
@@ -418,5 +634,155 @@ pub trait RawUpstream: Send + Sync {
     ) -> Result<UpstreamResponse, SourceError> {
         let _ = budget;
         self.get(path).await
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn proof_parse_content_length_rejects_non_digits() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+
+        let mut all_digits = len > 0;
+        let mut expected: u64 = 0;
+        for &b in slice {
+            if !b.is_ascii_digit() {
+                all_digits = false;
+            } else {
+                expected = expected * 10 + u64::from(b - b'0');
+            }
+        }
+
+        let got = parse_content_length(slice);
+        if all_digits {
+            assert_eq!(got, Some(expected));
+        } else {
+            assert_eq!(got, None);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(23)]
+    fn proof_parse_content_length_rejects_u64_overflow() {
+        // Focus on the exact u64::MAX (18446744073709551615) 20-digit boundary:
+        // prefix "1844674407370955" (16 digits) + 4 arbitrary ASCII digits, plus an
+        // optional 21st arbitrary ASCII digit to prove both 20-digit boundary overflow
+        // and 21-digit overflow fail closed.
+        let mut buf = [0u8; 21];
+        buf[..16].copy_from_slice(b"1844674407370955");
+        let tail: [u8; 5] = kani::any();
+        for i in 0..5 {
+            kani::assume(tail[i].is_ascii_digit());
+            buf[16 + i] = tail[i];
+        }
+        let len: usize = kani::any();
+        kani::assume(len == 20 || len == 21);
+        let slice = &buf[..len];
+
+        let tail4 = u64::from(tail[0] - b'0') * 1000
+            + u64::from(tail[1] - b'0') * 100
+            + u64::from(tail[2] - b'0') * 10
+            + u64::from(tail[3] - b'0');
+        let got = parse_content_length(slice);
+        if len == 20 && tail4 <= 1615 {
+            assert_eq!(got, Some(18_446_744_073_709_550_000 + tail4));
+        } else {
+            assert_eq!(got, None);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn proof_transfer_encoding_rejects_empty_members_and_smuggling() {
+        let buf: [u8; 9] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+
+        let got = count_supported_transfer_codings(slice);
+
+        // Empty slice, leading comma, trailing comma (e.g. `chunked,`), or consecutive
+        // commas (`,,`) must always be rejected.
+        if len == 0 || slice[0] == b',' || slice[len - 1] == b',' {
+            assert_eq!(got, None);
+        }
+        if len >= 2 {
+            let idx: usize = kani::any();
+            kani::assume(idx < len - 1);
+            if slice[idx] == b',' && slice[idx + 1] == b',' {
+                assert_eq!(got, None);
+            }
+        }
+
+        // For len <= 9, at most one `chunked` (7B) or `identity` (8B) token can fit;
+        // any accepted slice must have count == 1 and contain no comma or internal
+        // whitespace between non-whitespace bytes.
+        if let Some(count) = got {
+            assert_eq!(count, 1);
+            for &b in slice {
+                assert_ne!(b, b',');
+            }
+            if len >= 3 {
+                let i: usize = kani::any();
+                let j: usize = kani::any();
+                let k: usize = kani::any();
+                kani::assume(i < j && j < k && k < len);
+                assert!(
+                    !(slice[i].is_ascii_alphabetic()
+                        && slice[j].is_ascii_whitespace()
+                        && slice[k].is_ascii_alphabetic())
+                );
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn proof_connection_validator_rejects_internal_whitespace_and_non_tchar() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+
+        let malformed = connection_value_is_malformed(slice);
+
+        // Any byte that is neither a comma, ASCII whitespace, nor an RFC 7230 tchar
+        // (including control bytes and obs-text) must be rejected.
+        if len > 0 {
+            let i: usize = kani::any();
+            kani::assume(i < len);
+            let b = slice[i];
+            if b != b',' && !b.is_ascii_whitespace() && !is_http_token_char(b) {
+                assert!(malformed);
+            }
+        }
+
+        // Internal whitespace smuggling: two token chars separated by whitespace with
+        // no intervening comma inside one member must always be rejected.
+        if len >= 3 {
+            let i: usize = kani::any();
+            let j: usize = kani::any();
+            let k: usize = kani::any();
+            kani::assume(i < j && j < k && k < len);
+            let mut has_comma_between = false;
+            for &b in &slice[i..=k] {
+                if b == b',' {
+                    has_comma_between = true;
+                }
+            }
+            if is_http_token_char(slice[i])
+                && slice[j].is_ascii_whitespace()
+                && is_http_token_char(slice[k])
+                && !has_comma_between
+            {
+                assert!(malformed);
+            }
+        }
     }
 }

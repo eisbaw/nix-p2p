@@ -1362,10 +1362,8 @@ impl NarinfoSource for NarinfoDiskCache {
         // the divergence would leak. Gate insertion on the SAME predicate the
         // server uses, so a fully-received, well-formed, servable 200 - and only
         // that - is cached.
-        let cacheable = is_well_formed_narinfo(&bytes)
-            && !crate::source::has_unsupported_transfer_coding(&headers)
-            && !crate::source::connection_header_is_malformed(&headers)
-            && !crate::source::has_ambiguous_framing(&headers);
+        let cacheable =
+            is_well_formed_narinfo(&bytes) && !crate::source::headers_must_fail_closed(&headers);
         if cacheable {
             // The install (tmp write + rename + the sidecar append) is disk I/O:
             // run it OFF the worker (TASK-28). The exact same ordered

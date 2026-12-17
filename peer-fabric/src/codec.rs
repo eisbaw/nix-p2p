@@ -1561,3 +1561,69 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_negotiate_serve_codec_respects_accept_and_policy() {
+        let accept: u8 = kani::any();
+        let zstd_enabled: bool = kani::any();
+        let level: i32 = kani::any();
+        let min_compress_bytes: u64 = kani::any();
+        let raw_len: u64 = kani::any();
+
+        let policy = ServeCodecPolicy {
+            zstd_enabled,
+            level,
+            min_compress_bytes,
+        };
+        let zstd_eligible = (accept & ACCEPT_ZSTD) != 0
+            && policy.zstd_enabled
+            && raw_len >= policy.min_compress_bytes;
+
+        match negotiate_serve_codec(accept, &policy, raw_len) {
+            Ok((WireCodec::Zstd, reason)) => {
+                assert!((accept & ACCEPT_ZSTD) != 0);
+                assert!(policy.zstd_enabled);
+                assert!(raw_len >= policy.min_compress_bytes);
+                assert_eq!(reason, CodecChoiceReason::ZstdNegotiated);
+            }
+            Ok((WireCodec::Raw, reason)) => {
+                assert!((accept & ACCEPT_RAW) != 0);
+                assert!(!zstd_eligible);
+                if !policy.zstd_enabled {
+                    assert_eq!(reason, CodecChoiceReason::ServerZstdDisabled);
+                } else if (accept & ACCEPT_ZSTD) == 0 {
+                    assert_eq!(reason, CodecChoiceReason::ClientDidNotOfferZstd);
+                } else {
+                    assert_eq!(reason, CodecChoiceReason::BelowCompressThreshold);
+                }
+            }
+            Err(err) => {
+                assert_eq!(err.accept, accept);
+                assert_eq!(accept & ACCEPT_RAW, 0);
+                assert!(!zstd_eligible);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn proof_wire_codec_roundtrip_and_rejects_unknown() {
+        assert_eq!(
+            WireCodec::from_wire(WireCodec::Raw.wire()),
+            Some(WireCodec::Raw)
+        );
+        assert_eq!(
+            WireCodec::from_wire(WireCodec::Zstd.wire()),
+            Some(WireCodec::Zstd)
+        );
+
+        let byte: u8 = kani::any();
+        match WireCodec::from_wire(byte) {
+            Some(codec) => assert_eq!(codec.wire(), byte),
+            None => assert!(byte != CODEC_RAW && byte != CODEC_ZSTD),
+        }
+    }
+}

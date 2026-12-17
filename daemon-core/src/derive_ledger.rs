@@ -104,6 +104,46 @@ impl Window {
     }
 }
 
+/// Pure four-ceiling check-and-commit over a global window and one peer window.
+/// Rolls expired windows first, checks global bytes/dumps then per-peer bytes/dumps
+/// using fail-closed `checked_add`, and mutates both windows only when all four
+/// ceilings pass.
+fn try_charge_windows(
+    global: &mut Window,
+    peer_window: &mut Window,
+    budget: &DeriveBudget,
+    now: u64,
+    window_millis: u64,
+    bytes: u64,
+    dumps: u32,
+) -> Result<(), DeriveAdmission> {
+    global.roll_if_expired(now, window_millis);
+    let global_bytes_after = match global.bytes.checked_add(bytes) {
+        Some(sum) if sum <= budget.max_bytes_global_uncompressed_nar => sum,
+        _ => return Err(DeriveAdmission::RefusedGlobal),
+    };
+    let global_dumps_after = match global.dumps.checked_add(dumps) {
+        Some(sum) if sum <= budget.max_dumps_global => sum,
+        _ => return Err(DeriveAdmission::RefusedGlobal),
+    };
+
+    peer_window.roll_if_expired(now, window_millis);
+    let peer_bytes_after = match peer_window.bytes.checked_add(bytes) {
+        Some(sum) if sum <= budget.max_bytes_per_peer_uncompressed_nar => sum,
+        _ => return Err(DeriveAdmission::RefusedPerPeer),
+    };
+    let peer_dumps_after = match peer_window.dumps.checked_add(dumps) {
+        Some(sum) if sum <= budget.max_dumps_per_peer => sum,
+        _ => return Err(DeriveAdmission::RefusedPerPeer),
+    };
+
+    global.bytes = global_bytes_after;
+    global.dumps = global_dumps_after;
+    peer_window.bytes = peer_bytes_after;
+    peer_window.dumps = peer_dumps_after;
+    Ok(())
+}
+
 /// The verdict of [`PeerDeriveLedger::try_admit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeriveAdmission {
@@ -285,48 +325,24 @@ impl PeerDeriveLedger {
         bytes: u64,
         dumps: u32,
     ) -> Result<(), DeriveAdmission> {
-        // Roll the global window first, then evaluate the global ceilings. `*_after` are plain integer
-        // copies, so the per-peer read below cannot disturb them; they are committed only if the
-        // per-peer checks ALSO pass.
         let global = state.global.get_or_insert_with(|| Window::opened_at(now));
-        global.roll_if_expired(now, window_millis);
-        let global_bytes_after = match global.bytes.checked_add(bytes) {
-            Some(sum) if sum <= self.budget.max_bytes_global_uncompressed_nar => sum,
-            _ => return Err(DeriveAdmission::RefusedGlobal),
-        };
-        let global_dumps_after = match global.dumps.checked_add(dumps) {
-            Some(sum) if sum <= self.budget.max_dumps_global => sum,
-            _ => return Err(DeriveAdmission::RefusedGlobal),
-        };
-
-        // Per-peer: read a COPY (roll if expired) so a REFUSAL inserts nothing (MED-7b). Only a
-        // committed charge writes the entry back.
+        // Per-peer: read a COPY so a REFUSAL inserts nothing (MED-7b). Only a committed
+        // charge writes the entry back.
         let mut peer_window = state
             .per_peer
             .get(peer)
             .copied()
             .unwrap_or_else(|| Window::opened_at(now));
-        peer_window.roll_if_expired(now, window_millis);
-        let peer_bytes_after = match peer_window.bytes.checked_add(bytes) {
-            Some(sum) if sum <= self.budget.max_bytes_per_peer_uncompressed_nar => sum,
-            _ => return Err(DeriveAdmission::RefusedPerPeer),
-        };
-        let peer_dumps_after = match peer_window.dumps.checked_add(dumps) {
-            Some(sum) if sum <= self.budget.max_dumps_per_peer => sum,
-            _ => return Err(DeriveAdmission::RefusedPerPeer),
-        };
-
-        // COMMIT: all four ceilings pass. Write the peer window back (insert-on-admit only) and
-        // charge the global window.
-        peer_window.bytes = peer_bytes_after;
-        peer_window.dumps = peer_dumps_after;
+        try_charge_windows(
+            global,
+            &mut peer_window,
+            &self.budget,
+            now,
+            window_millis,
+            bytes,
+            dumps,
+        )?;
         state.per_peer.insert(*peer, peer_window);
-        let global = state.global.as_mut().expect("global window present");
-        // The global window could not have rolled since the `*_after` copies were computed
-        // (single lock held throughout), so committing them is exact.
-        global.bytes = global_bytes_after;
-        global.dumps = global_dumps_after;
-
         Ok(())
     }
 
@@ -703,5 +719,134 @@ mod tests {
         // Only after the CLAMPED window elapses does usage reset.
         clock.advance(MIN_WINDOW_MS);
         assert_eq!(ledger.try_admit(&p, 60), DeriveAdmission::Admitted);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use std::time::Duration;
+
+    #[kani::proof]
+    fn proof_derive_window_charge_never_wraps_or_exceeds_caps() {
+        let now: u64 = kani::any();
+        let window_millis: u64 = kani::any();
+        kani::assume(window_millis >= MIN_WINDOW_MS);
+
+        let mut global = Window {
+            start_millis: kani::any(),
+            bytes: kani::any(),
+            dumps: kani::any(),
+        };
+        let mut peer_window = Window {
+            start_millis: kani::any(),
+            bytes: kani::any(),
+            dumps: kani::any(),
+        };
+        kani::assume(!window_expired(global.start_millis, now, window_millis));
+        kani::assume(!window_expired(
+            peer_window.start_millis,
+            now,
+            window_millis,
+        ));
+
+        let budget = DeriveBudget {
+            max_bytes_per_peer_uncompressed_nar: kani::any(),
+            max_dumps_per_peer: kani::any(),
+            max_bytes_global_uncompressed_nar: kani::any(),
+            max_dumps_global: kani::any(),
+            window: Duration::from_millis(MIN_WINDOW_MS),
+        };
+
+        let bytes1: u64 = kani::any();
+        let dumps1: u32 = kani::any();
+
+        let orig_global = global;
+        let orig_peer = peer_window;
+        let exact_gb = u128::from(orig_global.bytes) + u128::from(bytes1);
+        let exact_gd = u128::from(orig_global.dumps) + u128::from(dumps1);
+        let exact_pb = u128::from(orig_peer.bytes) + u128::from(bytes1);
+        let exact_pd = u128::from(orig_peer.dumps) + u128::from(dumps1);
+
+        match try_charge_windows(
+            &mut global,
+            &mut peer_window,
+            &budget,
+            now,
+            window_millis,
+            bytes1,
+            dumps1,
+        ) {
+            Ok(()) => {
+                assert_eq!(u128::from(global.bytes), exact_gb);
+                assert_eq!(u128::from(global.dumps), exact_gd);
+                assert_eq!(u128::from(peer_window.bytes), exact_pb);
+                assert_eq!(u128::from(peer_window.dumps), exact_pd);
+                assert!(exact_gb <= u128::from(budget.max_bytes_global_uncompressed_nar));
+                assert!(exact_gd <= u128::from(budget.max_dumps_global));
+                assert!(exact_pb <= u128::from(budget.max_bytes_per_peer_uncompressed_nar));
+                assert!(exact_pd <= u128::from(budget.max_dumps_per_peer));
+                assert!(global.bytes >= orig_global.bytes);
+                assert!(peer_window.bytes >= orig_peer.bytes);
+            }
+            Err(DeriveAdmission::RefusedGlobal) => {
+                assert_eq!(global.bytes, orig_global.bytes);
+                assert_eq!(global.dumps, orig_global.dumps);
+                assert_eq!(peer_window.bytes, orig_peer.bytes);
+                assert_eq!(peer_window.dumps, orig_peer.dumps);
+                assert!(
+                    exact_gb > u128::from(budget.max_bytes_global_uncompressed_nar)
+                        || exact_gd > u128::from(budget.max_dumps_global)
+                );
+            }
+            Err(DeriveAdmission::RefusedPerPeer) => {
+                assert_eq!(global.bytes, orig_global.bytes);
+                assert_eq!(global.dumps, orig_global.dumps);
+                assert_eq!(peer_window.bytes, orig_peer.bytes);
+                assert_eq!(peer_window.dumps, orig_peer.dumps);
+                assert!(exact_gb <= u128::from(budget.max_bytes_global_uncompressed_nar));
+                assert!(exact_gd <= u128::from(budget.max_dumps_global));
+                assert!(
+                    exact_pb > u128::from(budget.max_bytes_per_peer_uncompressed_nar)
+                        || exact_pd > u128::from(budget.max_dumps_per_peer)
+                );
+            }
+            Err(DeriveAdmission::Admitted) => unreachable!(),
+        }
+
+        // A second consecutive charge in the same window also never wraps past any cap.
+        let bytes2: u64 = kani::any();
+        let dumps2: u32 = kani::any();
+        let prev_global = global;
+        let prev_peer = peer_window;
+        if try_charge_windows(
+            &mut global,
+            &mut peer_window,
+            &budget,
+            now,
+            window_millis,
+            bytes2,
+            dumps2,
+        )
+        .is_ok()
+        {
+            assert_eq!(
+                u128::from(global.bytes),
+                u128::from(prev_global.bytes) + u128::from(bytes2)
+            );
+            assert_eq!(
+                u128::from(peer_window.bytes),
+                u128::from(prev_peer.bytes) + u128::from(bytes2)
+            );
+            assert!(global.bytes <= budget.max_bytes_global_uncompressed_nar);
+            assert!(global.dumps <= budget.max_dumps_global);
+            assert!(peer_window.bytes <= budget.max_bytes_per_peer_uncompressed_nar);
+            assert!(peer_window.dumps <= budget.max_dumps_per_peer);
+        } else {
+            assert_eq!(global.bytes, prev_global.bytes);
+            assert_eq!(global.dumps, prev_global.dumps);
+            assert_eq!(peer_window.bytes, prev_peer.bytes);
+            assert_eq!(peer_window.dumps, prev_peer.dumps);
+        }
     }
 }

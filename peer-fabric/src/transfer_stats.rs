@@ -514,21 +514,28 @@ fn push(table: &Mutex<HashMap<String, VecDeque<Sample>>>, source: &str, sample: 
     window.push_back(sample);
 }
 
-fn decayed_bulk_bytes_per_s(window: &VecDeque<Sample>) -> Option<u64> {
-    window
-        .iter()
-        .filter(|s| s.bytes >= BULK_SAMPLE_BYTES)
-        .map(Sample::bytes_per_s)
-        .fold(None, |acc, rate| {
-            Some(match acc {
-                None => rate,
-                Some(prev) => {
-                    let decayed = ((u128::from(prev) * u128::from(BULK_PEAK_DECAY_NUM))
-                        / u128::from(BULK_PEAK_DECAY_DEN)) as u64;
-                    rate.max(decayed)
-                }
-            })
+/// Apply the per-bulk-sample integer decay (`5/8` of prior estimate, floored by each
+/// incoming sample) over an iterator of bulk transfer rates in bytes/sec.
+fn fold_decayed_bulk_rates(rates: impl IntoIterator<Item = u64>) -> Option<u64> {
+    rates.into_iter().fold(None, |acc, rate| {
+        Some(match acc {
+            None => rate,
+            Some(prev) => {
+                let decayed = ((u128::from(prev) * u128::from(BULK_PEAK_DECAY_NUM))
+                    / u128::from(BULK_PEAK_DECAY_DEN)) as u64;
+                rate.max(decayed)
+            }
         })
+    })
+}
+
+fn decayed_bulk_bytes_per_s(window: &VecDeque<Sample>) -> Option<u64> {
+    fold_decayed_bulk_rates(
+        window
+            .iter()
+            .filter(|s| s.bytes >= BULK_SAMPLE_BYTES)
+            .map(Sample::bytes_per_s),
+    )
 }
 
 fn summarize(table: &Mutex<HashMap<String, VecDeque<Sample>>>, source: &str) -> Option<Summary> {
@@ -956,5 +963,50 @@ mod tests {
         assert!(!stats.peer_known_slower("p", Some(1), &[3; 32], 100));
         assert!(stats.peer_known_slower_at_either_end("p", Some(1)));
         assert_eq!(stats.estimate_ms(UPSTREAM, 1_000_000), Some(100));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_prior_wire_bytes_no_overflow_and_bounds() {
+        let n: u64 = kani::any();
+        let raw = CodecFamily::Raw.prior_wire_bytes(n);
+        let compressed = CodecFamily::Compressed.prior_wire_bytes(n);
+
+        assert_eq!(raw, n);
+        assert!(compressed <= n);
+        if n == 0 {
+            assert_eq!(compressed, 0);
+        } else {
+            assert!(compressed >= 1);
+            assert_eq!(compressed, (n / 3).max(1));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_decayed_bulk_rates_no_overflow_and_bounds() {
+        assert_eq!(fold_decayed_bulk_rates(std::iter::empty()), None);
+
+        let rates: [u64; 4] = kani::any();
+        let est = fold_decayed_bulk_rates(rates).expect("non-empty bulk rates produce an estimate");
+
+        let min_sample = rates[0].min(rates[1]).min(rates[2]).min(rates[3]);
+        let max_sample = rates[0].max(rates[1]).max(rates[2]).max(rates[3]);
+
+        assert!(est >= rates[3]);
+        assert!(est >= min_sample);
+        assert!(est <= max_sample);
+
+        // Single-step exact 5/8 decay bound: a degraded follow-up sample decays the prior
+        // peak by floor(prev * 5 / 8) and floors at the new sample.
+        let prev: u64 = kani::any();
+        let next: u64 = kani::any();
+        let stepped =
+            fold_decayed_bulk_rates([prev, next]).expect("two samples produce an estimate");
+        let decayed = ((u128::from(prev) * 5) >> 3) as u64;
+        assert_eq!(stepped, next.max(decayed));
     }
 }
