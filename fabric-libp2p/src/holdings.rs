@@ -158,15 +158,95 @@ pub enum HoldingsSet {
     },
 }
 
+/// Compute the number of 64-bit words required for a Bloom filter holding `item_count` items,
+/// returning `None` if either the bit count or byte size would overflow.
+fn bloom_word_count(item_count: usize) -> Option<usize> {
+    let bits = item_count.checked_mul(BLOOM_BITS_PER_ITEM)?.max(64);
+    let words = bits.div_ceil(64);
+    words.checked_mul(8)?;
+    u64::try_from(words).ok()?.checked_mul(64)?;
+    Some(words)
+}
+
+/// Compute the `(word_index, bit_mask)` for Bloom probe `probe_index` of `item` in a filter with
+/// `word_count` 64-bit words. Returns `None` if `word_count == 0` or `word_count * 64` overflows
+/// `u64`, guaranteeing zero divide-by-zero, zero overflow, and in-bounds indexing.
+fn bloom_bit_location(item: u64, probe_index: u8, word_count: usize) -> Option<(usize, u64)> {
+    if word_count == 0 {
+        return None;
+    }
+    let bits = u64::try_from(word_count).ok()?.checked_mul(64)?;
+    let step = item.rotate_left(32) | 1;
+    let bit = item.wrapping_add(u64::from(probe_index).wrapping_mul(step)) % bits;
+    let word_index = usize::try_from(bit / 64).ok()?;
+    let bit_mask = 1u64 << (bit % 64);
+    Some((word_index, bit_mask))
+}
+
+/// Check whether a raw wire holdings message fits within [`MAX_HOLDINGS_MESSAGE`].
+fn holdings_message_within_limit(message_len: usize) -> bool {
+    message_len <= MAX_HOLDINGS_MESSAGE
+}
+
+/// Checked payload bytes for a single holdings set of `len` `u64` entries.
+fn holdings_set_bytes_checked(len: usize) -> Option<usize> {
+    len.checked_mul(8)
+}
+
+/// Checked payload bytes across a peer's three holdings sets (`store`, `nar`, `custom`).
+fn holdings_peer_bytes_checked(
+    store_len: usize,
+    nar_len: usize,
+    custom_len: usize,
+) -> Option<usize> {
+    let store = holdings_set_bytes_checked(store_len)?;
+    let nar = holdings_set_bytes_checked(nar_len)?;
+    let custom = holdings_set_bytes_checked(custom_len)?;
+    store.checked_add(nar)?.checked_add(custom)
+}
+
+/// Check whether retaining `peer_bytes` alongside `other_peers_bytes` stays within both the
+/// per-peer and aggregate byte ceilings without overflowing `usize`.
+fn holdings_within_ceilings(
+    peer_bytes: usize,
+    other_peers_bytes: usize,
+    per_peer_limit: usize,
+    total_limit: usize,
+) -> bool {
+    peer_bytes <= per_peer_limit
+        && other_peers_bytes
+            .checked_add(peer_bytes)
+            .is_some_and(|total| total <= total_limit)
+}
+
+/// Admit a peer's holdings payload iff its three sets' checked byte footprint fits both
+/// `per_peer_limit` and `total_limit` alongside `other_peers_bytes`.
+fn holdings_budget_admits(
+    store_len: usize,
+    nar_len: usize,
+    custom_len: usize,
+    other_peers_bytes: usize,
+    per_peer_limit: usize,
+    total_limit: usize,
+) -> Option<usize> {
+    let peer_bytes = holdings_peer_bytes_checked(store_len, nar_len, custom_len)?;
+    if holdings_within_ceilings(peer_bytes, other_peers_bytes, per_peer_limit, total_limit) {
+        Some(peer_bytes)
+    } else {
+        None
+    }
+}
+
 impl HoldingsSet {
     pub fn build(encoding: HoldingsEncoding, items: &BTreeSet<u64>) -> Self {
         match encoding {
             HoldingsEncoding::Exact => Self::Exact(items.iter().copied().collect()),
             HoldingsEncoding::Bloom => {
-                let bits = (items.len() * BLOOM_BITS_PER_ITEM).max(64);
+                let words = bloom_word_count(items.len())
+                    .expect("in-memory holdings set exceeds Bloom filter capacity");
                 let mut set = Self::Bloom {
                     hashes: BLOOM_HASHES,
-                    words: vec![0; bits.div_ceil(64)],
+                    words: vec![0; words],
                 };
                 for item in items {
                     set.insert(*item);
@@ -176,29 +256,32 @@ impl HoldingsSet {
         }
     }
 
-    /// Bit positions of `item` in a filter of `bits` bits (double hashing).
-    fn bloom_positions(item: u64, hashes: u8, bits: u64) -> impl Iterator<Item = u64> {
-        let step = item.rotate_left(32) | 1;
-        (0..u64::from(hashes)).map(move |i| item.wrapping_add(i.wrapping_mul(step)) % bits)
+    /// Number of 64-bit entries backing this set (fingerprints for Exact, words for Bloom).
+    fn entry_len(&self) -> usize {
+        match self {
+            Self::Exact(items) => items.len(),
+            Self::Bloom { words, .. } => words.len(),
+        }
     }
 
     pub fn contains(&self, item: u64) -> bool {
         match self {
             Self::Exact(items) => items.binary_search(&item).is_ok(),
-            Self::Bloom { hashes, words } => {
-                let bits = words.len() as u64 * 64;
-                Self::bloom_positions(item, *hashes, bits)
-                    .all(|bit| words[(bit / 64) as usize] & (1 << (bit % 64)) != 0)
-            }
+            Self::Bloom { hashes, words } => (0..*hashes).all(|probe| {
+                bloom_bit_location(item, probe, words.len())
+                    .is_some_and(|(word_idx, mask)| words[word_idx] & mask != 0)
+            }),
         }
     }
 
     /// Bloom only; exact sets are built sorted and changed by [`Self::apply`].
     fn insert(&mut self, item: u64) {
         if let Self::Bloom { hashes, words } = self {
-            let bits = words.len() as u64 * 64;
-            for bit in Self::bloom_positions(item, *hashes, bits) {
-                words[(bit / 64) as usize] |= 1 << (bit % 64);
+            let word_count = words.len();
+            for probe in 0..*hashes {
+                if let Some((word_idx, mask)) = bloom_bit_location(item, probe, word_count) {
+                    words[word_idx] |= mask;
+                }
             }
         }
     }
@@ -235,10 +318,7 @@ impl HoldingsSet {
 
     /// Bytes held in memory for this set (the payload, not the container overhead).
     pub fn memory_bytes(&self) -> usize {
-        match self {
-            Self::Exact(items) => items.len() * 8,
-            Self::Bloom { words, .. } => words.len() * 8,
-        }
+        self.entry_len().saturating_mul(8)
     }
 }
 
@@ -357,7 +437,7 @@ impl HoldingsMessage {
     /// Bloom filter, or trailing bytes are all rejected. A legacy version 2 message
     /// decodes with `store_quiet` false.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() > MAX_HOLDINGS_MESSAGE {
+        if !holdings_message_within_limit(bytes.len()) {
             return Err("holdings message too large".into());
         }
         let mut reader = Reader { bytes, at: 0 };
@@ -477,7 +557,12 @@ struct PeerState {
 impl PeerState {
     /// Payload bytes retained for this peer (all three sets).
     fn bytes(&self) -> usize {
-        self.store.memory_bytes() + self.nar.memory_bytes() + self.custom.memory_bytes()
+        holdings_peer_bytes_checked(
+            self.store.entry_len(),
+            self.nar.entry_len(),
+            self.custom.entry_len(),
+        )
+        .unwrap_or(usize::MAX)
     }
 }
 
@@ -552,13 +637,9 @@ impl PeerHoldings {
             }
             // Bytes retained for every OTHER peer: the aggregate this push competes with.
             let others = peers
-                .values()
-                .map(|state| state.bytes())
-                .sum::<usize>()
-                .saturating_sub(peers.get(&peer).map_or(0, |state| state.bytes()));
-            let within_ceilings = |peer_bytes: usize| {
-                peer_bytes <= self.per_peer && others.saturating_add(peer_bytes) <= self.total
-            };
+                .iter()
+                .filter(|(id, _)| *id != &peer)
+                .fold(0usize, |acc, (_, state)| acc.saturating_add(state.bytes()));
             match message {
                 HoldingsMessage::Full {
                     generation,
@@ -567,11 +648,17 @@ impl PeerHoldings {
                     nar,
                     custom,
                 } => {
-                    let bytes = store.memory_bytes() + nar.memory_bytes() + custom.memory_bytes();
-                    if !within_ceilings(bytes) {
-                        tracing::warn!(%peer, bytes, "holdings refused: over a retained-set ceiling");
+                    let Some(_bytes) = holdings_budget_admits(
+                        store.entry_len(),
+                        nar.entry_len(),
+                        custom.entry_len(),
+                        others,
+                        self.per_peer,
+                        self.total,
+                    ) else {
+                        tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
                         return 0;
-                    }
+                    };
                     let gained = gained_by_full(peers.get(&peer).map(|old| &old.store), &store);
                     peers.insert(
                         peer,
@@ -611,7 +698,16 @@ impl PeerHoldings {
                     next.nar.apply(&delta.nar_added, &delta.nar_removed);
                     next.custom
                         .apply(&delta.custom_added, &delta.custom_removed);
-                    if !within_ceilings(next.bytes()) {
+                    if holdings_budget_admits(
+                        next.store.entry_len(),
+                        next.nar.entry_len(),
+                        next.custom.entry_len(),
+                        others,
+                        self.per_peer,
+                        self.total,
+                    )
+                    .is_none()
+                    {
                         tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
                         return 0;
                     }
@@ -3075,5 +3171,94 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_bloom_sizing_and_bit_location_safe() {
+        let item_count: usize = kani::any();
+        if let Some(words) = bloom_word_count(item_count) {
+            assert!(words >= 1);
+            let bytes = words.checked_mul(8);
+            assert!(bytes.is_some());
+            let total_bits = u64::try_from(words).ok().and_then(|w| w.checked_mul(64));
+            assert!(total_bits.is_some());
+            let required_bits = item_count.checked_mul(BLOOM_BITS_PER_ITEM);
+            assert!(required_bits.is_some());
+            assert!(total_bits.unwrap() >= required_bits.unwrap() as u64);
+        }
+
+        let item: u64 = kani::any();
+        let probe_index: u8 = kani::any();
+        let word_count: usize = kani::any();
+        let loc = bloom_bit_location(item, probe_index, word_count);
+        if word_count == 0 {
+            assert!(loc.is_none());
+        } else if let Some((word_idx, mask)) = loc {
+            assert!(word_idx < word_count);
+            assert!(mask != 0 && mask.is_power_of_two());
+        } else {
+            assert!(
+                u64::try_from(word_count)
+                    .ok()
+                    .and_then(|w| w.checked_mul(64))
+                    .is_none()
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn proof_holdings_byte_budget_never_overflows_or_admits_oversized() {
+        let message_len: usize = kani::any();
+        assert_eq!(
+            holdings_message_within_limit(message_len),
+            message_len <= MAX_HOLDINGS_MESSAGE
+        );
+
+        let store_len: usize = kani::any();
+        let nar_len: usize = kani::any();
+        let custom_len: usize = kani::any();
+        let other_peers_bytes: usize = kani::any();
+
+        let admitted = holdings_budget_admits(
+            store_len,
+            nar_len,
+            custom_len,
+            other_peers_bytes,
+            MAX_HOLDINGS_BYTES_PER_PEER,
+            MAX_HOLDINGS_BYTES_TOTAL,
+        );
+        if let Some(peer_bytes) = admitted {
+            assert!(peer_bytes <= MAX_HOLDINGS_BYTES_PER_PEER);
+            assert!(other_peers_bytes <= MAX_HOLDINGS_BYTES_TOTAL);
+            assert!(peer_bytes <= MAX_HOLDINGS_BYTES_TOTAL - other_peers_bytes);
+            assert_eq!(store_len * 8 + nar_len * 8 + custom_len * 8, peer_bytes);
+        } else {
+            let exact = store_len
+                .checked_mul(8)
+                .and_then(|s| nar_len.checked_mul(8).and_then(|n| s.checked_add(n)))
+                .and_then(|sn| custom_len.checked_mul(8).and_then(|c| sn.checked_add(c)));
+            let fits = exact.is_some_and(|peer_bytes| {
+                peer_bytes <= MAX_HOLDINGS_BYTES_PER_PEER
+                    && other_peers_bytes
+                        .checked_add(peer_bytes)
+                        .is_some_and(|t| t <= MAX_HOLDINGS_BYTES_TOTAL)
+            });
+            assert!(!fits);
+        }
+
+        // Arbitrary ceilings (including usize::MAX): checked sum never wraps around to admit.
+        let peer_bytes: usize = kani::any();
+        let per_peer_limit: usize = kani::any();
+        let total_limit: usize = kani::any();
+        if holdings_within_ceilings(peer_bytes, other_peers_bytes, per_peer_limit, total_limit) {
+            assert!(peer_bytes <= per_peer_limit);
+            assert!(other_peers_bytes <= total_limit);
+            assert!(peer_bytes <= total_limit - other_peers_bytes);
+        }
     }
 }

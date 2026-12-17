@@ -3335,14 +3335,12 @@ pub async fn announce_public_supply(
 // seeding node stays discoverable for its seeded NarHashes indefinitely (AC#1).
 // -------------------------------------------------------------------------
 
-/// The interval (INTEGER seconds) between seed re-sign cycles for a record TTL of `ttl_secs`: half
-/// the TTL by integer division, floored at 1s. Re-announcing at `ttl/2` mints a fresh record while
-/// the prior one still has ~half its TTL left, so a continuously-running seed never lapses — for
-/// `ttl_secs >= 2`, `ttl/2` is STRICTLY less than `ttl_secs`. NO float: pure integer halving. (For a
-/// degenerate `ttl_secs < 2` — never a production value, the CLI rejects it — the floor makes the
-/// interval 1s, which is not strictly inside a 1s TTL; the lapse-free guarantee is stated for
-/// `ttl_secs >= 2`.)
-fn seed_resign_interval_secs(ttl_secs: u64) -> u64 {
+/// Compute the integer periodic re-sign interval (in seconds) for a signed record TTL.
+///
+/// For every `ttl_secs >= 2` (up to `u64::MAX`), returns `ttl_secs / 2`, which is strictly
+/// positive (`>= 1`, preventing zero-delay hot-spinning) and strictly less than `ttl_secs`
+/// (ensuring re-sign fires before expiry) with zero overflow. Smaller TTLs clamp to `1`.
+pub fn resign_interval_for_ttl(ttl_secs: u64) -> u64 {
     (ttl_secs / 2).max(1)
 }
 
@@ -3642,7 +3640,7 @@ async fn run_resign_supervised<F, Fut>(
 /// verified `--libp2p-provide-store` provisions): a supervised loop off the swarm poll loop that
 /// re-signs and re-announces every durable supply record before its signed expiry.
 ///
-/// Cadence: [`seed_resign_interval_secs`] = `ttl_secs / 2` (integer), strictly inside the TTL for
+/// Cadence: [`resign_interval_for_ttl`] = `ttl_secs / 2` (integer), strictly inside the TTL for
 /// `ttl_secs >= 2`. Each cycle mints the next monotonic sequence and persists the advanced floor
 /// before publishing via [`resign_supply_records_once`]. Dropping the returned [`SeedResignTask`]
 /// aborts both the supervisor and any in-flight cycle child. Returns `None` when both `seeds` and
@@ -3661,7 +3659,7 @@ pub fn spawn_supply_resign(
     if seeds.is_empty() && provisions.is_empty() {
         return None;
     }
-    let interval = Duration::from_secs(seed_resign_interval_secs(ttl_secs));
+    let interval = Duration::from_secs(resign_interval_for_ttl(ttl_secs));
     tracing::info!(
         seeds = seeds.len(),
         provisions = provisions.len(),
@@ -3894,6 +3892,36 @@ mod seed_resign_supervision_tests {
                 0,
                 "dropping SeedResignTask mid-cycle must prevent any post-drop publish"
             );
+        }
+    }
+}
+
+#[cfg(kani)]
+mod resign_interval_kani_proofs {
+    use super::resign_interval_for_ttl;
+
+    #[kani::proof]
+    fn proof_resign_interval_for_ttl_is_positive_and_before_expiry() {
+        let ttl_secs: u64 = kani::any();
+        let interval = resign_interval_for_ttl(ttl_secs);
+
+        // Never hot-spins at 0 seconds for any u64 input.
+        assert!(interval >= 1);
+
+        // For every valid ttl_secs >= 2 (up to u64::MAX), re-sign fires strictly before expiry
+        // with a positive lead time and zero arithmetic overflow.
+        if ttl_secs >= 2 {
+            assert!(interval < ttl_secs);
+            let lead_secs = ttl_secs.checked_sub(interval);
+            assert!(lead_secs.is_some());
+            assert!(lead_secs.unwrap() >= 1);
+            assert!(
+                interval
+                    .checked_mul(2)
+                    .is_some_and(|doubled| doubled <= ttl_secs)
+            );
+        } else {
+            assert_eq!(interval, 1);
         }
     }
 }
