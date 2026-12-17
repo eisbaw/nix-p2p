@@ -55,6 +55,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import types
 import urllib.error
@@ -183,10 +184,10 @@ LIBP2P_CONVERGE_S = 12.0
 # TASK-282 AC#5 concurrency soak (coordinate TASK-14/247): a BOUNDED fleet size, single shot.
 # 6 is a validated overlap point (the _CLIENT_SCRIPT barrier note observed full overlap at N=6)
 # and is deliberately small: the box is SHARED, so this is a bounded de-flake / integrity-under-
-# load probe, NEVER a stress farm. The 3s barrier lets every container reach the shared start
-# instant; the per-client timeout bounds a hang into a RED (exit 124), never an unbounded wait.
+# load probe, NEVER a stress farm. Clients synchronise on an explicit ready/go handshake rather
+# than a fixed start delay; the per-client timeout bounds a hang into a RED (exit 124).
 SOAK_N = 6
-SOAK_BARRIER_NS = 3_000_000_000
+BARRIER_READY_MARKER = "BARRIER_READY"
 SOAK_CLIENT_TIMEOUT_S = 900.0
 # The separate-netns S7 (TASK-179) adds a routed inter-network hop (C on net-c ->
 # podman host routing -> BOOT/P on net-p, SNAT'd), so give the DHT a slightly larger
@@ -1726,13 +1727,13 @@ class Pod:
         task-18 scale sweep, which asserts no exact counts, moves them.
         `start_at_ns` is the concurrency barrier (0 = start immediately).
         """
-        script = _CLIENT_SCRIPT.format(
+        script = _format_client_script(
             subs=substituters,
             keys=keys,
-            targets=" ".join(targets),
+            targets=targets,
             jobs=jobs,
             conns=conns,
-            start_at_ns=int(start_at_ns),
+            start_at_ns=start_at_ns,
         )
         result = run(
             [
@@ -1797,6 +1798,7 @@ class Pod:
         jobs: int = 1,
         conns: int = 1,
         start_at_ns: int = 0,
+        explicit_barrier: bool = False,
     ) -> BackgroundClient:
         """`client_run` started WITHOUT waiting, so N of them can be in flight at
         once (the task-18 concurrent-client sweep axis). Deliberately the SAME
@@ -1806,22 +1808,24 @@ class Pod:
         `client_run_async`, which runs the crash-suite script (orphan scan,
         crash-specific option slot) and belongs to task-7.
 
-        `start_at_ns` is the shared start instant (host epoch ns) that makes N
-        clients actually overlap; the caller must still VERIFY the overlap from
-        the reported REALISE_T0_NS/REALISE_T1_NS rather than assume it."""
-        script = _CLIENT_SCRIPT.format(
+        `start_at_ns` is a shared host epoch ns start instant; `explicit_barrier`
+        instead synchronises clients on a ready/go stdin/stdout handshake (release
+        via `release_explicit_barrier`) so overlap holds regardless of host load.
+        The caller still VERIFIES overlap from REALISE_T0_NS/REALISE_T1_NS."""
+        script = _format_client_script(
             subs=substituters,
             keys=keys,
-            targets=" ".join(targets),
+            targets=targets,
             jobs=jobs,
             conns=conns,
-            start_at_ns=int(start_at_ns),
+            start_at_ns=start_at_ns,
+            explicit_barrier=explicit_barrier,
         )
-        popen = subprocess.Popen(
+        cmd = [self._pm, "run", "--rm"]
+        if explicit_barrier:
+            cmd.append("-i")
+        cmd.extend(
             [
-                self._pm,
-                "run",
-                "--rm",
                 "--pod",
                 self.pod,
                 "--label",
@@ -1830,7 +1834,11 @@ class Pod:
                 "bash",
                 "-c",
                 script,
-            ],
+            ]
+        )
+        popen = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if explicit_barrier else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -2380,14 +2388,7 @@ class Libp2pNetnsTopology:
         daemon (at C's routable net-c IP). Same `_CLIENT_SCRIPT` + `_parse_client` the
         pod path uses, so the byte oracle is identical."""
         subs = f"http://{self.IP_CONSUMER}:{DAEMON_PORT}?priority=10"
-        script = _CLIENT_SCRIPT.format(
-            subs=subs,
-            keys=keys,
-            targets=" ".join(targets),
-            jobs=1,
-            conns=1,
-            start_at_ns=0,
-        )
+        script = _format_client_script(subs=subs, keys=keys, targets=targets)
         res = run(
             [
                 self._pm,
@@ -2938,14 +2939,7 @@ class Libp2pMdnsTopology:
         routable IP), the SAME `_CLIENT_SCRIPT`/`_parse_client` the pod path uses."""
         ip = self.ROLE_IPS[role]
         subs = f"http://{ip}:{DAEMON_PORT}?priority=10"
-        script = _CLIENT_SCRIPT.format(
-            subs=subs,
-            keys=keys,
-            targets=" ".join(targets),
-            jobs=1,
-            conns=1,
-            start_at_ns=0,
-        )
+        script = _format_client_script(subs=subs, keys=keys, targets=targets)
         res = run(
             [
                 self._pm,
@@ -3288,13 +3282,8 @@ class Libp2pLanShareServeTopology:
         fetch then verifies + announces them (the LIBP2P-ANNOUNCE-AFTER-FETCH line is awaited)
         and its store-backed holdings publisher pushes them to the LAN. A's own origin
         egress does not matter (the scenario resets the counters before B fetches)."""
-        script = _CLIENT_SCRIPT.format(
-            subs=f"http://127.0.0.1:{DAEMON_PORT}",
-            keys=keys,
-            targets=" ".join(targets),
-            jobs=1,
-            conns=1,
-            start_at_ns=0,
+        script = _format_client_script(
+            subs=f"http://127.0.0.1:{DAEMON_PORT}", keys=keys, targets=targets
         )
         res = run(
             [self._pm, "exec", self._c("lp-server"), "bash", "-c", script],
@@ -3349,14 +3338,7 @@ class Libp2pLanShareServeTopology:
         """Realise `targets` with a FRESH client substituting ONLY from consumer B's daemon (its
         routable IP). B peer-fetches the NAR from A cross-host over libp2p."""
         subs = f"http://{self.IP_B}:{DAEMON_PORT}?priority=10"
-        script = _CLIENT_SCRIPT.format(
-            subs=subs,
-            keys=keys,
-            targets=" ".join(targets),
-            jobs=1,
-            conns=1,
-            start_at_ns=0,
-        )
+        script = _format_client_script(subs=subs, keys=keys, targets=targets)
         res = run(
             [
                 self._pm,
@@ -4002,14 +3984,7 @@ class Libp2pIsolationBridgeTopology:
         tried; see daemon-core/src/peer_source.rs)."""
         net, ip = self._role_net_ip[role]
         subs = f"http://{ip}:{DAEMON_PORT}?priority=10"
-        script = _CLIENT_SCRIPT.format(
-            subs=subs,
-            keys=keys,
-            targets=" ".join(targets),
-            jobs=1,
-            conns=1,
-            start_at_ns=0,
-        )
+        script = _format_client_script(subs=subs, keys=keys, targets=targets)
         res = run(
             [
                 self._pm,
@@ -4038,6 +4013,36 @@ class Libp2pIsolationBridgeTopology:
 
 # Single-user client: realise into the container's own store, then report
 # NarHash for the byte oracle. Markers delimit machine-readable output.
+def _client_barrier_cmd(*, start_at_ns: int = 0, explicit_barrier: bool = False) -> str:
+    if explicit_barrier:
+        if start_at_ns != 0:
+            raise ValueError("start_at_ns and explicit_barrier are mutually exclusive")
+        return f'echo "{BARRIER_READY_MARKER}"; IFS= read -r _ || true'
+    return f'while [ {int(start_at_ns)} -gt "$(date +%s%N)" ]; do sleep 0.02; done'
+
+
+def _format_client_script(
+    *,
+    subs: str,
+    keys: str,
+    targets: list[str],
+    jobs: int = 1,
+    conns: int = 1,
+    start_at_ns: int = 0,
+    explicit_barrier: bool = False,
+) -> str:
+    return _CLIENT_SCRIPT.format(
+        subs=subs,
+        keys=keys,
+        targets=" ".join(targets),
+        jobs=jobs,
+        conns=conns,
+        barrier_cmd=_client_barrier_cmd(
+            start_at_ns=start_at_ns, explicit_barrier=explicit_barrier
+        ),
+    )
+
+
 _CLIENT_SCRIPT = r"""
 set -uo pipefail
 export XDG_CACHE_HOME=/tmp/nixcache
@@ -4062,9 +4067,9 @@ common=(
 # entirely. What actually GUARANTEES the concurrency is the sweep's measured
 # overlap of the T0/T1 epochs below (all containers share the host clock), which
 # invalidates the point when the fleet did not really run at once.
-# `{start_at_ns}` = 0 (every non-sweep caller) exits the loop immediately, so
-# existing scenarios are untouched.
-while [ {start_at_ns} -gt "$(date +%s%N)" ]; do sleep 0.02; done
+# `{barrier_cmd}` either passes through immediately (`start_at_ns=0`), waits
+# for a host wall-clock instant, or performs an explicit ready/go handshake.
+{barrier_cmd}
 T0=$(date +%s%N)
 nix-store --realise "${{common[@]}}" {targets} >/tmp/realised 2>/tmp/err
 RC=$?
@@ -4338,9 +4343,37 @@ class BackgroundClient:
 
     def __init__(self, popen: subprocess.Popen):
         self._popen = popen
+        self._pre_stdout: list[str] = []
 
     def running(self) -> bool:
         return self._popen.poll() is None
+
+    def await_barrier_ready(self) -> bool:
+        """Read stdout lines until the client emits BARRIER_READY, preserving any
+        non-marker lines for `wait_result`. Returns False on early EOF."""
+        stdout = self._popen.stdout
+        if stdout is None:
+            return False
+        for line in stdout:
+            if line.strip() == BARRIER_READY_MARKER:
+                return True
+            self._pre_stdout.append(line)
+        return False
+
+    def release_barrier(self) -> None:
+        """Unblock a client waiting on the explicit stdin barrier and close stdin."""
+        stdin = self._popen.stdin
+        if stdin is None:
+            return
+        self._popen.stdin = None
+        try:
+            stdin.write("GO\n")
+            stdin.flush()
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                stdin.close()
 
     def wait_result(self, timeout: float = CLIENT_HANG_GUARD_S) -> ClientResult:
         try:
@@ -4350,15 +4383,42 @@ class BackgroundClient:
             stdout, stderr = self._popen.communicate()
             # Fail-closed: a timed-out background client proved nothing.
             faux = types.SimpleNamespace(
-                stdout=stdout or "",
+                stdout="".join(self._pre_stdout) + (stdout or ""),
                 stderr=(stderr or "") + "\n[harness: client timed out]",
                 returncode=124,
             )
             return _parse_client(faux)
         faux = types.SimpleNamespace(
-            stdout=stdout or "", stderr=stderr or "", returncode=self._popen.returncode
+            stdout="".join(self._pre_stdout) + (stdout or ""),
+            stderr=stderr or "",
+            returncode=self._popen.returncode,
         )
         return _parse_client(faux)
+
+
+def release_explicit_barrier(clients: list[BackgroundClient], timeout: float) -> int:
+    """Wait until every client signals BARRIER_READY (or exits / times out), then
+    release all of them together so overlap holds regardless of host load."""
+    ready = [False] * len(clients)
+
+    def wait_one(idx: int, client: BackgroundClient) -> None:
+        ready[idx] = client.await_barrier_ready()
+
+    threads = [
+        threading.Thread(target=wait_one, args=(i, c), daemon=True)
+        for i, c in enumerate(clients)
+    ]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + timeout
+    try:
+        for t in threads:
+            remaining = max(0.0, deadline - time.monotonic())
+            t.join(timeout=remaining)
+    finally:
+        for c in clients:
+            c.release_barrier()
+    return sum(ready)
 
 
 def _host_nar_size(fixtures: Fixtures, attr: str) -> int:
@@ -6475,6 +6535,97 @@ def no_injection_self_test() -> int:
         "e2e: no-injection oracle self-test passed - clean consumer argv is clean; "
         "injecting P's listen address under a decoy PeerId BITES; P's PeerId BITES; "
         "--libp2p-provider-addr BITES (AC#9 bypass closed)"
+    )
+    return 0
+
+
+def explicit_barrier_self_test() -> int:
+    """Container-free self-test of the explicit ready/go barrier: staggered worker
+    startups must release together and overlap fully, and an early-exiting worker
+    must not deadlock the surviving workers."""
+    barrier_cmd = _client_barrier_cmd(explicit_barrier=True)
+    # 4 workers with startup stagger (0..0.45s) exceeding the 0.25s work window:
+    # without the barrier worker 0 finishes before worker 3 starts; with it all 4 overlap.
+    stagger_s = [0.0, 0.15, 0.30, 0.45]
+    clients: list[BackgroundClient] = []
+    for delay in stagger_s:
+        script = (
+            f"sleep {delay}\n"
+            f"{barrier_cmd}\n"
+            "T0=$(date +%s%N)\n"
+            "sleep 0.25\n"
+            "T1=$(date +%s%N)\n"
+            'echo "REALISE_RC=0"\n'
+            'echo "REALISE_T0_NS=$T0"\n'
+            'echo "REALISE_T1_NS=$T1"\n'
+        )
+        popen = subprocess.Popen(
+            ["bash", "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        clients.append(BackgroundClient(popen))
+
+    ready = release_explicit_barrier(clients, timeout=10.0)
+    results = [c.wait_result(timeout=10.0) for c in clients]
+    epochs = [_realise_epoch(r.stdout) for r in results]
+    if ready != len(stagger_s) or not all(r.exit_code == 0 for r in results):
+        print(
+            f"explicit-barrier self-test FAILED: ready={ready}/{len(stagger_s)} "
+            f"rcs={[r.exit_code for r in results]}",
+            file=sys.stderr,
+        )
+        return 2
+    if any(e is None for e in epochs):
+        print(
+            f"explicit-barrier self-test FAILED: missing epoch(s): {epochs}",
+            file=sys.stderr,
+        )
+        return 2
+    overlap = _max_overlap([e for e in epochs if e is not None])
+    if overlap != len(stagger_s):
+        print(
+            f"explicit-barrier self-test FAILED: expected full {len(stagger_s)}-way "
+            f"overlap across staggered starts, got {overlap} (epochs={epochs})",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Early-exiting worker before BARRIER_READY must not deadlock the surviving worker.
+    crasher = BackgroundClient(
+        subprocess.Popen(
+            ["bash", "-c", "exit 7"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    )
+    survivor = BackgroundClient(
+        subprocess.Popen(
+            ["bash", "-c", f'{barrier_cmd}\necho "REALISE_RC=0"\n'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    )
+    ready2 = release_explicit_barrier([crasher, survivor], timeout=5.0)
+    res_crash = crasher.wait_result(timeout=5.0)
+    res_ok = survivor.wait_result(timeout=5.0)
+    if ready2 != 1 or res_crash.exit_code != 7 or res_ok.exit_code != 0:
+        print(
+            f"explicit-barrier early-exit self-test FAILED: ready={ready2} "
+            f"crash_rc={res_crash.exit_code} ok_rc={res_ok.exit_code}",
+            file=sys.stderr,
+        )
+        return 2
+
+    print(
+        "e2e: explicit-barrier self-test passed - staggered starts overlapped "
+        f"{overlap}/{len(stagger_s)} and early-exit did not deadlock"
     )
     return 0
 
@@ -8869,16 +9020,22 @@ def scenario_libp2p_concurrency_soak(ctx: Ctx, expect) -> None:
             return evidence
 
         def fleet(phase):
+            clients: list[BackgroundClient] = []
             try:
-                start_at = time.time_ns() + SOAK_BARRIER_NS
                 clients = [
                     pod.client_run_bg(
-                        [target_sp], subs, fixtures.public_key, start_at_ns=start_at
+                        [target_sp],
+                        subs,
+                        fixtures.public_key,
+                        explicit_barrier=True,
                     )
                     for _ in range(SOAK_N)
                 ]
+                release_explicit_barrier(clients, timeout=SOAK_CLIENT_TIMEOUT_S)
                 return [c.wait_result(timeout=SOAK_CLIENT_TIMEOUT_S) for c in clients]
             except Exception:
+                for c in clients:
+                    c.release_barrier()
                 print(
                     "SOAK-FAILURE " + json.dumps(snapshot(phase + "-exception")),
                     flush=True,
@@ -10258,8 +10415,11 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.self_test:
-        # Bounded, container-free: the no-injection bite.
-        return no_injection_self_test()
+        # Bounded, container-free: no-injection bite + explicit barrier self-test.
+        rc = no_injection_self_test()
+        if rc != 0:
+            return rc
+        return explicit_barrier_self_test()
 
     if args.list:
         for name, _ in SCENARIOS:
