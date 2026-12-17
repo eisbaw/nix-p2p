@@ -69,17 +69,13 @@ impl SupplyCatalogHandle {
                 .and_then(|owners| owners.first_key_value())
                 .map(|(_, record)| record.clone())
         }?;
-        // TASK-297 HIGH-B: a store path Nix GC'd since publication is no longer servable, so a
-        // direct provider probe (the libp2p `/nar` admit path, which does NOT go through the
-        // responder's `hold_budgeted` materialisation check) must DECLINE it here - BEFORE admission
-        // charges the amplification budget - restoring "probeable => the node has it => real work".
-        // This mirrors the availability responder's own `store_path.exists()` gate
-        // (`hold_budgeted`, availability.rs); the syscall runs after the mutex is released so a stat
-        // never blocks the catalog. A read handle cannot retire the stale record (only the
-        // availability writer can); the deterministic retirement is the reconcile path (TASK-297
-        // HIGH-B second half). A GC in the probe->spawn gap is a bounded, non-peer-timed TOCTOU that
-        // the serve path already tolerates (it re-dumps + BLAKE3-verifies before emitting a byte).
-        if !record.store_path.exists() {
+        // A store path Nix GC'd since publication is no longer servable, so a
+        // direct provider probe (the libp2p `/nar` admit path, which does NOT go
+        // through the responder's `hold_budgeted` materialisation check) must
+        // decline it here - before admission charges the amplification budget.
+        // Uses the shared `StorePath::path_exists` lstat check so a legitimate
+        // dangling-symlink store object is admitted rather than falsely declined.
+        if !crate::availability::StorePath::path_exists(&record.store_path) {
             return None;
         }
         Some(record)
@@ -257,6 +253,36 @@ mod tests {
         assert!(
             catalog.read_handle().probe_record(&digest).is_none(),
             "a GC'd store path must be declined at probe, before any amplification charge"
+        );
+    }
+
+    /// A dangling-symlink store object exists as a valid Nix store entry and
+    /// MUST be admitted at probe rather than falsely declined by `Path::exists()`.
+    #[test]
+    fn a_dangling_symlink_store_path_is_admitted_at_probe() {
+        let link_path = missing_store_path();
+        let target = missing_store_path();
+        let _ = std::fs::remove_file(&link_path);
+        let _ = std::fs::remove_file(&target);
+        std::os::unix::fs::symlink(&target, &link_path).expect("create dangling symlink");
+        assert!(
+            !link_path.exists(),
+            "precondition: Path::exists() follows symlinks and returns false"
+        );
+
+        let catalog = SupplyCatalog::default();
+        let digest = Blake3Digest::from_bytes([0x6d; BLAKE3_DIGEST_LEN]);
+        let reg = catalog.register();
+        assert!(catalog.publish(&reg, digest, record_at(10, &link_path)));
+        assert!(
+            catalog.read_handle().probe_record(&digest).is_some(),
+            "a dangling-symlink store object must be admitted at supply-catalog probe"
+        );
+
+        std::fs::remove_file(&link_path).expect("unlink dangling symlink");
+        assert!(
+            catalog.read_handle().probe_record(&digest).is_none(),
+            "an unlinked symlink is declined at supply-catalog probe"
         );
     }
 

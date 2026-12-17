@@ -2522,7 +2522,9 @@ async fn reconcile(
         let led = ledger.lock().expect("announce ledger poisoned");
         led.held
             .iter()
-            .filter(|(_, (_, store_path))| !Path::new(store_path).exists())
+            .filter(|(_, (_, store_path))| {
+                matches!(StorePath::try_exists_at(Path::new(store_path)), Ok(false))
+            })
             .map(|(key, (content_key, _))| (*key, *content_key))
             .collect()
     };
@@ -2870,7 +2872,7 @@ impl Grower for GrowWorker {
         // nix imports them a moment later). A never-materialising path times out -> CLEAN failure.
         let mut materialised = false;
         for _ in 0..self.materialise.max_polls {
-            if Path::new(store_path).exists() {
+            if StorePath::path_exists(Path::new(store_path)) {
                 materialised = true;
                 break;
             }

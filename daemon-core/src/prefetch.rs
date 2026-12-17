@@ -30,7 +30,7 @@
 //! warms it, so Nix's request is a disk-cache hit plus a memo hit.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -176,7 +176,7 @@ impl State {
     async fn prefetch_one(self: &Arc<Self>, hash: &str, name: &str) {
         // A path already valid locally is never requested by Nix: skip it and its subtree.
         let path = self.store_dir.join(name);
-        if tokio::task::spawn_blocking(move || Path::new(&path).exists())
+        if tokio::task::spawn_blocking(move || crate::StorePath::path_exists(&path))
             .await
             .unwrap_or(false)
         {

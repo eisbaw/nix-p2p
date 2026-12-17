@@ -202,10 +202,41 @@ impl StorePath {
         &self.0
     }
 
-    /// Whether the path still exists on disk. `false` after a GC - the signal that
-    /// drops it from availability (materialisation/cleanup).
+    /// Probe whether `path` is present on disk WITHOUT following symlinks
+    /// (`lstat`). A dangling-symlink store object is a legitimate Nix store
+    /// entry that `nix-store --dump` serialises verbatim; `Path::exists()`
+    /// follows symlinks and collapses metadata errors into `false`, which would
+    /// falsely decline or prune valid symlink store objects.
+    ///
+    /// Returns `Ok(true)` when the entry itself exists (including a dangling
+    /// symlink), `Ok(false)` only on `ErrorKind::NotFound`, and `Err(error)`
+    /// for other metadata failures so callers do not confuse transient I/O or
+    /// permission faults with GC removal.
+    pub fn try_exists_at(path: &Path) -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether `path` currently exists as a filesystem entry without following
+    /// symlinks.
+    pub fn path_exists(path: &Path) -> bool {
+        matches!(Self::try_exists_at(path), Ok(true))
+    }
+
+    /// Probe whether this store path exists without following symlinks,
+    /// distinguishing definite `NotFound` absence from other metadata errors.
+    pub fn try_exists(&self) -> std::io::Result<bool> {
+        Self::try_exists_at(&self.0)
+    }
+
+    /// Whether the path still exists on disk (without following symlinks).
+    /// `false` after a GC - the signal that drops it from availability
+    /// (materialisation/cleanup).
     pub fn exists(&self) -> bool {
-        self.0.exists()
+        Self::path_exists(&self.0)
     }
 }
 
@@ -1614,15 +1645,25 @@ impl AvailabilityIndex {
             };
 
             // Materialisation check: a GC'd path is no longer available. Prune the
-            // stale registration lazily. If a concurrent registration won, retry
-            // that new entry instead of returning a stale answer about the old one.
-            if !entry.store_path.exists() {
-                self.drop_if_same(key, &entry)?;
-                let entries = self.entries.lock().expect("entries mutex");
-                if entries.get(key).is_none() {
-                    return Ok(BudgetedHold::Absent);
+            // stale registration lazily only on definite NotFound. If a concurrent
+            // registration or re-materialisation won, retry instead of returning a
+            // stale answer about the old observation.
+            match entry.store_path.try_exists() {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.drop_if_same(key, &entry)?;
+                    let entries = self.entries.lock().expect("entries mutex");
+                    if entries.get(key).is_none() {
+                        return Ok(BudgetedHold::Absent);
+                    }
+                    continue;
                 }
-                continue;
+                Err(error) => {
+                    return Err(AvailabilityError::Dump(DumpError(format!(
+                        "checking store path {} for availability: {error}",
+                        entry.store_path
+                    ))));
+                }
             }
 
             let (derived, freshly_derived) = match self.derive(key, &entry, gate) {
@@ -1731,9 +1772,9 @@ impl AvailabilityIndex {
         let Some(record) = self.supply_catalog.read_handle().probe_record(blake3) else {
             return Ok(None);
         };
-        match std::fs::metadata(&record.store_path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        match StorePath::try_exists_at(&record.store_path) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
             Err(error) => {
                 return Err(AvailabilityError::Dump(DumpError(format!(
                     "checking store path {} for supply: {error}",
@@ -2117,38 +2158,50 @@ impl AvailabilityIndex {
         Ok(())
     }
 
-    /// TASK-297 HIGH-B (self-heal the supply half of reconcile): drop `key`'s registration - and its
-    /// supply-catalog record - IFF its store path has been GC'd since publication. Unlike the
-    /// unconditional [`unregister`](Self::unregister), this is IDENTITY-SAFE against a concurrent
-    /// re-register: the entry is observed under the lock, `exists()` is stat'd OUTSIDE the lock (as
-    /// the read path does, so a stat never blocks the index), and the removal goes through the same
-    /// pointer-identity [`drop_if_same`](Self::drop_if_same) the lazy read-path prune uses - so a path
-    /// re-materialised into a FRESH entry between the observation and here is left alone (its path
-    /// exists, or it is a different `Arc`). This lets the libp2p GC reconcile retire a stale supply
-    /// record on a pure-direct-serve node, which never drives the responder `hold` path that would
-    /// otherwise prune it lazily (without this, such a record persists inert-but-unbounded until
-    /// restart).
+    /// Drop `key`'s registration and its supply-catalog record IFF its store path
+    /// has been GC'd since publication.
+    ///
+    /// Safe against both a concurrent replacement registration (pointer identity)
+    /// and a concurrent same-path re-materialisation/re-registration: the initial
+    /// `lstat` runs outside the lock so normal live paths never stall the index,
+    /// and [`drop_if_same`](Self::drop_if_same) re-checks absence under the lock
+    /// before evicting so a re-materialised path (even when an idempotent
+    /// `register` kept the same `Arc<Entry>`) is never evicted by a stale snapshot.
     pub fn prune_if_gone(&self, key: &NarHashKey) -> Result<(), PersistError> {
+        self.prune_if_gone_with_hook(key, || {})
+    }
+
+    fn prune_if_gone_with_hook(
+        &self,
+        key: &NarHashKey,
+        between_stat_and_drop: impl FnOnce(),
+    ) -> Result<(), PersistError> {
         let observed = {
             let entries = self.entries.lock().expect("entries mutex");
             entries.get(key).map(Arc::clone)
         };
         if let Some(observed) = observed
-            && !observed.store_path.exists()
+            && matches!(observed.store_path.try_exists(), Ok(false))
         {
+            between_stat_and_drop();
             self.drop_if_same(key, &observed)?;
         }
         Ok(())
     }
 
     /// Prune `key` ONLY if its current entry is still the exact `Arc` the caller
-    /// observed (pointer identity), so a concurrent [`register`](Self::register) that
-    /// swapped in a fresh, materialised entry between the observation and here is not
-    /// clobbered. This is the safe lazy-GC prune used by [`hold`](Self::hold).
+    /// observed AND the store path is still absent under the `entries` lock.
+    ///
+    /// Re-checking existence under the lock closes the same-path re-materialisation
+    /// race where Nix re-creates the store path (and an idempotent `register`
+    /// retains the same `Arc<Entry>`) between the unlocked stat and removal.
     fn drop_if_same(&self, key: &NarHashKey, observed: &Arc<Entry>) -> Result<(), PersistError> {
         let mut entries = self.entries.lock().expect("entries mutex");
         match entries.get(key) {
             Some(current) if Arc::ptr_eq(current, observed) => {
+                if !matches!(current.store_path.try_exists(), Ok(false)) {
+                    return Ok(());
+                }
                 entries.remove(key);
                 self.retire_supply_registration(observed);
                 self.persist_locked(&entries)?;
@@ -2606,6 +2659,166 @@ mod tests {
             index.entries.lock().expect("entries").contains_key(&key),
             "prune_if_gone must leave a registration whose store path still exists (a re-materialised \
              path must survive; unconditional unregister would clobber it)"
+        );
+    }
+
+    /// Same-path re-materialisation race: `prune_if_gone` snapshots `Arc<Entry>`
+    /// and observes the path absent; BEFORE `drop_if_same` takes the entries lock,
+    /// Nix re-materialises the SAME store path on disk and `register` runs (which
+    /// is an idempotent no-op retaining the exact same `Arc<Entry>`). Re-checking
+    /// existence under the lock MUST keep both the registration and its live
+    /// supply-catalog record.
+    #[test]
+    fn prune_if_gone_preserves_entry_rematerialised_between_stat_and_removal() {
+        let backing = TempFile::new("prune-rematerialise");
+        let bytes = b"rematerialised store object".to_vec();
+        std::fs::write(&backing.0, &bytes).expect("write initial backing");
+        let key = NarHashKey::from_raw_nar(&bytes);
+        let digest = Blake3Digest::from_raw_nar(&bytes);
+
+        let index = AvailabilityIndex::open(
+            node(),
+            Arc::new(RegularFileNarDumper),
+            Arc::new(NullStore),
+            Arc::new(NullAnnounce),
+        )
+        .expect("open index");
+        index
+            .register(key, StorePath::new(backing.0.clone()))
+            .expect("register");
+        assert!(
+            matches!(index.hold(&key).expect("hold"), HoldAnswer::Have { .. }),
+            "initial hold publishes the supply record"
+        );
+        assert!(index.supply_catalog().probe_record(&digest).is_some());
+
+        // Simulate GC before prune_if_gone stats the path.
+        std::fs::remove_file(&backing.0).expect("simulate GC");
+
+        // Between the unlocked stat (absent) and drop_if_same, Nix re-materialises
+        // the exact same path and re-registers it (retaining the same Arc<Entry>).
+        let mut hook_ran = false;
+        index
+            .prune_if_gone_with_hook(&key, || {
+                hook_ran = true;
+                std::fs::write(&backing.0, &bytes).expect("re-materialise path");
+                index
+                    .register(key, StorePath::new(backing.0.clone()))
+                    .expect("idempotent re-register");
+            })
+            .expect("prune_if_gone completes");
+
+        assert!(
+            hook_ran,
+            "prune_if_gone must have observed the path absent before entering the race window"
+        );
+        assert!(
+            index.entries.lock().expect("entries").contains_key(&key),
+            "re-materialised entry must NOT be evicted by a stale prune_if_gone snapshot"
+        );
+        assert!(
+            index.supply_catalog().probe_record(&digest).is_some(),
+            "live supply-catalog record must NOT be retired when the path re-materialised"
+        );
+
+        // Positive control: a genuinely gone path (not re-materialised) IS pruned.
+        std::fs::remove_file(&backing.0).expect("GC again");
+        index
+            .prune_if_gone(&key)
+            .expect("prune genuinely gone entry");
+        assert!(
+            !index.entries.lock().expect("entries").contains_key(&key),
+            "genuinely absent entry is pruned"
+        );
+        assert!(
+            index.supply_catalog().probe_record(&digest).is_none(),
+            "genuinely absent entry retires its supply record"
+        );
+    }
+
+    /// A dangling-symlink store object is a valid Nix store entry that
+    /// `nix-store --dump` / `nar_dump` serialises verbatim. Existence checks must
+    /// use `symlink_metadata` (lstat) rather than `Path::exists()` (which follows
+    /// symlinks and falsely treats a dangling symlink as missing).
+    #[test]
+    fn dangling_symlink_store_object_is_present_and_servable() {
+        let link_path = std::env::temp_dir().join(format!(
+            "nixp2p-dangling-store-obj-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&link_path);
+        let missing_target = std::env::temp_dir().join("nixp2p-nonexistent-symlink-target-xyz");
+        let _ = std::fs::remove_file(&missing_target);
+
+        std::os::unix::fs::symlink(&missing_target, &link_path).expect("create dangling symlink");
+        // Ground the mutation bite: Path::exists() follows symlinks and returns false.
+        assert!(
+            !link_path.exists(),
+            "precondition: std::path::Path::exists() returns false on a dangling symlink"
+        );
+
+        let store_path = StorePath::new(link_path.clone());
+        assert!(
+            store_path.exists(),
+            "StorePath::exists must treat a dangling symlink store object as present"
+        );
+        assert!(matches!(store_path.try_exists(), Ok(true)));
+
+        let nar = crate::nar_dump::dump(&link_path, crate::nar_dump::IN_PROCESS_MAX_BYTES)
+            .expect("in-process NAR dump serialises a dangling symlink");
+        let key = NarHashKey::from_raw_nar(&nar);
+        let digest = Blake3Digest::from_raw_nar(&nar);
+
+        let index = AvailabilityIndex::open(
+            node(),
+            Arc::new(CommandNarDumper::from_path()),
+            Arc::new(NullStore),
+            Arc::new(NullAnnounce),
+        )
+        .expect("open index");
+        index
+            .register(key, store_path)
+            .expect("register dangling symlink store object");
+
+        match index.hold(&key).expect("hold dangling symlink") {
+            HoldAnswer::Have { blake3, .. } => assert_eq!(blake3, digest),
+            HoldAnswer::Absent => {
+                panic!("dangling symlink store object must answer Have, not Absent")
+            }
+        }
+        index
+            .prune_if_gone(&key)
+            .expect("prune_if_gone on live dangling symlink");
+        assert!(
+            index.entries.lock().expect("entries").contains_key(&key),
+            "prune_if_gone must NOT prune a live dangling-symlink store object"
+        );
+        assert_eq!(
+            index
+                .supply_size_cancellable(&digest, &NeverCancelled)
+                .expect("supply_size_cancellable"),
+            Some(nar.len() as u64),
+            "supply_size_cancellable must NOT treat a dangling symlink as missing"
+        );
+        assert!(
+            index.supply_catalog().probe_record(&digest).is_some(),
+            "supply catalog probe must admit a live dangling-symlink store object"
+        );
+
+        // Once the symlink itself is unlinked (GC), it is absent and pruned.
+        std::fs::remove_file(&link_path).expect("unlink dangling symlink");
+        assert!(
+            index.supply_catalog().probe_record(&digest).is_none(),
+            "unlinked symlink is declined at supply-catalog probe"
+        );
+        index.prune_if_gone(&key).expect("prune unlinked symlink");
+        assert!(
+            !index.entries.lock().expect("entries").contains_key(&key),
+            "unlinked symlink is pruned"
         );
     }
 
