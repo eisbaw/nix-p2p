@@ -34,20 +34,21 @@ async-trait = "0.1"
 # JSON as the draft codec, fail-closed decode. DAEMON-SIDE only (testproxy stays std-only).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# TLS upstream client (TASK-24): front cache.nixos.org over https on the SAME
+# TLS upstream client: front cache.nixos.org over https on the SAME
 # `UpstreamHttp::send` path, preserving verbatim byte forwarding + no
-# auto-decompression. rustls over `ring`
-# (`default-features = false` + `ring` keeps aws-lc-rs OUT of the closure). tokio-rustls wraps the TCP stream BEFORE hyper's http1
+# auto-decompression. rustls uses the `aws_lc_rs` provider (`aws-lc-rs` is
+# already in the workspace closure via `libp2p-quic`, avoiding the deprecated
+# `ring` provider). tokio-rustls wraps the TCP stream BEFORE hyper's http1
 # handshake. webpki-roots supplies the Mozilla public-CA trust anchors as a
 # COMPILED-IN, filesystem-free bundle (deterministic + Nix-sandbox-safe) that
 # reaches the real CDN; `UpstreamHttp::with_root_store` accepts operator/fixture
 # roots for the "configured roots" path. The default rustls WebPkiServerVerifier
 # validates the chain AND the hostname/SNI - there is NO insecure-skip-verify in
-# any production API (AC#3). DAEMON-SIDE and NOT an HTTP-logic crate, so the
-# independence HTTP-stack denylist is unaffected; TASK-22 (testproxy TLS) MUST
-# adopt a DIFFERENT TLS crate so the fixture stays an independent wire witness.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# any production API. DAEMON-SIDE and NOT an HTTP-logic crate, so the
+# independence HTTP-stack denylist is unaffected; testproxy TLS adopts a
+# DIFFERENT TLS crate so the fixture stays an independent wire witness.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 webpki-roots = "1"
 # BLAKE3 of the addressed unit (task-48 freeze): the raw-NAR content identity recipe.
 blake3 = "1"
