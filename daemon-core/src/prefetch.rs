@@ -723,6 +723,106 @@ mod tests {
         String::from_utf8(hash.to_vec()).unwrap()
     }
 
+    #[tokio::test]
+    async fn security_sec29_cancelled_owners_release_all_flights() {
+        let inner = HangingRefs::new(A, vec![]);
+        let source = PrefetchingNarinfoSource::new(inner.clone(), tempfile_dir());
+        let memo = MemoRawServe::new(Arc::new(CountingDecision(AtomicUsize::new(0))));
+        // Poll each owner once until blocked, then drop the future like a
+        // disconnected HTTP client. No timer or scheduling race is needed.
+        let key = StoreHash::new(B);
+        tokio::select! {
+            biased;
+            _ = source.fetch(&key) => panic!("foreground did not block"),
+            () = async { assert!(source.state.inflight.lock().unwrap().contains_key(B)); } => (),
+        }
+        tokio::select! {
+            biased;
+            _ = source.state.fetch_shared(C) => panic!("background did not block"),
+            () = async { assert!(source.state.inflight.lock().unwrap().contains_key(C)); } => (),
+        }
+        tokio::select! {
+            biased;
+            _ = memo.will_serve_raw("sha256:x") => panic!("decision did not block"),
+            () = async { assert!(memo.inflight.lock().unwrap().contains_key("sha256:x")); } => (),
+        }
+        assert_eq!(
+            (
+                source.state.inflight.lock().unwrap().len(),
+                memo.inflight.lock().unwrap().len()
+            ),
+            (0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn security_sec30_leaf_requests_respect_seen_limit() {
+        let source = PrefetchingNarinfoSource::new(HangingRefs::new(A, vec![]), tempfile_dir());
+        source
+            .state
+            .seen
+            .lock()
+            .unwrap()
+            .extend((0..MAX_SEEN).map(store_hash));
+        assert_eq!(source.fetch(&StoreHash::new(A)).await.unwrap().status, 200);
+        assert!(source.state.seen.lock().unwrap().len() <= MAX_SEEN);
+    }
+
+    /// One child per answer never saturates concurrent admission. Bound
+    /// cumulative work even if each answer introduces a new, unseen hash.
+    #[tokio::test]
+    async fn security_sec31_one_root_has_a_finite_prefetch_budget() {
+        struct Chain {
+            requests: AtomicUsize,
+            malformed: bool,
+        }
+        #[async_trait]
+        impl NarinfoSource for Chain {
+            async fn fetch(&self, h: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                let i = self.requests.fetch_add(1, Ordering::Relaxed);
+                let next = store_hash(i + 1);
+                let mut body = if self.malformed {
+                    format!("References: {next}-pkg\n").into_bytes()
+                } else {
+                    let mut body = narinfo(h.as_str(), &[&next]);
+                    body.extend_from_slice(b"Sig: fixture:abc\n");
+                    body
+                };
+                if i > MAX_PREFETCH_TASKS {
+                    body.clear();
+                }
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: crate::body::full(body.into()),
+                    source: None,
+                })
+            }
+        }
+        let mut counts = Vec::new();
+        for malformed in [false, true] {
+            let chain = Arc::new(Chain {
+                requests: AtomicUsize::new(0),
+                malformed,
+            });
+            let source = PrefetchingNarinfoSource::new(chain.clone(), tempfile_dir());
+            source.fetch(&StoreHash::new(store_hash(0))).await.unwrap();
+            // A parent spawns its child before releasing its task permit.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while source.state.tasks.available_permits() != MAX_PREFETCH_TASKS {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            counts.push(chain.requests.load(Ordering::Relaxed));
+        }
+        assert!(
+            (2..=1 + MAX_PREFETCH_TASKS).contains(&counts[0]) && counts[1] == 1,
+            "request counts for a chain and malformed root: {counts:?}"
+        );
+    }
+
     /// A wide narinfo, served again and again, never has more than the ceiling of
     /// prefetch tasks alive, and the fetching ones are capped at the concurrency.
     #[tokio::test]

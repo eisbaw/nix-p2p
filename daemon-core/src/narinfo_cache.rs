@@ -2516,6 +2516,48 @@ NarSize: 40";
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[tokio::test]
+    async fn perf04_inflight_negative_cannot_hide_a_holdings_gain() {
+        struct DelayedMiss {
+            inner: LaterGoodSource,
+            decided: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl NarinfoSource for DelayedMiss {
+            async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                let answer = self.inner.fetch(hash).await?;
+                if answer.status == 404 {
+                    self.decided.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(answer)
+            }
+        }
+        let dir = TempCacheDir::new("inflight-gain");
+        let source = std::sync::Arc::new(DelayedMiss {
+            inner: LaterGoodSource::new(&[VALID_KEY]),
+            decided: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let cache =
+            NarinfoDiskCache::new(dir.path(), source.clone(), std::sync::Arc::new(SystemClock))
+                .unwrap();
+        let key = StoreHash::new(VALID_KEY);
+        let (first, ()) = tokio::join!(cache.fetch(&key), async {
+            source.decided.notified().await;
+            source.inner.publish(VALID_KEY);
+            cache.invalidate_negatives(|hash| hash == VALID_KEY);
+            source.release.notify_one();
+        });
+        first.unwrap();
+        cache.settled().await;
+        let next = cache.fetch(&key).await.unwrap();
+        cache.settled().await;
+        assert_eq!(next.status, 200, "late 404 survived a holdings gain");
+        assert_eq!(source.inner.asked(), 2);
+    }
+
     #[test]
     fn queued_negative_cannot_return_after_a_holdings_gain() {
         let dir = TempCacheDir::new("queued-gain");

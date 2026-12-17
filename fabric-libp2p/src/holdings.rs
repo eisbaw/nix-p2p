@@ -1694,6 +1694,49 @@ mod tests {
     }
 
     #[test]
+    fn perf07_tiny_deltas_preserve_the_unchanged_store_allocation() {
+        let receiver = PeerHoldings::default();
+        let peer = PeerId::random();
+        assert_eq!(receiver.apply(peer, exact_store((0..131_072).collect())), 1);
+        let observer = Arc::new(RecordingObserver::default());
+        receiver.set_store_gain_observer(observer.clone());
+        let store_address = || {
+            let peers = receiver.peers.lock().unwrap();
+            let HoldingsSet::Exact(items) = &peers[&peer].store else {
+                panic!("expected exact store")
+            };
+            assert_eq!(items.len(), 131_072);
+            items.as_ptr()
+        };
+        let original = store_address();
+        for base in 1..=2 {
+            let bytes = HoldingsMessage::Delta {
+                base,
+                generation: base + 1,
+                store_quiet: base == 2,
+                delta: HoldingsDelta {
+                    nar_added: if base == 2 { vec![42] } else { Vec::new() },
+                    ..Default::default()
+                },
+            }
+            .encode();
+            assert_eq!(
+                receiver.apply(peer, HoldingsMessage::decode(&bytes).unwrap()),
+                base + 1
+            );
+            assert_eq!(
+                store_address(),
+                original,
+                "unchanged store was copied at generation {base}"
+            );
+            let peers = receiver.peers.lock().unwrap();
+            assert_eq!(peers[&peer].store_quiet, base == 2);
+            assert_eq!(peers[&peer].nar.contains(42), base == 2);
+        }
+        assert!(observer.gained.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn security_sec20_cancelling_delta_cannot_trigger_global_invalidation() {
         let observer = Arc::new(RecordingObserver::default());
         let receiver = PeerHoldings::default();

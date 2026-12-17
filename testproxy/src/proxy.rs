@@ -994,6 +994,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn security_sec33_unmatched_gap_keys_have_a_byte_budget() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "proxy-gap-budget-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let state = State::new(Config {
+            cache_dir: cache_dir.clone(),
+            ..Config::default()
+        })
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let request = Request {
+            method: "HEAD".into(),
+            target: "/x.narinfo".into(),
+            headers: vec![],
+        };
+        // Each cached metadata object fits the individual upstream body limit.
+        // No NAR requests follow, so all of these URLs are outstanding.
+        let padding = "a".repeat(METADATA_BODY_LIMIT / 2);
+        for i in 0..34 {
+            std::fs::write(
+                cache_dir.join("x.narinfo"),
+                format!("URL: nar/{i}-{padding}.nar\n"),
+            )
+            .unwrap();
+            let response = serve_metadata(
+                &state,
+                &request,
+                Kind::Narinfo,
+                &FaultConfig::default(),
+                &mut stream,
+            );
+            assert_eq!(response.status, 200);
+        }
+        let bytes: usize = state.gaps.lock().unwrap().keys().map(String::len).sum();
+        let _ = std::fs::remove_dir_all(cache_dir);
+        assert!(
+            bytes <= 16 * 1024 * 1024,
+            "retained {bytes} bytes of unmatched URLs"
+        );
+    }
+
+    #[test]
     fn extracts_nar_url() {
         let narinfo = b"StorePath: /nix/store/x\nURL: nar/abc.nar\nNarHash: sha256:0\n";
         assert_eq!(

@@ -190,6 +190,29 @@ mod tests {
     }
 
     #[test]
+    fn security_sec33_history_bounds_long_paths_without_losing_stats() {
+        let mut log = Log::default();
+        let padding = "a".repeat(8192);
+        for i in 0..4096 {
+            let mut r = rec(Kind::Other, true, 404, 3);
+            r.seq = log.next_seq();
+            r.path = format!("/{i}/{padding}");
+            log.push(r);
+        }
+        let retained: usize = log.records().iter().map(|r| r.path.len()).sum();
+        let stats = log.stats();
+        assert_eq!(stats.received_of(Kind::Other), 4096);
+        assert_eq!(stats.upstream_of(Kind::Other), 4096);
+        assert_eq!(stats.bytes_sent, 4096 * 3);
+        assert!(
+            retained <= 16 * 1024 * 1024,
+            "retained {retained} bytes of paths alone"
+        );
+        log.clear();
+        assert_eq!(log.stats().received_of(Kind::Other), 0);
+    }
+
+    #[test]
     fn stats_derive_received_and_upstream_separately() {
         let mut log = Log::default();
         log.push(rec(Kind::Nar, true, 200, 100)); // miss

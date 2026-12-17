@@ -78,6 +78,56 @@ const CHUNKED_NARINFO: &[u8] = b"HTTP/1.1 200 OK\r\n\
      \r\n";
 
 #[test]
+fn security_sec32_passthrough_preserves_a_complete_upstream_miss() {
+    let origin =
+        raw_origin(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmiss");
+    let dir = scratch_cache("passthrough-404");
+    let proxy = spawn_proxy(origin, dir.clone());
+    let response = get(proxy.addr, "/unknown").unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(response.status, Some(404));
+    assert_eq!(response.body, b"miss");
+}
+
+#[test]
+fn security_sec32_refuses_short_error_and_passthrough_bodies() {
+    let origin =
+        raw_origin(b"HTTP/1.1 404 Not Found\r\nContent-Length: 8\r\nConnection: close\r\n\r\nmiss");
+    let dir = scratch_cache("short-errors");
+    let proxy = spawn_proxy(origin, dir.clone());
+    let statuses = ["/unknown", "/x.narinfo"].map(|path| get(proxy.addr, path).unwrap().status);
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(statuses, [Some(502); 2]);
+}
+
+#[test]
+fn security_sec32_refuses_oversized_close_delimited_bodies() {
+    const OVERSIZE: &[u8] = &[b'x'; 1024 * 1024 + 1];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = scratch_cache("oversize-errors");
+    let proxy = spawn_proxy(listener.local_addr().unwrap(), dir.clone());
+    let origin = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let _ = stream.write_all(OVERSIZE);
+        }
+    });
+    let statuses = ["/unknown", "/x.narinfo"].map(|path| get(proxy.addr, path).unwrap().status);
+    origin.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(statuses, [Some(502); 2]);
+}
+
+#[test]
 fn a_chunked_upstream_response_is_refused_and_never_cached() {
     // BITE on the old client: it never looked at Transfer-Encoding, so the chunk
     // framing itself was forwarded to the client (a 200 whose bytes are wrong)

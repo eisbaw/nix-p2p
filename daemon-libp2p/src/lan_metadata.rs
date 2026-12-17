@@ -787,6 +787,8 @@ struct Signed {
 /// inserting a new store hash evicts the least-recently-used entry instead of dropping
 /// the new arrival.
 struct AnswerCache {
+    #[cfg(test)]
+    prune_passes: usize,
     revision: u64,
     limit: usize,
     next_use: u64,
@@ -797,6 +799,8 @@ struct AnswerCache {
 impl AnswerCache {
     fn new(limit: usize) -> Self {
         Self {
+            #[cfg(test)]
+            prune_passes: 0,
             revision: 0,
             limit,
             next_use: 1,
@@ -857,6 +861,10 @@ impl AnswerCache {
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&str, &Signed) -> bool) {
+        #[cfg(test)]
+        {
+            self.prune_passes += 1;
+        }
         self.entries.retain(|hash, (seq, signed)| {
             let kept = keep(hash, signed);
             if !kept {
@@ -4516,6 +4524,74 @@ mod tests {
                 .expect("answers poisoned")
                 .ordered_hashes()
         }
+    }
+
+    #[tokio::test]
+    async fn perf08_absent_hashes_skip_pruning_until_a_real_rescan() {
+        let name = "00000000000000000000000000000000-existing";
+        let fixture = StartupAdmissionFixture::start(
+            111,
+            "prune-unchanged",
+            16,
+            StartupAdmissionPace::DEFAULT,
+            &[(name, b"present", Duration::ZERO, true)],
+        )
+        .await;
+        let source = &fixture.metadata;
+        source.rescan_if_changed().await.unwrap();
+        let path = source.store_dir.join(name);
+        source.remember_answer(
+            &name[..32],
+            &path,
+            NarHashKey::from_raw_nar(b"present"),
+            b"fixture",
+        );
+        let passes = || source.answers.lock().unwrap().prune_passes;
+        let before = passes();
+        let peer = PeerId::random();
+        for i in 1..=8 {
+            assert!(source.produce(peer, &format!("{i:032}")).await.is_none());
+        }
+        let repeated = passes() - before;
+        assert_eq!(source.servable_len(), 1);
+        // A deletion-only scan also has no additions, yet must prune.
+        std::fs::remove_file(path).unwrap();
+        *source.names.scan.lock().await = StoreScan::default();
+        source.rescan_if_changed().await.unwrap();
+        assert_eq!(source.servable_len(), 0);
+        assert_eq!(
+            repeated, 0,
+            "an unchanged directory triggered full answer-cache scans"
+        );
+    }
+
+    #[tokio::test]
+    async fn perf09_oversubscribed_invalid_paths_exhaust_their_retry_budget() {
+        let fixture = StartupAdmissionFixture::start(
+            113,
+            "bounded-invalid-retries",
+            16,
+            StartupAdmissionPace::DEFAULT,
+            &[],
+        )
+        .await;
+        let source = &fixture.metadata;
+        // More than one full tracking table, arriving in ordinary path-info batches.
+        let mut batch: Vec<_> = (0..MAX_ADMISSION_ATTEMPT_ENTRIES + PATH_INFO_BATCH)
+            .map(|i| format!("{i:032}-disappeared"))
+            .collect();
+        for round in 0..=ADMISSION_ATTEMPTS {
+            source.admit_new(batch).await;
+            batch = std::mem::take(&mut *source.pending_admission.lock().unwrap());
+            if round == 0 {
+                assert!(!batch.is_empty(), "transient failures must get a retry");
+            }
+        }
+        assert!(
+            batch.is_empty(),
+            "{} expired names are still queued",
+            batch.len()
+        );
     }
 
     /// Valid store paths already present in the store directory BEFORE `LocalLanMetadata`

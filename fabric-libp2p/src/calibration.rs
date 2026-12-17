@@ -475,6 +475,53 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn security_sec28_rotating_inbound_identities_share_a_serve_budget() {
+        let server = node(246);
+        let _task = server.handle.run_lan_calibration().unwrap();
+        server
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = server.handle.listen_addrs().await.remove(0);
+        // Sequential one-byte requests spend one start each without requiring
+        // dozens of concurrent sockets or transferring 65 MB of filler.
+        tokio::time::timeout(SERVE_ALLOWANCE, async {
+            for i in 0..=MEASURE_STARTS {
+                let client = node(i as u8 + 1);
+                client.handle.dial(address.clone()).await.unwrap();
+                let connection = loop {
+                    if let Some((_, connection)) = client
+                        .handle
+                        .lan_connected_peers()
+                        .into_iter()
+                        .find(|(peer, _)| peer == &server.peer_id)
+                    {
+                        break connection;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                let mut stream = client
+                    .handle
+                    .metadata_control()
+                    .open_stream_on_connection(
+                        server.peer_id,
+                        connection,
+                        client.handle.lan_calibration_protocol().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let served = stream.write_all(&1u32.to_be_bytes()).await.is_ok()
+                    && stream.flush().await.is_ok()
+                    && stream.read_exact(&mut [0u8; 1]).await.is_ok();
+                assert_eq!(served, i < MEASURE_STARTS, "rotating identity #{}", i + 1);
+            }
+        })
+        .await
+        .expect("exercise all identities inside one serve interval");
+    }
+
     #[test]
     fn calibration_is_refused_without_lan_confinement() {
         let rt = tokio::runtime::Runtime::new().unwrap();

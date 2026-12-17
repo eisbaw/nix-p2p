@@ -4050,6 +4050,8 @@ const _: () = assert!(
 
 /// Configuration for one libp2p node.
 pub struct NodeConfig {
+    #[cfg(test)]
+    admission_probe: Option<fn(&mut Behaviour)>,
     /// The 32-byte ed25519 secret that IS this node's identity and record-signing key.
     pub identity_seed: [u8; 32],
     /// The kad/identify protocol suffix scope (in-process tests isolate networks by
@@ -4144,6 +4146,8 @@ impl NodeConfig {
     /// [`DEFAULT_KAD_QUERY_TIMEOUT`].
     pub fn new(identity_seed: [u8; 32]) -> Self {
         NodeConfig {
+            #[cfg(test)]
+            admission_probe: None,
             identity_seed,
             network_scope: "v1".to_string(),
             kad_query_timeout: DEFAULT_KAD_QUERY_TIMEOUT,
@@ -4617,6 +4621,15 @@ impl Node {
             .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
             .build();
 
+        // Drive admission on the actual composed behaviour without opening
+        // sockets or racing the worker. Never run this synthetic swarm.
+        #[cfg(test)]
+        if let Some(probe) = config.admission_probe {
+            let mut swarm = swarm;
+            probe(swarm.behaviour_mut());
+            return Err(NodeError::Build("admission probe finished".into()));
+        }
+
         // TASK-154 F2 (AC#3) — PRODUCTION-PATH fail-fast public-DHT isolation invariant.
         // Assert the kad behaviour THIS node will actually run (`swarm.behaviour().kad`, the
         // object shipped into the worker below, NOT a separately-built helper) advertises the
@@ -4711,6 +4724,77 @@ mod tests {
     use proc_supervisor::TaskSupervisor;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    fn probe_inbound<const ESTABLISH: bool, const SAME_PEER: bool>(behaviour: &mut Behaviour) {
+        use libp2p::swarm::{FromSwarm, NetworkBehaviour, behaviour::ConnectionEstablished};
+        let local: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let repeated = PeerId::random();
+        let mut handlers = Vec::new();
+        let upper = if SAME_PEER { 16 } else { 256 };
+        for i in 0..=upper {
+            let id = ConnectionId::new_unchecked(i + 1);
+            let remote: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", 5000 + i).parse().unwrap();
+            if behaviour
+                .handle_pending_inbound_connection(id, &local, &remote)
+                .is_err()
+            {
+                assert!(i > 0 && !ESTABLISH, "unexpected pending rejection at {i}");
+                return;
+            }
+            if !ESTABLISH {
+                continue;
+            }
+            let peer = if SAME_PEER {
+                repeated
+            } else {
+                PeerId::random()
+            };
+            let Ok(handler) =
+                behaviour.handle_established_inbound_connection(id, peer, &local, &remote)
+            else {
+                assert!(i > 0, "first legitimate peer refused");
+                return;
+            };
+            handlers.push(handler);
+            let endpoint = ConnectedPoint::Listener {
+                local_addr: local.clone(),
+                send_back_addr: remote,
+            };
+            behaviour.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+                peer_id: peer,
+                connection_id: id,
+                endpoint: &endpoint,
+                failed_addresses: &[],
+                other_established: if SAME_PEER { i } else { 0 },
+            }));
+        }
+        panic!(
+            "no rejection after {upper} inbound connections (established={ESTABLISH}, same peer={SAME_PEER})"
+        );
+    }
+
+    fn check_admission(probe: fn(&mut Behaviour)) {
+        let mut config = NodeConfig::new([221; 32]).with_lan_confinement(true);
+        config.admission_probe = Some(probe);
+        assert!(
+            matches!(Node::start(config), Err(NodeError::Build(reason)) if reason == "admission probe finished")
+        );
+    }
+
+    #[tokio::test]
+    async fn security_sec27_pending_handshakes_are_bounded() {
+        check_admission(probe_inbound::<false, false>);
+    }
+
+    #[tokio::test]
+    async fn security_sec27_established_connections_are_bounded() {
+        check_admission(probe_inbound::<true, false>);
+    }
+
+    #[tokio::test]
+    async fn security_sec27_repeated_peer_connections_are_bounded() {
+        check_admission(probe_inbound::<true, true>);
+    }
 
     #[tokio::test]
     async fn security_sec26_metadata_backoff_prunes_disconnected_identities() {
