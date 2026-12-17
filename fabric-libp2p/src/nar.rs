@@ -643,13 +643,6 @@ async fn verified_nar_stream_with_pools(
     )
 }
 
-/// The serve-side exchange deadline used when this node is NOT serving (no [`ServeGate`] to
-/// source `max_serve_duration` from): a slowloris guard so a peer that opens a `/nar/4`
-/// stream and then never sends its request digest - or never reads the `NotHeld` reply -
-/// cannot park a serve task forever. A serving node uses its
-/// [`ServeBudget::max_serve_duration`] instead (see [`serve_stream`]).
-const UNSERVED_STREAM_DEADLINE: Duration = Duration::from_secs(30);
-
 /// Send a fetch REQUEST on an opened outbound stream: the 32-byte content digest followed by
 /// the 1-byte `accept` codec bitmask (which codecs the fetcher can DECODE - raw is mandatory,
 /// TASK-99), flushed. Deliberately does NOT close the write half - the open write half is the
@@ -1728,21 +1721,17 @@ enum AdmittedServe {
     Immediate {
         response: NarResponse,
         reservation: Option<InflightReservation>,
-        gate: Option<Arc<ServeGate>>,
     },
     Process {
-        gate: Arc<ServeGate>,
         source: ReplayableProcessSource,
         reservation: InflightReservation,
     },
 }
 
-/// Serve ONE inbound NAR stream, entirely OFF the swarm poll loop (AC#3): this runs on a
+/// Serve ONE inbound NAR stream, entirely OFF the swarm poll loop: this runs on a
 /// task the accept loop spawned, never touching the swarm, so a large or slow serve never
 /// stalls kad / identify / other transfers. It reads the 32-byte request digest, admits it
-/// through the installed [`ServeGate`] (a `None` gate answers `NotHeld`, but the accept loop never spawns one since TASK-303
-/// HIGH#1 declines it first),
-/// and streams the response:
+/// through the installed [`ServeGate`], and streams the response:
 ///
 ///   * a non-admit ([`Serve::Now`]) or an inline Memory NAR is written straight back;
 ///   * an admitted process source ([`Serve::OffLoop`]) is produced under the gate's
@@ -1751,11 +1740,9 @@ enum AdmittedServe {
 ///     guard held for the whole future so even a drop before the first poll releases the
 ///     reserve.
 ///
-/// EVERY phase is DEADLINE-BOUND so a stalled or non-reading consumer cannot park this task
-/// (nor, for a Process serve, pin its in-flight reservation) indefinitely - the raw-stream
-/// rewrite re-establishes the whole-exchange bound the replaced request-response carrier had
-/// as its single request timeout. The bound is the serving node's
-/// [`ServeBudget::max_serve_duration`], or [`UNSERVED_STREAM_DEADLINE`] when not serving.
+/// EVERY phase is DEADLINE-BOUND by [`ServeBudget::max_serve_duration`] so a stalled or
+/// non-reading consumer cannot park this task (nor, for a Process serve, pin its in-flight
+/// reservation) indefinitely.
 ///
 /// An [`AsyncWrite`] that CHARGES the node-wide serve-side EGRESS (upload-rate) shaper (TASK-299)
 /// the ACTUAL octets it writes, then forwards to the inner writer. Wrapping the single serve
@@ -1826,7 +1813,7 @@ fn dump_store_path_nar(path: &std::path::Path, declared_size: u64) -> io::Result
     peer_fabric::nar_dump::dump(path, declared_size)
 }
 
-pub(crate) async fn serve_stream<S>(stream: S, gate: Option<Arc<ServeGate>>, peer: PeerId)
+pub(crate) async fn serve_stream<S>(stream: S, gate: Arc<ServeGate>, peer: PeerId)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1836,10 +1823,10 @@ where
 /// Test seam for overriding the Bao pools consulted by process-backed pass 1/pass 2 serving.
 /// Memory-backed serving does not acquire from the injected process pool. `peer` is the
 /// authenticated remote [`PeerId`] (post-Noise) the accept loop observed; it keys the
-/// per-peer regenerate amplification budget (TASK-297) at [`ServeGate::admit`].
+/// per-peer regenerate amplification budget at [`ServeGate::admit`].
 async fn serve_stream_with_process_pools<S>(
     stream: S,
-    gate: Option<Arc<ServeGate>>,
+    gate: Arc<ServeGate>,
     peer: PeerId,
     pools: &BaoWorkerPools,
 ) where
@@ -1847,26 +1834,19 @@ async fn serve_stream_with_process_pools<S>(
 {
     let serve_started = tokio::time::Instant::now();
     let (mut read_half, write_half) = stream.split();
-    // TASK-299: wrap the serve write half so the node-wide upload-rate shaper is charged the ACTUAL
+    // Wrap the serve write half so the node-wide upload-rate shaper is charged the ACTUAL
     // compressed-wire octets of EVERY write on EVERY serve path. A gate with no wired upload budget
-    // (test gates, non-serving fabrics) yields `None` — a transparent pass-through.
-    let upload_shaper = gate.as_ref().and_then(|gate| gate.upload_shaper());
+    // (test gates) yields `None` — a transparent pass-through.
+    let upload_shaper = gate.upload_shaper();
     let mut write_half = ShapingWriter::new(write_half, upload_shaper);
 
     // One absolute deadline covers request parsing, both regeneration passes,
     // socket backpressure, COMPLETE, and FIN. It is never renewed per phase.
-    let serve_duration = gate
-        .as_ref()
-        .map(|gate| gate.max_serve_duration())
-        .unwrap_or(UNSERVED_STREAM_DEADLINE);
+    let serve_duration = gate.max_serve_duration();
     let deadline_at = serve_started + serve_duration;
 
-    // The serve-side compression policy (TASK-99): what this node is WILLING to do. A
-    // non-serving node never ships a body, so the default (unused) is fine.
-    let codec_policy = gate
-        .as_ref()
-        .map(|gate| gate.codec_policy())
-        .unwrap_or_default();
+    // The serve-side compression policy: what this node is WILLING to do.
+    let codec_policy = gate.codec_policy();
 
     // The request: 32 digest bytes + 1 `accept` codec bitmask byte (TASK-99), bounded - a
     // peer that opens a stream then stalls (sends a partial request, or nothing) cannot park
@@ -1899,182 +1879,170 @@ async fn serve_stream_with_process_pools<S>(
     // synchronously at admit, so dropping this task at ANY point after admit - including a
     // drop before the first poll - releases the reserve exactly once (`None` for a non-admit,
     // which reserved nothing).
-    let admitted = match gate {
-        None => AdmittedServe::Immediate {
-            response: NarResponse::NotHeld,
-            reservation: None,
-            gate: None,
+    let admitted = match gate.admit(&content) {
+        Serve::Now {
+            response,
+            reservation,
+        } => AdmittedServe::Immediate {
+            response,
+            reservation,
         },
-        Some(gate) => match gate.admit(&content) {
-            Serve::Now {
-                response,
-                reservation,
-            } => AdmittedServe::Immediate {
-                response,
-                reservation,
-                gate: Some(Arc::clone(&gate)),
-            },
-            Serve::OffLoop {
-                plan, reservation, ..
-            } => {
-                // The IN-PROCESS store-path plan (the small-NAR lan-share path): the probe
-                // answered with INERT metadata (the path + the index-verified size), so this
-                // arm is the FIRST point any filesystem production happens - strictly AFTER
-                // `admit_plan` checked the stop / unknown / per-NAR / egress / in-flight
-                // gates. Ordering mirrors the supervised Process path below: codec
-                // negotiation first (a request offering no honourable codec produces and
-                // charges nothing), then the ONE-pass amplification charge, then the walk
-                // itself on a `spawn_blocking` worker. On success the produced bytes re-enter
-                // the Memory write path: the tail below serves them exactly like a resident
-                // NAR (Bao proof + body + counters).
-                let declared_size = plan.declared_size();
-                let store_path = match &plan.source {
-                    NarSource::StorePath { path } => Some(path.clone()),
-                    _ => None,
-                };
-                match store_path {
-                    Some(dump_path) => {
-                        // Codec negotiation BEFORE production, so a hostile accept=0 probe neither
-                        // walks the store nor draws amplification budget. The tail re-negotiates with
-                        // identical inputs; the choice is a pure function of them, so this early
-                        // pass only decides "would it succeed", never changes the wire answer.
-                        if let Err(no_codec) =
-                            negotiate_serve_codec(accept, &codec_policy, declared_size)
-                        {
-                            tracing::debug!(
-                                %content,
-                                %no_codec,
-                                "libp2p serve: declining - no common NAR codec offered"
-                            );
-                            let _ = tokio::time::timeout_at(
-                                deadline_at,
-                                write_response(
-                                    &mut write_half,
-                                    NarResponse::Declined(DeclineReason::NoCommonCodec),
-                                    WireCodec::Raw,
-                                    codec_policy.level,
-                                    &content,
-                                ),
-                            )
-                            .await;
-                            return;
-                        }
-                        // The ONE-pass charge, at the point the work becomes inevitable (charged at
-                        // the walk, never refunded - the peer caused it). Over cap -> coalesced Busy,
-                        // nothing produced.
-                        let over_cap = match gate.serve_in_process_dump_charge(&peer, declared_size)
-                        {
-                            None => false,
-                            Some(charge) => !charge(),
-                        };
-                        if over_cap {
-                            gate.refused_amplification.fetch_add(1, Ordering::Relaxed);
-                            tracing::debug!(
-                                target: "serve_decline",
-                                bound = "amplification",
-                                %content,
-                                %peer,
-                                declared = declared_size,
-                                "libp2p serve: declined an in-process store-path dump - authenticated \
-                                 peer over its per-peer/global amplification budget for this window"
-                            );
-                            let _ = tokio::time::timeout_at(
-                                deadline_at,
-                                write_response(
-                                    &mut write_half,
-                                    NarResponse::Declined(DeclineReason::Busy),
-                                    WireCodec::Raw,
-                                    codec_policy.level,
-                                    &content,
-                                ),
-                            )
-                            .await;
-                            return;
-                        }
-                        // The walk itself, OFF the poll loop and under the absolute deadline. The
-                        // declared size - the index's VERIFIED NarSize - is the serialiser's limit,
-                        // and the exactness check below turns a tree that changed since verification
-                        // into a supply failure instead of wrong bytes on the wire.
-                        match tokio::time::timeout_at(
+        Serve::OffLoop {
+            plan, reservation, ..
+        } => {
+            // The IN-PROCESS store-path plan (the small-NAR lan-share path): the probe
+            // answered with INERT metadata (the path + the index-verified size), so this
+            // arm is the FIRST point any filesystem production happens - strictly AFTER
+            // `admit_plan` checked the stop / unknown / per-NAR / egress / in-flight
+            // gates. Ordering mirrors the supervised Process path below: codec
+            // negotiation first (a request offering no honourable codec produces and
+            // charges nothing), then the ONE-pass amplification charge, then the walk
+            // itself on a `spawn_blocking` worker. On success the produced bytes re-enter
+            // the Memory write path: the tail below serves them exactly like a resident
+            // NAR (Bao proof + body + counters).
+            let declared_size = plan.declared_size();
+            let store_path = match &plan.source {
+                NarSource::StorePath { path } => Some(path.clone()),
+                _ => None,
+            };
+            match store_path {
+                Some(dump_path) => {
+                    // Codec negotiation BEFORE production, so a hostile accept=0 probe neither
+                    // walks the store nor draws amplification budget. The tail re-negotiates with
+                    // identical inputs; the choice is a pure function of them, so this early
+                    // pass only decides "would it succeed", never changes the wire answer.
+                    if let Err(no_codec) =
+                        negotiate_serve_codec(accept, &codec_policy, declared_size)
+                    {
+                        tracing::debug!(
+                            %content,
+                            %no_codec,
+                            "libp2p serve: declining - no common NAR codec offered"
+                        );
+                        let _ = tokio::time::timeout_at(
                             deadline_at,
-                            tokio::task::spawn_blocking(move || {
-                                dump_store_path_nar(&dump_path, declared_size)
-                            }),
+                            write_response(
+                                &mut write_half,
+                                NarResponse::Declined(DeclineReason::NoCommonCodec),
+                                WireCodec::Raw,
+                                codec_policy.level,
+                                &content,
+                            ),
                         )
-                        .await
-                        {
-                            Ok(Ok(Ok(bytes))) if bytes.len() as u64 == declared_size => {
-                                AdmittedServe::Immediate {
-                                    response: NarResponse::Nar(Arc::new(bytes)),
-                                    reservation: Some(reservation),
-                                    gate: Some(Arc::clone(&gate)),
+                        .await;
+                        return;
+                    }
+                    // The ONE-pass charge, at the point the work becomes inevitable (charged at
+                    // the walk, never refunded - the peer caused it). Over cap -> coalesced Busy,
+                    // nothing produced.
+                    let over_cap = match gate.serve_in_process_dump_charge(&peer, declared_size) {
+                        None => false,
+                        Some(charge) => !charge(),
+                    };
+                    if over_cap {
+                        gate.refused_amplification.fetch_add(1, Ordering::Relaxed);
+                        tracing::debug!(
+                            target: "serve_decline",
+                            bound = "amplification",
+                            %content,
+                            %peer,
+                            declared = declared_size,
+                            "libp2p serve: declined an in-process store-path dump - authenticated \
+                             peer over its per-peer/global amplification budget for this window"
+                        );
+                        let _ = tokio::time::timeout_at(
+                            deadline_at,
+                            write_response(
+                                &mut write_half,
+                                NarResponse::Declined(DeclineReason::Busy),
+                                WireCodec::Raw,
+                                codec_policy.level,
+                                &content,
+                            ),
+                        )
+                        .await;
+                        return;
+                    }
+                    // The walk itself, OFF the poll loop and under the absolute deadline. The
+                    // declared size - the index's VERIFIED NarSize - is the serialiser's limit,
+                    // and the exactness check below turns a tree that changed since verification
+                    // into a supply failure instead of wrong bytes on the wire.
+                    match tokio::time::timeout_at(
+                        deadline_at,
+                        tokio::task::spawn_blocking(move || {
+                            dump_store_path_nar(&dump_path, declared_size)
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Ok(bytes))) if bytes.len() as u64 == declared_size => {
+                            AdmittedServe::Immediate {
+                                response: NarResponse::Nar(Arc::new(bytes)),
+                                reservation: Some(reservation),
+                            }
+                        }
+                        outcome => {
+                            // Fail closed: a size disagreement, an I/O error, or a failed worker
+                            // is a supply failure (the charge stays - the walk was caused; the
+                            // reservation releases on return). An EXPIRED deadline cannot write
+                            // a decline either, so it only logs and returns.
+                            match outcome {
+                                Ok(Ok(Ok(bytes))) => tracing::warn!(
+                                    %content,
+                                    declared_size,
+                                    actual = bytes.len(),
+                                    "libp2p serve: store path no longer dumps to its verified size"
+                                ),
+                                Ok(Ok(Err(why))) => tracing::warn!(
+                                    %content,
+                                    %why,
+                                    "libp2p serve: in-process store-path dump failed"
+                                ),
+                                Ok(Err(join)) => tracing::warn!(
+                                    %content,
+                                    %join,
+                                    "libp2p serve: store-path dump worker failed"
+                                ),
+                                Err(_elapsed) => {
+                                    tracing::debug!(
+                                        ?serve_duration,
+                                        %content,
+                                        "libp2p serve: store-path dump exceeded the serve deadline"
+                                    );
+                                    return;
                                 }
                             }
-                            outcome => {
-                                // Fail closed: a size disagreement, an I/O error, or a failed worker
-                                // is a supply failure (the charge stays - the walk was caused; the
-                                // reservation releases on return). An EXPIRED deadline cannot write
-                                // a decline either, so it only logs and returns.
-                                match outcome {
-                                    Ok(Ok(Ok(bytes))) => tracing::warn!(
-                                        %content,
-                                        declared_size,
-                                        actual = bytes.len(),
-                                        "libp2p serve: store path no longer dumps to its verified size"
-                                    ),
-                                    Ok(Ok(Err(why))) => tracing::warn!(
-                                        %content,
-                                        %why,
-                                        "libp2p serve: in-process store-path dump failed"
-                                    ),
-                                    Ok(Err(join)) => tracing::warn!(
-                                        %content,
-                                        %join,
-                                        "libp2p serve: store-path dump worker failed"
-                                    ),
-                                    Err(_elapsed) => {
-                                        tracing::debug!(
-                                            ?serve_duration,
-                                            %content,
-                                            "libp2p serve: store-path dump exceeded the serve deadline"
-                                        );
-                                        return;
-                                    }
-                                }
-                                gate.declined_supply_failed.fetch_add(1, Ordering::Relaxed);
-                                let _ = tokio::time::timeout_at(
-                                    deadline_at,
-                                    write_response(
-                                        &mut write_half,
-                                        NarResponse::Declined(DeclineReason::SupplyFailed),
-                                        WireCodec::Raw,
-                                        codec_policy.level,
-                                        &content,
-                                    ),
-                                )
-                                .await;
-                                return;
-                            }
+                            gate.declined_supply_failed.fetch_add(1, Ordering::Relaxed);
+                            let _ = tokio::time::timeout_at(
+                                deadline_at,
+                                write_response(
+                                    &mut write_half,
+                                    NarResponse::Declined(DeclineReason::SupplyFailed),
+                                    WireCodec::Raw,
+                                    codec_policy.level,
+                                    &content,
+                                ),
+                            )
+                            .await;
+                            return;
                         }
                     }
-                    None => match plan.into_replayable_process() {
-                        Ok(source) => AdmittedServe::Process {
-                            gate,
-                            source,
-                            reservation,
-                        },
-                        Err(why) => {
-                            tracing::error!(%content, %why, "libp2p serve: admitted process plan was not replayable");
-                            return;
-                        }
-                    },
                 }
+                None => match plan.into_replayable_process() {
+                    Ok(source) => AdmittedServe::Process {
+                        source,
+                        reservation,
+                    },
+                    Err(why) => {
+                        tracing::error!(%content, %why, "libp2p serve: admitted process plan was not replayable");
+                        return;
+                    }
+                },
             }
-        },
+        }
     };
 
     if let AdmittedServe::Process {
-        gate,
         source,
         reservation: _reservation,
     } = &admitted
@@ -2370,7 +2338,6 @@ async fn serve_stream_with_process_pools<S>(
     let AdmittedServe::Immediate {
         response,
         reservation: _reservation,
-        gate: immediate_gate,
     } = admitted
     else {
         unreachable!("process serve returned above")
@@ -2421,15 +2388,13 @@ async fn serve_stream_with_process_pools<S>(
     .await
     {
         Ok(Ok(())) => {
-            if served_nar && let Some(gate) = &immediate_gate {
-                gate.admitted.fetch_add(1, Ordering::Relaxed);
-            }
             if served_nar {
+                gate.admitted.fetch_add(1, Ordering::Relaxed);
                 tracing::info!(%content, "libp2p serve: in-memory NAR served");
             }
         }
         Ok(Err(ResponseWriteError::Supply(why))) => {
-            if served_nar && let Some(gate) = &immediate_gate {
+            if served_nar {
                 gate.declined_supply_failed.fetch_add(1, Ordering::Relaxed);
             }
             tracing::warn!(%why, %content, "libp2p serve: admitted memory supply failed before clean response");
@@ -3264,16 +3229,17 @@ impl ServeGate {
     /// gate is installed but carries no `max_concurrent_serves` (every Memory-only test gate). That
     /// spawns with no permit, bounded by the in-flight-byte ceiling + Bao pool, exactly as before — a
     /// production serving gate always has the count ceiling wired ([`Libp2pServer::set_serve_concurrency`]).
-    pub(crate) fn admit_accepted_stream(gate: &Option<Arc<ServeGate>>) -> StreamAdmission {
+    pub(crate) fn admit_accepted_stream(gate: Option<Arc<ServeGate>>) -> StreamAdmission {
         match gate {
             // No serve gate installed: fail CLOSED (decline + drop), never spawn an unbounded serve
-            // task the profile count ceiling cannot bound (HIGH#1).
+            // task the profile count ceiling cannot bound.
             None => StreamAdmission::Decline {
                 cause: DeclineCause::NoServeGate,
             },
             Some(gate) => match gate.try_acquire_serve_count() {
-                ServeCountAcquire::Unbounded => StreamAdmission::Spawn { permit: None },
+                ServeCountAcquire::Unbounded => StreamAdmission::Spawn { gate, permit: None },
                 ServeCountAcquire::Admitted(permit) => StreamAdmission::Spawn {
+                    gate,
                     permit: Some(permit),
                 },
                 ServeCountAcquire::Full => StreamAdmission::Decline {
@@ -3611,9 +3577,12 @@ impl Drop for ServeCountPermit {
 /// The accept-loop admission decision for ONE inbound /nar stream (TASK-303), computed BEFORE the
 /// per-stream serve task is spawned. Returned by [`ServeGate::admit_accepted_stream`].
 pub(crate) enum StreamAdmission {
-    /// Spawn the per-stream serve task, moving `permit` (the count reservation, `None` when no
-    /// count ceiling is wired) into it so the slot is held through the serve.
-    Spawn { permit: Option<ServeCountPermit> },
+    /// Spawn the per-stream serve task against `gate`, moving `permit` (the count reservation,
+    /// `None` when no count ceiling is wired) into it so the slot is held through the serve.
+    Spawn {
+        gate: Arc<ServeGate>,
+        permit: Option<ServeCountPermit>,
+    },
     /// DROP this accepted stream rather than spawn a serve task. Two causes, both fail-closed: the
     /// concurrent-serve COUNT ceiling is already full (a peer flooding pre-admission streams cannot
     /// exceed the operator-declared `n`), OR no serve gate is installed yet (HIGH#1 — the count
@@ -4514,13 +4483,8 @@ mod tests {
         let task_gate = Arc::clone(&gate);
         let task_pools = Arc::clone(&pools);
         let serve = tokio::spawn(async move {
-            serve_stream_with_process_pools(
-                mock,
-                Some(task_gate),
-                test_peer(),
-                task_pools.as_ref(),
-            )
-            .await;
+            serve_stream_with_process_pools(mock, task_gate, test_peer(), task_pools.as_ref())
+                .await;
         });
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -5162,7 +5126,7 @@ mod tests {
 
         let success = RequestThenCapture::new(&content, 0);
         let success_wire = Arc::clone(&success.written);
-        serve_stream(success, Some(Arc::clone(&gate)), test_peer()).await;
+        serve_stream(success, Arc::clone(&gate), test_peer()).await;
         assert_eq!(
             success_wire.lock().unwrap().as_slice(),
             [STATUS_DECLINED, DeclineReason::NoCommonCodec.wire()],
@@ -5173,7 +5137,7 @@ mod tests {
         assert_eq!(supervisor.process_jobs().active_len(), 0);
 
         let failed = RequestThenCapture::new(&content, 0).with_write_failure();
-        serve_stream(failed, Some(Arc::clone(&gate)), test_peer()).await;
+        serve_stream(failed, Arc::clone(&gate), test_peer()).await;
         assert_eq!(
             gate.counters(),
             ServeCounters::default(),
@@ -5221,7 +5185,7 @@ mod tests {
         // accept=0 -> NoCommonCodec BEFORE the spawn -> the amplification budget is NOT consulted.
         let no_codec = RequestThenCapture::new(&content, 0);
         let no_codec_wire = Arc::clone(&no_codec.written);
-        serve_stream(no_codec, Some(Arc::clone(&gate)), test_peer()).await;
+        serve_stream(no_codec, Arc::clone(&gate), test_peer()).await;
         assert_eq!(
             no_codec_wire.lock().unwrap().as_slice(),
             [STATUS_DECLINED, DeclineReason::NoCommonCodec.wire()],
@@ -5236,7 +5200,7 @@ mod tests {
         // Control: a negotiable request REACHES the spawn and is charged exactly once for both passes -
         // even though the nonexistent program then fails to start. The charge is at spawn, NEVER refunded.
         let raw = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
-        serve_stream(raw, Some(Arc::clone(&gate)), test_peer()).await;
+        serve_stream(raw, Arc::clone(&gate), test_peer()).await;
         assert_eq!(
             admission.charges(),
             1,
@@ -5288,7 +5252,7 @@ mod tests {
         );
 
         let raw = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
-        serve_stream(raw, Some(Arc::clone(&gate)), test_peer()).await;
+        serve_stream(raw, Arc::clone(&gate), test_peer()).await;
         assert_eq!(
             admission.charges(),
             1,
@@ -5366,7 +5330,7 @@ mod tests {
 
         let request = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
         let wire = Arc::clone(&request.written);
-        serve_stream(request, Some(Arc::clone(&gate)), test_peer()).await;
+        serve_stream(request, Arc::clone(&gate), test_peer()).await;
         assert_eq!(
             wire.lock().unwrap().as_slice(),
             [STATUS_DECLINED, DeclineReason::Busy.wire()],
@@ -5417,7 +5381,7 @@ mod tests {
 
         let request = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
         let wire = Arc::clone(&request.written);
-        serve_stream(request, Some(Arc::clone(&gate)), test_peer()).await;
+        serve_stream(request, Arc::clone(&gate), test_peer()).await;
         let wire = wire.lock().unwrap().clone();
         assert_eq!(
             wire[0], STATUS_NAR,
@@ -5473,7 +5437,7 @@ mod tests {
 
         let request = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
         let wire = Arc::clone(&request.written);
-        serve_stream(request, Some(Arc::clone(&gate)), test_peer()).await;
+        serve_stream(request, Arc::clone(&gate), test_peer()).await;
         assert_eq!(
             wire.lock().unwrap().as_slice(),
             [STATUS_DECLINED, DeclineReason::SupplyFailed.wire()],
@@ -5516,7 +5480,7 @@ mod tests {
 
         let request = RequestThenCapture::new(&content, 0);
         let wire = Arc::clone(&request.written);
-        serve_stream(request, Some(Arc::clone(&gate)), test_peer()).await;
+        serve_stream(request, Arc::clone(&gate), test_peer()).await;
         assert_eq!(
             wire.lock().unwrap().as_slice(),
             [STATUS_DECLINED, DeclineReason::NoCommonCodec.wire()]
@@ -5734,7 +5698,7 @@ mod tests {
         let serve_started = std::time::Instant::now();
         tokio::time::timeout(
             TWO_PASS_SERVE_WAIT,
-            serve_stream(mock, Some(Arc::clone(&gate)), test_peer()),
+            serve_stream(mock, Arc::clone(&gate), test_peer()),
         )
         .await
         .expect(
@@ -6324,11 +6288,7 @@ mod tests {
         let blocked = Arc::clone(&mock.write_blocked);
         let written = Arc::clone(&mock.written);
         let started = std::time::Instant::now();
-        let serve = tokio::spawn(serve_stream(
-            mock,
-            Some(Arc::clone(&fixture.gate)),
-            test_peer(),
-        ));
+        let serve = tokio::spawn(serve_stream(mock, Arc::clone(&fixture.gate), test_peer()));
         let (pass2_pid, pass2_grandchild) = observe_backpressured_pass2(&fixture, &blocked).await;
         let backpressured_after = started.elapsed();
         assert!(
@@ -6370,11 +6330,7 @@ mod tests {
             .outboard_size() as usize;
         let mock = RequestThenBudgetedWrite::new(&fixture.content, 10 + proof_bytes + (64 * 1024));
         let blocked = Arc::clone(&mock.write_blocked);
-        let serve = tokio::spawn(serve_stream(
-            mock,
-            Some(Arc::clone(&fixture.gate)),
-            test_peer(),
-        ));
+        let serve = tokio::spawn(serve_stream(mock, Arc::clone(&fixture.gate), test_peer()));
         let (pass2_pid, pass2_grandchild) = observe_backpressured_pass2(&fixture, &blocked).await;
         serve.abort();
         let _ = serve.await;
@@ -6420,7 +6376,7 @@ mod tests {
         ));
         let serve = tokio::spawn(serve_stream(
             RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW),
-            Some(Arc::clone(&gate)),
+            Arc::clone(&gate),
             test_peer(),
         ));
         let (pid, grandchild) = tokio::time::timeout(Duration::from_secs(3), async {
@@ -6465,7 +6421,7 @@ mod tests {
         ));
         let mock = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
         let wire = Arc::clone(&mock.written);
-        serve_stream(mock, Some(Arc::clone(&wrong_root_gate)), test_peer()).await;
+        serve_stream(mock, Arc::clone(&wrong_root_gate), test_peer()).await;
         assert!(
             wire.lock().unwrap().is_empty(),
             "memory root mismatch must fail before STATUS_NAR"
@@ -6486,7 +6442,7 @@ mod tests {
         let write_failure_gate = Arc::new(memory_gate(Arc::new(MemoryNarSupplier::new([honest]))));
         let mock =
             RequestThenCapture::new(&honest_content, peer_fabric::ACCEPT_RAW).with_write_failure();
-        serve_stream(mock, Some(Arc::clone(&write_failure_gate)), test_peer()).await;
+        serve_stream(mock, Arc::clone(&write_failure_gate), test_peer()).await;
         let counters = write_failure_gate.counters();
         assert_eq!(
             counters.admitted, 0,
@@ -6509,7 +6465,7 @@ mod tests {
             let mock = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
             let wire = Arc::clone(&mock.written);
 
-            serve_stream(mock, Some(Arc::clone(&gate)), test_peer()).await;
+            serve_stream(mock, Arc::clone(&gate), test_peer()).await;
 
             assert_eq!(
                 wire.lock().unwrap().as_slice(),
@@ -6541,7 +6497,7 @@ mod tests {
         let wire = Arc::clone(&mock.written);
         tokio::time::timeout(
             Duration::from_secs(5),
-            serve_stream(mock, Some(Arc::clone(&gate)), test_peer()),
+            serve_stream(mock, Arc::clone(&gate), test_peer()),
         )
         .await
         .expect("serve completes");
@@ -6581,7 +6537,7 @@ mod tests {
         let wire = Arc::clone(&mock.written);
         tokio::time::timeout(
             Duration::from_secs(5),
-            serve_stream(mock, Some(Arc::clone(&gate)), test_peer()),
+            serve_stream(mock, Arc::clone(&gate), test_peer()),
         )
         .await
         .expect("serve completes");
@@ -6613,7 +6569,7 @@ mod tests {
         let wire = Arc::clone(&mock.written);
         tokio::time::timeout(
             Duration::from_secs(5),
-            serve_stream(mock, Some(Arc::clone(&gate)), test_peer()),
+            serve_stream(mock, Arc::clone(&gate), test_peer()),
         )
         .await
         .expect("serve completes");
@@ -6810,7 +6766,7 @@ mod tests {
             accept: ACCEPT_RAW_AND_ZSTD,
             read_pos: 0,
         };
-        let serve = tokio::spawn(serve_stream(mock, Some(Arc::clone(&gate)), test_peer()));
+        let serve = tokio::spawn(serve_stream(mock, Arc::clone(&gate), test_peer()));
 
         // Must TERMINATE within a small multiple of the deadline (not hang), and the in-flight
         // reservation must be released - proof the non-reading consumer did not pin it.
@@ -6840,7 +6796,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(2),
-            serve_stream(mock, Some(Arc::clone(&gate)), test_peer()),
+            serve_stream(mock, Arc::clone(&gate), test_peer()),
         )
         .await
         .expect("no-common-codec decline returns at its absolute response deadline");
@@ -6885,7 +6841,7 @@ mod tests {
             accept: ACCEPT_RAW_AND_ZSTD,
             read_pos: 0,
         };
-        let serve1 = tokio::spawn(serve_stream(mock, Some(Arc::clone(&gate)), test_peer()));
+        let serve1 = tokio::spawn(serve_stream(mock, Arc::clone(&gate), test_peer()));
 
         // OBSERVE the reservation charged while #1 is blocked on its write.
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -6966,7 +6922,7 @@ mod tests {
         let wire = Arc::clone(&mock.written);
         tokio::time::timeout(
             Duration::from_secs(10),
-            serve_stream(mock, Some(Arc::clone(&gate)), test_peer()),
+            serve_stream(mock, Arc::clone(&gate), test_peer()),
         )
         .await
         .expect("serve completes");
@@ -7026,7 +6982,7 @@ mod tests {
             accept: ACCEPT_RAW_AND_ZSTD,
             read_pos: 0,
         };
-        let serve = tokio::spawn(serve_stream(mock, Some(Arc::clone(&gate)), test_peer()));
+        let serve = tokio::spawn(serve_stream(mock, Arc::clone(&gate), test_peer()));
         tokio::time::timeout(Duration::from_secs(5), serve)
             .await
             .expect("serve_stream must terminate within the serve deadline, not hang")

@@ -566,7 +566,7 @@ fn check_serve(
     let finished = rt.block_on(async {
         tokio::time::timeout(
             timing.serve_deadline + timing.hang,
-            serve_stream(socket, Some(Arc::clone(gate)), peer),
+            serve_stream(socket, Arc::clone(gate), peer),
         )
         .await
     });

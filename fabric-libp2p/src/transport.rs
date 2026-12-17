@@ -513,6 +513,26 @@ impl LegacyIrohTagLibp2pAdapter {
     pub(crate) fn new(native: Arc<Libp2pTransport>) -> Self {
         Self { native }
     }
+
+    fn translate_offer(offer: &TransportOffer) -> Result<TransportOffer, TransferError> {
+        let node = match offer {
+            TransportOffer::Iroh { node } => *node,
+            other => {
+                return Err(TransferError::WrongOffer {
+                    expected: TransportTag::Iroh,
+                    got: other.tag(),
+                });
+            }
+        };
+        tracing::debug!(
+            provider = %node,
+            "fabric-libp2p: reading legacy Iroh-tag provider record through the rollout-only libp2p adapter"
+        );
+        Ok(TransportOffer::Libp2p {
+            node,
+            relay_hints: RelayHints::empty(),
+        })
+    }
 }
 
 #[async_trait]
@@ -530,36 +550,39 @@ impl NarTransfer for LegacyIrohTagLibp2pAdapter {
         expected_size: Option<u64>,
         envelope: &SafetyEnvelope,
     ) -> Result<Vec<u8>, TransferError> {
-        let node = match offer {
-            TransportOffer::Iroh { node } => *node,
-            other => {
-                return Err(TransferError::WrongOffer {
-                    expected: TransportTag::Iroh,
-                    got: other.tag(),
-                });
-            }
-        };
-        tracing::debug!(
-            provider = %node,
-            "fabric-libp2p: reading legacy Iroh-tag provider record through the rollout-only libp2p adapter"
-        );
+        let translated = Self::translate_offer(offer)?;
         self.native
-            .fetch(
-                content,
-                &TransportOffer::Libp2p {
-                    node,
-                    relay_hints: RelayHints::empty(),
-                },
-                expected_size,
-                envelope,
-            )
+            .fetch(content, &translated, expected_size, envelope)
+            .await
+    }
+
+    async fn fetch_stream(
+        &self,
+        content: &Blake3Digest,
+        offer: &TransportOffer,
+        expected_size: Option<u64>,
+        envelope: &SafetyEnvelope,
+    ) -> Result<NarStream, TransferError> {
+        let translated = Self::translate_offer(offer)?;
+        self.native
+            .fetch_stream(content, &translated, expected_size, envelope)
             .await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    use peer_fabric::{PeerFabric, ServeBudget};
+    use proc_supervisor::TaskSupervisor;
+
     use super::*;
+    use crate::fabric::Libp2pFabric;
+    use crate::nar::{CatalogNarSupplier, CatalogProbe, ProbedSource, ProbedSupply, ServeGate};
+    use crate::swarm::NodeConfig;
 
     #[test]
     fn raw_nars_only_on_a_low_rtt_lan() {
@@ -570,5 +593,287 @@ mod tests {
             offer_zstd(Some(Duration::from_millis(20))),
             "WireGuard-like"
         );
+    }
+
+    struct BlockingPass2Probe {
+        content: Blake3Digest,
+        body: PathBuf,
+        counter: PathBuf,
+        pass2_ready: PathBuf,
+        pass2_release: PathBuf,
+    }
+
+    impl CatalogProbe for BlockingPass2Probe {
+        fn probe(&self, content: &Blake3Digest) -> Option<ProbedSupply> {
+            (content == &self.content).then(|| {
+                let script = "n=$(cat \"$1\" 2>/dev/null || printf 0); n=$((n + 1)); \
+                     printf %s \"$n\" > \"$1\"; \
+                     if [ \"$n\" -eq 1 ]; then cat \"$2\"; exit $?; fi; \
+                     head -c 65536 \"$2\"; : > \"$3\"; \
+                     while [ ! -e \"$4\" ]; do sleep 0.01; done; \
+                     tail -c +65537 \"$2\"";
+                ProbedSupply {
+                    declared_size: std::fs::metadata(&self.body)
+                        .expect("test NAR exists")
+                        .len(),
+                    source: ProbedSource::Process {
+                        program: PathBuf::from("sh"),
+                        args: vec![
+                            OsString::from("-c"),
+                            OsString::from(script),
+                            OsString::from("compat-stream-probe"),
+                            self.counter.clone().into_os_string(),
+                            self.body.clone().into_os_string(),
+                            self.pass2_ready.clone().into_os_string(),
+                            self.pass2_release.clone().into_os_string(),
+                        ],
+                    },
+                }
+            })
+        }
+    }
+
+    struct TempTestFiles(Vec<PathBuf>);
+
+    impl Drop for TempTestFiles {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn test_file_path(stem: &str, nonce: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("nix-p2p-compat-stream-{stem}-{nonce}"))
+    }
+
+    async fn listen_loopback(fabric: &Libp2pFabric) -> libp2p::Multiaddr {
+        fabric
+            .handle()
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .expect("listen bound");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(addr) = fabric.handle().listen_addrs().await.into_iter().next() {
+                return addr;
+            }
+            assert!(Instant::now() < deadline, "no listen address bound in time");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The compatibility fallback adapter must delegate `fetch_stream` to the native streaming
+    /// transport rather than falling back to the trait default (`NarStream::from_collected`),
+    /// so the first authenticated leaf reaches the consumer before the provider finishes the
+    /// transfer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn legacy_iroh_tag_adapter_streams_first_leaf_before_transfer_completes() {
+        let body = (0..((64 * 1024) + 37))
+            .map(|index| (index as u8).wrapping_mul(31))
+            .collect::<Vec<_>>();
+        let content = Blake3Digest::from_raw_nar(&body);
+        let nonce = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        );
+        let body_path = test_file_path("body", &nonce);
+        let counter = test_file_path("counter", &nonce);
+        let pass2_ready = test_file_path("pass2-ready", &nonce);
+        let pass2_release = test_file_path("pass2-release", &nonce);
+        let _cleanup = TempTestFiles(vec![
+            body_path.clone(),
+            counter.clone(),
+            pass2_ready.clone(),
+            pass2_release.clone(),
+        ]);
+        std::fs::write(&body_path, &body).expect("write test NAR");
+
+        let scope = format!("compat-stream-{nonce}");
+        let bootstrap = Libp2pFabric::start(
+            NodeConfig::new([0x31; 32])
+                .with_network_scope(scope.clone())
+                .with_relay_server(false),
+        )
+        .expect("start bootstrap fabric");
+        let boot_addr = listen_loopback(&bootstrap).await;
+        let boot_peer = bootstrap.peer_id();
+
+        let provider = Libp2pFabric::start(
+            NodeConfig::new([0x32; 32])
+                .with_network_scope(scope.clone())
+                .with_relay_server(false),
+        )
+        .expect("start provider fabric");
+        let _provider_addr = listen_loopback(&provider).await;
+
+        let consumer = Libp2pFabric::start(
+            NodeConfig::new([0x33; 32])
+                .with_network_scope(scope)
+                .with_relay_server(false),
+        )
+        .expect("start consumer fabric");
+        let _consumer_addr = listen_loopback(&consumer).await;
+
+        let supervisor = TaskSupervisor::new();
+        let supplier = Arc::new(CatalogNarSupplier::new(
+            BlockingPass2Probe {
+                content,
+                body: body_path.clone(),
+                counter: counter.clone(),
+                pass2_ready: pass2_ready.clone(),
+                pass2_release: pass2_release.clone(),
+            },
+            "unused-helper",
+        ));
+        let gate = Arc::new(
+            ServeGate::new(
+                ServeBudget {
+                    max_nar_bytes_uncompressed_nar: 1 << 20,
+                    max_inflight_bytes_uncompressed_nar: 1 << 20,
+                    max_serve_duration: Duration::from_secs(15),
+                },
+                supplier,
+                supervisor.handle(),
+            )
+            // Force the two-pass streaming path so pass 2 pauses after the first 64 KiB leaf.
+            .with_inline_pass1_buffer_max(None),
+        );
+        provider.handle().install_serve(gate).await;
+
+        for fabric in [&provider, &consumer] {
+            fabric
+                .handle()
+                .add_address(boot_peer, boot_addr.clone())
+                .await;
+            fabric
+                .handle()
+                .dial(boot_addr.clone())
+                .await
+                .expect("dial bootstrap");
+            let _ = fabric.handle().bootstrap().await;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while fabric.handle().routing_peers().await < 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "routing table did not reach bootstrap peer in time"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        let legacy_reader = consumer
+            .transfer(TransportTag::Iroh)
+            .expect("compatibility fallback adapter registered on Libp2pFabric");
+        assert_eq!(legacy_reader.tag(), TransportTag::Iroh);
+
+        let envelope = SafetyEnvelope {
+            dial_timeout: Duration::from_secs(5),
+            body_idle_timeout: Duration::from_secs(5),
+            total_timeout: Duration::from_secs(15),
+        };
+
+        // Wrong offer tag is rejected cleanly before dialing.
+        let wrong = legacy_reader
+            .fetch_stream(
+                &content,
+                &TransportOffer::libp2p(provider.node_id()),
+                Some(body.len() as u64),
+                &envelope,
+            )
+            .await;
+        assert!(
+            matches!(
+                wrong,
+                Err(TransferError::WrongOffer {
+                    expected: TransportTag::Iroh,
+                    got: TransportTag::Libp2p,
+                })
+            ),
+            "expected WrongOffer for Libp2p offer on compat adapter, got {wrong:?}"
+        );
+
+        // Wait until the consumer's DHT peer-routing can resolve the provider.
+        let locator = consumer.node_locator().expect("locator present");
+        let locate_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if matches!(
+                locator
+                    .locate(
+                        &provider.node_id(),
+                        &peer_fabric::ResolutionPolicy::PublicInfrastructure
+                    )
+                    .await,
+                Lookup::Found(_)
+            ) {
+                break;
+            }
+            assert!(
+                Instant::now() < locate_deadline,
+                "consumer never located provider through bootstrap DHT"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let offer = TransportOffer::Iroh {
+            node: provider.node_id(),
+        };
+
+        // Opening the stream and receiving the first authenticated 64 KiB leaf must succeed
+        // BEFORE `pass2_release` exists. Without `LegacyIrohTagLibp2pAdapter::fetch_stream`,
+        // the trait default collects the entire NAR and deadlocks here until timeout.
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            legacy_reader.fetch_stream(&content, &offer, Some(body.len() as u64), &envelope),
+        )
+        .await
+        .expect("compat fetch_stream must return headers before pass 2 completes")
+        .expect("compat fetch_stream header phase succeeds");
+        assert_eq!(stream.declared_size(), body.len() as u64);
+
+        let first_leaf = tokio::time::timeout(Duration::from_secs(5), stream.next_chunk())
+            .await
+            .expect("first authenticated leaf must arrive before pass-2 EOF is released")
+            .expect("stream yields a first leaf")
+            .expect("first leaf authenticates cleanly");
+        assert_eq!(&first_leaf[..], &body[..64 * 1024]);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !pass2_ready.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("provider reached the intentional pass-2 pause");
+        assert!(
+            !pass2_release.exists(),
+            "first authenticated leaf reached consumer before pass-2 tail/EOF was released"
+        );
+
+        std::fs::write(&pass2_release, []).expect("release pass 2");
+        let mut received = first_leaf.to_vec();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), stream.next_chunk())
+            .await
+            .expect("remaining chunks arrive promptly after pass-2 release")
+        {
+            received.extend_from_slice(&chunk.expect("chunk authenticates cleanly"));
+        }
+        assert_eq!(received, body);
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().trim(),
+            "2",
+            "two-pass streaming path executed"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while supervisor.process_jobs().active_len() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("supervised child exits cleanly");
     }
 }

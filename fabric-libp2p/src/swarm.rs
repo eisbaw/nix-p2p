@@ -3509,17 +3509,15 @@ fn lan_serve_permitted(
 ///   1. the TASK-280 #2 LAN-confinement serve gate — an item is dropped unless `lan_serve_permitted`
 ///      admits its exact `(PeerId, ConnectionId)`. Deleting the `if !lan_serve_permitted` guard makes a
 ///      non-LAN item reach `serve`, which `accept_loop_serves_only_lan_provenance_connections` reddens.
-///   2. the TASK-303 concurrent-serve COUNT gate — the CURRENT gate is snapshotted (`snapshot_gate`)
-///      and [`ServeGate::admit_accepted_stream`] acquires a count permit BEFORE the item is handed to
-///      `serve` (which spawns the per-stream task). A full ceiling DROPS the item (declined
-///      pre-admission, not spawned); the permit rides into `serve` and is held through the whole serve,
-///      so the operator-declared `n` bounds pre-admission accepted streams, not just admitted serves.
-///      Deleting the count gate (always `Spawn`) lets the `n+1`th accepted stream reach `serve`, which
-///      `accept_loop_count_gate_bounds_pre_admission_streams` reddens. A MISSING gate (`snapshot_gate`
-///      returns `None`, e.g. the listener-open-before-gate-install window) FAILS CLOSED — the stream is
-///      declined, never spawned unbounded (HIGH#1); `accept_loop_missing_gate_fails_closed_declines_all_streams`
-///      reddens if `None` reverts to a spawn.
-async fn accept_loop_core<St, T, G, F>(
+///   2. the concurrent-serve COUNT gate — the CURRENT gate is snapshotted (`snapshot_gate`),
+///      [`ServeGate::admit_accepted_stream`] acquires a count permit BEFORE spawning, and
+///      `accept_loop_core` itself hands the permit and the `serve` future to
+///      [`spawn_serve_holding_permit`]. Keeping the permit hold here means `run_accept_loop` never
+///      handles the permit directly (one rule in one place), and any test driving `accept_loop_core`
+///      exercises the exact production spawn path. A full ceiling DROPS the item (declined
+///      pre-admission, not spawned); a MISSING gate (`snapshot_gate` returns `None`, e.g. the
+///      listener-open-before-gate-install window) FAILS CLOSED — declined, never spawned unbounded.
+async fn accept_loop_core<St, T, G, F, Fut>(
     mut incoming: St,
     lan_serve_conns: Option<LanServeConns>,
     mut snapshot_gate: G,
@@ -3527,12 +3525,13 @@ async fn accept_loop_core<St, T, G, F>(
 ) where
     St: futures::Stream<Item = (PeerId, ConnectionId, T)> + Unpin,
     G: FnMut() -> Option<Arc<ServeGate>>,
-    F: FnMut(PeerId, ConnectionId, T, Option<Arc<ServeGate>>, Option<nar::ServeCountPermit>),
+    F: FnMut(PeerId, ConnectionId, T, Arc<ServeGate>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     while let Some((peer, connection, item)) = incoming.next().await {
-        // LAN-confinement serve gate (TASK-280 mitigation #2): see `lan_serve_permitted`. The gate
-        // keys on the EXACT connection the stream arrived on, so a non-LAN connection of an otherwise
-        // LAN-connected peer is refused.
+        // LAN-confinement serve gate: see `lan_serve_permitted`. The gate keys on the EXACT
+        // connection the stream arrived on, so a non-LAN connection of an otherwise LAN-connected
+        // peer is refused.
         if !lan_serve_permitted(&lan_serve_conns, &peer, connection) {
             tracing::warn!(
                 %peer,
@@ -3543,13 +3542,18 @@ async fn accept_loop_core<St, T, G, F>(
             drop(item);
             continue;
         }
-        // TASK-303 concurrent-serve COUNT gate: snapshot the CURRENT serve gate and acquire a count
+        // Concurrent-serve COUNT gate: snapshot the CURRENT serve gate and acquire a count
         // permit BEFORE spawning the per-stream serve task. A full ceiling declines the accepted
         // stream (dropped, not spawned), so a peer that opens streams but never sends an admissible
         // request cannot create more than `n` pre-admission serve tasks.
         let gate = snapshot_gate();
-        match ServeGate::admit_accepted_stream(&gate) {
-            nar::StreamAdmission::Spawn { permit } => serve(peer, connection, item, gate, permit),
+        match ServeGate::admit_accepted_stream(gate) {
+            nar::StreamAdmission::Spawn { gate, permit } => {
+                // Bound to a name (not `let _`) so it is not a bare discarded future
+                // (`clippy::let_underscore_future`); dropping a `JoinHandle` detaches the task.
+                let _detached =
+                    spawn_serve_holding_permit(permit, serve(peer, connection, item, gate));
+            }
             nar::StreamAdmission::Decline {
                 cause: nar::DeclineCause::CeilingFull,
             } => {
@@ -3561,8 +3565,8 @@ async fn accept_loop_core<St, T, G, F>(
                 );
                 drop(item);
             }
-            // TASK-315: no serve gate installed. Normal on a never-serving node and triggerable
-            // by any peer, so debug, not warn (a WARN per stream would be a remote log flood).
+            // No serve gate installed. Normal on a never-serving node and triggerable by any peer,
+            // so debug, not warn (a WARN per stream would be a remote log flood).
             nar::StreamAdmission::Decline {
                 cause: nar::DeclineCause::NoServeGate,
             } => {
@@ -3591,34 +3595,26 @@ async fn run_accept_loop(
         // clone or `None`), never held across the serve `.await`. An install/uninstall between
         // streams then takes effect without racing the poll loop.
         move || serve_slot.lock().expect("serve slot poisoned").clone(),
-        |peer, _connection, stream, gate, permit| {
+        |peer, _connection, stream, gate| {
             tracing::trace!(%peer, "fabric-libp2p: inbound NAR stream accepted");
-            // `peer` is the post-Noise AUTHENTICATED remote id (the same identity the LAN-provenance
-            // gate above trusts); thread it to the serve gate so the per-peer regenerate amplification
-            // budget (TASK-297) is keyed by the real requester, not a placeholder. `spawn_serve_holding_permit`
-            // HOLDS the accept-time count permit for the whole serve (the production wiring the HIGH#3
-            // bite drives directly); the returned JoinHandle is DETACHED — dropping it does not abort
-            // the task (fire-and-forget, as before). Bound to a name (not `let _`) so it is not a bare
-            // discarded future (clippy::let_underscore_future).
-            let _detached =
-                spawn_serve_holding_permit(permit, nar::serve_stream(stream, gate, peer));
+            // `peer` is the post-Noise AUTHENTICATED remote id (the same identity the
+            // LAN-provenance gate above trusts); thread it to the serve gate so the per-peer
+            // regenerate amplification budget is keyed by the real requester, not a placeholder.
+            nar::serve_stream(stream, gate, peer)
         },
     )
     .await;
 }
 
 /// Spawn the per-stream serve future, HOLDING the accept-time concurrent-serve count permit for the
-/// WHOLE serve (TASK-303). The permit is MOVED into the spawned task and released on drop ONLY when
-/// the task completes OR the task future is dropped — INCLUDING before its first poll (a peer that
-/// opens a stream then abandons it instantly). This RAII hold is why the profile `concurrent_serves_count`
+/// WHOLE serve. The permit is MOVED into the spawned task and released on drop ONLY when the task
+/// completes OR the task future is dropped — INCLUDING before its first poll (a peer that opens a
+/// stream then abandons it instantly). This RAII hold is why the profile `concurrent_serves_count`
 /// bounds pre-admission accepted streams, not just admitted serves.
 ///
-/// Extracted as a named, testable unit (codex HIGH#3): the earlier accept-loop closure held the permit
-/// inline, so a mutation that DROPPED the production permit (`|..,_permit| spawn(serve)`) stayed green —
-/// the AC#2 bite drove its own sink closure, never this production spawn. `production_serve_task_holds_permit_for_task_lifetime`
-/// now drives THIS fn and reddens if the `let _serve_permit = permit;` hold is removed. Generic over the
-/// serve future so the test can substitute a controllable future for the real `nar::serve_stream` (which
-/// needs a live libp2p `Stream` that cannot be constructed off a connection).
+/// Called directly by `accept_loop_core` so `production_serve_task_holds_permit_for_task_lifetime`
+/// exercises both the accept-loop call site and this permit hold. Generic over the serve future so
+/// tests can substitute a controllable future for `nar::serve_stream`.
 fn spawn_serve_holding_permit<Fut>(
     permit: Option<nar::ServeCountPermit>,
     serve: Fut,
@@ -5526,8 +5522,9 @@ mod tests {
             incoming,
             Some(map),
             move || unbounded.clone(),
-            move |_peer, connection, tag, _gate, _permit| {
+            move |_peer, connection, tag, _gate| {
                 sink.lock().unwrap().push((connection, tag));
+                std::future::ready(())
             },
         )
         .await;
@@ -5591,7 +5588,10 @@ mod tests {
             items(),
             None,
             || None,
-            move |_peer, _conn, _tag, _gate, _permit| sink.lock().unwrap().push(()),
+            move |_peer, _conn, _tag, _gate| {
+                sink.lock().unwrap().push(());
+                std::future::ready(())
+            },
         )
         .await;
         assert_eq!(
@@ -5610,7 +5610,10 @@ mod tests {
             items(),
             None,
             move || unbounded.clone(),
-            move |_peer, _conn, _tag, _gate, _permit| sink2.lock().unwrap().push(()),
+            move |_peer, _conn, _tag, _gate| {
+                sink2.lock().unwrap().push(());
+                std::future::ready(())
+            },
         )
         .await;
         assert_eq!(
@@ -5671,34 +5674,40 @@ mod tests {
             )
         };
 
-        // The sink HOLDS each admitted stream's permit (does not drop it), so the reservation
-        // persists and the count gate sees a full ceiling for every stream past N. (Type-aliased to
-        // keep the closure/annotation under clippy::type_complexity.)
-        type PermitSink = Arc<Mutex<Vec<Option<nar::ServeCountPermit>>>>;
-        let served: PermitSink = Arc::new(Mutex::new(Vec::new()));
-        let sink = served.clone();
+        // Each spawned serve task parks until `release` fires so the real `spawn_serve_holding_permit`
+        // inside `accept_loop_core` holds every acquired permit while the remaining K streams arrive.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let served = Arc::new(Mutex::new(0u64));
+        let sink = Arc::clone(&served);
+        let release_for_tasks = Arc::clone(&release);
         let gate_for_snapshot = bounded.clone();
         accept_loop_core(
             items(),
             None,
             move || gate_for_snapshot.clone(),
-            move |_peer, _conn, _tag, _gate, permit| {
-                sink.lock().unwrap().push(permit);
+            move |_peer, _conn, _tag, _gate| {
+                *sink.lock().unwrap() += 1;
+                let release = Arc::clone(&release_for_tasks);
+                async move {
+                    release.notified().await;
+                }
             },
         )
         .await;
 
         assert_eq!(
-            served.lock().unwrap().len() as u64,
+            *served.lock().unwrap(),
             N,
             "at most N pre-admission accepted streams spawn a serve task; the rest are declined by \
-             the accept-path count gate (mutation: always-Spawn -> N+K reach the sink -> reddens)"
+             the accept-path count gate (mutation: always-Spawn or drop permit -> N+K reach the \
+             sink -> reddens)"
         );
         assert_eq!(
             shared.load(Ordering::Acquire),
             N,
-            "the shared in-flight-serve count is bounded to N by the held permits"
+            "the shared in-flight-serve count is bounded to N by the permits held in the spawned tasks"
         );
+        release.notify_waiters();
 
         // NEGATIVE CONTROL — an UNBOUNDED gate (no count ceiling wired): the SAME N+K streams ALL
         // reach the sink, so the decline above is the count ceiling, not the accept-loop shape.
@@ -5717,8 +5726,9 @@ mod tests {
             items(),
             None,
             move || unbounded.clone(),
-            move |_peer, _conn, _tag, _gate, _permit| {
+            move |_peer, _conn, _tag, _gate| {
                 sink2.lock().unwrap().push(());
+                std::future::ready(())
             },
         )
         .await;
@@ -5738,7 +5748,7 @@ mod tests {
         use std::sync::atomic::AtomicU64;
 
         assert!(matches!(
-            ServeGate::admit_accepted_stream(&None),
+            ServeGate::admit_accepted_stream(None),
             StreamAdmission::Decline {
                 cause: DeclineCause::NoServeGate
             }
@@ -5757,35 +5767,41 @@ mod tests {
             )
             .with_serve_concurrency(1, Arc::clone(&shared)),
         ));
-        let _held = match ServeGate::admit_accepted_stream(&gate) {
-            StreamAdmission::Spawn { permit: Some(p) } => p,
+        let _held = match ServeGate::admit_accepted_stream(gate.clone()) {
+            StreamAdmission::Spawn {
+                permit: Some(p), ..
+            } => p,
             _ => panic!("the first stream under a ceiling of 1 must admit with a permit"),
         };
         assert!(matches!(
-            ServeGate::admit_accepted_stream(&gate),
+            ServeGate::admit_accepted_stream(gate),
             StreamAdmission::Decline {
                 cause: DeclineCause::CeilingFull
             }
         ));
     }
 
-    /// TASK-303 HIGH#3 BITE (the PRODUCTION serve task HOLDS the count permit for its whole lifetime):
-    /// the AC#2 bite above drives a test sink closure that STORES permits, never the production spawn
-    /// path — so a mutation that DROPPED the production permit stayed green (codex HIGH#3). This drives
-    /// the production `spawn_serve_holding_permit` (the exact fn the accept loop calls) with a
-    /// CONTROLLABLE serve future in place of `nar::serve_stream`, and proves the acquired count slot
-    /// stays reserved for the WHOLE serve and is released on completion — and on a pre-first-poll abort.
+    /// Proves that the accept-loop spawn path (`accept_loop_core` -> `spawn_serve_holding_permit`)
+    /// holds the acquired concurrent-serve count permit for the full lifetime of a parked serve
+    /// future, declines additional streams while the ceiling is full, releases the slot on task
+    /// completion, and releases on a pre-first-poll task abort.
     ///
-    /// MUTATION-PROVEN: remove the `let _serve_permit = permit;` hold in `spawn_serve_holding_permit`
-    /// (drop the permit before the serve) and the shared count falls to 0 WHILE the serve is still
-    /// running — the `shared == 1 while parked` assertion reddens. Restore -> GREEN.
+    /// Waits on explicit oneshot signals from the serve future (never `yield_now`). Mutating
+    /// either the `accept_loop_core` call site (passing `None` or dropping `permit` before spawn)
+    /// or `spawn_serve_holding_permit` (removing the `let _serve_permit = permit;` hold) reddens
+    /// both the `shared == 1 while parked` check and the ceiling-full decline check.
     #[tokio::test]
     async fn production_serve_task_holds_permit_for_task_lifetime() {
         use crate::nar::{MemoryNarSupplier, StreamAdmission};
         use std::sync::atomic::{AtomicU64, Ordering};
 
+        struct ServeSignal {
+            entered: tokio::sync::oneshot::Sender<()>,
+            release: tokio::sync::oneshot::Receiver<()>,
+        }
+
         let shared = Arc::new(AtomicU64::new(0));
-        let gate = Some(Arc::new(
+        let gate = Arc::new(
             ServeGate::new(
                 peer_fabric::ServeBudget {
                     max_nar_bytes_uncompressed_nar: 1 << 20,
@@ -5795,52 +5811,116 @@ mod tests {
                 Arc::new(MemoryNarSupplier::new([b"unused".to_vec()])),
                 proc_supervisor::TaskSupervisorHandle::disconnected(),
             )
-            .with_serve_concurrency(2, Arc::clone(&shared)),
-        ));
-
-        // Acquire ONE permit through the PRODUCTION admission decision (not a hand-built permit).
-        let permit = match ServeGate::admit_accepted_stream(&gate) {
-            StreamAdmission::Spawn { permit: Some(p) } => p,
-            _ => panic!("a wired count gate under its ceiling must admit with a permit"),
-        };
-        assert_eq!(
-            shared.load(Ordering::Acquire),
-            1,
-            "one slot reserved at accept"
+            .with_serve_concurrency(1, Arc::clone(&shared)),
         );
 
-        // A controllable serve future: parked on a oneshot until we release it. Spawn it through the
-        // PRODUCTION helper, holding the permit for the whole serve.
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let handle = spawn_serve_holding_permit(Some(permit), async move {
-            let _ = release_rx.await;
+        let peer = PeerId::random();
+        let conn = ConnectionId::new_unchecked(1);
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(PeerId, ConnectionId, ServeSignal)>();
+        let incoming = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        let gate_for_loop = Arc::clone(&gate);
+        let loop_handle = tokio::spawn(async move {
+            accept_loop_core(
+                incoming,
+                None,
+                move || Some(Arc::clone(&gate_for_loop)),
+                |_peer, _conn, signal, _gate| async move {
+                    let _ = signal.entered.send(());
+                    let _ = signal.release.await;
+                },
+            )
+            .await;
         });
-        // Let the task poll to its parked await. While it is PARKED (serving), the permit must still be
-        // held — this is the discriminating assertion the permit-drop mutation reddens.
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
+
+        // Stream 1 is admitted and signals explicitly once it has entered and is about to park.
+        let (entered1_tx, entered1_rx) = tokio::sync::oneshot::channel();
+        let (release1_tx, release1_rx) = tokio::sync::oneshot::channel();
+        tx.send((
+            peer,
+            conn,
+            ServeSignal {
+                entered: entered1_tx,
+                release: release1_rx,
+            },
+        ))
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered1_rx)
+            .await
+            .expect("first serve task starts promptly")
+            .expect("first serve task signals entry");
         assert_eq!(
             shared.load(Ordering::Acquire),
             1,
-            "the count slot stays reserved for the WHOLE serve (mutation: drop the permit -> falls to 0 \
-             while parked -> reddens)"
-        );
-        // Completing the serve releases the slot (RAII drop at task end).
-        release_tx.send(()).unwrap();
-        handle.await.unwrap();
-        assert_eq!(
-            shared.load(Ordering::Acquire),
-            0,
-            "the count slot is released when the serve task completes"
+            "the count slot stays reserved while the spawned serve task is parked"
         );
 
-        // ADDITIONAL PROPERTY — pre-first-poll release: a permit whose task is ABORTED before its first
-        // poll still releases (the async block owns the permit; dropping the task drops it). This is why
-        // the count bounds streams a peer opens then abandons instantly.
-        let permit2 = match ServeGate::admit_accepted_stream(&gate) {
-            StreamAdmission::Spawn { permit: Some(p) } => p,
-            _ => panic!("second acquire under the ceiling must admit"),
+        // Stream 2 arrives while stream 1 is parked under a ceiling of 1: `accept_loop_core` must
+        // decline and drop it, closing `entered2_tx` without ever signalling entry.
+        let (entered2_tx, entered2_rx) = tokio::sync::oneshot::channel();
+        let (_release2_tx, release2_rx) = tokio::sync::oneshot::channel();
+        tx.send((
+            peer,
+            conn,
+            ServeSignal {
+                entered: entered2_tx,
+                release: release2_rx,
+            },
+        ))
+        .unwrap();
+        let stream2 = tokio::time::timeout(Duration::from_secs(2), entered2_rx)
+            .await
+            .expect("declined second stream drops promptly");
+        assert!(
+            stream2.is_err(),
+            "second stream must be declined pre-admission while first task holds the sole permit"
+        );
+        assert_eq!(shared.load(Ordering::Acquire), 1);
+
+        // Completing stream 1 releases the slot so stream 3 can be admitted.
+        release1_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("count slot releases when the first serve task completes");
+
+        let (entered3_tx, entered3_rx) = tokio::sync::oneshot::channel();
+        let (release3_tx, release3_rx) = tokio::sync::oneshot::channel();
+        tx.send((
+            peer,
+            conn,
+            ServeSignal {
+                entered: entered3_tx,
+                release: release3_rx,
+            },
+        ))
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), entered3_rx)
+            .await
+            .expect("third serve task starts once slot is released")
+            .expect("third serve task signals entry");
+        release3_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("count slot releases when the third serve task completes");
+
+        drop(tx);
+        loop_handle.await.unwrap();
+
+        // Pre-first-poll release: a permit whose task is aborted before its first poll still
+        // releases because the async block owns the permit.
+        let permit2 = match ServeGate::admit_accepted_stream(Some(gate)) {
+            StreamAdmission::Spawn {
+                permit: Some(p), ..
+            } => p,
+            _ => panic!("acquire under a free ceiling must admit"),
         };
         assert_eq!(shared.load(Ordering::Acquire), 1);
         let (_never_tx, never_rx) = tokio::sync::oneshot::channel::<()>();
@@ -5848,7 +5928,7 @@ mod tests {
             let _ = never_rx.await;
         });
         handle2.abort();
-        let _ = handle2.await; // JoinError::Cancelled
+        let _ = handle2.await;
         assert_eq!(
             shared.load(Ordering::Acquire),
             0,
