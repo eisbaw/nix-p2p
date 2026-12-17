@@ -1,10 +1,10 @@
 ---
 id: TASK-370
 title: Bound prefetch admission before spawning; single-flight without a disk cache
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
-updated_date: '2026-12-17T23:02:00Z'
+updated_date: '2026-12-17T23:26:00Z'
 labels:
   - performance
   - hardening
@@ -24,7 +24,7 @@ Found by the 2026-12-14 multi-model review at a48e003 (Kimi 3.1 P1, Astra 6.2 #1
 - [x] #1 Queued + active prefetch work has a fixed ceiling (test with wide and repeated narinfos)
 - [x] #2 A foreground request waiting on a prefetch gets its result, not a second fetch; the wait is charged to its own deadline
 - [x] #3 Prefetch is off when no cache can be warmed
-- [ ] #4 Re-confirm SEC-29 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #4 Re-confirm SEC-29 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #5 If confirmed, fix with a failing regression first. Abort blocked owners in both maps. Verify empty state and fresh coalesced requests.
 <!-- AC:END -->
 
@@ -34,6 +34,8 @@ Found by the 2026-12-14 multi-model review at a48e003 (Kimi 3.1 P1, Astra 6.2 #1
 Overlaps TASK-336 AC#2 (prefetch bounded, never delays its trigger); TASK-336 is In Progress, land this as its bound.
 
 SEC-29 review at 2a51d95. Release prefetch and raw-decision registrations on owner cancellation. daemon-core/src/prefetch.rs leaves closed watch receivers after abort, preventing coalescing.
+
+Reconfirmed at HEAD 9ba5837. Run just cargo-test and inspect sec29. All new regression cases failed in GitLab pipeline 1337 job 20665 before remediation.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

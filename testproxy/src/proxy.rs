@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::fault::{self, FaultConfig, Scope};
 use crate::http::{self, Request};
 use crate::kind::{Kind, classify};
-use crate::record::{Log, Record};
+use crate::record::{HISTORY_BYTES, HISTORY_ENTRIES, Log, Record};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -30,6 +30,33 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// buffering" half of AC#3.
 const STREAM_BUF: usize = 64 * 1024;
 
+#[derive(Default)]
+struct PendingGaps {
+    sent: HashMap<String, Instant>,
+    bytes: usize,
+    dropped: u64,
+}
+
+impl PendingGaps {
+    fn record(&mut self, url: String) {
+        if let Some(time) = self.sent.get_mut(&url) {
+            *time = Instant::now();
+        } else if self.sent.len() >= HISTORY_ENTRIES || url.capacity() > HISTORY_BYTES - self.bytes
+        {
+            self.dropped += 1;
+        } else {
+            self.bytes += url.capacity();
+            self.sent.insert(url, Instant::now());
+        }
+    }
+
+    fn take(&mut self, url: &str) -> Option<Instant> {
+        let (key, time) = self.sent.remove_entry(url)?;
+        self.bytes -= key.capacity();
+        Some(time)
+    }
+}
+
 /// Shared, thread-safe proxy state.
 pub struct State {
     pub config: Config,
@@ -38,7 +65,7 @@ pub struct State {
     pub log: Mutex<Log>,
     /// nar-url -> the instant the narinfo pointing at it was served. Feeds the
     /// gap oracle (narinfo -> nar request gap, per path).
-    gaps: Mutex<HashMap<String, Instant>>,
+    gaps: Mutex<PendingGaps>,
     /// Non-admin request handlers that have started but not yet appended their
     /// completion record. Admin observation never contributes to this count.
     in_flight: AtomicU64,
@@ -77,7 +104,7 @@ impl State {
             cache,
             faults: Mutex::new(FaultConfig::default()),
             log: Mutex::new(Log::default()),
-            gaps: Mutex::new(HashMap::new()),
+            gaps: Mutex::new(PendingGaps::default()),
             in_flight: AtomicU64::new(0),
             single_flight: Arc::new(SingleFlight::default()),
             hold: Mutex::new(Hold::default()),
@@ -424,7 +451,7 @@ fn read_metadata_body(body: &mut dyn Read, declared_len: Option<u64>) -> std::io
         ));
     }
     if let Some(len) = declared_len
-        && len as usize != bytes.len()
+        && len != bytes.len() as u64
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -486,7 +513,7 @@ fn serve_metadata(
             }
             Ok(resp) => {
                 // Forward a non-200 (e.g. a 404 for an absent path) faithfully.
-                return forward_status(stream, resp);
+                return forward_status(stream, request, resp);
             }
             Err(err) => {
                 eprintln!(
@@ -503,7 +530,7 @@ fn serve_metadata(
     if kind == Kind::Narinfo
         && let Some(nar_url) = nar_url_from_narinfo(&body)
     {
-        state.gaps.lock().unwrap().insert(nar_url, Instant::now());
+        state.gaps.lock().unwrap().record(nar_url);
     }
 
     // Mode 6: wrong/stale narinfo (client-facing only; the cache keeps the
@@ -518,7 +545,7 @@ fn serve_metadata(
     };
 
     let content_type = content_type_for(kind);
-    let bytes_sent = write_body(stream, request, content_type, &client_body);
+    let bytes_sent = write_body(stream, request, 200, content_type, &client_body);
     let mut outcome = Outcome::served(200, bytes_sent, upstream);
     outcome.fault = fault;
     outcome
@@ -545,7 +572,7 @@ fn serve_nar(
         .gaps
         .lock()
         .unwrap()
-        .get(&nar_key)
+        .take(&nar_key)
         .map(|since| since.elapsed().as_secs_f64() * 1000.0);
 
     // Establish the byte source: cache hit (file) or upstream miss (stream + a
@@ -608,7 +635,7 @@ fn serve_nar(
                     // false success.
                     Ok(resp) => {
                         drop(guard);
-                        return forward_status(stream, resp);
+                        return forward_status(stream, request, resp);
                     }
                     Err(err) => {
                         drop(guard);
@@ -790,12 +817,7 @@ fn serve_nar(
 /// Pass an unrecognised path straight through, uncached.
 fn serve_passthrough(state: &Arc<State>, request: &Request, stream: &mut TcpStream) -> Outcome {
     match http::upstream_get(&state.config.upstream, request.path()) {
-        Ok(mut resp) => {
-            let mut body = Vec::new();
-            let _ = resp.body.read_to_end(&mut body);
-            let bytes = write_body(stream, request, "application/octet-stream", &body);
-            Outcome::served(resp.status, bytes, true)
-        }
+        Ok(resp) => forward_status(stream, request, resp),
         Err(_) => {
             let _ = http::write_response(stream, 502, "text/plain", b"upstream error\n");
             Outcome::served(502, 0, true)
@@ -803,24 +825,47 @@ fn serve_passthrough(state: &Arc<State>, request: &Request, stream: &mut TcpStre
     }
 }
 
-/// Forward a non-200 upstream response (status + small body) faithfully.
-fn forward_status(stream: &mut TcpStream, mut resp: http::UpstreamResponse) -> Outcome {
-    let mut body = Vec::new();
-    let _ = resp.body.read_to_end(&mut body);
-    let _ = http::write_response(stream, resp.status, "application/octet-stream", &body);
-    Outcome::served(resp.status, body.len() as u64, true)
+/// Buffer only a bounded, complete response before committing its status.
+fn forward_status(
+    stream: &mut TcpStream,
+    request: &Request,
+    mut resp: http::UpstreamResponse,
+) -> Outcome {
+    let declared_len = resp.content_length();
+    match read_metadata_body(&mut resp.body, declared_len) {
+        Ok(body) => {
+            let bytes = write_body(
+                stream,
+                request,
+                resp.status,
+                "application/octet-stream",
+                &body,
+            );
+            Outcome::served(resp.status, bytes, true)
+        }
+        Err(_) => {
+            let bytes = write_body(stream, request, 502, "text/plain", b"upstream read error\n");
+            Outcome::served(502, bytes, true)
+        }
+    }
 }
 
 /// Write a small body, honouring HEAD (headers only). Returns bytes sent.
-fn write_body(stream: &mut TcpStream, request: &Request, content_type: &str, body: &[u8]) -> u64 {
+fn write_body(
+    stream: &mut TcpStream,
+    request: &Request,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> u64 {
     if request.is_head() {
         let headers = [
             ("Content-Type", content_type.to_string()),
             ("Content-Length", body.len().to_string()),
         ];
-        let _ = http::write_head(stream, 200, &headers);
+        let _ = http::write_head(stream, status, &headers);
         0
-    } else if http::write_response(stream, 200, content_type, body).is_ok() {
+    } else if http::write_response(stream, status, content_type, body).is_ok() {
         body.len() as u64
     } else {
         0
@@ -860,11 +905,21 @@ fn admin(state: &Arc<State>, request: &Request, stream: &mut TcpStream) {
     let path = request.path();
     match (request.method.as_str(), path) {
         ("GET", "/__testproxy/stats") => {
-            let json = state.log.lock().unwrap().stats().to_json();
+            let mut stats = state.log.lock().unwrap().stats();
+            stats.dropped_gaps = state.gaps.lock().unwrap().dropped;
+            let json = stats.to_json();
             let _ = http::write_response(stream, 200, "application/json", json.as_bytes());
         }
         ("GET", "/__testproxy/log") => {
-            let json = state.log.lock().unwrap().to_json();
+            let json = {
+                let gaps_complete = state.gaps.lock().unwrap().dropped == 0;
+                let log = state.log.lock().unwrap();
+                (gaps_complete && log.stats().dropped_records == 0).then(|| log.to_json())
+            };
+            let Some(json) = json else {
+                let _ = http::write_response(stream, 503, "text/plain", b"incomplete request log");
+                return;
+            };
             let _ = http::write_response(stream, 200, "application/json", json.as_bytes());
         }
         ("GET", "/__testproxy/in-flight") => {
@@ -883,7 +938,7 @@ fn admin(state: &Arc<State>, request: &Request, stream: &mut TcpStream) {
         }
         ("POST", "/__testproxy/reset") => {
             state.log.lock().unwrap().clear();
-            state.gaps.lock().unwrap().clear();
+            *state.gaps.lock().unwrap() = PendingGaps::default();
             let _ = http::write_response(stream, 200, "application/json", b"{\"ok\":true}");
         }
         ("POST", "/__testproxy/faults/clear") => {
@@ -1034,7 +1089,9 @@ mod tests {
             );
             assert_eq!(response.status, 200);
         }
-        let bytes: usize = state.gaps.lock().unwrap().keys().map(String::len).sum();
+        let gaps = state.gaps.lock().unwrap();
+        assert!(gaps.dropped > 0);
+        let bytes: usize = gaps.sent.keys().map(String::len).sum();
         let _ = std::fs::remove_dir_all(cache_dir);
         assert!(
             bytes <= 16 * 1024 * 1024,

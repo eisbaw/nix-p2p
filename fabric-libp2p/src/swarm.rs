@@ -326,6 +326,7 @@ pub struct Behaviour {
     /// session (the swarm upgrades the transport before ANY behaviour hook runs), but it guarantees no
     /// sibling behaviour ever acts on a non-LAN connection.
     pub lan_dial_guard: Toggle<LanDialGuard>,
+    pub admission: crate::admission::Admission,
     pub kad: kad::Behaviour<ReservedStore>,
     pub identify: identify::Behaviour,
     pub stream: libp2p_stream::Behaviour,
@@ -4598,6 +4599,7 @@ impl Node {
                         })
                         .into();
                     Ok(Behaviour {
+                        admission: crate::admission::Admission::default(),
                         kad,
                         identify,
                         stream,

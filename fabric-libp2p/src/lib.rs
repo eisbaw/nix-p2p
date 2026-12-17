@@ -98,6 +98,7 @@
 //! raw kad immediately before a transient circuit dial. No provider-keyed relay cache is
 //! kept beside the exact signed record.
 
+mod admission;
 mod announcer;
 pub mod calibration;
 mod directory;

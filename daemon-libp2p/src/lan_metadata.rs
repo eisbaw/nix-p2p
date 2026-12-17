@@ -546,9 +546,7 @@ pub struct LocalLanMetadata {
     /// `None` until the first scan finished.
     names: StoreNames,
     /// New store paths found by a rescan, admitted by the index task's next poll.
-    pending_admission: Mutex<Vec<String>>,
-    /// How often each name was found not valid yet (bounded retries).
-    admission_attempts: Mutex<HashMap<String, u32>>,
+    pending_admission: Mutex<Vec<PendingAdmission>>,
     /// Local store metadata query provider (`nix path-info --json` in production).
     path_info: Arc<dyn PathInfoLookup>,
     /// Rate-limiting policy for background admission of pre-existing store paths at startup.
@@ -725,8 +723,8 @@ impl StoreNames {
 
     /// Rescan only if the store directory's mtime moved since the last scan and the
     /// last scan is at least [`STORE_RESCAN_SPACING`] of its own duration ago.
-    /// Single-flight. Returns the scan's added names (empty when nothing changed).
-    async fn rescan_if_changed(&self) -> Result<Vec<String>, String> {
+    /// None means no scan ran. Some(empty) may report a deletion-only scan.
+    async fn rescan_if_changed(&self) -> Result<Option<Vec<String>>, String> {
         let mut scan = self.scan.lock().await;
         let mtime = tokio::fs::metadata(&self.store_dir)
             .await
@@ -737,7 +735,7 @@ impl StoreNames {
                 .finished
                 .is_some_and(|at| at.elapsed() < scan.took * STORE_RESCAN_SPACING)
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let started = std::time::Instant::now();
         let added = self.rescan().await?;
@@ -746,7 +744,7 @@ impl StoreNames {
             finished: Some(std::time::Instant::now()),
             took: started.elapsed(),
         };
-        Ok(added)
+        Ok(Some(added))
     }
 }
 
@@ -885,7 +883,24 @@ impl AnswerCache {
     }
 }
 
-/// Bound on retry-attempt tracking for paths not yet reported valid by `nix path-info`.
+/// Retry state travels with each name until it succeeds or expires. Other
+/// builds and unrelated path churn cannot reset this name's retry budget.
+#[derive(Clone)]
+struct PendingAdmission {
+    name: String,
+    remaining: u32,
+}
+
+impl PendingAdmission {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            remaining: ADMISSION_ATTEMPTS,
+        }
+    }
+}
+
+/// Maximum queued names at which a failed lookup may still add a retry.
 const MAX_ADMISSION_ATTEMPT_ENTRIES: usize = 16_384;
 /// How often the store directory's mtime is checked for added or removed paths. A rescan
 /// that took t waits at least 20 t before the next one (a 130k-entry store lists in about
@@ -1126,7 +1141,6 @@ impl LocalLanMetadata {
             holdings_ready: std::sync::atomic::AtomicBool::new(false),
             names: StoreNames::new(store_dir.clone()),
             pending_admission: Mutex::new(Vec::new()),
-            admission_attempts: Mutex::new(HashMap::new()),
             path_info: Arc::new(NixPathInfo),
             startup_pace: StartupAdmissionPace::DEFAULT,
         })
@@ -1547,16 +1561,18 @@ impl LocalLanMetadata {
     /// is at least [`STORE_RESCAN_SPACING`] of its own duration ago. Single-flight.
     /// Names that appeared are queued for background admission (the first scan queues none).
     async fn rescan_if_changed(&self) -> Result<(), String> {
-        let added = self.names.rescan_if_changed().await?;
+        let Some(added) = self.names.rescan_if_changed().await? else {
+            return Ok(());
+        };
         self.prune_answers(&added);
         self.pending_admission
             .lock()
             .expect("pending admission poisoned")
-            .extend(added);
+            .extend(added.into_iter().map(PendingAdmission::new));
         Ok(())
     }
 
-    fn spawn_admit_new(self: &Arc<Self>, added: Vec<String>) {
+    fn spawn_admit_new(self: &Arc<Self>, added: Vec<PendingAdmission>) {
         if added.is_empty() {
             return;
         }
@@ -1626,10 +1642,10 @@ impl LocalLanMetadata {
     }
 
     /// Admit newly appeared store paths in the background, two verifications at a time.
-    async fn admit_new(self: &Arc<Self>, mut names: Vec<String>) {
-        names.retain(|name| !name.ends_with(".drv"));
-        names.sort_unstable();
-        names.dedup();
+    async fn admit_new(self: &Arc<Self>, mut names: Vec<PendingAdmission>) {
+        names.retain(|entry| !entry.name.ends_with(".drv"));
+        names.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.remaining.cmp(&b.remaining)));
+        names.dedup_by(|a, b| a.name == b.name);
         if names.is_empty() {
             return;
         }
@@ -1641,14 +1657,19 @@ impl LocalLanMetadata {
         for chunk in names.chunks(PATH_INFO_BATCH) {
             let paths: Vec<String> = chunk
                 .iter()
-                .map(|name| self.store_dir.join(name).to_string_lossy().into_owned())
+                .map(|entry| {
+                    self.store_dir
+                        .join(&entry.name)
+                        .to_string_lossy()
+                        .into_owned()
+                })
                 .collect();
             let infos = self.path_info.query_many(&paths).await;
             // A path still being written is not valid yet (Nix registers it after its
             // directory appears): queue it again for the next quiet window, a bounded
             // number of times.
             let valid: HashSet<&str> = infos.iter().map(|(path, _)| path.as_str()).collect();
-            let not_valid: Vec<String> = chunk
+            let not_valid: Vec<PendingAdmission> = chunk
                 .iter()
                 .zip(&paths)
                 .filter(|(_, path)| !valid.contains(path.as_str()))
@@ -1705,32 +1726,24 @@ impl LocalLanMetadata {
         );
     }
 
-    fn requeue_not_valid(&self, names: Vec<String>) {
+    fn requeue_not_valid(&self, names: Vec<PendingAdmission>) {
         if names.is_empty() {
             return;
         }
-        let mut attempts = self
-            .admission_attempts
+        let mut pending = self
+            .pending_admission
             .lock()
-            .expect("admission attempts poisoned");
-        if attempts.len() > MAX_ADMISSION_ATTEMPT_ENTRIES {
-            attempts.clear();
-        }
-        let mut retry = Vec::new();
-        for name in names {
-            let tried = attempts.entry(name.clone()).or_insert(0);
-            *tried += 1;
-            if *tried <= ADMISSION_ATTEMPTS {
-                retry.push(name);
-            } else {
-                tracing::debug!(%name, "store path never became valid; not admitting it in the background");
+            .expect("pending admission poisoned");
+        for mut entry in names {
+            if pending.len() >= MAX_ADMISSION_ATTEMPT_ENTRIES {
+                tracing::debug!("LAN retry queue full; further paths remain available on demand");
+                break;
+            }
+            if entry.remaining > 0 {
+                entry.remaining -= 1;
+                pending.push(entry);
             }
         }
-        tracing::debug!(count = retry.len(), "store paths not valid yet; retrying");
-        self.pending_admission
-            .lock()
-            .expect("pending admission poisoned")
-            .extend(retry);
     }
 
     async fn announce(&self, provisions: &[crate::StoreProvision]) -> Option<()> {
@@ -4578,11 +4591,12 @@ mod tests {
         let source = &fixture.metadata;
         // More than one full tracking table, arriving in ordinary path-info batches.
         let mut batch: Vec<_> = (0..MAX_ADMISSION_ATTEMPT_ENTRIES + PATH_INFO_BATCH)
-            .map(|i| format!("{i:032}-disappeared"))
+            .map(|i| PendingAdmission::new(format!("{i:032}-disappeared")))
             .collect();
         for round in 0..=ADMISSION_ATTEMPTS {
             source.admit_new(batch).await;
             batch = std::mem::take(&mut *source.pending_admission.lock().unwrap());
+            assert!(batch.len() <= MAX_ADMISSION_ATTEMPT_ENTRIES);
             if round == 0 {
                 assert!(!batch.is_empty(), "transient failures must get a retry");
             }

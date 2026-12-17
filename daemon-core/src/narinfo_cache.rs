@@ -620,9 +620,51 @@ struct Shared {
     /// Serialize publication (rename through eviction) with invalidation.
     /// Temporary files are written concurrently. Never hold pending over I/O.
     publication: Mutex<()>,
+    /// One identity per in-flight miss. A gain removes the identity
+    /// so even a response decided before a gain but delivered later is fenced.
+    misses: Mutex<HashMap<u64, String>>,
+    next_miss: AtomicU64,
     /// Bytes written to the sidecar, for the per-install cost oracle.
     #[cfg(test)]
     index_bytes_written: AtomicU64,
+}
+
+/// Retain no miss history after completion or cancellation.
+struct Miss<'a> {
+    shared: &'a Shared,
+    id: u64,
+}
+
+impl<'a> Miss<'a> {
+    fn start(shared: &'a Shared, key: &str) -> Self {
+        let id = shared.next_miss.fetch_add(1, Ordering::Relaxed);
+        shared
+            .misses
+            .lock()
+            .expect("misses poisoned")
+            .insert(id, key.to_owned());
+        Self { shared, id }
+    }
+
+    fn if_current(&self, install: impl FnOnce()) {
+        // Keep this lock through insertion into pending (no disk I/O).
+        // A gain before this point fences the miss, a later gain sees
+        // either the pending write or the committed entry.
+        let misses = self.shared.misses.lock().expect("misses poisoned");
+        if misses.contains_key(&self.id) {
+            install();
+        }
+    }
+}
+
+impl Drop for Miss<'_> {
+    fn drop(&mut self) {
+        self.shared
+            .misses
+            .lock()
+            .expect("misses poisoned")
+            .remove(&self.id);
+    }
 }
 
 /// Persistent narinfo cache over an inner source. The async facade: it fronts the
@@ -767,6 +809,8 @@ impl NarinfoDiskCache {
             index_log: Mutex::new(IndexLog::default()),
             pending: Mutex::new(std::collections::HashMap::new()),
             publication: Mutex::new(()),
+            misses: Mutex::new(HashMap::new()),
+            next_miss: AtomicU64::new(0),
             #[cfg(test)]
             index_bytes_written: AtomicU64::new(0),
         });
@@ -1147,6 +1191,10 @@ impl Shared {
 
     fn drop_negatives(&self, now_held: &dyn Fn(&str) -> bool) -> usize {
         let _publication = self.publication.lock().expect("publication poisoned");
+        self.misses
+            .lock()
+            .expect("misses poisoned")
+            .retain(|_, key| !now_held(key));
         // The in-memory half of a not-yet-written negative must not outlive the
         // on-disk one: a repeat request would otherwise be served from `pending`.
         self.pending
@@ -1356,6 +1404,7 @@ impl NarinfoSource for NarinfoDiskCache {
         // (TASK-33) so the wrapped upstream shares the end-to-end deadline rather
         // than starting a fresh per-hop timeout behind the cache.
         let read_ms = started.elapsed().as_millis() as u64;
+        let miss = Miss::start(&self.shared, store_hash.as_str());
         let resp = self.inner.fetch_within(store_hash, budget).await?;
         let status = resp.status;
         let delegated = resp.headers.contains_key(DELEGATED_404);
@@ -1374,7 +1423,7 @@ impl NarinfoSource for NarinfoDiskCache {
                 fetched_at: self.shared.clock.now_unix_secs(),
                 body: Vec::new(),
             };
-            self.install_in_background(store_hash, entry);
+            miss.if_current(|| self.install_in_background(store_hash, entry));
             return Ok(negative_response());
         }
 
@@ -2145,6 +2194,8 @@ NarSize: 40";
             index_log: Mutex::new(IndexLog::default()),
             pending: Mutex::new(std::collections::HashMap::new()),
             publication: Mutex::new(()),
+            misses: Mutex::new(HashMap::new()),
+            next_miss: AtomicU64::new(0),
             index_bytes_written: AtomicU64::new(0),
         };
         let mut rng = Rng(0x1234_5678_9abc_def0);

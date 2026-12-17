@@ -1,9 +1,10 @@
 ---
 id: TASK-447
 title: SEC-33 Bound testproxy request history and pending gap state
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-17T23:02:00Z'
+updated_date: '2026-12-17T23:26:00Z'
 labels:
   - security
   - review-followup
@@ -19,6 +20,12 @@ Static review at 2a51d95. Re-confirm against current HEAD before fixing. testpro
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-confirm SEC-33 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #1 Re-confirm SEC-33 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Send long unique misses without reset. Assert bounded retained bytes, reported overflow and accurate counters.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD 9ba5837. Run just cargo-test and inspect sec33. All new regression cases failed in GitLab pipeline 1337 job 20665 before remediation.
+<!-- SECTION:NOTES:END -->

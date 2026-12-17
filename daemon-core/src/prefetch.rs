@@ -44,7 +44,8 @@ use crate::source::{MAX_NARINFO_BYTES, NarinfoSource, SourceError, StoreHash, Up
 
 /// How many background narinfo prefetches may run at once.
 pub const PREFETCH_CONCURRENCY: usize = 16;
-/// How many background prefetch tasks may exist at once, queued or running.
+/// Maximum concurrent tasks and cumulative speculative tasks per foreground request.
+/// A narrow chain cannot keep replenishing the budget by finishing its parents.
 pub const MAX_PREFETCH_TASKS: usize = 256;
 /// How long a request with no budget waits for an in-flight prefetch of its hash. Only
 /// guards against a prefetch that never ends; the inner source has its own timeouts.
@@ -77,7 +78,42 @@ struct State {
     seen: Mutex<HashSet<String>>,
     /// In-flight prefetches. The value becomes `Some` when a 200 or 404 is read; the
     /// sender is dropped without a value otherwise.
-    inflight: Mutex<HashMap<String, watch::Receiver<Option<Prefetched>>>>,
+    inflight: Flights<Prefetched>,
+}
+
+type Flights<T> = Mutex<HashMap<String, watch::Receiver<Option<T>>>>;
+
+/// Only the owner removes a registration. Dropping its future also wakes
+/// waiters, including on client disconnect and errors collecting the body.
+struct Flight<'a, T> {
+    flights: &'a Flights<T>,
+    key: &'a str,
+    sender: watch::Sender<Option<T>>,
+}
+
+impl<'a, T> Flight<'a, T> {
+    fn register(flights: &'a Flights<T>, key: &'a str) -> Result<Self, watch::Receiver<Option<T>>> {
+        let mut map = flights.lock().expect("flight map poisoned");
+        if let Some(waiter) = map.get(key) {
+            return Err(waiter.clone());
+        }
+        let (sender, waiter) = watch::channel(None);
+        map.insert(key.to_string(), waiter);
+        Ok(Self {
+            flights,
+            key,
+            sender,
+        })
+    }
+}
+
+impl<T> Drop for Flight<'_, T> {
+    fn drop(&mut self) {
+        self.flights
+            .lock()
+            .expect("flight map poisoned")
+            .remove(self.key);
+    }
 }
 
 /// A prefetched narinfo response, shared with requests that waited for it.
@@ -136,17 +172,45 @@ pub fn references(narinfo: &[u8]) -> Vec<(String, String)> {
         .flat_map(str::split_whitespace)
         .filter_map(|name| {
             let hash = name.get(..32)?;
-            let valid = name.as_bytes().get(32) == Some(&b'-')
+            let valid = !name.contains('/')
+                && name.len() > 33
+                && name.as_bytes().get(32) == Some(&b'-')
                 && crate::nixbase32::is_valid_store_hash_bytes(hash.as_bytes());
             (valid && hash != own).then(|| (hash.to_string(), name.to_string()))
         })
         .collect()
 }
 
+/// Only warm from cacheable, unambiguous metadata for the requested path.
+/// This is a structural gate, not signature verification.
+fn warmable(
+    hash: &str,
+    headers: &http::HeaderMap,
+    body: &[u8],
+) -> Option<crate::catalog::Correlation> {
+    if crate::source::headers_must_fail_closed(headers)
+        || !crate::narinfo_cache::is_well_formed_narinfo(body)
+        || !crate::nixbase32::is_valid_store_hash_bytes(hash.as_bytes())
+    {
+        return None;
+    }
+    let c = crate::catalog::parse_correlation(body)?;
+    let path = c.store_path.as_deref()?.strip_prefix("/nix/store/")?;
+    let (own, name) = path.split_once('-')?;
+    (own == hash && !name.is_empty() && !name.contains('/')).then_some(c)
+}
+
+fn remember(seen: &mut HashSet<String>, hash: &str) {
+    if seen.len() >= MAX_SEEN && !seen.contains(hash) {
+        seen.clear();
+    }
+    seen.insert(hash.to_owned());
+}
+
 impl State {
     /// Start background prefetches for the references of `narinfo`, as far as the task
     /// ceiling allows.
-    fn prefetch_references(self: &Arc<Self>, narinfo: &[u8]) {
+    fn prefetch_references(self: &Arc<Self>, narinfo: &[u8], budget: &Arc<Semaphore>) {
         for (hash, name) in references(narinfo) {
             let task = {
                 let mut seen = self.seen.lock().expect("prefetch seen poisoned");
@@ -157,21 +221,23 @@ impl State {
                 let Ok(task) = Arc::clone(&self.tasks).try_acquire_owned() else {
                     return;
                 };
-                if seen.len() >= MAX_SEEN {
-                    seen.clear();
-                }
-                seen.insert(hash.clone());
+                let Ok(cost) = budget.try_acquire() else {
+                    return;
+                };
+                cost.forget();
+                remember(&mut seen, &hash);
                 task
             };
             let state = Arc::clone(self);
+            let remaining = Arc::clone(budget);
             tokio::spawn(async move {
-                state.prefetch_one(&hash, &name).await;
+                state.prefetch_one(&hash, &name, &remaining).await;
                 drop(task);
             });
         }
     }
 
-    async fn prefetch_one(self: &Arc<Self>, hash: &str, name: &str) {
+    async fn prefetch_one(self: &Arc<Self>, hash: &str, name: &str, budget: &Arc<Semaphore>) {
         // A path already valid locally is never requested by Nix: skip it and its subtree.
         let path = self.store_dir.join(name);
         if tokio::task::spawn_blocking(move || crate::StorePath::path_exists(&path))
@@ -191,15 +257,18 @@ impl State {
         let prefetched = self.fetch_shared(hash).await;
         drop(_permit);
         let Some(Prefetched {
-            status: 200, body, ..
+            status: 200,
+            body,
+            headers,
         }) = prefetched
         else {
             return;
         };
-        self.prefetch_references(&body);
-        if let (Some(decision), Some(c)) =
-            (&self.raw_serve, crate::catalog::parse_correlation(&body))
-        {
+        let Some(c) = warmable(hash, &headers, &body) else {
+            return;
+        };
+        self.prefetch_references(&body, budget);
+        if let Some(decision) = &self.raw_serve {
             crate::stats_body::observe_upstream_narinfo(&c, &body);
             decision
                 .will_serve_raw_sized(c.nar_hash.as_str(), c.nar_size)
@@ -222,29 +291,13 @@ impl State {
         })
     }
 
-    /// Register OURSELVES as the in-flight fetch for `hash` when none is: returns the
-    /// sender to publish the result with (and remove the entry), or `None` when another
-    /// fetch is already in flight (the caller should wait for it instead).
-    fn register_inflight(&self, hash: &str) -> Option<watch::Sender<Option<Prefetched>>> {
-        let mut inflight = self.inflight.lock().expect("prefetch inflight poisoned");
-        if inflight.contains_key(hash) {
-            return None;
-        }
-        let (done, waiter) = watch::channel(None);
-        inflight.insert(hash.to_string(), waiter);
-        Some(done)
-    }
-
     /// Fetch `hash`'s narinfo, sharing any concurrent fetch of the same hash: an answer
     /// in flight (either direction) is waited for and reused; otherwise this fetch
     /// registers itself so concurrent asks share ITS result.
     async fn fetch_shared(&self, hash: &str) -> Option<Prefetched> {
-        if let Some(p) = self.wait_inflight(hash, INFLIGHT_WAIT_WITHOUT_BUDGET).await {
-            return Some(p);
-        }
-        let Some(done) = self.register_inflight(hash) else {
-            // Lost the registration race: someone started between the wait and here.
-            return self.wait_inflight(hash, INFLIGHT_WAIT_WITHOUT_BUDGET).await;
+        let done = match Flight::register(&self.inflight, hash) {
+            Ok(owner) => owner,
+            Err(waiter) => return wait_for_answer(waiter, INFLIGHT_WAIT_WITHOUT_BUDGET).await,
         };
         let prefetched = self.fetch_prefetched(hash).await;
         // Only a definitive answer is shared; on anything else a waiter fetches itself.
@@ -252,61 +305,21 @@ impl State {
             .as_ref()
             .filter(|p| matches!(p.status, 200 | 404))
         {
-            done.send_replace(Some(p.clone()));
+            done.sender.send_replace(Some(p.clone()));
         }
-        self.inflight
-            .lock()
-            .expect("prefetch inflight poisoned")
-            .remove(hash);
         prefetched
     }
+}
 
-    /// Publish a definitive 200 to the waiters of a registered fetch and drop the
-    /// registration. Used by the FOREGROUND path, which serves the same bytes to its
-    /// client and so publishes the body it already collected.
-    fn publish_inflight(
-        &self,
-        hash: &str,
-        done: watch::Sender<Option<Prefetched>>,
-        body: &Bytes,
-        headers: &http::HeaderMap,
-    ) {
-        done.send_replace(Some(Prefetched {
-            status: 200,
-            headers: headers.clone(),
-            body: body.clone(),
-        }));
-        self.inflight
-            .lock()
-            .expect("prefetch inflight poisoned")
-            .remove(hash);
-    }
-
-    /// Drop a registration without an answer (the fetch failed or is not shareable):
-    /// waiters must fetch for themselves.
-    fn drop_inflight(&self, hash: &str, done: watch::Sender<Option<Prefetched>>) {
-        drop(done);
-        self.inflight
-            .lock()
-            .expect("prefetch inflight poisoned")
-            .remove(hash);
-    }
-
-    /// If a prefetch of `hash` is in flight, wait at most `wait` for its response.
-    async fn wait_inflight(&self, hash: &str, wait: Duration) -> Option<Prefetched> {
-        let mut waiter = self
-            .inflight
-            .lock()
-            .expect("prefetch inflight poisoned")
-            .get(hash)
-            .cloned()?;
-        // Copy the value out so no watch guard is held across an await.
-        tokio::time::timeout(wait, waiter.wait_for(Option::is_some))
-            .await
-            .ok()?
-            .ok()?
-            .clone()
-    }
+async fn wait_for_answer<T: Clone>(
+    mut waiter: watch::Receiver<Option<T>>,
+    wait: Duration,
+) -> Option<T> {
+    tokio::time::timeout(wait, waiter.wait_for(Option::is_some))
+        .await
+        .ok()?
+        .ok()?
+        .clone()
 }
 
 #[async_trait]
@@ -322,63 +335,28 @@ impl NarinfoSource for PrefetchingNarinfoSource {
     ) -> Result<UpstreamResponse, SourceError> {
         let started = std::time::Instant::now();
         let wait = budget.unwrap_or(INFLIGHT_WAIT_WITHOUT_BUDGET);
-        // An in-flight fetch of this hash, either direction, is waited for and its
-        // answer reused. Otherwise THIS fetch registers itself (so a prefetch of the
-        // same hash, racing Nix through a closure, shares it instead of fetching
-        // again); a registration lost to a concurrent fetcher is waited on once more,
-        // and only when that also yields nothing does this fetch go alone.
-        let response = match self.state.wait_inflight(store_hash.as_str(), wait).await {
-            Some(p) => (
-                UpstreamResponse {
-                    status: p.status,
-                    headers: p.headers,
-                    body: crate::body::full(p.body),
-                    source: None,
-                },
-                String::new(),
-                None,
-            ),
-            None => match self.state.register_inflight(store_hash.as_str()) {
-                Some(done) => {
-                    let remaining = budget.map(|b| b.saturating_sub(started.elapsed()));
-                    let key = store_hash.as_str().to_string();
-                    match self.state.inner.fetch_within(store_hash, remaining).await {
-                        Ok(response) => (response, key, Some(done)),
-                        Err(err) => {
-                            // Our registration must not outlive a failed fetch: waiters
-                            // would time out behind an entry whose fetch is gone.
-                            self.state.drop_inflight(&key, done);
-                            return Err(err);
-                        }
-                    }
-                }
-                None => match self.state.wait_inflight(store_hash.as_str(), wait).await {
-                    Some(p) => (
-                        UpstreamResponse {
-                            status: p.status,
-                            headers: p.headers,
-                            body: crate::body::full(p.body),
-                            source: None,
-                        },
-                        String::new(),
-                        None,
-                    ),
-                    None => {
-                        let remaining = budget.map(|b| b.saturating_sub(started.elapsed()));
-                        let r = self.state.inner.fetch_within(store_hash, remaining).await;
-                        match r {
-                            Ok(response) => (response, String::new(), None),
-                            Err(err) => return Err(err),
-                        }
-                    }
-                },
-            },
-        };
-        let (response, key, registered) = response;
-        if response.status != 200 {
-            if let Some(done) = registered {
-                self.state.drop_inflight(&key, done);
+        let mut registered = None;
+        let key = store_hash.as_str();
+        let shared = match Flight::register(&self.state.inflight, key) {
+            Ok(owner) => {
+                registered = Some(owner);
+                None
             }
+            Err(waiter) => wait_for_answer(waiter, wait).await,
+        };
+        let response = match shared {
+            Some(p) => UpstreamResponse {
+                status: p.status,
+                headers: p.headers,
+                body: crate::body::full(p.body),
+                source: None,
+            },
+            None => {
+                let remaining = budget.map(|b| b.saturating_sub(started.elapsed()));
+                self.state.inner.fetch_within(store_hash, remaining).await?
+            }
+        };
+        if response.status != 200 {
             return Ok(response);
         }
         let status = response.status;
@@ -393,16 +371,21 @@ impl NarinfoSource for PrefetchingNarinfoSource {
                 ))
             })?
             .to_bytes();
-        if let Some(done) = registered {
-            self.state
-                .publish_inflight(&key, done, &bytes, &response.headers);
+        if let Some(owner) = registered {
+            owner.sender.send_replace(Some(Prefetched {
+                status,
+                headers: headers.clone(),
+                body: bytes.clone(),
+            }));
         }
-        self.state
-            .seen
-            .lock()
-            .expect("prefetch seen poisoned")
-            .insert(store_hash.as_str().to_string());
-        self.state.prefetch_references(&bytes);
+        if warmable(key, &headers, &bytes).is_some() {
+            remember(
+                &mut self.state.seen.lock().expect("prefetch seen poisoned"),
+                key,
+            );
+            self.state
+                .prefetch_references(&bytes, &Arc::new(Semaphore::new(MAX_PREFETCH_TASKS)));
+        }
         Ok(UpstreamResponse {
             status,
             headers,
@@ -417,7 +400,7 @@ impl NarinfoSource for PrefetchingNarinfoSource {
 pub struct MemoRawServe {
     inner: Arc<dyn RawServeDecision>,
     memo: Mutex<HashMap<String, (bool, std::time::Instant)>>,
-    inflight: Mutex<HashMap<String, watch::Receiver<Option<bool>>>>,
+    inflight: Flights<bool>,
 }
 
 impl MemoRawServe {
@@ -454,30 +437,16 @@ impl RawServeDecision for MemoRawServe {
         if let Some(v) = self.fresh(nar_hash) {
             return v;
         }
-        let (sender, waiter) = {
-            let mut inflight = self.inflight.lock().expect("raw inflight poisoned");
-            match inflight.get(nar_hash) {
-                Some(w) => (None, w.clone()),
-                None => {
-                    let (tx, rx) = watch::channel(None);
-                    inflight.insert(nar_hash.to_string(), rx.clone());
-                    (Some(tx), rx)
-                }
+        let owner = match Flight::register(&self.inflight, nar_hash) {
+            Ok(owner) => owner,
+            Err(waiter) => {
+                let answer = wait_for_answer(waiter, Duration::from_secs(30)).await;
+                return match answer {
+                    Some(v) => v,
+                    // The deciding task ended without an answer (or took too long): decide here.
+                    None => self.inner.will_serve_raw_sized(nar_hash, nar_size).await,
+                };
             }
-        };
-        let Some(sender) = sender else {
-            let mut waiter = waiter;
-            // Copy the value out so no watch guard is held across the fallback await.
-            let answer =
-                tokio::time::timeout(Duration::from_secs(30), waiter.wait_for(Option::is_some))
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok().map(|v| v.unwrap_or(false)));
-            return match answer {
-                Some(v) => v,
-                // The deciding task ended without an answer (or took too long): decide here.
-                None => self.inner.will_serve_raw_sized(nar_hash, nar_size).await,
-            };
         };
         let v = self.inner.will_serve_raw_sized(nar_hash, nar_size).await;
         {
@@ -487,11 +456,7 @@ impl RawServeDecision for MemoRawServe {
             }
             memo.insert(nar_hash.to_string(), (v, std::time::Instant::now()));
         }
-        self.inflight
-            .lock()
-            .expect("raw inflight poisoned")
-            .remove(nar_hash);
-        let _ = sender.send(Some(v));
+        owner.sender.send_replace(Some(v));
         v
     }
 }
@@ -509,7 +474,7 @@ mod tests {
         let refs: Vec<String> = refs.iter().map(|h| format!("{h}-pkg")).collect();
         format!(
             "StorePath: /nix/store/{hash}-pkg\nURL: nar/x.nar\nCompression: none\n\
-             NarHash: sha256:x\nNarSize: 1\nReferences: {hash}-pkg {}\n",
+             NarHash: sha256:x\nNarSize: 1\nReferences: {hash}-pkg {}\nSig: fixture:abc\n",
             refs.join(" ")
         )
         .into_bytes()
@@ -633,7 +598,11 @@ mod tests {
         wait_until(|| !inner.fetches.lock().unwrap().is_empty()).await;
         // A prefetch of the same B, started while the foreground fetch is in flight.
         let state = Arc::clone(&source.state);
-        tokio::spawn(async move { state.prefetch_one(B, "b").await });
+        tokio::spawn(async move {
+            state
+                .prefetch_one(B, "b", &Arc::new(Semaphore::new(MAX_PREFETCH_TASKS)))
+                .await
+        });
         // Long enough for a wrong second fetch to have happened; then release.
         tokio::time::sleep(Duration::from_millis(150)).await;
         inner.gate.add_permits(1);
@@ -765,7 +734,9 @@ mod tests {
             .unwrap()
             .extend((0..MAX_SEEN).map(store_hash));
         assert_eq!(source.fetch(&StoreHash::new(A)).await.unwrap().status, 200);
-        assert!(source.state.seen.lock().unwrap().len() <= MAX_SEEN);
+        let seen = source.state.seen.lock().unwrap();
+        assert!(seen.contains(A));
+        assert!(seen.len() <= MAX_SEEN);
     }
 
     /// One child per answer never saturates concurrent admission. Bound
@@ -784,9 +755,7 @@ mod tests {
                 let mut body = if self.malformed {
                     format!("References: {next}-pkg\n").into_bytes()
                 } else {
-                    let mut body = narinfo(h.as_str(), &[&next]);
-                    body.extend_from_slice(b"Sig: fixture:abc\n");
-                    body
+                    narinfo(h.as_str(), &[&next])
                 };
                 if i > MAX_PREFETCH_TASKS {
                     body.clear();

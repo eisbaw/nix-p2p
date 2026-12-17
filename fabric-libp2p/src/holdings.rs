@@ -274,7 +274,7 @@ impl HoldingsSet {
         }
     }
 
-    /// Bloom only; exact sets are built sorted and changed by [`Self::apply`].
+    /// Bloom only; exact sets are built sorted and changed by [`Self::merged`].
     fn insert(&mut self, item: u64) {
         if let Self::Bloom { hashes, words } = self {
             let word_count = words.len();
@@ -288,9 +288,10 @@ impl HoldingsSet {
 
     /// Apply a delta. Exact sets merge in one pass (O(n + k log k)); a Bloom filter cannot
     /// forget, so a removed item stays a false positive until the sender's next full set.
-    fn apply(&mut self, added: &[u64], removed: &[u64]) {
+    /// Return a staged replacement only for a touched set.
+    fn merged(&self, added: &[u64], removed: &[u64]) -> Option<Self> {
         if added.is_empty() && removed.is_empty() {
-            return;
+            return None;
         }
         match self {
             Self::Exact(items) => {
@@ -311,12 +312,15 @@ impl HoldingsSet {
                 merged.retain(|item| !removed.contains(item));
                 // Scratch space for overlapping additions and removals must not
                 // become a permanent charge against the peer's retained budget.
-                *items = merged.into_boxed_slice().into_vec();
+                Some(Self::Exact(merged.into_boxed_slice().into_vec()))
             }
+            Self::Bloom { .. } if added.is_empty() => None,
             Self::Bloom { .. } => {
+                let mut next = self.clone();
                 for item in added {
-                    self.insert(*item);
+                    next.insert(*item);
                 }
+                Some(next)
             }
         }
     }
@@ -751,17 +755,18 @@ impl PeerHoldings {
                         state.store_quiet = store_quiet;
                         return state.generation;
                     }
-                    // Transactional: merge into a copy and commit only if it fits the
-                    // ceilings, so a refused delta never lands half-applied.
-                    let mut next = state.clone();
-                    next.store.apply(&delta.store_added, &delta.store_removed);
-                    next.nar.apply(&delta.nar_added, &delta.nar_removed);
-                    next.custom
-                        .apply(&delta.custom_added, &delta.custom_removed);
+                    // Stage only touched sets. Charge unchanged allocations
+                    // at their actual capacity and commit all changes together.
+                    let store = state.store.merged(&delta.store_added, &delta.store_removed);
+                    let nar = state.nar.merged(&delta.nar_added, &delta.nar_removed);
+                    let custom = state
+                        .custom
+                        .merged(&delta.custom_added, &delta.custom_removed);
+                    let next_store = store.as_ref().unwrap_or(&state.store);
                     if holdings_budget_admits(
-                        next.store.retained_slots(),
-                        next.nar.retained_slots(),
-                        next.custom.retained_slots(),
+                        next_store.retained_slots(),
+                        nar.as_ref().unwrap_or(&state.nar).retained_slots(),
+                        custom.as_ref().unwrap_or(&state.custom).retained_slots(),
                         others,
                         self.per_peer,
                         self.total,
@@ -771,8 +776,7 @@ impl PeerHoldings {
                         tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
                         return 0;
                     }
-                    next.store_quiet = store_quiet;
-                    next.generation = generation;
+
                     // A wire delta need not be canonical. Only actual new
                     // membership warrants invalidating cached misses. A Bloom
                     // filter cannot distinguish old positives from collisions,
@@ -780,12 +784,22 @@ impl PeerHoldings {
                     let mut gained = delta.store_added;
                     if let HoldingsSet::Exact(old) = &state.store {
                         gained.retain(|item| {
-                            old.binary_search(item).is_err() && next.store.contains(*item)
+                            old.binary_search(item).is_err() && next_store.contains(*item)
                         });
                     }
                     gained.sort_unstable();
                     gained.dedup();
-                    *state = next;
+                    if let Some(store) = store {
+                        state.store = store;
+                    }
+                    if let Some(nar) = nar {
+                        state.nar = nar;
+                    }
+                    if let Some(custom) = custom {
+                        state.custom = custom;
+                    }
+                    state.store_quiet = store_quiet;
+                    state.generation = generation;
                     (generation, GainedStore::Items(gained))
                 }
             }

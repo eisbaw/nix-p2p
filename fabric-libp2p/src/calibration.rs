@@ -43,6 +43,9 @@ const SERVE_SLOTS: usize = 2;
 /// minute (64 MB requested), even when every connection uses a new identity.
 const MEASURE_SLOTS: usize = 2;
 const MEASURE_STARTS: usize = 64;
+/// Independently cap serve starts across identities. Each admitted identity
+/// consumes its full allowance even if it abandons the request early.
+const SERVE_STARTS: usize = 64;
 /// The per-peer serve allowance: at most one served calibration per [`INTERVAL`], the
 /// measure side's cadence. Each serve is up to [`PROBE_BYTES`] of filler egress for a
 /// ~5-byte request, so a peer looping requests must not turn the LAN into its pipe.
@@ -163,6 +166,27 @@ impl ProbeBudget {
     }
 }
 
+#[derive(Default)]
+struct ServeBudget(HashMap<PeerId, Instant>);
+
+impl ServeBudget {
+    fn admit(
+        &mut self,
+        peer: PeerId,
+        now: Instant,
+        slots: &Arc<Semaphore>,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = slots.clone().try_acquire_owned().ok()?;
+        self.0
+            .retain(|_, at| now.duration_since(*at) < SERVE_ALLOWANCE);
+        if self.0.len() >= SERVE_STARTS || self.0.contains_key(&peer) {
+            return None;
+        }
+        self.0.insert(peer, now);
+        Some(permit)
+    }
+}
+
 impl SwarmHandle {
     /// Serve calibration requests from LAN peers and calibrate every LAN-connected peer
     /// (once soon after it connects, then every [`INTERVAL`]). Refused without LAN
@@ -178,7 +202,7 @@ impl SwarmHandle {
         Ok(LanCalibrationTask::new(tokio::spawn(async move {
             let mut budget = ProbeBudget::default();
             // Per peer: when the last calibration was SERVED (the egress allowance).
-            let mut served: HashMap<PeerId, Instant> = HashMap::new();
+            let mut served = ServeBudget::default();
             let mut serving = tokio::task::JoinSet::new();
             let mut measuring: tokio::task::JoinSet<(PeerId, Result<Sample, String>)> =
                 tokio::task::JoinSet::new();
@@ -208,17 +232,7 @@ impl SwarmHandle {
                     item = incoming.next() => {
                         let Some((peer, connection, stream)) = item else { break };
                         if !handle.metadata_connection_permitted(peer, connection) { continue; }
-                        // The serve allowance: a second request from the same peer
-                        // within the interval is refused (the stream is dropped).
-                        let now = Instant::now();
-                        if !served
-                            .get(&peer)
-                            .is_none_or(|at| now.duration_since(*at) >= SERVE_ALLOWANCE)
-                        {
-                            continue;
-                        }
-                        served.insert(peer, now);
-                        let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
+                        let Some(permit) = served.admit(peer, Instant::now(), &slots) else { continue; };
                         serving.spawn(async move {
                             let _permit = permit;
                             match tokio::time::timeout(TIMEOUT, serve(stream)).await {
@@ -230,7 +244,6 @@ impl SwarmHandle {
                     }
                     _ = tick.tick() => {
                         let now = Instant::now();
-                        served.retain(|_, at| now.duration_since(*at) < SERVE_ALLOWANCE);
                         let available = budget.available(now, measuring.len());
                         if available == 0 { continue; }
                         let connected = handle.lan_connected_peers();
@@ -473,6 +486,28 @@ mod tests {
             served_ok, 1,
             "the allowance is one serve per peer per interval"
         );
+    }
+
+    #[test]
+    fn security_sec28_saturation_and_expiry_do_not_leak_allowances() {
+        let slots = Arc::new(Semaphore::new(1));
+        let mut budget = ServeBudget::default();
+        let now = Instant::now();
+        let peer = PeerId::random();
+        let held = budget.admit(peer, now, &slots).unwrap();
+        for _ in 0..SERVE_STARTS {
+            assert!(budget.admit(PeerId::random(), now, &slots).is_none());
+        }
+        assert_eq!(budget.0.len(), 1);
+        drop(held);
+        assert!(budget.admit(peer, now, &slots).is_none());
+        for _ in 1..SERVE_STARTS {
+            assert!(budget.admit(PeerId::random(), now, &slots).is_some());
+        }
+        assert!(budget.admit(PeerId::random(), now, &slots).is_none());
+        assert_eq!(budget.0.len(), SERVE_STARTS);
+        assert!(budget.admit(peer, now + SERVE_ALLOWANCE, &slots).is_some());
+        assert_eq!(budget.0.len(), 1);
     }
 
     #[tokio::test]

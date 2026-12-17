@@ -307,7 +307,12 @@ pub fn upstream_get(base: &str, path: &str) -> io::Result<UpstreamResponse> {
             // "unreachable" fault models a down upstream cleanly, this just
             // bounds pathological hangs.
             stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-            fetch_over(Box::new(stream), &format!("{host}:{port}"), path)
+            fetch_over(
+                stream.try_clone()?,
+                Box::new(stream),
+                &format!("{host}:{port}"),
+                path,
+            )
         }
         Scheme::Https => {
             // Production TLS: native-tls's DEFAULT connector validates the chain
@@ -414,7 +419,12 @@ fn fetch_https(
     } else {
         format!("{server_name}:{port}")
     };
-    fetch_over(Box::new(tls), &host_header, path)
+    fetch_over(
+        tls.get_ref().try_clone()?,
+        Box::new(tls),
+        &host_header,
+        path,
+    )
 }
 
 /// DNS-resolve `host:port` and TCP-connect, bounding the COMBINED resolve +
@@ -461,16 +471,69 @@ fn resolve_and_connect(host: &str, port: u16, cap: Duration) -> io::Result<TcpSt
     Err(last_err)
 }
 
+/// A slow drip can indefinitely reset a socket idle timeout, including
+/// inside native TLS. Interrupt the socket at one absolute deadline.
+/// Dropping the sender cancels the watchdog. A shutdown-induced EOF must
+/// never be interpreted as a complete close-delimited response.
+struct ResponseDeadline {
+    _cancel: mpsc::Sender<()>,
+    expires: Instant,
+}
+impl ResponseDeadline {
+    fn start(socket: TcpStream, budget: Duration) -> io::Result<Self> {
+        let expires = Instant::now() + budget;
+        let (cancel, receiver) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            if matches!(
+                receiver.recv_timeout(expires.saturating_duration_since(Instant::now())),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            }
+        })?;
+        Ok(Self {
+            _cancel: cancel,
+            expires,
+        })
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if Instant::now() >= self.expires {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "upstream response deadline exceeded",
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct DeadlineBody<R> {
+    inner: R,
+    deadline: ResponseDeadline,
+}
+
+impl<R: Read> Read for DeadlineBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.deadline.check()?;
+        let n = self.inner.read(buf)?;
+        self.deadline.check()?;
+        Ok(n)
+    }
+}
+
 /// Send `GET path` over an already-connected (plain or TLS) `conn` and parse the
 /// response into an [`UpstreamResponse`] whose body lazily chains the leftover
 /// header-buffer bytes ahead of the live connection. Shared by both transports,
 /// which is what guarantees TLS forwards bytes verbatim (AC#1): the byte path is
 /// identical; only the transport under `conn` differs.
 fn fetch_over(
+    socket: TcpStream,
     mut conn: Box<dyn ReadWrite + Send>,
     host_header: &str,
     path: &str,
 ) -> io::Result<UpstreamResponse> {
+    let deadline = ResponseDeadline::start(socket, Duration::from_secs(60))?;
     write!(
         conn,
         "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n"
@@ -531,7 +594,26 @@ fn fetch_over(
         ));
     }
 
-    let body = Box::new(io::Cursor::new(leftover).chain(conn));
+    let mut lengths = headers.iter().filter(|(name, _)| name == "content-length");
+    if let Some((_, value)) = lengths.next()
+        && (lengths.next().is_some()
+            || !value.bytes().all(|c| c.is_ascii_digit())
+            || value.parse::<u64>().is_err())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid upstream Content-Length",
+        ));
+    }
+    deadline.check()?;
+    let inner = io::Cursor::new(leftover).chain(conn);
+    // Large successful NARs retain only the transport's idle timeout.
+    let body: Box<dyn Read + Send> =
+        if status == 200 && crate::kind::classify(path) == crate::kind::Kind::Nar {
+            Box::new(inner)
+        } else {
+            Box::new(DeadlineBody { inner, deadline })
+        };
     Ok(UpstreamResponse {
         status,
         headers,
@@ -584,6 +666,27 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_sec32_stalled_body_deadline_is_an_error_even_for_close_delimited_reads() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut origin = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        origin.write_all(b"partial").unwrap();
+        let mut body = DeadlineBody {
+            deadline: ResponseDeadline::start(
+                stream.try_clone().unwrap(),
+                Duration::from_millis(100),
+            )
+            .unwrap(),
+            inner: stream,
+        };
+        let err = body.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn request_splits_path_and_query() {

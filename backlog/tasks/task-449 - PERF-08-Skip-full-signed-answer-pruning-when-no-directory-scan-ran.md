@@ -1,9 +1,10 @@
 ---
 id: TASK-449
 title: PERF-08 Skip full signed-answer pruning when no directory scan ran
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-17T23:02:00Z'
+updated_date: '2026-12-17T23:26:00Z'
 labels:
   - performance
   - review-followup
@@ -19,6 +20,12 @@ Static review at 2a51d95. Re-confirm against current HEAD before fixing. daemon-
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-confirm PERF-08 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #1 Re-confirm PERF-08 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Count visits during repeated misses and a deletion-only rescan. Only a real change should require pruning.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD 9ba5837. Run just cargo-test and inspect perf08. All new regression cases failed in GitLab pipeline 1337 job 20665 before remediation.
+<!-- SECTION:NOTES:END -->

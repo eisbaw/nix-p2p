@@ -1,9 +1,10 @@
 ---
 id: TASK-444
 title: SEC-28 Bound aggregate inbound calibration bandwidth and identity state
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-17T23:02:00Z'
+updated_date: '2026-12-17T23:26:00Z'
 labels:
   - security
   - review-followup
@@ -19,6 +20,12 @@ Static review at 2a51d95. Re-confirm against current HEAD before fixing. fabric-
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-confirm SEC-28 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #1 Re-confirm SEC-28 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Saturate slots and rotate identities in a minute. Check bounded uploads and state, no charge on refusal and recovery after cooldown.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD 9ba5837. Run just cargo-test and inspect sec28. All new regression cases failed in GitLab pipeline 1337 job 20665 before remediation.
+<!-- SECTION:NOTES:END -->
