@@ -3,9 +3,10 @@ id: TASK-267
 title: >-
   SignedNarSize newtype: enforce the NarSize-abort trust boundary at the type
   level (not just by comment)
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-19 17:22'
+created_date: 2026-08-19 17:22
+updated_date: '2026-12-17T07:03:00Z'
 labels:
   - hardening
 dependencies: []
@@ -22,3 +23,9 @@ TASK-46 follow-up (mped-architect Finding 4). The risk-6 NarSize abort in fabric
 <!-- AC:BEGIN -->
 - [ ] #1 A SignedNarSize newtype is minted only at the trusted-narinfo boundary and threaded to the fetch abort ceiling; passing an unsigned/peer-supplied size as the ceiling is a compile error
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at ddccf35 (merge of 876f3ff). Introduced SignedNarSize(u64) newtype in peer-fabric (minted only at the trusted-narinfo boundary via SignedNarSize::from_verified_narinfo) and threaded Option<SignedNarSize> through NarTransfer::fetch / fetch_stream / NarFetchRequest / read_response_streamed_since so passing a bare/unsigned u64 as the NarSize abort ceiling is a compile error. All 94 suites (1402 tests) + fuzz-check + Kani green.
+<!-- SECTION:FINAL_SUMMARY:END -->

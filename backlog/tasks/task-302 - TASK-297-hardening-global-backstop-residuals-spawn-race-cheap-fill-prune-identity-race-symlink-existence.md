@@ -3,9 +3,10 @@ id: TASK-302
 title: >-
   TASK-297 hardening: global-backstop residuals (spawn-race cheap-fill, prune
   identity race, symlink existence)
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-22 05:47'
+created_date: 2026-08-22 05:47
+updated_date: '2026-12-17T07:03:00Z'
 labels: []
 dependencies: []
 ---
@@ -25,3 +26,9 @@ Codex DEEP-gated TASK-297 across 8 rounds. The per-PeerId amplification cap is L
 
 None blocks a normal user; all are adversarial-edge or availability. Do full just e2e for any change (shipped serve path).
 <!-- SECTION:DESCRIPTION:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at ddccf35 (merge of 8166253 + parallel barrier fix). Closed all 3 residuals: (1) proc-supervisor::TaskSupervisorHandle::stream_process polls all cancel channels before start_streaming and run_worker_inner checks stdout_closed under launch mutex before PreSpawnGate; (2) AvailabilityIndex::drop_if_same re-checks store_path liveness under entries lock so re-materialised paths are never evicted by stale prune snapshots; (3) store existence probes use symlink_metadata instead of Path::exists so valid dangling-symlink store objects are never falsely pruned/declined. Bite-proven by new unit tests in proc-supervisor and daemon-core; all 94 workspace suites (1402 tests) + 7/7 Kani proofs green.
+<!-- SECTION:FINAL_SUMMARY:END -->

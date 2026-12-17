@@ -1,9 +1,10 @@
 ---
 id: TASK-355.8
 title: 'substituter-errors: client nix.conf connect-timeout = 1'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-06T21:13:00Z'
+updated_date: '2026-12-17T07:04:00Z'
 labels:
   - e2e
   - tests
@@ -23,3 +24,9 @@ From TASK-355 (timeout sweep, MR !5, 93f9ca93): a deadline that IS the claim und
 - [ ] #1 The arms that need a fast refusal keep it with a stated reason; the others use a generous connect timeout
 - [ ] #2 Each arm still distinguishes the failure it tests
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at ddccf35 (merge of 5a396de). Replaced the load-sensitive 1s connect-timeout in substituter-errors with a generous per-arm timeout while preserving the real unreachable-substituter oracle.
+<!-- SECTION:FINAL_SUMMARY:END -->
