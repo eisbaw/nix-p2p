@@ -3,10 +3,10 @@ id: TASK-318
 title: >-
   live_overhead.py: validate the private store path before --delete
   --ignore-liveness
-status: Done
+status: To Do
 assignee: []
 created_date: '2026-12-03T19:12:00Z'
-updated_date: '2026-12-16T16:29:00Z'
+updated_date: '2026-12-17T23:33:00Z'
 labels:
   - hardening
   - tooling
@@ -25,7 +25,15 @@ scripts/live_overhead.py:284-290 (realise_once) runs 'nix-store --store WORKDIR/
 - [ ] #1 Store path is resolved, absolute, inside the resolved workdir, and not a symlink, checked before any delete
 - [ ] #2 The store is passed explicitly as local?root=<abs>
 - [ ] #3 Non-store-path entries (e.g. .lock) are not passed to --delete
+- [ ] #4 Re-confirm SEC-37 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #5 If confirmed, fix with a failing regression first. Use disposable directories and mocked commands. Reject nested links before deletion and either safely encode or refuse URI special characters. Preserve safe roots.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+SEC-37 review at fde1e3c. Prevent nested symlink and URI redirection when deleting benchmark paths. scripts/live_overhead.py checks the top arm directory but follows nested nix links and interpolates raw query delimiters in local store roots.
+<!-- SECTION:NOTES:END -->
 
 ## Final Summary
 

@@ -4,7 +4,7 @@ title: Bound prefetch admission before spawning; single-flight without a disk ca
 status: In Progress
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
-updated_date: '2026-12-17T23:26:00Z'
+updated_date: '2026-12-17T23:33:00Z'
 labels:
   - performance
   - hardening
@@ -26,6 +26,8 @@ Found by the 2026-12-14 multi-model review at a48e003 (Kimi 3.1 P1, Astra 6.2 #1
 - [x] #3 Prefetch is off when no cache can be warmed
 - [x] #4 Re-confirm SEC-29 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #5 If confirmed, fix with a failing regression first. Abort blocked owners in both maps. Verify empty state and fresh coalesced requests.
+- [ ] #6 Re-confirm PERF-10 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #7 If confirmed, fix with a failing regression first. Block a delegated 404 with simultaneous callers. Require one origin lookup, accurate status and headers, and a new lookup after completion.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -36,6 +38,8 @@ Overlaps TASK-336 AC#2 (prefetch bounded, never delays its trigger); TASK-336 is
 SEC-29 review at 2a51d95. Release prefetch and raw-decision registrations on owner cancellation. daemon-core/src/prefetch.rs leaves closed watch receivers after abort, preventing coalescing.
 
 Reconfirmed at HEAD 9ba5837. Run just cargo-test and inspect sec29. All new regression cases failed in GitLab pipeline 1337 job 20665 before remediation.
+
+PERF-10 review at fde1e3c. Coalesce delegated foreground misses. daemon-core/src/prefetch.rs drops foreground 404 results. Concurrent waiters can all repeat deliberately uncached LAN lookups.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
