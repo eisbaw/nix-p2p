@@ -1159,16 +1159,10 @@ fn is_content_encoded(headers: &http::HeaderMap) -> bool {
 
 /// The upstream response's declared `Content-Length` in bytes - the ON-WIRE
 /// TRANSPORT byte count (the narinfo FileSize for a compressed NAR) - or `None`
-/// when absent/malformed (e.g. a chunked response). This is the like-for-like
-/// unit for the streamed on-wire body regardless of compression.
+/// when absent, malformed, or conflicting across duplicate headers. This is the
+/// like-for-like unit for the streamed on-wire body regardless of compression.
 fn content_length_of(headers: &http::HeaderMap) -> Option<u64> {
-    headers
-        .get(http::header::CONTENT_LENGTH)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
+    crate::source::strict_content_length(headers).ok().flatten()
 }
 
 /// The tighter of two OPTIONAL like-for-like byte caps (integer bytes; no floats).

@@ -26,7 +26,7 @@ use crate::hexfmt;
 /// Fixed seed + 64 cases by default (fast loop); `PROPTEST_FREE_SEED` +
 /// `PROPTEST_CASES` for `just prop` exploration. Same policy as daemon-core's
 /// `prop_support::runner` (which documents it in full).
-fn runner() -> TestRunner {
+pub(crate) fn runner() -> TestRunner {
     let cases = std::env::var("PROPTEST_CASES")
         .ok()
         .and_then(|raw| raw.parse::<u32>().ok())

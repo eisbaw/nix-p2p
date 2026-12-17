@@ -117,11 +117,11 @@ kani:
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -n "${NIX_P2P_KANI:-}" ]; then
-        for pkg in fabric-libp2p daemon-core daemon-libp2p; do
+        for pkg in peer-fabric fabric-libp2p daemon-core daemon-libp2p; do
             cargo-kani kani --lib -p "${pkg}"
         done
     else
-        nix develop .#kani -c bash -c 'for pkg in fabric-libp2p daemon-core daemon-libp2p; do cargo-kani kani --lib -p "${pkg}"; done'
+        nix develop .#kani -c bash -c 'set -euo pipefail; for pkg in peer-fabric fabric-libp2p daemon-core daemon-libp2p; do cargo-kani kani --lib -p "${pkg}"; done'
     fi
 
 # Ruff lint over scripts/: the gate scripts are safety-critical and the repo gates at -D warnings.

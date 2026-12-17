@@ -1108,6 +1108,19 @@ impl Shared {
     /// at least one holdings push (\~200 ms) after the fetch that cached the miss,
     /// so an install racing the drop is a pathological window, and dropping the
     /// pending copy already covers its in-memory half.
+    /// True if `store_hash` currently has an on-disk `.nic` file whose decoded kind is
+    /// [`EntryKind::Positive`]. Guards [`drop_negatives`] against a stale sidecar entry
+    /// (e.g. a torn tail that lost a negative-to-positive transition across restart).
+    fn disk_entry_is_positive(&self, store_hash: &str) -> bool {
+        let Some(path) = self.entry_path(store_hash) else {
+            return false;
+        };
+        let Ok(Some(raw)) = read_bounded(&path, MAX_ENTRY_FILE_BYTES) else {
+            return false;
+        };
+        matches!(Entry::decode(&raw), Some(entry) if entry.kind == EntryKind::Positive)
+    }
+
     fn drop_negatives(&self, now_held: &dyn Fn(&str) -> bool) -> usize {
         // The in-memory half of a not-yet-written negative must not outlive the
         // on-disk one: a repeat request would otherwise be served from `pending`.
@@ -1117,11 +1130,23 @@ impl Shared {
             .retain(|hash, entry| !(entry.kind == EntryKind::Negative && now_held(hash)));
         let victims = {
             let mut book = self.book.write().expect("book poisoned");
-            let victims: Vec<String> = book
-                .negative_store_hashes()
-                .into_iter()
-                .filter(|hash| now_held(hash))
-                .collect();
+            let mut victims = Vec::new();
+            let mut stale_positives = Vec::new();
+            for hash in book.negative_store_hashes() {
+                if !now_held(&hash) {
+                    continue;
+                }
+                if self.disk_entry_is_positive(&hash) {
+                    stale_positives.push(hash);
+                } else {
+                    victims.push(hash);
+                }
+            }
+            for hash in stale_positives {
+                if let Some(record) = book.records.get_mut(&hash) {
+                    record.kind = EntryKind::Positive;
+                }
+            }
             if victims.is_empty() {
                 return 0;
             }
@@ -1362,10 +1387,8 @@ impl NarinfoSource for NarinfoDiskCache {
         // the divergence would leak. Gate insertion on the SAME predicate the
         // server uses, so a fully-received, well-formed, servable 200 - and only
         // that - is cached.
-        let cacheable = is_well_formed_narinfo(&bytes)
-            && !crate::source::has_unsupported_transfer_coding(&headers)
-            && !crate::source::connection_header_is_malformed(&headers)
-            && !crate::source::has_ambiguous_framing(&headers);
+        let cacheable =
+            is_well_formed_narinfo(&bytes) && !crate::source::headers_must_fail_closed(&headers);
         if cacheable {
             // The install (tmp write + rename + the sidecar append) is disk I/O:
             // run it OFF the worker (TASK-28). The exact same ordered

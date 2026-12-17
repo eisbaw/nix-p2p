@@ -934,9 +934,7 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
 /// cannot safely parse) becomes a clean 502 rather than a mislabeled/leaky
 /// forward. Applied before building EVERY forwarded response (codex re-gate).
 fn must_fail_closed(headers: &HeaderMap) -> bool {
-    crate::source::has_unsupported_transfer_coding(headers)
-        || crate::source::connection_header_is_malformed(headers)
-        || crate::source::has_ambiguous_framing(headers)
+    crate::source::headers_must_fail_closed(headers)
 }
 
 /// Preserve transport failure as a gateway error, not a cache miss.

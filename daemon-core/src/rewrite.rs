@@ -964,6 +964,95 @@ FileHash: sha256:a\nFileSize: 1\nNarHash: sha256:abc\nNarSize: not-a-number\nRef
         let out = absolute_url(padded, "http://u");
         assert!(out.starts_with(b"URL: http://u/nar/1abc.nar.xz"), "{out:?}");
     }
+
+    #[test]
+    fn prop_adversarial_narinfo_preserves_signed_lines_and_rejects_hostile_sizes() {
+        use proptest::prelude::*;
+        let bad_size = prop_oneof![
+            Just("".to_string()),
+            Just("-1".to_string()),
+            Just("18446744073709551616".to_string()),
+            Just("999999999999999999999".to_string()),
+            Just("12 34".to_string()),
+            Just("12\x0034".to_string()),
+            Just("not-a-size".to_string()),
+        ];
+        let digest = prop::collection::vec(
+            prop::sample::select(vec!['0', '1', 'a', 'b', 'f', 'z']),
+            1..=20,
+        )
+        .prop_map(|cs| cs.into_iter().collect::<String>());
+        let compression = prop::sample::select(vec!["xz", "zstd", "none", "bzip2"]);
+        let strategy = (
+            digest,
+            any::<u64>(),
+            any::<u64>(),
+            compression,
+            bad_size,
+            prop::collection::vec(any::<u8>(), 0..=128),
+        );
+
+        crate::prop_support::runner()
+            .run(
+                &strategy,
+                |(digest, nar_size, file_size, comp, hostile_size, fuzz_bytes)| {
+                    // Arbitrary hostile bytes never panic across narinfo parsers.
+                    let _ = to_raw(&fuzz_bytes);
+                    let _ = apply(&fuzz_bytes);
+                    let _ = crate::narinfo_cache::is_well_formed_narinfo(&fuzz_bytes);
+
+                    // Hostile NarSize (overflow, negative, whitespace/NUL smuggling)
+                    // is always rejected fail-closed.
+                    let hostile_narinfo = format!(
+                        "StorePath: /nix/store/0a0lslqb6gbqnj6xqjlaljjqg6kgb3wz-test\n\
+                         URL: nar/{digest}.nar.xz\n\
+                         Compression: {comp}\n\
+                         FileHash: sha256:{digest}\n\
+                         FileSize: {file_size}\n\
+                         NarHash: sha256:{digest}\n\
+                         NarSize: {hostile_size}\n\
+                         References: \n\
+                         Sig: k:AAAA==\n"
+                    );
+                    prop_assert!(matches!(
+                        to_raw(hostile_narinfo.as_bytes()),
+                        Err(RewriteError::MalformedNarSize(_))
+                    ));
+
+                    // Valid narinfo rewrite never mutates any signed line and always
+                    // emits exact raw transport fields.
+                    let valid_narinfo = format!(
+                        "StorePath: /nix/store/0a0lslqb6gbqnj6xqjlaljjqg6kgb3wz-test\n\
+                         URL: nar/{digest}.nar.{comp}\n\
+                         Compression: {comp}\n\
+                         FileHash: sha256:0000{digest}\n\
+                         FileSize: {file_size}\n\
+                         NarHash: sha256:{digest}\n\
+                         NarSize: {nar_size}\n\
+                         References: 1a0lslqb6gbqnj6xqjlaljjqg6kgb3wz-dep\n\
+                         Deriver: 2a0lslqb6gbqnj6xqjlaljjqg6kgb3wz-test.drv\n\
+                         Sig: nix-p2p-test-1:BBBB==\n"
+                    );
+                    let rw = to_raw(valid_narinfo.as_bytes())
+                        .map_err(|e| TestCaseError::fail(format!("valid narinfo failed: {e}")))?;
+                    prop_assert_eq!(rw.nar_size, nar_size);
+                    prop_assert_eq!(rw.nar_hash, format!("sha256:{digest}"));
+                    prop_assert_eq!(rw.url_token, format!("{digest}.nar"));
+
+                    for signed in SIGNED_FIELDS {
+                        prop_assert_eq!(
+                            value(valid_narinfo.as_bytes(), signed),
+                            value(&rw.body, signed)
+                        );
+                    }
+                    prop_assert_eq!(value(&rw.body, "Compression"), Some("none".to_string()));
+                    prop_assert_eq!(value(&rw.body, "FileSize"), Some(nar_size.to_string()));
+                    prop_assert_eq!(value(&rw.body, "FileHash"), value(&rw.body, "NarHash"));
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
 }
 
 #[cfg(kani)]
