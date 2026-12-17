@@ -412,20 +412,39 @@ fn unreachable_fault_fails_fast_without_contacting_the_upstream() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
-fn admin_held_at(fx: &Fixture) -> Option<u64> {
+fn admin_held(fx: &Fixture) -> (Option<u64>, Option<String>) {
     let response =
         raw_request(fx.proxy_addr, "GET", "/__testproxy/held").expect("held endpoint reachable");
     assert_eq!(response.status, Some(200));
     let body = response.body_string();
-    let value = body
+    let inner = body
         .strip_prefix("{\"held_at\":")
         .and_then(|value| value.strip_suffix('}'))
         .unwrap_or_else(|| panic!("held endpoint returned malformed JSON: {body:?}"));
-    (value != "null").then(|| {
-        value
+    let (held_at_raw, narinfo_raw) = inner
+        .split_once(",\"narinfo_held\":")
+        .unwrap_or_else(|| panic!("held endpoint missing narinfo_held field: {body:?}"));
+    let held_at = (held_at_raw != "null").then(|| {
+        held_at_raw
             .parse()
             .unwrap_or_else(|_| panic!("held endpoint returned a non-integer: {body:?}"))
-    })
+    });
+    let narinfo_held = (narinfo_raw != "null").then(|| {
+        narinfo_raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("held endpoint returned malformed narinfo_held: {body:?}"))
+            .to_string()
+    });
+    (held_at, narinfo_held)
+}
+
+fn admin_held_at(fx: &Fixture) -> Option<u64> {
+    admin_held(fx).0
+}
+
+fn admin_held_narinfo(fx: &Fixture) -> Option<String> {
+    admin_held(fx).1
 }
 
 /// Mode 9: the armed hold stops exactly one NAR stream mid-body, at or past the
@@ -502,5 +521,77 @@ fn hold_nar_fault_stops_one_stream_mid_body_until_cleared() {
         admin_held_at(&fx),
         None,
         "clearing the faults resets the hold"
+    );
+}
+
+/// Mode 10: the armed narinfo hold stops exactly one narinfo request before any
+/// response bytes are written until the fault is cleared; a second narinfo under
+/// the same arming is not held, and clearing the fault releases the held request
+/// byte-correct.
+#[test]
+fn hold_narinfo_fault_stops_one_narinfo_until_cleared() {
+    let fx = Fixture::with_nar(1024);
+    let expected = std::fs::read(fx.origin_dir.join("test.narinfo")).unwrap();
+
+    fx.reset_log();
+    fx.set_faults("hold_narinfo=1");
+    assert_eq!(
+        admin_held_narinfo(&fx),
+        None,
+        "nothing held before a narinfo request arrives"
+    );
+
+    let proxy_addr = fx.proxy_addr;
+    let held = thread::spawn(move || {
+        common::raw_request_with_timeout(
+            proxy_addr,
+            "GET",
+            "/test.narinfo",
+            Duration::from_secs(60),
+        )
+        .expect("held narinfo request completes after release")
+    });
+
+    let deadline = Instant::now() + LOG_VISIBILITY_DEADLINE;
+    let mut held_path = admin_held_narinfo(&fx);
+    while held_path.is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+        held_path = admin_held_narinfo(&fx);
+    }
+    assert_eq!(
+        held_path.as_deref(),
+        Some("/test.narinfo"),
+        "the armed hold reports the held narinfo path"
+    );
+
+    // Held, not finished: the request stays in flight until explicitly released.
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        !held.is_finished(),
+        "the held narinfo does not complete while armed"
+    );
+    assert_eq!(
+        fx.state.in_flight(),
+        1,
+        "the held narinfo request is still in flight"
+    );
+
+    // One request per arming: a second narinfo request is not held.
+    let second = get(fx.proxy_addr, "/test.narinfo").unwrap();
+    assert_eq!(second.status, Some(200));
+    assert_eq!(second.body, expected);
+
+    fx.clear_faults();
+    let resumed = held.join().expect("request thread does not panic");
+    assert_eq!(resumed.status, Some(200));
+    assert_eq!(
+        resumed.body, expected,
+        "the released narinfo completes byte-correct"
+    );
+    await_fault_count(&fx, "held-narinfo", 1);
+    assert_eq!(
+        admin_held_narinfo(&fx),
+        None,
+        "clearing the faults resets the narinfo hold"
     );
 }

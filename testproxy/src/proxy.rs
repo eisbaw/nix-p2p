@@ -50,13 +50,17 @@ pub struct State {
     hold: Mutex<Hold>,
 }
 
-/// Which stream took the armed NAR hold, and where it stopped.
+/// Which stream/request took an armed hold, and where it stopped.
 #[derive(Debug, Default)]
 struct Hold {
-    /// A stream has taken this arming; later streams pass through.
+    /// A NAR stream has taken this arming; later streams pass through.
     claimed: bool,
-    /// Client bytes sent when the holding stream stopped.
+    /// Client bytes sent when the holding NAR stream stopped.
     held_at: Option<u64>,
+    /// A narinfo request has taken this arming; later narinfo requests pass through.
+    narinfo_claimed: bool,
+    /// Request path of the currently held narinfo, if one has stopped.
+    narinfo_held: Option<String>,
 }
 
 impl State {
@@ -90,13 +94,18 @@ impl State {
         self.hold.lock().unwrap().held_at
     }
 
-    /// Replace the active faults; a new arming of the hold starts unclaimed.
+    /// Request path at which the armed narinfo hold stopped a request, if one has.
+    pub fn held_narinfo(&self) -> Option<String> {
+        self.hold.lock().unwrap().narinfo_held.clone()
+    }
+
+    /// Replace the active faults; a new arming of the holds starts unclaimed.
     fn set_faults(&self, faults: FaultConfig) {
         *self.faults.lock().unwrap() = faults;
         *self.hold.lock().unwrap() = Hold::default();
     }
 
-    /// Take the armed hold for the calling stream (at most one per arming).
+    /// Take the armed NAR hold for the calling stream (at most one per arming).
     fn claim_hold(&self, sent: u64) -> bool {
         let mut hold = self.hold.lock().unwrap();
         if hold.claimed {
@@ -107,9 +116,27 @@ impl State {
         true
     }
 
-    /// Block until the hold fault is cleared from the active faults.
+    /// Block until the NAR hold fault is cleared from the active faults.
     fn wait_hold_released(&self) {
         while self.faults.lock().unwrap().hold_nar_at_bytes.is_some() {
+            std::thread::sleep(HOLD_RELEASE_POLL);
+        }
+    }
+
+    /// Take the armed narinfo hold for the calling request (at most one per arming).
+    fn claim_narinfo_hold(&self, path: &str) -> bool {
+        let mut hold = self.hold.lock().unwrap();
+        if hold.narinfo_claimed {
+            return false;
+        }
+        hold.narinfo_claimed = true;
+        hold.narinfo_held = Some(path.to_string());
+        true
+    }
+
+    /// Block until the narinfo hold fault is cleared from the active faults.
+    fn wait_narinfo_hold_released(&self) {
+        while self.faults.lock().unwrap().hold_narinfo {
             std::thread::sleep(HOLD_RELEASE_POLL);
         }
     }
@@ -340,6 +367,15 @@ fn serve(
         return outcome;
     }
 
+    // Mode 10: hold one narinfo request before writing any response until the
+    // fault is cleared, so a crash harness can kill the daemon while the narinfo
+    // request is provably in flight.
+    let held_narinfo =
+        kind == Kind::Narinfo && faults.hold_narinfo && state.claim_narinfo_hold(request.path());
+    if held_narinfo {
+        state.wait_narinfo_hold_released();
+    }
+
     // Mode 1: added latency, per path-kind. Applied before serving (hit or
     // miss alike) and tagged in the log so the bite has an in-process oracle
     // as well as the wall-clock one.
@@ -353,8 +389,12 @@ fn serve(
         Kind::Nar => serve_nar(state, request, faults, stream),
         Kind::Other => serve_passthrough(state, request, stream),
     };
-    if outcome.fault.is_none() && latency_applied.is_some() {
-        outcome.fault = Some(format!("latency-{}", kind.as_str()));
+    if outcome.fault.is_none() {
+        if held_narinfo {
+            outcome.fault = Some("held-narinfo".to_string());
+        } else if latency_applied.is_some() {
+            outcome.fault = Some(format!("latency-{}", kind.as_str()));
+        }
     }
     outcome
 }
@@ -835,7 +875,10 @@ fn admin(state: &Arc<State>, request: &Request, stream: &mut TcpStream) {
             let held_at = state
                 .held_at()
                 .map_or_else(|| "null".to_string(), |at| at.to_string());
-            let json = format!("{{\"held_at\":{held_at}}}");
+            let narinfo_held = state
+                .held_narinfo()
+                .map_or_else(|| "null".to_string(), |path| crate::json::quote(&path));
+            let json = format!("{{\"held_at\":{held_at},\"narinfo_held\":{narinfo_held}}}");
             let _ = http::write_response(stream, 200, "application/json", json.as_bytes());
         }
         ("POST", "/__testproxy/reset") => {
@@ -916,6 +959,7 @@ fn parse_faults(query: &str) -> Result<FaultConfig, String> {
                         .map_err(|_| format!("bad hold_nar_at_bytes {value:?}"))?,
                 )
             }
+            "hold_narinfo" => faults.hold_narinfo = truthy(value),
             "corrupt_nar" => faults.corrupt_nar = truthy(value),
             "wrong_narinfo" => faults.wrong_narinfo = truthy(value),
             "unreachable" => faults.unreachable = truthy(value),
@@ -986,6 +1030,10 @@ mod tests {
         let faults = parse_faults("hold_nar_at_bytes=65536").unwrap();
         assert_eq!(faults.hold_nar_at_bytes, Some(65536));
         assert!(parse_faults("hold_nar_at_bytes=-1").is_err());
+
+        let faults = parse_faults("hold_narinfo=1").unwrap();
+        assert!(faults.hold_narinfo);
+        assert!(!parse_faults("hold_narinfo=0").unwrap().hold_narinfo);
     }
 
     #[test]

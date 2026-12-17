@@ -1937,6 +1937,17 @@ class Pod:
             die(f"proxy held returned invalid offset: {body!r}")
         return value
 
+    def proxy_held_narinfo(self) -> str | None:
+        """Request path at which the armed `hold_narinfo` fault stopped a narinfo
+        request, or None while nothing is held."""
+        status, body = http_get(f"http://127.0.0.1:{HOST_PROXY}/__testproxy/held")
+        if status != 200:
+            die(f"proxy held returned {status}")
+        value = json.loads(body).get("narinfo_held")
+        if value is not None and not isinstance(value, str):
+            die(f"proxy held returned invalid narinfo path: {body!r}")
+        return value
+
 
 class Libp2pNetnsTopology:
     """S7 SEPARATE-NETNS libp2p topology (TASK-179): the F1 discharge.
@@ -4493,17 +4504,26 @@ def _daemon_reachable_at(index: int, timeout: float = HTTP_HANG_GUARD_S) -> bool
     return status == 200
 
 
-def _wait_proxy_activity(pod: Pod, deadline_s: float = 120.0) -> bool:
-    """Block until the proxy has logged at least one request - the observable
-    signal that the client has begun contacting substituters (it queries the
-    testproxy's /nix-cache-info at startup). Lets the narinfo-phase kill trigger
-    on real activity rather than a blind sleep."""
-    deadline = time.time() + deadline_s
-    while time.time() < deadline:
-        if pod.proxy_log():
-            return True
+def _kill_daemon_at_held_narinfo(
+    pod: Pod,
+    client: BackgroundClient,
+    role: str = "daemon",
+    deadline_s: float = HELD_NAR_DEADLINE_S,
+) -> str | None:
+    """SIGKILL `role` once the proxy is actively holding a narinfo request
+    (`hold_narinfo=1`), and return the held request path (or None if the client
+    exited first or nothing was held before the deadline)."""
+    deadline = time.monotonic() + deadline_s
+    while time.monotonic() < deadline:
+        held_path = pod.proxy_held_narinfo()
+        if held_path is not None:
+            pod.kill(role)
+            return held_path
+        if not client.running():
+            print("  client exited before the proxy held any narinfo", flush=True)
+            return None
         time.sleep(0.02)
-    return False
+    return None
 
 
 def _wait_for_proxy_record(
@@ -4985,11 +5005,6 @@ def scenario_absent_404(ctx: Ctx, expect) -> None:
 
 BIG_ATTR = "big"
 
-# NAR throttle for the narinfo-phase crash case (proxy fault `throttle_nar_bps`):
-# 8 MiB/s makes any NAR that starts before the kill far too slow to finish. The
-# mid-NAR cases hold the stream instead (`hold_nar_at_bytes`).
-THROTTLE_BPS = 8 * 1024 * 1024
-
 
 def _assert_fallback_served_big(
     pod: Pod, fixtures: Fixtures, expect, label: str
@@ -5148,22 +5163,15 @@ def scenario_crash_kill_mid_nar(ctx: Ctx, expect) -> None:
 
 
 def scenario_crash_kill_during_narinfo(ctx: Ctx, expect) -> None:
-    """AC#1(c): lose the daemon in the narinfo phase - before it ever delivers a
-    complete narinfo, and before any NAR.
+    """AC#1(c): lose the daemon in the narinfo phase - while its upstream narinfo
+    request is held by the testproxy (`hold_narinfo=1`, mirroring
+    `hold_nar_at_bytes`), before it ever delivers a complete narinfo and before
+    any NAR can start.
 
-    OBSERVABILITY LIMIT (honest): the daemon serves /nix-cache-info LOCALLY
-    (daemon-core/src/cacheinfo.rs), so the proxy never sees a daemon cache-info, and a
-    narinfo only hits the proxy log on COMPLETION. There is thus no proxy event
-    that means 'the daemon is mid-narinfo'. So this scenario does not claim a
-    microsecond-precise 'during the response' hit; it ENFORCES the property that
-    matters: two independent faults make it impossible for the daemon to have
-    delivered a NAR when killed - `latency_narinfo_ms` holds the narinfo open for
-    3 s, and `throttle_nar_bps` makes any NAR that somehow started far too slow to
-    finish - and the kill fires on the first OBSERVED proxy activity (no blind
-    sleep). The oracle then proves the daemon served NO NAR (from its own log)
-    and the build recovered via fallback. If nix's probe ordering ever let a NAR
-    complete first, the throttle+latency would still prevent it, and the no-NAR
-    oracle would catch a regression rather than pass vacuously."""
+    Because the proxy holds the narinfo response open until the kill lands (no
+    timed latency window), the kill is deterministic regardless of host load:
+    the daemon is provably mid-narinfo when SIGKILLed, serves no NAR, and Nix
+    recovers via the fallback substituter."""
     fixtures = ctx.fixtures
     big = fixtures.store_path(BIG_ATTR)
     big_url = fixtures.entry(BIG_ATTR)["url"]
@@ -5171,19 +5179,19 @@ def scenario_crash_kill_during_narinfo(ctx: Ctx, expect) -> None:
         ctx, "crash-narinfo", fixtures.cache, with_daemon=True, expect=expect
     ) as pod:
         pod.proxy_reset()
-        # Widen the narinfo phase AND throttle any NAR, so a mistimed kill cannot
-        # be beaten by a fast unthrottled NAR completing (review finding #1).
-        pod.proxy_faults(f"latency_narinfo_ms=3000&throttle_nar_bps={THROTTLE_BPS}")
+        # Hold the first narinfo request before any response is written until
+        # the daemon kill has landed; no timed latency window to race under load.
+        pod.proxy_faults("hold_narinfo=1")
         client = pod.client_run_async(
             [big], ctx.substituter_daemon_and_fallback(), fixtures.public_key
         )
+        held_path = _kill_daemon_at_held_narinfo(pod, client)
+        pod.proxy_faults("")  # release the held request; fallback is not held
         expect(
-            _wait_proxy_activity(pod),
-            "crash(c): observed client activity at the proxy (narinfo phase open)",
-            "",
+            held_path is not None and held_path.endswith(".narinfo"),
+            "crash(c): proxy held the daemon's in-flight narinfo request until kill",
+            f"held_path={held_path!r}",
         )
-        pod.kill("daemon")  # fire on the OBSERVED activity, not a blind sleep
-        pod.proxy_faults("")  # clear faults so the fallback path is not delayed
         expect(
             not daemon_reachable(),
             "crash(c): daemon killed in the narinfo phase",
@@ -6727,6 +6735,64 @@ def peer_kill_trigger_self_test() -> int:
         "e2e: peer-kill trigger self-test passed - kills only on observed new "
         f"provider dump pid (elapsed={elapsed:.3f}s)"
     )
+    return 0
+
+
+def narinfo_hold_kill_self_test() -> int:
+    """Container-free self-test of `_kill_daemon_at_held_narinfo`: kills only
+    once the proxy reports a held narinfo path, and refrains from killing when
+    nothing is held or the client exits early."""
+
+    class _FakeClient:
+        def __init__(self, alive: bool = True) -> None:
+            self._alive = alive
+
+        def running(self) -> bool:
+            return self._alive
+
+    class _FakePod:
+        def __init__(self, sequence: list[str | None]) -> None:
+            self._seq = sequence
+            self._idx = 0
+            self.killed: list[str] = []
+
+        def proxy_held_narinfo(self) -> str | None:
+            out = self._seq[min(self._idx, len(self._seq) - 1)]
+            self._idx += 1
+            return out
+
+        def kill(self, role: str) -> None:
+            self.killed.append(role)
+
+    # Case 1: nothing held before client exits -> returns None, never kills.
+    pod1 = _FakePod([None])
+    got1 = _kill_daemon_at_held_narinfo(
+        pod1,  # type: ignore[arg-type]
+        _FakeClient(False),  # type: ignore[arg-type]
+        deadline_s=5.0,
+    )
+    if got1 is not None or pod1.killed:
+        print(
+            f"narinfo-hold self-test FAILED (no-hold): got={got1!r} killed={pod1.killed}",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Case 2: proxy holds a narinfo after two polls -> kills daemon immediately and returns path.
+    pod2 = _FakePod([None, None, "/abc123.narinfo"])
+    got2 = _kill_daemon_at_held_narinfo(
+        pod2,  # type: ignore[arg-type]
+        _FakeClient(True),  # type: ignore[arg-type]
+        deadline_s=5.0,
+    )
+    if got2 != "/abc123.narinfo" or pod2.killed != ["daemon"]:
+        print(
+            f"narinfo-hold self-test FAILED (held): got={got2!r} killed={pod2.killed}",
+            file=sys.stderr,
+        )
+        return 2
+
+    print("e2e: narinfo-hold kill self-test passed - kills only on held narinfo")
     return 0
 
 
@@ -10537,6 +10603,7 @@ def main() -> int:
             no_injection_self_test,
             explicit_barrier_self_test,
             peer_kill_trigger_self_test,
+            narinfo_hold_kill_self_test,
         ):
             rc = fn()
             if rc != 0:

@@ -352,10 +352,11 @@ a short body (Content-Length full, bytes fewer); mode 5 corrupt yields
 same-length different bytes (the daemon does **not** mask corruption —
 Nix is the arbiter, proven separately by the real-build
 `chain-corrupt-bite`); mode 6 wrong-narinfo forwards mutated metadata.
-Mode 8 (throttle) is a crash-window aid for the narinfo-phase crash case.
-Mode 9 (`hold_nar_at_bytes`) stops one NAR stream at a byte offset until the
-fault is cleared; the mid-NAR kill/freeze cases act while it is held, so the
-crash lands mid-body at a known offset however loaded the host is.
+Mode 8 (throttle) paces NAR egress; Mode 9 (`hold_nar_at_bytes`) stops one NAR
+stream at a byte offset until the fault is cleared so mid-NAR kill/freeze cases
+land mid-body however loaded the host is; Mode 10 (`hold_narinfo`) holds one
+narinfo request before any response is written until the fault is cleared so
+`crash-kill-during-narinfo` lands mid-narinfo without a timed latency window.
 
 **TASK-33 header-timeout ceiling** (`scenario_chain_timeout_boundary`,
 task-33 **REOPENED**): the per-hop upstream header timeout is a **fixed

@@ -14,6 +14,7 @@
 //!   7. upstream unreachable (fast gateway failure, no upstream contacted)
 //!   8. NAR bandwidth throttle (a wide, deterministic mid-transfer crash window)
 //!   9. NAR hold at a byte offset (an exact mid-transfer crash point)
+//!  10. narinfo hold before response (an exact narinfo-phase crash point)
 //!
 //! Design rule that makes the modes safe to run against a live cache: modes
 //! 4-6 mutate only the *client-facing egress*, never the disk cache, so the
@@ -72,6 +73,12 @@ pub struct FaultConfig {
     /// however slowly the host schedules it - unlike the throttle, no race between
     /// an observer and the transfer's end.
     pub hold_nar_at_bytes: Option<u64>,
+    /// Mode 10: hold one narinfo request before writing any response until the
+    /// fault is cleared. One request per arming holds; the admin `held` endpoint
+    /// reports the held narinfo path so a crash harness can kill the daemon while
+    /// a narinfo request is provably in flight, without relying on a timed latency
+    /// window.
+    pub hold_narinfo: bool,
 }
 
 impl FaultConfig {
