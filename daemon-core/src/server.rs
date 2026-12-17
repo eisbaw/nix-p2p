@@ -104,13 +104,27 @@ pub struct App {
 /// silently ignores the value without a `Timer`, so the timer is set right
 /// next to it and the two must not be separated.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The public HTTP endpoint. The admin interface always uses TCP.
+pub enum HttpListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+impl From<TcpListener> for HttpListener {
+    fn from(listener: TcpListener) -> Self {
+        Self::Tcp(listener)
+    }
+}
+
 /// Descriptor exhaustion and transient connection errors must not terminate
 /// either HTTP service. Back off to avoid spinning until capacity returns.
-pub(crate) async fn accept_client(
-    listener: &TcpListener,
-) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+pub(crate) async fn accept_client<T, F: Future<Output = std::io::Result<T>>>(
+    accept: impl Fn() -> F,
+) -> std::io::Result<T> {
     loop {
-        match listener.accept().await {
+        match accept().await {
             Err(err)
                 if matches!(
                     rustix::io::Errno::from_io_error(&err),
@@ -137,20 +151,55 @@ pub async fn serve(
     app: Arc<App>,
     supervisor: TaskSupervisorHandle,
 ) -> std::io::Result<()> {
-    serve_with_diagnostics(listener, app, supervisor, false).await
+    serve_with_diagnostics(listener.into(), app, supervisor, false).await
 }
 
 pub(crate) async fn serve_with_diagnostics(
-    listener: TcpListener,
+    listener: HttpListener,
     app: Arc<App>,
     supervisor: TaskSupervisorHandle,
     diagnostics: bool,
 ) -> std::io::Result<()> {
+    match listener {
+        HttpListener::Tcp(listener) => {
+            serve_connections(
+                || async {
+                    let (stream, _) = listener.accept().await?;
+                    // Avoid a delayed ACK stall between headers and the first body bytes.
+                    let _ = stream.set_nodelay(true);
+                    Ok(stream)
+                },
+                app,
+                supervisor,
+                diagnostics,
+            )
+            .await
+        }
+        #[cfg(unix)]
+        HttpListener::Unix(listener) => {
+            serve_connections(
+                || async { listener.accept().await.map(|(stream, _)| stream) },
+                app,
+                supervisor,
+                diagnostics,
+            )
+            .await
+        }
+    }
+}
+
+async fn serve_connections<S, F>(
+    accept: impl Fn() -> F,
+    app: Arc<App>,
+    supervisor: TaskSupervisorHandle,
+    diagnostics: bool,
+) -> std::io::Result<()>
+where
+    F: Future<Output = std::io::Result<S>>,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     loop {
-        let (stream, _peer) = accept_client(&listener).await?;
-        // Nagle + the client's delayed ACK stalled every streamed response (headers, then
-        // body) by ~40 ms, once per NAR and closure level (lan-overhead, 2026-12-04).
-        let _ = stream.set_nodelay(true);
+        let stream = accept_client(&accept).await?;
         let io = TokioIo::new(stream);
         let app = Arc::clone(&app);
         let registration = supervisor.spawn("http-connection", async move {

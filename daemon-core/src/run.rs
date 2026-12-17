@@ -36,9 +36,9 @@ use crate::{CacheInfo, TaskSupervisor};
 /// How often the per-source transfer stats are logged (TASK-337).
 pub const TRANSFER_STATS_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub struct RunConfig {
+pub struct RunConfig<L = TcpListener> {
     /// The already-bound listener (the binary binds so a test can grab `127.0.0.1:0`).
-    pub listener: TcpListener,
+    pub listener: L,
     /// The HTTP upstream: the narinfo source, the base NAR source (fallback behind the p2p
     /// source), and the `log/*`/`*.ls` passthrough. One value behind three seams.
     pub upstream: Arc<dyn NarSource>,
@@ -136,7 +136,10 @@ fn served_narinfo(
 /// Serve the Nix binary-cache frontend over `fabric` until the listener errors (or the
 /// returned future is dropped, which tears the serve tasks down via the owned supervisor).
 /// Returns `Err` on a fail-fast startup problem (a missing required axis) or a serve error.
-pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), String> {
+pub async fn run(
+    fabric: Arc<dyn PeerFabric>,
+    cfg: RunConfig<impl Into<crate::server::HttpListener>>,
+) -> Result<(), String> {
     // Composition-root REQUIRED-axis gate: a profile that needs an axis the constructed
     // fabric does not offer is a loud startup error here, before the first request.
     require_axes(fabric.as_ref(), &cfg.required_axes)
@@ -271,7 +274,7 @@ pub async fn run(fabric: Arc<dyn PeerFabric>, cfg: RunConfig) -> Result<(), Stri
         }
     }
 
-    serve_with_diagnostics(cfg.listener, app, supervisor.handle(), diagnostics)
+    serve_with_diagnostics(cfg.listener.into(), app, supervisor.handle(), diagnostics)
         .await
         .map_err(|error| format!("HTTP serve loop ended with error: {error}"))
 }
