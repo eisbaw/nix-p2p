@@ -3,10 +3,10 @@ id: TASK-189
 title: >-
   atomic durable state-file for the libp2p node (identity + floor + sequence):
   close the ambiguous partial-corruption direction with an init marker
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-13 08:10'
-updated_date: '2026-08-13 11:06'
+created_date: 2026-08-13 08:10
+updated_date: '2026-12-17T09:38:00Z'
 labels:
   - fabric-libp2p
   - daemon-libp2p
@@ -38,3 +38,9 @@ SCOPE EXTENSION collected from TASK-82 DEEP gate (2026-08-13): fold the availabi
 4. Fold JsonFileStore's whole-snapshot O(N)-per-mutation rewrite (now also triggered once per key on first serve) into the single atomic durable-state file (the scale answer).
 NOTE: TASK-82 already added the atomic+DURABLE write to JsonFileStore::save (write+fsync temp -> rename -> fsync parent dir), mirroring TASK-185; this task subsumes the broader single-file consolidation. Code cross-references this task in a comment at availability.rs persist_locked().
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at 14e6066 (merge of f33109d + clippy doc-indent fix). Added atomic durable commit marker state-initialized-v1 written last (with parent-dir fsync) after identity-seed-v1 and eager empty announce-seq-v1.txt / provider-floor-v1.txt. Both resolve_durable_identity_seed and Libp2pFabric::start_durable enforce the shared check_state_dir_trichotomy + strict header validation, closing BOTH partial-corruption directions (identity lost + floor present AND identity kept + seq/floor/marker deleted fail closed with NodeError::StateInconsistent). Bite-proven by 6 new unit and restart-integration tests; all 94 suites (1427 tests at PROPTEST_CASES=256) + 22/22 Kani proofs green.
+<!-- SECTION:FINAL_SUMMARY:END -->

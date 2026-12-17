@@ -4,10 +4,10 @@ title: >-
   record-lifecycle hardening: fail-closed floor bound (F1/F2), consumer TTL cap
   (F5), durable-reload sweep/cap (F6), state_dir advisory lock (P4), persistence
   integrity (F4 remnants)
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-13 06:13'
-updated_date: '2026-08-20 23:59'
+created_date: 2026-08-13 06:13
+updated_date: '2026-12-17T09:38:00Z'
 labels:
   - fabric-libp2p
   - daemon-libp2p
@@ -64,3 +64,9 @@ TASK-185 re-gate #2 addendum: the state-dir CONSISTENCY invariant (partial-sidec
 
 Correction: the per-key atomic-reservation residual is TASK-292 (not 291); 291 is the drop-cancel follow-up.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at 14e6066 (merge of 84445a8). Closed all 6 record-lifecycle hardening items with zero new external crates: (F5) consumer directory::admit rejects provide/withdraw records with expiry > now + MAX_RECORD_TTL_SECS; (F6) FloorStore::durable and persist::load_seqs_bounded sweep expired entries, deduplicate keeping highest monotonic seq, and cap live slots to DEFAULT_STORE_CAP (4096) on startup; (P4) StateDirLock::acquire holds stdlib File::try_lock() exclusive flock on <state_dir>/.state.lock for the fabric lifetime, failing loud with NodeError::StateLock on contention; (F4b) write_atomic and save_identity_seed use unique O_EXCL sibling temp files .<name>.tmp.<pid>.<counter>; (F4c) Libp2pAvailabilityAnnouncer::withdraw persists tombstone sequence before put_record (removing lossy save_seqs); (F1/F2) FloorStore replaces live-slot LRU eviction with fail-closed-at-capacity + monotonic guard_until = max(observed expiry). Bite-proven by new tests across persist, directory, floor_store, announcer, and record_lifecycle; all 94 suites (1427 tests at PROPTEST_CASES=256) + 22/22 Kani proofs green.
+<!-- SECTION:FINAL_SUMMARY:END -->
