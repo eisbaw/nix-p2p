@@ -1402,6 +1402,242 @@ mod tests {
             .is_err()
         );
     }
+
+    fn prop_runner() -> proptest::test_runner::TestRunner {
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .unwrap_or(64);
+        let config = Config {
+            cases,
+            failure_persistence: None,
+            ..Config::default()
+        };
+        if std::env::var_os("PROPTEST_FREE_SEED").is_some() {
+            TestRunner::new(config)
+        } else {
+            TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha))
+        }
+    }
+
+    #[test]
+    fn prop_nar_v4_round_trip_and_single_bit_flip_tampering_rejected() {
+        use proptest::prelude::*;
+
+        let strategy = (
+            prop::collection::vec(any::<u8>(), 0..=4096),
+            any::<usize>(),
+            0u8..8,
+        );
+        prop_runner()
+            .run(&strategy, |(payload, byte_selector, bit)| {
+                let raw_size = payload.len() as u64;
+                let mut source = io::Cursor::new(&payload);
+                let outboard = create_outboard(&mut source, raw_size).unwrap();
+
+                for codec in [WireCodec::Raw, WireCodec::Zstd] {
+                    let mut wire = Vec::new();
+                    let (_, encoded_raw, framed_wire_bytes) =
+                        encode_validated(&payload[..], &outboard, &mut wire, codec, 3).unwrap();
+                    prop_assert_eq!(encoded_raw, raw_size);
+                    prop_assert_eq!(framed_wire_bytes, wire.len() as u64);
+
+                    let acc = NarV4WireAccounting::from_framed_bao_bytes(
+                        raw_size,
+                        codec,
+                        framed_wire_bytes,
+                    )
+                    .unwrap();
+                    prop_assert_eq!(
+                        NarV4WireAccounting::from_response_protocol_bytes(
+                            raw_size,
+                            codec,
+                            acc.response_protocol_bytes,
+                        )
+                        .unwrap(),
+                        acc
+                    );
+
+                    wire.extend_from_slice(COMPLETE_MARKER);
+                    prop_assert!(!wire.is_empty());
+
+                    // 1. Valid encode -> decode recovers exact payload bytes.
+                    let mut decoded = Vec::new();
+                    let verified = decode_verified(
+                        &mut io::Cursor::new(&wire),
+                        outboard.root,
+                        raw_size,
+                        codec,
+                        |leaf| {
+                            decoded.extend_from_slice(&leaf);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    prop_assert_eq!(verified, raw_size);
+                    prop_assert_eq!(&decoded, &payload);
+
+                    // 2. Single-bit wire tampering:
+                    //    - Raw (canonical Bao wire stream): EVERY single-bit flip anywhere
+                    //      in the stream MUST be rejected with zero bytes exposed.
+                    //    - Zstd: EVERY single-bit flip in the framing (length prefix 0..4,
+                    //      zstd magic 4..8, or terminal COMPLETE_MARKER) MUST be rejected
+                    //      with zero bytes exposed; a flip inside the zstd frame body may
+                    //      either be rejected (zero bytes exposed) or (on an RFC 8878
+                    //      malleable header/padding bit) decode to the exact authenticated
+                    //      payload — NEVER a single corrupted byte.
+                    let len = wire.len();
+                    let positions = [
+                        byte_selector % len,
+                        0,
+                        4.min(len - 1),
+                        len / 2,
+                        len.saturating_sub(COMPLETE_MARKER.len() + 1),
+                        len - 1,
+                    ];
+                    for pos in positions {
+                        let mut tampered = wire.clone();
+                        tampered[pos] ^= 1u8 << bit;
+                        let mut exposed = Vec::new();
+                        let res = decode_verified(
+                            &mut io::Cursor::new(&tampered),
+                            outboard.root,
+                            raw_size,
+                            codec,
+                            |leaf| {
+                                exposed.extend_from_slice(&leaf);
+                                Ok(())
+                            },
+                        );
+                        let in_zstd_framing =
+                            pos < 8 || pos >= len.saturating_sub(COMPLETE_MARKER.len());
+                        match res {
+                            Err(_) => {
+                                prop_assert!(
+                                    exposed.is_empty(),
+                                    "tampered single-leaf payload leaked {} bytes before rejection",
+                                    exposed.len()
+                                );
+                            }
+                            Ok(verified_len) => {
+                                prop_assert_eq!(
+                                    codec,
+                                    WireCodec::Zstd,
+                                    "Raw single-bit flip at byte {}/{} bit {} (raw_size={}) was silently accepted",
+                                    pos,
+                                    len,
+                                    bit,
+                                    raw_size
+                                );
+                                prop_assert!(
+                                    !in_zstd_framing,
+                                    "Zstd framing bit flip at byte {pos}/{len} bit {bit} (raw_size={raw_size}) was accepted"
+                                );
+                                prop_assert_eq!(verified_len, raw_size);
+                                prop_assert_eq!(
+                                    &exposed,
+                                    &payload,
+                                    "Zstd bit flip caused silent integrity bypass"
+                                );
+                            }
+                        }
+                    }
+
+                    // 3. Re-encoding a 1-bit-corrupted payload into a syntactically valid
+                    //    leaf frame MUST ALWAYS be rejected under the original Bao root.
+                    if !payload.is_empty() {
+                        let mut corrupted = payload.clone();
+                        let corrupt_idx = byte_selector % corrupted.len();
+                        corrupted[corrupt_idx] ^= 1u8 << bit;
+                        let mut forged_wire = match codec {
+                            WireCodec::Raw => corrupted,
+                            WireCodec::Zstd => encoded_leaf(&corrupted, 3, Vec::new()).unwrap(),
+                        };
+                        forged_wire.extend_from_slice(COMPLETE_MARKER);
+                        let mut exposed = Vec::new();
+                        let forged = decode_verified(
+                            &mut io::Cursor::new(&forged_wire),
+                            outboard.root,
+                            raw_size,
+                            codec,
+                            |leaf| {
+                                exposed.extend_from_slice(&leaf);
+                                Ok(())
+                            },
+                        );
+                        prop_assert!(
+                            forged.is_err(),
+                            "forged 1-bit-corrupted {codec:?} payload bypassed Bao verification"
+                        );
+                        prop_assert!(exposed.is_empty());
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_nar_v4_every_single_bit_flip_in_small_stream_is_rejected() {
+        use proptest::prelude::*;
+
+        prop_runner()
+            .run(&prop::collection::vec(any::<u8>(), 0..=64), |payload| {
+                let raw_size = payload.len() as u64;
+                let mut source = io::Cursor::new(&payload);
+                let outboard = create_outboard(&mut source, raw_size).unwrap();
+
+                for codec in [WireCodec::Raw, WireCodec::Zstd] {
+                    let mut wire = Vec::new();
+                    encode_validated(&payload[..], &outboard, &mut wire, codec, 3).unwrap();
+                    wire.extend_from_slice(COMPLETE_MARKER);
+                    let len = wire.len();
+
+                    for byte_idx in 0..len {
+                        let in_zstd_framing =
+                            byte_idx < 8 || byte_idx >= len.saturating_sub(COMPLETE_MARKER.len());
+                        for bit in 0u8..8 {
+                            let mut tampered = wire.clone();
+                            tampered[byte_idx] ^= 1u8 << bit;
+                            let mut exposed = Vec::new();
+                            let res = decode_verified(
+                                &mut io::Cursor::new(&tampered),
+                                outboard.root,
+                                raw_size,
+                                codec,
+                                |leaf| {
+                                    exposed.extend_from_slice(&leaf);
+                                    Ok(())
+                                },
+                            );
+                            match res {
+                                Err(_) => prop_assert!(exposed.is_empty()),
+                                Ok(verified_len) => {
+                                    prop_assert_eq!(
+                                        codec,
+                                        WireCodec::Zstd,
+                                        "Raw bit flip at byte {}/{} bit {} (len={}) was accepted",
+                                        byte_idx,
+                                        len,
+                                        bit,
+                                        raw_size
+                                    );
+                                    prop_assert!(
+                                        !in_zstd_framing,
+                                        "Zstd framing bit flip at byte {byte_idx}/{len} bit {bit} (len={raw_size}) was accepted"
+                                    );
+                                    prop_assert_eq!(verified_len, raw_size);
+                                    prop_assert_eq!(&exposed, &payload);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 #[cfg(kani)]
