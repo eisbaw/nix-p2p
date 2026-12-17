@@ -156,8 +156,11 @@ cargo-test:
   stage: test
   needs: []
   timeout: 60m
+  # Cargo releases its build lock before executing the test binaries. Other
+  # builds must not replace or unlink them while the suite is still running.
+  resource_group: workspace-cargo-test
   script:
-    - nix develop -c just cargo-test
+    - CARGO_TARGET_DIR="$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID" nix develop -c just cargo-test
 
 rewrite-realnix:
   stage: test
