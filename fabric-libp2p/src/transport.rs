@@ -421,6 +421,7 @@ impl Libp2pTransport {
         reuse_existing: bool,
     ) -> AttemptOutcome {
         let established = async {
+            let started = std::time::Instant::now();
             let (connection, stream_budget) = match self
                 .establish_authorized_route(
                     fetch.node,
@@ -434,6 +435,7 @@ impl Libp2pTransport {
                 Ok(route) => route,
                 Err(err) => return AttemptOutcome::NotReached(err),
             };
+            let dial_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             match self
                 .handle
                 .open_nar_stream_attributed_on_connection(
@@ -451,7 +453,22 @@ impl Libp2pTransport {
                 )
                 .await
             {
-                NarStreamOutcome::Ok(metered) => AttemptOutcome::Ok(metered),
+                NarStreamOutcome::Ok(metered) => {
+                    let dial_and_headers_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    tracing::debug!(
+                        target: "request_timing",
+                        provider = %fetch.node,
+                        peer = %fetch.peer,
+                        content = %fetch.content,
+                        declared_size = metered.declared_size,
+                        dial_ms,
+                        dial_and_headers_ms,
+                        reuse_existing,
+                        "PEER-DIAL-AND-HEADERS"
+                    );
+                    AttemptOutcome::Ok(metered)
+                }
                 NarStreamOutcome::NotOpened(err) => {
                     tracing::warn!(
                         provider = %fetch.node, peer = %fetch.peer, error = %err,

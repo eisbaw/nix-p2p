@@ -344,6 +344,7 @@ impl NarSource for PeerFabricNarSource {
         // Exact-key directory lookup, through the BOUND choke-point (TASK-100 AC#4): a
         // record whose own key is not the queried `content_key` is DROPPED, so a hostile
         // adapter cannot hand this direct caller holders of a key it did not name.
+        let lookup_started = std::time::Instant::now();
         let lookup = peer_fabric::find_providers_bound(
             directory.as_ref(),
             &content_key,
@@ -357,6 +358,7 @@ impl NarSource for PeerFabricNarSource {
                 "every LAN holder of {content_key} stopped answering during discovery"
             )));
         };
+        let lookup_ms = u64::try_from(lookup_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let mut records = match lookup {
             Lookup::Found(records) => records,
             // A healthy authoritative absence: fast, clean miss -> upstream fallback (S2).
@@ -459,6 +461,18 @@ impl NarSource for PeerFabricNarSource {
                     // "this peer was selected as the serve source and its head committed", which is
                     // the decentralized serve-source boundary the metric names.
                     Ok(stream) => {
+                        let dial_and_headers_ms =
+                            u64::try_from(attempt.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        tracing::debug!(
+                            target: "request_timing",
+                            %content,
+                            provider = %source,
+                            providers = records.len(),
+                            declared_size = stream.declared_size(),
+                            lookup_ms,
+                            dial_and_headers_ms,
+                            "PEER-HIT-HEADERS"
+                        );
                         self.record(
                             crate::operator::LookupOutcome::Found,
                             Some(records.len() as u32),
