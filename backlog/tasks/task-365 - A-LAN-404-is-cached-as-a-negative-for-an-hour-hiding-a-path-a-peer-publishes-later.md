@@ -4,7 +4,7 @@ title: PERF-04 Prevent stale background 404 writes after LAN cache invalidation
 status: In Progress
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
-updated_date: '2026-12-17T22:54:00Z'
+updated_date: '2026-12-17T23:02:00Z'
 labels:
   - performance
   - lan-share
@@ -29,6 +29,8 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #10). daemon-li
 - [ ] #2 Test: miss -> provider publishes -> same hash on the same running consumer is served
 - [x] #3 Before any fix, re-confirm PERF-04 against current HEAD and record the commit, reproduction steps and result. If stale or disproved, document the evidence and close without code changes.
 - [ ] #4 If confirmed, fix the root cause and add regression coverage. Pause the writer before installation, invalidate the negative on a holdings gain, install a fresh positive in the same second and release the old writer. Verify no stale 404 on repeat lookup or restart.
+- [ ] #5 Re-confirm PERF-04 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #6 If confirmed, fix with a failing regression first. Block an old 404 during fetch, invalidate, release and settle. Next lookup must fetch again.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -37,6 +39,8 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #10). daemon-li
 Reopened for PERF-04 after static review of b9383f8. Re-confirm against current HEAD before fixing. Earlier completion evidence applies to the original case.
 
 Reconfirmed at HEAD 55c6362 in GitLab pipeline 1334. Run just cargo-test and inspect queued_negative_cannot_return_after_a_holdings_gain. The regression failed before production changes in job 20355.
+
+PERF-04 review at 2a51d95. Prevent stale 404 installation across an in-flight lookup. daemon-core/src/narinfo_cache.rs invalidation during inner.fetch_within precedes queued writes.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

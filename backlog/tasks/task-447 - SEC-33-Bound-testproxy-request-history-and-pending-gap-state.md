@@ -1,0 +1,24 @@
+---
+id: TASK-447
+title: SEC-33 Bound testproxy request history and pending gap state
+status: To Do
+assignee: []
+created_date: '2026-12-17T23:02:00Z'
+labels:
+  - security
+  - review-followup
+dependencies: []
+priority: low
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Static review at 2a51d95. Re-confirm against current HEAD before fixing. testproxy/src/record.rs and proxy.rs retain full paths and unmatched timestamps until reset.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Re-confirm SEC-33 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #2 If confirmed, fix with a failing regression first. Send long unique misses without reset. Assert bounded retained bytes, reported overflow and accurate counters.
+<!-- AC:END -->

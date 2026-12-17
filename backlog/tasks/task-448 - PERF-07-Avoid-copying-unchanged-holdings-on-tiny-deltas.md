@@ -1,0 +1,24 @@
+---
+id: TASK-448
+title: PERF-07 Avoid copying unchanged holdings on tiny deltas
+status: To Do
+assignee: []
+created_date: '2026-12-17T23:02:00Z'
+labels:
+  - performance
+  - review-followup
+dependencies: []
+priority: medium
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Static review at 2a51d95. Re-confirm against current HEAD before fixing. fabric-libp2p/src/holdings.rs clones every set under the peers lock for generation-only and unrelated changes.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Re-confirm PERF-07 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #2 If confirmed, fix with a failing regression first. Apply empty and NAR-only deltas to large holdings. Check store allocation stability and transactional bounds, gains and acknowledgements.
+<!-- AC:END -->

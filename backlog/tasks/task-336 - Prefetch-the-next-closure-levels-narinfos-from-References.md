@@ -4,7 +4,7 @@ title: Prefetch the next closure level's narinfos from References
 status: In Progress
 assignee: []
 created_date: '2026-12-03T22:44:00Z'
-updated_date: '2026-12-16T01:40:00Z'
+updated_date: '2026-12-17T23:02:00Z'
 labels:
   - performance
 dependencies:
@@ -22,6 +22,8 @@ Nix resolves a closure level by level, paying one round trip per level. The daem
 <!-- AC:BEGIN -->
 - [ ] #1 Closure realise through the daemon is faster than direct in the lan-overhead gate's absent-peer arm
 - [ ] #2 Prefetch is bounded (fan-out, depth, bytes) and never delays the request that triggered it
+- [ ] #3 Re-confirm SEC-31 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #4 If confirmed, fix with a failing regression first. Drive a generated chain, cycle and malformed metadata. Bound total speculative fetches and stop expanding invalid answers.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -32,4 +34,6 @@ Implemented in daemon-core/src/prefetch.rs (b4368d0, later fixes): references pr
 TASK-370 (ec5df53) bounded prefetch admission and made it single-flight (AC#2's bound).
 
 TASK-395 landed the prefetch side of this (in-flight shared both directions).
+
+SEC-31 review at 2a51d95. Bound recursive prefetch per root. daemon-core/src/prefetch.rs follows references from malformed 200 responses and long chains despite the concurrency limit.
 <!-- SECTION:NOTES:END -->
