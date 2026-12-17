@@ -3172,6 +3172,116 @@ mod tests {
             })
             .unwrap();
     }
+
+    #[test]
+    fn prop_bloom_zero_false_negatives_over_wire_roundtrip() {
+        use proptest::array::uniform32;
+        use proptest::prelude::*;
+
+        // Nixbase32 32-char store hashes and raw 32-byte NAR sha256 digests, 0..256 items each,
+        // plus an optional Bloom delta of added fingerprints.
+        let store_hash_strat = prop::collection::vec(0usize..32, 32).prop_map(|idxs| {
+            const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+            idxs.into_iter()
+                .map(|i| ALPHABET[i] as char)
+                .collect::<String>()
+        });
+        let strategy = (
+            prop::collection::vec(store_hash_strat.clone(), 0..256),
+            prop::collection::vec(uniform32(any::<u8>()), 0..256),
+            prop::collection::vec(store_hash_strat.clone(), 0..64),
+            prop::collection::vec(store_hash_strat, 0..32),
+            prop::collection::vec(uniform32(any::<u8>()), 0..32),
+            any::<bool>(),
+        );
+
+        prop_runner()
+            .run(
+                &strategy,
+                |(
+                    store_hashes,
+                    nar_hashes,
+                    custom_hashes,
+                    delta_stores,
+                    delta_nars,
+                    store_quiet,
+                )| {
+                    let store_fps: BTreeSet<u64> =
+                        store_hashes.iter().map(|h| store_fingerprint(h)).collect();
+                    let nar_fps: BTreeSet<u64> = nar_hashes.iter().map(nar_fingerprint).collect();
+                    let custom_fps: BTreeSet<u64> =
+                        custom_hashes.iter().map(|h| store_fingerprint(h)).collect();
+
+                    let full_msg = HoldingsMessage::Full {
+                        generation: 1,
+                        store_quiet,
+                        store: HoldingsSet::build(HoldingsEncoding::Bloom, &store_fps),
+                        nar: HoldingsSet::build(HoldingsEncoding::Bloom, &nar_fps),
+                        custom: HoldingsSet::build(HoldingsEncoding::Bloom, &custom_fps),
+                    };
+
+                    // Wire encode -> decode round-trip.
+                    let wire = full_msg.encode();
+                    prop_assert!(wire.len() <= MAX_HOLDINGS_MESSAGE);
+                    let decoded = HoldingsMessage::decode(&wire)
+                        .map_err(|e| TestCaseError::fail(format!("bloom full decode: {e}")))?;
+                    prop_assert_eq!(&decoded, &full_msg);
+
+                    let peer = PeerId::random();
+                    let receiver = PeerHoldings::default();
+                    let ack = receiver.apply(peer, decoded);
+                    prop_assert_eq!(ack, 1);
+
+                    // Receiver footprint never exceeds MAX_HOLDINGS_BYTES_PER_PEER.
+                    let (peer_count, retained_bytes) = receiver.footprint();
+                    prop_assert_eq!(peer_count, 1);
+                    prop_assert!(retained_bytes <= MAX_HOLDINGS_BYTES_PER_PEER);
+
+                    // Zero false negatives for every inserted store, nar, and custom fingerprint.
+                    for h in &store_hashes {
+                        prop_assert_eq!(receiver.may_hold_store(&peer, h), Some(true));
+                    }
+                    for h in &nar_hashes {
+                        prop_assert_eq!(receiver.may_hold_nar(&peer, h), Some(true));
+                    }
+                    for h in &custom_hashes {
+                        prop_assert_eq!(receiver.may_be_custom(&peer, h), Some(true));
+                    }
+
+                    // Apply a wire-round-tripped delta adding more store/nar fingerprints: all
+                    // previously inserted AND newly added fingerprints must still test true.
+                    let delta_msg = HoldingsMessage::Delta {
+                        base: 1,
+                        generation: 2,
+                        store_quiet: !store_quiet,
+                        delta: HoldingsDelta {
+                            store_added: delta_stores
+                                .iter()
+                                .map(|h| store_fingerprint(h))
+                                .collect(),
+                            nar_added: delta_nars.iter().map(nar_fingerprint).collect(),
+                            ..HoldingsDelta::default()
+                        },
+                    };
+                    let delta_wire = delta_msg.encode();
+                    prop_assert!(delta_wire.len() <= MAX_HOLDINGS_MESSAGE);
+                    let decoded_delta = HoldingsMessage::decode(&delta_wire)
+                        .map_err(|e| TestCaseError::fail(format!("bloom delta decode: {e}")))?;
+                    prop_assert_eq!(&decoded_delta, &delta_msg);
+                    prop_assert_eq!(receiver.apply(peer, decoded_delta), 2);
+                    prop_assert!(receiver.footprint().1 <= MAX_HOLDINGS_BYTES_PER_PEER);
+
+                    for h in store_hashes.iter().chain(delta_stores.iter()) {
+                        prop_assert_eq!(receiver.may_hold_store(&peer, h), Some(true));
+                    }
+                    for h in nar_hashes.iter().chain(delta_nars.iter()) {
+                        prop_assert_eq!(receiver.may_hold_nar(&peer, h), Some(true));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
 }
 
 #[cfg(kani)]

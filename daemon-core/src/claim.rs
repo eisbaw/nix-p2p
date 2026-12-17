@@ -4576,4 +4576,139 @@ mod properties {
         .unwrap();
         assert!(decode_hold_response(&byte_wire).is_err());
     }
+
+    // --- P5: whitespace-inflated and adversarial claim-wire frames ---------
+
+    /// Whitespace-inflated valid claims round-trip losslessly whenever the total frame fits
+    /// within `MAX_CLAIM_WIRE_BYTES`, and are strictly rejected as soon as whitespace padding
+    /// pushes the frame past `MAX_CLAIM_WIRE_BYTES`.
+    #[test]
+    fn prop_whitespace_inflated_claim_respects_wire_cap_and_roundtrips() {
+        let ws_byte = prop_oneof![Just(b' '), Just(b'\t'), Just(b'\n'), Just(b'\r')];
+        let strategy = (
+            a_claim(),
+            prop::collection::vec(ws_byte.clone(), 0..256),
+            prop::collection::vec(ws_byte, 0..256),
+            1usize..=512,
+        );
+        runner()
+            .run(&strategy, |(claim, lead_ws, trail_ws, overflow_extra)| {
+                let compact = encode_claim(&claim)
+                    .map_err(|e| TestCaseError::fail(format!("encode: {e}")))?;
+                prop_assert!(compact.len() <= MAX_CLAIM_WIRE_BYTES);
+
+                // In-cap whitespace-inflated frame: lossless round-trip.
+                if compact.len() + lead_ws.len() + trail_ws.len() <= MAX_CLAIM_WIRE_BYTES {
+                    let mut padded =
+                        Vec::with_capacity(lead_ws.len() + compact.len() + trail_ws.len());
+                    padded.extend_from_slice(&lead_ws);
+                    padded.extend_from_slice(&compact);
+                    padded.extend_from_slice(&trail_ws);
+                    let decoded = decode_claim(&padded).map_err(|e| {
+                        TestCaseError::fail(format!("in-cap whitespace decode failed: {e}"))
+                    })?;
+                    prop_assert_eq!(&decoded, &claim);
+                }
+
+                // Pure whitespace inflation past MAX_CLAIM_WIRE_BYTES: rejected by every decoder.
+                let needed = (MAX_CLAIM_WIRE_BYTES + overflow_extra).saturating_sub(compact.len());
+                let mut oversized = vec![b' '; needed];
+                oversized.extend_from_slice(&compact);
+                prop_assert!(oversized.len() > MAX_CLAIM_WIRE_BYTES);
+                prop_assert!(matches!(
+                    decode_claim(&oversized),
+                    Err(ClaimCodecError::Malformed(_))
+                ));
+                prop_assert!(matches!(
+                    decode_hold_query(&oversized),
+                    Err(ClaimCodecError::Malformed(_))
+                ));
+                prop_assert!(matches!(
+                    decode_hold_response(&oversized),
+                    Err(ClaimCodecError::Malformed(_))
+                ));
+                prop_assert!(matches!(
+                    decode_batch_hold_query(&oversized),
+                    Err(ClaimCodecError::Malformed(_))
+                ));
+                prop_assert!(matches!(
+                    decode_batch_hold_response(&oversized, 1),
+                    Err(ClaimCodecError::Malformed(_))
+                ));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Adversarial frames across claim, hold-response, and batch-hold-response decoders:
+    ///   * arbitrary/malformed/mutated frames never panic;
+    ///   * frames exceeding `MAX_CLAIM_WIRE_BYTES` are always rejected;
+    ///   * single offers exceeding `MAX_OFFER_WIRE_BYTES` are rejected on both claim transports
+    ///     and hold responses even when total wire bytes remain far below `MAX_CLAIM_WIRE_BYTES`.
+    #[test]
+    fn prop_adversarial_claim_wire_enforces_caps_without_panicking() {
+        let strategy = (
+            a_claim(),
+            prop::collection::vec(any::<u8>(), 0..2048),
+            MAX_OFFER_WIRE_BYTES..=(MAX_OFFER_WIRE_BYTES + 256),
+            0usize..64,
+        );
+        runner()
+            .run(&strategy, |(claim, raw, over_offer_pad, cut_offset)| {
+                // 1. Valid claim round-trip baseline.
+                let encoded = encode_claim(&claim)
+                    .map_err(|e| TestCaseError::fail(format!("encode: {e}")))?;
+                let decoded = decode_claim(&encoded)
+                    .map_err(|e| TestCaseError::fail(format!("decode: {e}")))?;
+                prop_assert_eq!(&decoded, &claim);
+
+                // 2. Truncated or byte-mutated frames and arbitrary malformed bytes never panic.
+                let cut = encoded
+                    .len()
+                    .saturating_sub(1 + (cut_offset % encoded.len().max(1)));
+                let _ = decode_claim(&encoded[..cut]);
+                let _ = decode_claim(&raw);
+                let _ = decode_hold_query(&raw);
+                let _ = decode_hold_response(&raw);
+                let _ = decode_batch_hold_query(&raw);
+                let _ = decode_batch_hold_response(&raw, 1);
+
+                // 3. Oversized single offer (> MAX_OFFER_WIRE_BYTES) inside an otherwise small
+                //    (< MAX_CLAIM_WIRE_BYTES) Claim::transports and HoldResponse is rejected.
+                let oversized_offer = serde_json::json!({
+                    "transport": "future_adv",
+                    "loc": "x".repeat(over_offer_pad),
+                });
+                prop_assert!(
+                    serde_json::to_string(&oversized_offer).unwrap().len() > MAX_OFFER_WIRE_BYTES
+                );
+                let claim_with_over_offer = serde_json::to_vec(&serde_json::json!({
+                    "schema_version": CLAIM_SCHEMA_VERSION,
+                    "key": claim.key.to_string(),
+                    "holders": [],
+                    "transports": [oversized_offer],
+                }))
+                .unwrap();
+                prop_assert!(claim_with_over_offer.len() < MAX_CLAIM_WIRE_BYTES);
+                prop_assert!(
+                    decode_claim(&claim_with_over_offer).is_err(),
+                    "claim with single offer over MAX_OFFER_WIRE_BYTES must be rejected"
+                );
+
+                let hold_with_over_offer = serde_json::to_vec(&serde_json::json!({
+                    "schema_version": QUERY_SCHEMA_VERSION,
+                    "answer": "have",
+                    "blake3": Blake3Digest::from_bytes([0u8; 32]).to_string(),
+                    "offers": [oversized_offer],
+                }))
+                .unwrap();
+                prop_assert!(hold_with_over_offer.len() < MAX_CLAIM_WIRE_BYTES);
+                prop_assert!(
+                    decode_hold_response(&hold_with_over_offer).is_err(),
+                    "hold response with single offer over MAX_OFFER_WIRE_BYTES must be rejected"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
 }
