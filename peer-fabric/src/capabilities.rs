@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 
 use crate::budget::{AnnounceBudget, DiscoveryBudget, SafetyEnvelope, ServeBudget};
-use crate::content::{ContentKey, DialInfo, ProviderRecord, ResolutionPolicy};
+use crate::content::{ContentKey, DialInfo, ProviderRecord, ResolutionPolicy, SignedNarSize};
 use crate::exposure::ExposureSurface;
 use crate::ids::{Blake3Digest, NodeId, TransportOffer, TransportTag};
 use crate::outcome::{Lookup, Unavailable};
@@ -411,7 +411,7 @@ pub trait NarTransfer: Send + Sync {
         &self,
         content: &Blake3Digest,
         offer: &TransportOffer,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         envelope: &SafetyEnvelope,
     ) -> Result<Vec<u8>, TransferError>;
 
@@ -434,7 +434,7 @@ pub trait NarTransfer: Send + Sync {
         &self,
         content: &Blake3Digest,
         offer: &TransportOffer,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         envelope: &SafetyEnvelope,
     ) -> Result<NarStream, TransferError> {
         let raw = self.fetch(content, offer, expected_size, envelope).await?;

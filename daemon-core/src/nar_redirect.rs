@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use http::HeaderMap;
+use peer_fabric::SignedNarSize;
 use peer_fabric::transfer_stats::TransferStats;
 
 use crate::body::empty;
@@ -84,10 +85,11 @@ impl Sampling {
     /// the per-NAR lookups (wire size, holders: several fabric locks) happen only while
     /// [`sampling_open`].
     #[cfg(test)]
-    fn claim_lookups(&self, key: &NarKey, expected_size: Option<u64>) -> (bool, usize) {
+    fn claim_lookups(&self, key: &NarKey, expected_size: Option<SignedNarSize>) -> (bool, usize) {
         let (NarKey::SignedNarHash { hash, .. }, Some(nar_size)) = (key, expected_size) else {
             return (false, 0);
         };
+        let nar_size = nar_size.get();
         let mut claimed_at = self.claimed_at.lock().expect("sampling claim poisoned");
         let sample_age = self.stats.upstream_bulk_sample_age();
         let claim_age = claimed_at.map(|at| at.elapsed());
@@ -178,7 +180,7 @@ impl NarSource for UpstreamNarRedirect {
     async fn resolve(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         self.resolve_within(key, expected_size, None).await
     }
@@ -186,7 +188,7 @@ impl NarSource for UpstreamNarRedirect {
     async fn resolve_within(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
         if let Some(location) = redirect_location(&self.base, key) {
@@ -259,7 +261,7 @@ mod tests {
         async fn resolve(
             &self,
             _: &NarKey,
-            _: Option<u64>,
+            _: Option<SignedNarSize>,
         ) -> Result<UpstreamResponse, SourceError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(UpstreamResponse {
@@ -281,7 +283,7 @@ mod tests {
         async fn resolve(
             &self,
             key: &NarKey,
-            _: Option<u64>,
+            _: Option<SignedNarSize>,
         ) -> Result<UpstreamResponse, SourceError> {
             match (key, self.0) {
                 (NarKey::SignedNarHash { transport, .. }, Some(body))
@@ -392,7 +394,10 @@ mod tests {
         let proxy = Serves::new(big_body());
         let redirect = sampling(proxy.clone(), stats, Some(0));
         let key = canonical(NarCompression::Compressed);
-        let response = redirect.resolve(&key, Some(BIG)).await.unwrap();
+        let response = redirect
+            .resolve(&key, Some(SignedNarSize::from_verified_narinfo(BIG)))
+            .await
+            .unwrap();
         let (status, location, body) = status_location_body(response).await;
         assert_eq!(
             (status, location.as_deref(), body.len()),
@@ -409,7 +414,10 @@ mod tests {
         let proxy = Serves::new(big_body());
         let redirect = sampling(proxy.clone(), stats, Some(0));
         let response = redirect
-            .resolve(&canonical(NarCompression::Compressed), Some(BIG))
+            .resolve(
+                &canonical(NarCompression::Compressed),
+                Some(SignedNarSize::from_verified_narinfo(BIG)),
+            )
             .await
             .unwrap();
         assert_eq!(response.status, 302);
@@ -423,7 +431,14 @@ mod tests {
         let key = canonical(NarCompression::Compressed);
         let (redirect, lookups) =
             counting_sampling(Serves::new(big_body()), empty_stats(), Some(0));
-        assert_eq!(redirect.resolve(&key, Some(BIG)).await.unwrap().status, 302);
+        assert_eq!(
+            redirect
+                .resolve(&key, Some(SignedNarSize::from_verified_narinfo(BIG)))
+                .await
+                .unwrap()
+                .status,
+            302
+        );
         let _ = lookups;
     }
 
@@ -434,7 +449,9 @@ mod tests {
         let response = redirect
             .resolve(
                 &canonical(NarCompression::Compressed),
-                Some(peer_fabric::transfer_stats::BULK_SAMPLE_BYTES - 1),
+                Some(SignedNarSize::from_verified_narinfo(
+                    peer_fabric::transfer_stats::BULK_SAMPLE_BYTES - 1,
+                )),
             )
             .await
             .unwrap();
@@ -448,7 +465,10 @@ mod tests {
         let proxy = Serves::new(big_body());
         let redirect = sampling(proxy.clone(), empty_stats(), Some(1));
         let response = redirect
-            .resolve(&canonical(NarCompression::Compressed), Some(BIG))
+            .resolve(
+                &canonical(NarCompression::Compressed),
+                Some(SignedNarSize::from_verified_narinfo(BIG)),
+            )
             .await
             .unwrap();
         assert_eq!(response.status, 302);
@@ -459,7 +479,10 @@ mod tests {
             Arc::new(sampling(proxy.clone(), empty_stats(), Some(1))),
         );
         let response = chain
-            .resolve(&canonical(NarCompression::Raw), Some(21))
+            .resolve(
+                &canonical(NarCompression::Raw),
+                Some(SignedNarSize::from_verified_narinfo(21)),
+            )
             .await
             .unwrap();
         let (status, _, body) = status_location_body(response).await;
@@ -504,7 +527,10 @@ mod tests {
         let proxy = Serves::new(b"compressed bytes");
         let redirect = UpstreamNarRedirect::new(BASE, proxy.clone());
         let response = redirect
-            .resolve(&signed(NarCompression::Compressed, TOKEN), Some(4096))
+            .resolve(
+                &signed(NarCompression::Compressed, TOKEN),
+                Some(SignedNarSize::from_verified_narinfo(4096)),
+            )
             .await
             .unwrap();
         let (status, location, body) = status_location_body(response).await;
@@ -529,7 +555,10 @@ mod tests {
             Arc::new(UpstreamNarRedirect::new(BASE, proxy.clone())),
         );
         let response = chain
-            .resolve(&signed(NarCompression::Raw, "1abc.nar"), Some(7))
+            .resolve(
+                &signed(NarCompression::Raw, "1abc.nar"),
+                Some(SignedNarSize::from_verified_narinfo(7)),
+            )
             .await
             .unwrap();
         let (status, location, body) = status_location_body(response).await;
@@ -545,7 +574,10 @@ mod tests {
             Arc::new(UpstreamNarRedirect::new(BASE, proxy.clone())),
         );
         let response = chain
-            .resolve(&signed(NarCompression::Raw, "1abc.nar"), Some(21))
+            .resolve(
+                &signed(NarCompression::Raw, "1abc.nar"),
+                Some(SignedNarSize::from_verified_narinfo(21)),
+            )
             .await
             .unwrap();
         let (status, location, body) = status_location_body(response).await;

@@ -44,6 +44,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
+use peer_fabric::SignedNarSize;
 use sha2::{Digest, Sha256};
 
 use crate::catalog::NarCatalog;
@@ -573,7 +574,7 @@ impl UpstreamRawNar {
         &self,
         key: &NarKey,
         want: NarHashKey,
-        nar_size: u64,
+        nar_size: SignedNarSize,
         skip: u64,
         budget: Option<Duration>,
     ) -> Option<Result<UpstreamResponse, SourceError>> {
@@ -594,7 +595,7 @@ impl UpstreamRawNar {
         hash: &crate::source::NarHash,
         want: NarHashKey,
         store_hash: &StoreHash,
-        nar_size: u64,
+        nar_size: SignedNarSize,
         skip: u64,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
@@ -631,7 +632,7 @@ impl UpstreamRawNar {
             .await
             .map_err(|e| SourceError::Upstream(format!("reading upstream narinfo: {e}")))?
             .to_bytes();
-        let file = match upstream_file(&narinfo, &want, nar_size) {
+        let file = match upstream_file(&narinfo, &want, nar_size.get()) {
             Ok(file) => file,
             Err(why) => {
                 eprintln!(
@@ -678,7 +679,7 @@ impl UpstreamRawNar {
             file_started,
             self.stats,
         );
-        Ok(self.decoded(metered.body, file.codec, want, nar_size, skip))
+        Ok(self.decoded(metered.body, file.codec, want, nar_size.get(), skip))
     }
 
     fn decoded(
@@ -748,7 +749,7 @@ impl NarSource for UpstreamRawNar {
     async fn resolve(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         self.resolve_within(key, expected_size, None).await
     }
@@ -756,13 +757,13 @@ impl NarSource for UpstreamRawNar {
     async fn resolve_within(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
         if let (Some((hash, _)), Some(nar_size)) = (raw_key(key), expected_size) {
             let want = promised_hash(hash)?;
             if let Some(result) = self.open(key, want, nar_size, 0, budget).await {
-                return result.map(|response| verified(response, want, nar_size));
+                return result.map(|response| verified(response, want, nar_size.get()));
             }
         }
         self.other.resolve_within(key, expected_size, budget).await
@@ -833,8 +834,8 @@ impl BoundedRawPeer {
         &self,
         key: &NarKey,
         want: NarHashKey,
-        nar_size: u64,
-        expected_size: Option<u64>,
+        nar_size: SignedNarSize,
+        expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
         mut peer: Pin<&mut impl Future<Output = Result<UpstreamResponse, SourceError>>>,
     ) -> Result<UpstreamResponse, SourceError> {
@@ -865,8 +866,9 @@ impl BoundedRawPeer {
         peer: UpstreamResponse,
         key: NarKey,
         want: NarHashKey,
-        nar_size: u64,
+        nar_size: SignedNarSize,
     ) -> UpstreamResponse {
+        let nar_size_bytes = nar_size.get();
         let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(CHANNEL_DEPTH);
         let upstream = self.upstream.clone();
         let idle = self.body_idle;
@@ -877,7 +879,7 @@ impl BoundedRawPeer {
             source: peer_source,
         } = peer;
         tokio::spawn(async move {
-            let upstream_ms = upstream_estimate_ms(upstream.stats, &want, nar_size);
+            let upstream_ms = upstream_estimate_ms(upstream.stats, &want, nar_size_bytes);
             let mut sent: u64 = 0;
             let body_started = tokio::time::Instant::now();
             let mut since_bytes = body_started;
@@ -903,7 +905,7 @@ impl BoundedRawPeer {
                         tracing::debug!(
                             target: "request_timing",
                             bytes = sent,
-                            nar_size,
+                            nar_size = nar_size_bytes,
                             body_ms,
                             "RAW-PEER-BODY"
                         );
@@ -918,11 +920,11 @@ impl BoundedRawPeer {
                             if peer_later_than_upstream(
                                 body.elapsed(),
                                 sent,
-                                nar_size.saturating_sub(sent),
+                                nar_size_bytes.saturating_sub(sent),
                                 upstream_ms,
                             ) {
                                 break format!(
-                                    "at {sent} of {nar_size} bytes it projects a later \
+                                    "at {sent} of {nar_size_bytes} bytes it projects a later \
                                      finish than the upstream"
                                 );
                             }
@@ -934,14 +936,14 @@ impl BoundedRawPeer {
                             // its last byte would otherwise hold the final chunk hostage
                             // to an EOF frame it never sends (and a continuation fetch
                             // could not add anything).
-                            if tx.send(Ok(data)).await.is_err() || sent >= nar_size {
-                                if sent == nar_size {
+                            if tx.send(Ok(data)).await.is_err() || sent >= nar_size_bytes {
+                                if sent == nar_size_bytes {
                                     let body_ms = u64::try_from(body_started.elapsed().as_millis())
                                         .unwrap_or(u64::MAX);
                                     tracing::debug!(
                                         target: "request_timing",
                                         bytes = sent,
-                                        nar_size,
+                                        nar_size = nar_size_bytes,
                                         body_ms,
                                         "RAW-PEER-BODY"
                                     );
@@ -957,7 +959,7 @@ impl BoundedRawPeer {
             };
             drop(peer_body);
             eprintln!(
-                "daemon: peer NAR body stopped after {sent} of {nar_size} bytes ({why}); \
+                "daemon: peer NAR body stopped after {sent} of {nar_size_bytes} bytes ({why}); \
                  continuing from the upstream"
             );
             // A hang-up while the peer stalled opens no upstream request: the continuation
@@ -975,7 +977,7 @@ impl BoundedRawPeer {
                                     sent += data.len() as u64;
                                     // The same rule as the peer prefix: the chunk that
                                     // completes the promised bytes ends the body.
-                                    let whole = sent == nar_size;
+                                    let whole = sent == nar_size_bytes;
                                     if tx.send(Ok(data)).await.is_err() || whole {
                                         if whole {
                                             let _ = tx.send(end_marker()).await;
@@ -1012,7 +1014,7 @@ impl BoundedRawPeer {
             body: channel_body(rx),
             source: Some(peer_source.unwrap_or_else(|| "peer".to_string())),
         };
-        verified(response, want, nar_size)
+        verified(response, want, nar_size_bytes)
     }
 }
 
@@ -1021,7 +1023,7 @@ impl NarSource for BoundedRawPeer {
     async fn resolve(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         self.resolve_within(key, expected_size, None).await
     }
@@ -1029,7 +1031,7 @@ impl NarSource for BoundedRawPeer {
     async fn resolve_within(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
         let (Some((hash, _)), Some(nar_size)) = (raw_key(key), expected_size) else {
@@ -1037,7 +1039,7 @@ impl NarSource for BoundedRawPeer {
         };
         let want = promised_hash(hash)?;
         let started = Instant::now();
-        let headers_within = self.headers_bound(want.as_bytes(), nar_size);
+        let headers_within = self.headers_bound(want.as_bytes(), nar_size.get());
         // A holder that died between its narinfo and this NAR request (liveness reports
         // every known holder down) gets no headers grace: the upstream is hedged at once,
         // beside the peer - a peer that still answers first keeps the NAR. The upstream is
@@ -1075,7 +1077,7 @@ impl NarSource for BoundedRawPeer {
                 tracing::debug!(
                     target: "request_timing",
                     headers_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    nar_size,
+                    nar_size = nar_size.get(),
                     "RAW-PEER-HEADERS"
                 );
                 Ok(self.continued(response, key.clone(), want, nar_size))
@@ -1170,7 +1172,7 @@ mod tests {
         async fn resolve(
             &self,
             key: &NarKey,
-            _: Option<u64>,
+            _: Option<SignedNarSize>,
         ) -> Result<UpstreamResponse, SourceError> {
             let token = match key {
                 NarKey::SignedNarHash { upstream_hint, .. } => upstream_hint.as_str(),
@@ -1201,7 +1203,7 @@ mod tests {
         async fn resolve(
             &self,
             key: &NarKey,
-            _: Option<u64>,
+            _: Option<SignedNarSize>,
         ) -> Result<UpstreamResponse, SourceError> {
             let token = match key {
                 NarKey::SignedNarHash { upstream_hint, .. } => upstream_hint.as_str(),
@@ -1237,7 +1239,7 @@ mod tests {
         async fn resolve(
             &self,
             _: &NarKey,
-            _: Option<u64>,
+            _: Option<SignedNarSize>,
         ) -> Result<UpstreamResponse, SourceError> {
             match self {
                 Peer::Fails => Err(SourceError::Unreachable("peer declined".into())),
@@ -1333,7 +1335,10 @@ mod tests {
             .with_known_custom(Arc::new(|hash| hash == "0123456789abcdfghijklmnpqrsvwxyz")),
         );
         match upstream
-            .resolve(&raw_key_for(raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
         {
             Err(SourceError::Unreachable(why)) => {
@@ -1530,7 +1535,10 @@ mod tests {
         )
         .with_hedge_rtt(Arc::new(|_| Some(Duration::from_millis(1))));
         let response = bounded
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("served");
         assert_eq!(response.status, 200);
@@ -1572,7 +1580,10 @@ mod tests {
         )
         .with_hedge_rtt(Arc::new(|_| Some(Duration::from_millis(750))));
         let response = bounded
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("served");
         assert_eq!(response.status, 200);
@@ -1596,7 +1607,10 @@ mod tests {
         };
         let chain = chain(Peer::Fails, narinfo.clone(), files, &raw);
         let response = chain
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("served");
         assert_eq!(response.status, 200);
@@ -1644,7 +1658,10 @@ mod tests {
             upstream,
         );
         let response = chain
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("served");
         assert_eq!(body_of(response).await.unwrap(), raw);
@@ -1675,7 +1692,10 @@ mod tests {
             file: raw.clone(),
         };
         let response = chain(Peer::Fails, narinfo, files, &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("served");
         assert_eq!(body_of(response).await.unwrap(), raw);
@@ -1696,7 +1716,10 @@ mod tests {
             file: xz_of(&raw),
         };
         let response = chain(Peer::Fails, narinfo, files, &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("served");
         assert_eq!(response.status, 200);
@@ -1716,7 +1739,10 @@ mod tests {
             file: zstd_of(&raw),
         };
         let response = chain(Peer::Fails, narinfo, files, &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("answered");
         assert_eq!(response.status, 404);
@@ -1736,7 +1762,10 @@ mod tests {
             file: zstd_of(&wrong),
         };
         let response = chain(Peer::Fails, narinfo, files, &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("headers");
         let error = body_of(response).await.expect_err("hash mismatch");
@@ -1760,7 +1789,10 @@ mod tests {
         };
         let started = tokio::time::Instant::now();
         let response = chain(Peer::Hangs, narinfo, files, &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("served");
         assert!(started.elapsed() < RAW_PEER_HEADERS_WITHIN + Duration::from_millis(100));
@@ -1785,7 +1817,10 @@ mod tests {
             chunks_of(&raw),
         );
         let response = chain(peer, narinfo, files, &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("served");
         assert_eq!(response.status, 200);
@@ -1812,7 +1847,10 @@ mod tests {
             files,
             &raw,
         )
-        .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+        .resolve(
+            &raw_key_for(&raw),
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+        )
         .await
         .expect("served");
         assert!(started.elapsed() < RAW_PEER_HEADERS_WITHIN + Duration::from_millis(300));
@@ -1844,7 +1882,10 @@ mod tests {
         );
         bounded.body_idle = Duration::from_millis(50);
         let response = bounded
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("headers");
         assert_eq!(body_of(response).await.unwrap(), raw);
@@ -1878,7 +1919,10 @@ mod tests {
         );
         bounded.body_idle = Duration::from_millis(50);
         let response = bounded
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("headers");
         assert_eq!(body_of(response).await.unwrap(), raw);
@@ -1888,7 +1932,10 @@ mod tests {
     async fn a_whole_peer_nar_is_released_once_it_verifies() {
         let raw = nar();
         let response = bounded(Peer::Sends(chunks_of(&raw)), &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("headers");
         assert_eq!(
@@ -1932,7 +1979,7 @@ mod tests {
             async fn resolve(
                 &self,
                 _: &NarKey,
-                _: Option<u64>,
+                _: Option<SignedNarSize>,
             ) -> Result<UpstreamResponse, SourceError> {
                 let (tx, rx) = tokio::sync::mpsc::channel(4);
                 let chunks = self.chunks.clone();
@@ -1960,7 +2007,10 @@ mod tests {
             Arc::clone(&upstream),
         );
         let peer_resp = named
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("peer response");
         assert_eq!(peer_resp.source.as_deref(), Some(peer_id));
@@ -1970,7 +2020,10 @@ mod tests {
         let mut hedged = BoundedRawPeer::new(Arc::new(Peer::Hangs), upstream);
         hedged.headers_within = Duration::from_millis(10);
         let upstream_resp = hedged
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("upstream hedge wins");
         assert_eq!(
@@ -1988,7 +2041,10 @@ mod tests {
     async fn the_body_is_authoritatively_ended_at_the_final_verified_chunk() {
         let raw = nar();
         let response = bounded(Peer::Sends(chunks_of(&raw)), &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("headers");
         let mut body = response.body;
@@ -2018,7 +2074,10 @@ mod tests {
         let mut wrong = raw.clone();
         wrong[1000] ^= 1;
         let response = bounded(Peer::Sends(chunks_of(&wrong)), &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("headers");
         let (got, end) = delivered(response).await;
@@ -2035,7 +2094,10 @@ mod tests {
         let mut wrong = raw[..70_001].to_vec();
         wrong[1000] ^= 1;
         let response = bounded(Peer::StallsAfter(vec![wrong]), &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("headers");
         let (got, end) = delivered(response).await;
@@ -2054,7 +2116,10 @@ mod tests {
         let mut chunks = chunks_of(&raw);
         chunks.push(b"one byte too many".to_vec());
         let response = bounded(Peer::StallsAfter(chunks), &raw)
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("headers");
         assert_eq!(body_of(response).await.unwrap(), raw);
@@ -2089,7 +2154,10 @@ mod tests {
             BoundedRawPeer::new(Arc::new(Peer::StallsAfter(chunks_of(&raw))), upstream);
         bounded.body_idle = Duration::from_millis(50);
         let response = bounded
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("peer headers");
         let mut body = response.body;
@@ -2141,7 +2209,10 @@ mod tests {
             .unwrap();
         let input_task_ended = rt.block_on(async {
             let response = upstream
-                .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+                .resolve(
+                    &raw_key_for(&raw),
+                    Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+                )
                 .await
                 .expect("served from the upstream");
             assert_eq!(response.status, 200);
@@ -2212,7 +2283,10 @@ mod tests {
         let mut bounded = BoundedRawPeer::new(Arc::new(Peer::StallsAfter(Vec::new())), upstream);
         bounded.body_idle = Duration::from_millis(50);
         let response = bounded
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("peer headers");
         drop(response.body); // the client hangs up before any body byte
@@ -2251,7 +2325,10 @@ mod tests {
             .with_hedge_rtt(Arc::new(|_| Some(Duration::from_millis(750))));
         let started = std::time::Instant::now();
         let response = bounded
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("served");
         assert_eq!(response.status, 200);
@@ -2293,7 +2370,10 @@ mod tests {
         )
         .with_usable_holders(Arc::new(|_: &[u8; 32]| Some(1)));
         let response = bounded
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("peer serves within its grace");
         assert_eq!(body_of(response).await.unwrap(), raw);
@@ -2367,7 +2447,10 @@ mod tests {
         bounded.body_idle = Duration::from_millis(1_200);
         let started = tokio::time::Instant::now();
         let response = bounded
-            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .expect("peer headers");
         let (got, end) = delivered(response).await;
@@ -2405,7 +2488,10 @@ mod tests {
             }),
         );
         let response = upstream
-            .resolve(&key, Some(raw.len() as u64))
+            .resolve(
+                &key,
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
             .await
             .unwrap();
         assert_eq!(body_of(response).await.unwrap(), b"compressed");
@@ -2476,7 +2562,7 @@ mod tests {
         async fn resolve(
             &self,
             _: &NarKey,
-            _: Option<u64>,
+            _: Option<SignedNarSize>,
         ) -> Result<UpstreamResponse, SourceError> {
             let body = self
                 .0
@@ -2686,7 +2772,7 @@ mod tests {
 
                     rt.block_on(async {
                         let response = bounded
-                            .resolve(&raw_key_for(&raw), Some(raw.len() as u64))
+                            .resolve(&raw_key_for(&raw), Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)))
                             .await
                             .map_err(|e| TestCaseError::fail(format!("resolve failed: {e}")))?;
                         prop_assert_eq!(response.status, 200);

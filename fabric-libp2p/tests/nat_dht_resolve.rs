@@ -325,7 +325,14 @@ async fn discovery_only_consumer_resolves_loopback_provider_directly_and_compose
         relay_hints: RelayHints::try_from([relay.node_id()]).expect("one strict relay hint"),
     };
     let bytes = transport
-        .fetch(&content, &offer, Some(nar.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
+            &envelope(),
+        )
         .await
         .expect("fetch succeeds off the resolved dial address (no injection)");
     let dht_queries_after = consumer

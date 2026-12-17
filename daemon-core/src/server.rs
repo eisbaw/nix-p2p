@@ -41,6 +41,7 @@ use crate::source::{
     NarBody, NarCompression, NarHash, NarKey, NarPathToken, NarSource, NarinfoSource,
     NarinfoTransport, RawUpstream, SourceError, StoreHash, UpstreamResponse,
 };
+use peer_fabric::SignedNarSize;
 use proc_supervisor::TaskSupervisorHandle;
 
 /// Everything a request needs, injected so tests can swap any source for a fake.
@@ -287,7 +288,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>) -> Response<NarBody> {
                         // says Compression: none - never by the URL suffix.
                         transport: meta.transport,
                     },
-                    Some(meta.nar_size),
+                    Some(SignedNarSize::from_verified_narinfo(meta.nar_size)),
                 ),
                 None => (NarKey::UpstreamPath(token), None),
             };
@@ -1168,7 +1169,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
             async fn resolve(
                 &self,
                 _: &NarKey,
-                _: Option<u64>,
+                _: Option<SignedNarSize>,
             ) -> Result<UpstreamResponse, SourceError> {
                 Err(SourceError::Unreachable("must not be asked".to_string()))
             }
@@ -1447,7 +1448,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
             async fn resolve(
                 &self,
                 _: &NarKey,
-                _: Option<u64>,
+                _: Option<SignedNarSize>,
             ) -> Result<UpstreamResponse, SourceError> {
                 let steps = self.chunks.iter().cloned().map(Step::Data).collect();
                 Ok(UpstreamResponse {
@@ -1475,7 +1476,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
             async fn resolve(
                 &self,
                 _: &NarKey,
-                _: Option<u64>,
+                _: Option<SignedNarSize>,
             ) -> Result<UpstreamResponse, SourceError> {
                 Ok(UpstreamResponse {
                     status: 404,
@@ -1517,7 +1518,12 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
         let bounded = BoundedRawPeer::new(peer, Arc::clone(&upstream));
         let (sink, records) = capturing_sink();
         let mut response = forward_nar(
-            bounded.resolve(&key, Some(raw.len() as u64)).await,
+            bounded
+                .resolve(
+                    &key,
+                    Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+                )
+                .await,
             false,
             "http://127.0.0.1:8081",
             "custom.nar",
@@ -1560,7 +1566,12 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
         let bounded_bad = BoundedRawPeer::new(bad_peer, upstream);
         let (sink, records) = capturing_sink();
         let response = forward_nar(
-            bounded_bad.resolve(&key, Some(raw.len() as u64)).await,
+            bounded_bad
+                .resolve(
+                    &key,
+                    Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+                )
+                .await,
             false,
             "http://127.0.0.1:8081",
             "custom.nar",
@@ -1599,7 +1610,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
                 &self,
                 _: &Blake3Digest,
                 _: &TransportOffer,
-                _: Option<u64>,
+                _: Option<SignedNarSize>,
                 _: &SafetyEnvelope,
             ) -> Result<Vec<u8>, TransferError> {
                 unreachable!("streaming path calls fetch_stream")
@@ -1608,7 +1619,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
                 &self,
                 _: &Blake3Digest,
                 _: &TransportOffer,
-                _: Option<u64>,
+                _: Option<SignedNarSize>,
                 _: &SafetyEnvelope,
             ) -> Result<NarStream, TransferError> {
                 struct Chunks {
@@ -1683,7 +1694,9 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
         // Clean peer stream: authoritative EOF on the final chunk completes without a trailing poll.
         let (sink, records) = capturing_sink();
         let mut response = forward_nar(
-            make_source(false).resolve(&key, Some(6)).await,
+            make_source(false)
+                .resolve(&key, Some(SignedNarSize::from_verified_narinfo(6)))
+                .await,
             false,
             "http://127.0.0.1:8081",
             "direct.nar",
@@ -1711,7 +1724,9 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
         // poll MUST log Aborted with the peer source, NEVER Complete.
         let (sink, records) = capturing_sink();
         let mut response = forward_nar(
-            make_source(true).resolve(&key, Some(6)).await,
+            make_source(true)
+                .resolve(&key, Some(SignedNarSize::from_verified_narinfo(6)))
+                .await,
             false,
             "http://127.0.0.1:8081",
             "direct.nar",

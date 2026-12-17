@@ -51,8 +51,8 @@ use proc_supervisor::{
 };
 
 use peer_fabric::{
-    Blake3Digest, CodecChoiceReason, ServeBudget, ServeCodecPolicy, TransferError, WireCodec,
-    negotiate_serve_codec,
+    Blake3Digest, CodecChoiceReason, ServeBudget, ServeCodecPolicy, SignedNarSize, TransferError,
+    WireCodec, negotiate_serve_codec,
 };
 // The fetch-side in-flight meter and the substrate-neutral streaming contract
 // ([`NarChunkSource`]) are consumed by the SHIPPED streaming reader
@@ -672,7 +672,7 @@ where
 #[cfg(test)]
 pub(crate) async fn read_response_streamed<R>(
     reader: &mut R,
-    expected_size: Option<u64>,
+    expected_size: Option<SignedNarSize>,
     body_idle_timeout: Duration,
     content: &Blake3Digest,
 ) -> Result<Vec<u8>, TransferError>
@@ -717,13 +717,13 @@ pub(crate) struct NarHeader {
 /// `pump_bao_wire` pulls one body byte) caps a lying claim's wasted-download DoS to a
 /// ~10-byte header read.
 ///
-/// TRUST PRECONDITION (TASK-46, do not weaken silently): the size bound is sound only because
-/// `expected_size` is the SIGNED NarSize from a TRUSTED narinfo; the p2p claim/offer schema
-/// carries no size of its own, so a peer cannot move the ceiling. Units are uncompressed
-/// RawNarV1 bytes, NEVER a compressed FileSize.
+/// Trust boundary enforced by the type system: `expected_size` carries
+/// [`SignedNarSize`], minted only at the trusted-narinfo boundary so an untrusted
+/// peer-declared size or compressed `FileSize` cannot be passed as the abort
+/// ceiling.
 async fn read_nar_header<R>(
     reader: &mut R,
-    expected_size: Option<u64>,
+    expected_size: Option<SignedNarSize>,
     body_idle_timeout: Duration,
     content: &Blake3Digest,
     accept: u8,
@@ -796,7 +796,7 @@ where
 /// against the request accept mask and the signed size bound.
 fn parse_nar_status_header(
     header: [u8; 9],
-    expected_size: Option<u64>,
+    expected_size: Option<SignedNarSize>,
     content: &Blake3Digest,
     accept: u8,
 ) -> Result<NarHeader, TransferError> {
@@ -816,7 +816,7 @@ fn parse_nar_status_header(
         )));
     }
     let raw_size = u64::from_le_bytes(header[1..].try_into().expect("8-byte size"));
-    let cap = expected_size.unwrap_or(MAX_NAR_RESPONSE_BYTES);
+    let cap = expected_size.map_or(MAX_NAR_RESPONSE_BYTES, |size| size.get());
     if raw_size > cap {
         return Err(TransferError::TooLarge {
             limit: cap,
@@ -824,7 +824,7 @@ fn parse_nar_status_header(
         });
     }
     if let Some(expected) = expected_size
-        && raw_size != expected
+        && raw_size != expected.get()
     {
         return Err(TransferError::Unavailable(format!(
             "provider declared raw_size {raw_size} for {content}, signed NarSize is {expected}"
@@ -836,7 +836,7 @@ fn parse_nar_status_header(
 #[cfg(feature = "fuzzing")]
 pub(crate) fn parse_nar_header_bytes(
     bytes: &[u8],
-    expected_size: Option<u64>,
+    expected_size: Option<SignedNarSize>,
     accept: u8,
 ) -> Result<(WireCodec, u64, usize), TransferError> {
     let content = Blake3Digest::from_bytes([0u8; peer_fabric::BLAKE3_DIGEST_LEN]);
@@ -1029,7 +1029,7 @@ impl Drop for MeteredNarStream {
 /// the libp2p substream is exactly such an owned handle.
 pub(crate) async fn open_nar_response_stream<R>(
     mut reader: R,
-    expected_size: Option<u64>,
+    expected_size: Option<SignedNarSize>,
     body_idle_timeout: Duration,
     content: Blake3Digest,
     accept: u8,
@@ -1137,7 +1137,7 @@ where
 
 pub(crate) async fn read_response_streamed_since<R>(
     reader: &mut R,
-    expected_size: Option<u64>,
+    expected_size: Option<SignedNarSize>,
     body_idle_timeout: Duration,
     content: &Blake3Digest,
     request_started: std::time::Instant,
@@ -4546,7 +4546,7 @@ mod tests {
             .unwrap();
         let response = read_response_streamed_since(
             &mut reader,
-            Some(raw.len() as u64),
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
             IDLE,
             &content,
             request_started,
@@ -4603,9 +4603,14 @@ mod tests {
         let wire = wire_nar(&big);
         let mut reader = futures::io::Cursor::new(wire);
 
-        let err = read_response_streamed(&mut reader, Some(cap), IDLE, &content)
-            .await
-            .expect_err("an over-signed-size stream must abort");
+        let err = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(cap)),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect_err("an over-signed-size stream must abort");
         match err {
             TransferError::TooLarge { limit, streamed } => {
                 assert_eq!(limit, cap, "the abort limit is the signed expected_size");
@@ -4669,9 +4674,14 @@ mod tests {
             prelude: io::Cursor::new(prelude),
             body_reads: body_reads.clone(),
         };
-        let err = read_response_streamed(&mut reader, signed, IDLE, &content)
-            .await
-            .expect_err("an over-declared body must abort, never stream");
+        let err = read_response_streamed(
+            &mut reader,
+            signed.map(SignedNarSize::from_verified_narinfo),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect_err("an over-declared body must abort, never stream");
         (err, body_reads.load(Ordering::SeqCst))
     }
 
@@ -4751,7 +4761,7 @@ mod tests {
         let mut honest_reader = futures::io::Cursor::new(wire_nar(&honest));
         let got = read_response_streamed(
             &mut honest_reader,
-            Some(honest.len() as u64),
+            Some(SignedNarSize::from_verified_narinfo(honest.len() as u64)),
             IDLE,
             &honest_content,
         )
@@ -4794,9 +4804,14 @@ mod tests {
         };
         let started = std::time::Instant::now();
         // A cap far above the 1 KiB chunk, so ONLY the post-chunk idle stall can abort here.
-        let err = read_response_streamed(&mut reader, Some(1 << 20), IDLE, &content)
-            .await
-            .expect_err("a post-chunk stall must abort on the re-armed idle bound");
+        let err = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(1 << 20)),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect_err("a post-chunk stall must abort on the re-armed idle bound");
         let elapsed = started.elapsed();
         match err {
             TransferError::Unavailable(why) => assert!(
@@ -4821,9 +4836,14 @@ mod tests {
         let corrupt = b"different bytes of the same length !!!!".to_vec();
         assert_eq!(wanted.len(), corrupt.len());
         let mut reader = futures::io::Cursor::new(wire_nar(&corrupt));
-        let err = read_response_streamed(&mut reader, Some(wanted.len() as u64), IDLE, &requested)
-            .await
-            .expect_err("corrupt bytes must fail Bao authentication");
+        let err = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(wanted.len() as u64)),
+            IDLE,
+            &requested,
+        )
+        .await
+        .expect_err("corrupt bytes must fail Bao authentication");
         match err {
             TransferError::AuthenticationFailed { expected, reason } => {
                 assert_eq!(expected, requested);
@@ -4872,9 +4892,14 @@ mod tests {
 
         // Fetch side: decode it, bounded by the signed uncompressed size.
         let mut reader = futures::io::Cursor::new(wire);
-        let got = read_response_streamed(&mut reader, Some(raw.len() as u64), IDLE, &content)
-            .await
-            .expect("fetch decodes the compressed body");
+        let got = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect("fetch decodes the compressed body");
         assert_eq!(got, raw, "the decoded nar is byte-identical to the raw nar");
         assert_eq!(
             Blake3Digest::from_raw_nar(&got),
@@ -4906,10 +4931,14 @@ mod tests {
             .unwrap();
             let wire = wire.into_inner();
             let mut reader = futures::io::Cursor::new(wire.clone());
-            let decoded =
-                read_response_streamed(&mut reader, Some(raw.len() as u64), IDLE, &content)
-                    .await
-                    .expect("either level decodes to the same nar");
+            let decoded = read_response_streamed(
+                &mut reader,
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+                IDLE,
+                &content,
+            )
+            .await
+            .expect("either level decodes to the same nar");
             assert_eq!(Blake3Digest::from_raw_nar(&decoded), content);
             got.push(decoded);
             wires.push(wire);
@@ -4931,9 +4960,14 @@ mod tests {
         assert!(wire.len() < 64 * 1024, "the bomb is tiny on the wire");
         let cap: u64 = 64 * 1024; // the fetcher signed only 64 KiB
         let mut reader = futures::io::Cursor::new(wire);
-        let err = read_response_streamed(&mut reader, Some(cap), IDLE, &content)
-            .await
-            .expect_err("a decompression bomb must abort");
+        let err = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(cap)),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect_err("a decompression bomb must abort");
         match err {
             TransferError::TooLarge { limit, streamed } => {
                 assert_eq!(limit, cap);
@@ -4958,8 +4992,13 @@ mod tests {
         let mid = wire.len() / 2;
         wire[mid] ^= 0xff;
         let mut reader = futures::io::Cursor::new(wire);
-        let result =
-            read_response_streamed(&mut reader, Some(raw.len() as u64), IDLE, &content).await;
+        let result = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            IDLE,
+            &content,
+        )
+        .await;
         assert!(
             result.is_err(),
             "a corrupt zstd frame must fail the fetch, got {result:?}"
@@ -4975,9 +5014,14 @@ mod tests {
         let full = wire_nar_zstd(&raw, DEFAULT_ZSTD_LEVEL);
         let truncated = full[..full.len() - 6].to_vec(); // drop the frame tail
         let mut reader = futures::io::Cursor::new(truncated);
-        let err = read_response_streamed(&mut reader, Some(raw.len() as u64), IDLE, &content)
-            .await
-            .expect_err("a truncated frame must fail rather than yield a short nar");
+        let err = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect_err("a truncated frame must fail rather than yield a short nar");
         match err {
             TransferError::AuthenticationFailed { reason, .. } => assert!(
                 reason.contains("failed to fill")
@@ -4998,9 +5042,14 @@ mod tests {
         let mut wire = vec![STATUS_NAR, 0x7f]; // 0x7f is not a known codec
         wire.extend_from_slice(&1024u64.to_le_bytes());
         let mut reader = futures::io::Cursor::new(wire);
-        let err = read_response_streamed(&mut reader, Some(1024), IDLE, &content)
-            .await
-            .expect_err("an unknown codec must fail");
+        let err = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(1024)),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect_err("an unknown codec must fail");
         match err {
             TransferError::Unavailable(why) => {
                 assert!(why.contains("unknown NAR codec"), "got: {why}")
@@ -5907,9 +5956,14 @@ mod tests {
             let content = Blake3Digest::from_raw_nar(&small);
             let mut wire = futures::io::Cursor::new(result.wire.clone());
             assert_eq!(
-                read_response_streamed(&mut wire, Some(small.len() as u64), IDLE, &content)
-                    .await
-                    .expect("single-pass buffered /nar/4 response authenticates"),
+                read_response_streamed(
+                    &mut wire,
+                    Some(SignedNarSize::from_verified_narinfo(small.len() as u64)),
+                    IDLE,
+                    &content
+                )
+                .await
+                .expect("single-pass buffered /nar/4 response authenticates"),
                 small
             );
             let [observation] = result.observations.as_slice() else {
@@ -5950,7 +6004,7 @@ mod tests {
         assert_eq!(
             read_response_streamed(
                 &mut boundary_wire,
-                Some(at_limit.len() as u64),
+                Some(SignedNarSize::from_verified_narinfo(at_limit.len() as u64)),
                 IDLE,
                 &boundary_content,
             )
@@ -6009,9 +6063,14 @@ mod tests {
         let content = Blake3Digest::from_raw_nar(&over);
         let mut wire = futures::io::Cursor::new(honest.wire.clone());
         assert_eq!(
-            read_response_streamed(&mut wire, Some(over.len() as u64), IDLE, &content)
-                .await
-                .expect("two-pass response above threshold authenticates"),
+            read_response_streamed(
+                &mut wire,
+                Some(SignedNarSize::from_verified_narinfo(over.len() as u64)),
+                IDLE,
+                &content
+            )
+            .await
+            .expect("two-pass response above threshold authenticates"),
             over
         );
         assert_process_serve_cleaned(&honest);
@@ -6038,9 +6097,14 @@ mod tests {
         );
         let mut bad_wire = futures::io::Cursor::new(caught.wire.clone());
         assert!(
-            read_response_streamed(&mut bad_wire, Some(over.len() as u64), IDLE, &content)
-                .await
-                .is_err(),
+            read_response_streamed(
+                &mut bad_wire,
+                Some(SignedNarSize::from_verified_narinfo(over.len() as u64)),
+                IDLE,
+                &content
+            )
+            .await
+            .is_err(),
             "client must reject diverged pass2 stream"
         );
         assert_process_serve_cleaned(&caught);
@@ -6075,9 +6139,14 @@ mod tests {
         let content = Blake3Digest::from_raw_nar(&body);
         let mut wire = futures::io::Cursor::new(result.wire.clone());
         assert_eq!(
-            read_response_streamed(&mut wire, Some(body.len() as u64), IDLE, &content)
-                .await
-                .unwrap(),
+            read_response_streamed(
+                &mut wire,
+                Some(SignedNarSize::from_verified_narinfo(body.len() as u64)),
+                IDLE,
+                &content
+            )
+            .await
+            .unwrap(),
             body
         );
         assert_process_serve_cleaned(&result);
@@ -6221,9 +6290,14 @@ mod tests {
         let content = Blake3Digest::from_raw_nar(&body);
         let mut wire = futures::io::Cursor::new(result.wire.clone());
         assert!(
-            read_response_streamed(&mut wire, Some(body.len() as u64), IDLE, &content)
-                .await
-                .is_err(),
+            read_response_streamed(
+                &mut wire,
+                Some(SignedNarSize::from_verified_narinfo(body.len() as u64)),
+                IDLE,
+                &content
+            )
+            .await
+            .is_err(),
             "terminally failed pass2 must not complete the fetch"
         );
         assert_process_serve_cleaned(&result);
@@ -6511,9 +6585,14 @@ mod tests {
         );
         // The frame decodes back to the exact nar and the frozen id.
         let mut reader = futures::io::Cursor::new(wire);
-        let got = read_response_streamed(&mut reader, Some(raw.len() as u64), IDLE, &content)
-            .await
-            .expect("the captured zstd wire decodes");
+        let got = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect("the captured zstd wire decodes");
         assert_eq!(got, raw);
         assert_eq!(Blake3Digest::from_raw_nar(&got), content);
         assert_eq!(gate.counters().admitted, 1);
@@ -6549,9 +6628,14 @@ mod tests {
             "zstd-disabled server serves raw"
         );
         let mut reader = futures::io::Cursor::new(wire);
-        let got = read_response_streamed(&mut reader, Some(raw.len() as u64), IDLE, &content)
-            .await
-            .expect("raw fallback decodes");
+        let got = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect("raw fallback decodes");
         assert_eq!(got, raw);
     }
 
@@ -6581,9 +6665,14 @@ mod tests {
             "server must honour a raw-only fetcher (mandatory fallback)"
         );
         let mut reader = futures::io::Cursor::new(wire);
-        let got = read_response_streamed(&mut reader, Some(raw.len() as u64), IDLE, &content)
-            .await
-            .expect("raw fallback decodes");
+        let got = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect("raw fallback decodes");
         assert_eq!(got, raw);
     }
 
@@ -6948,9 +7037,14 @@ mod tests {
             raw.len()
         );
         let mut reader = futures::io::Cursor::new(wire);
-        let got = read_response_streamed(&mut reader, Some(raw.len() as u64), IDLE, &content)
-            .await
-            .expect("the captured streamed zstd wire decodes");
+        let got = read_response_streamed(
+            &mut reader,
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            IDLE,
+            &content,
+        )
+        .await
+        .expect("the captured streamed zstd wire decodes");
         assert_eq!(got, raw, "the v4 response decodes to the exact NAR");
         assert_eq!(Blake3Digest::from_raw_nar(&got), content, "same blob id");
         assert_eq!(gate.counters().admitted, 1);
@@ -7030,7 +7124,7 @@ mod tests {
         let meter = Arc::new(InflightMeter::new());
         let mut stream = open_nar_response_stream(
             cursor(wire_nar(&raw)),
-            Some(raw.len() as u64),
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
             IDLE,
             content,
             ACCEPT_RAW_AND_ZSTD,
@@ -7111,7 +7205,7 @@ mod tests {
             let meter = Arc::new(InflightMeter::new());
             let mut stream = open_nar_response_stream(
                 cursor(wire_nar(&raw)),
-                Some(raw.len() as u64),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
                 IDLE,
                 content,
                 ACCEPT_RAW_AND_ZSTD,
@@ -7197,7 +7291,7 @@ mod tests {
         let meter = Arc::new(InflightMeter::new());
         let stream = open_nar_response_stream(
             cursor(wire_nar(&raw)),
-            Some(raw.len() as u64),
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
             IDLE,
             content,
             ACCEPT_RAW_AND_ZSTD,
@@ -7237,7 +7331,7 @@ mod tests {
         let meter = Arc::new(InflightMeter::new());
         let stream = open_nar_response_stream(
             cursor(wire_nar(&raw)),
-            Some(raw.len() as u64),
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
             IDLE,
             content,
             ACCEPT_RAW_AND_ZSTD,
@@ -7274,7 +7368,7 @@ mod tests {
         let meter = Arc::new(InflightMeter::new());
         let mut stream = open_nar_response_stream(
             cursor(wire_nar(&raw)),
-            Some(raw.len() as u64),
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
             IDLE,
             content,
             ACCEPT_RAW_AND_ZSTD,
@@ -7361,7 +7455,7 @@ mod tests {
                 data: aborted,
                 pos: 0,
             },
-            Some(raw.len() as u64),
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
             IDLE,
             content,
             ACCEPT_RAW_AND_ZSTD,
@@ -7413,7 +7507,7 @@ mod tests {
         let meter = Arc::new(InflightMeter::new());
         let mut stream = open_nar_response_stream(
             cursor(truncated),
-            Some(raw.len() as u64),
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
             IDLE,
             content,
             ACCEPT_RAW_AND_ZSTD,
@@ -7461,7 +7555,7 @@ mod tests {
         let meter = Arc::new(InflightMeter::new());
         let mut stream = open_nar_response_stream(
             cursor(wire_nar(&served)),
-            Some(served.len() as u64),
+            Some(SignedNarSize::from_verified_narinfo(served.len() as u64)),
             IDLE,
             requested,
             ACCEPT_RAW_AND_ZSTD,
@@ -7547,7 +7641,7 @@ mod tests {
                 data: prefix,
                 pos: 0,
             },
-            Some(raw.len() as u64),
+            Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
             long_idle,
             content,
             ACCEPT_RAW_AND_ZSTD,

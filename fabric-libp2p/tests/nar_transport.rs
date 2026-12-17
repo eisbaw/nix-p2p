@@ -83,7 +83,7 @@ async fn direct_fetch_attributed(
         .fetch_nar_streaming_attributed(
             provider_peer,
             content,
-            expected_size,
+            expected_size.map(peer_fabric::SignedNarSize::from_verified_narinfo),
             Duration::from_secs(5),
             Duration::from_secs(5),
             true,
@@ -352,7 +352,14 @@ async fn fetch_is_byte_identical_and_blake3_verified_across_two_nodes() {
     let offer = TransportOffer::libp2p(node_a.node_id);
 
     let bytes = transport
-        .fetch(&content, &offer, Some(nar.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
+            &envelope(),
+        )
         .await
         .expect("fetch succeeds");
 
@@ -432,7 +439,14 @@ async fn signed_bound_smaller_than_served_bytes_trips_size_abort() {
     // Claim a signed NarSize SMALLER than the served bytes: the size abort must fire.
     let lying_bound = (nar.len() - 1) as u64;
     let err = transport
-        .fetch(&content, &offer, Some(lying_bound), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                lying_bound,
+            )),
+            &envelope(),
+        )
         .await
         .expect_err("an over-bound response must be aborted");
     match err {
@@ -473,7 +487,14 @@ async fn a_large_over_bound_v4_response_is_rejected_from_its_exact_size_header()
 
     let signed_bound: u64 = 4 * 1024; // 4 KiB
     let err = transport
-        .fetch(&content, &offer, Some(signed_bound), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                signed_bound,
+            )),
+            &envelope(),
+        )
         .await
         .expect_err("a 1 MiB serve under a 4 KiB signed bound must fail at the v4 header");
     match err {
@@ -518,7 +539,14 @@ async fn serve_budget_declines_over_per_nar_request() {
     let offer = TransportOffer::libp2p(node_a.node_id);
 
     let err = transport
-        .fetch(&content, &offer, Some(nar.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
+            &envelope(),
+        )
         .await
         .expect_err("an over-budget serve must be declined");
     match err {
@@ -556,7 +584,14 @@ async fn dropping_the_serve_handle_stops_admission() {
         .await
         .expect("serve starts");
     let ok = transport
-        .fetch(&content, &offer, Some(nar.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
+            &envelope(),
+        )
         .await
         .expect("fetch succeeds while serving");
     assert_eq!(ok, nar);
@@ -570,7 +605,14 @@ async fn dropping_the_serve_handle_stops_admission() {
     // it a beat to settle before asserting.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let err = transport
-        .fetch(&content, &offer, Some(nar.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
+            &envelope(),
+        )
         .await
         .expect_err("a torn-down session must not serve");
     assert!(
@@ -702,7 +744,14 @@ async fn a_stale_teardown_does_not_clobber_a_live_successor_session() {
 
     // The successor session (handle2) is still held and must still serve.
     let bytes = transport
-        .fetch(&content, &offer, Some(nar.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
+            &envelope(),
+        )
         .await
         .expect("the live successor session must still serve after a stale teardown");
     assert_eq!(bytes, nar);
@@ -783,7 +832,14 @@ async fn process_source_is_served_across_two_nodes() {
     let offer = TransportOffer::libp2p(node_a.node_id);
 
     let bytes = transport
-        .fetch(&content, &offer, Some(body.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                body.len() as u64,
+            )),
+            &envelope(),
+        )
         .await
         .expect("a Process source is now SERVED off the poll loop (was Declined pre-TASK-193)");
     assert_eq!(
@@ -875,7 +931,14 @@ async fn store_path_source_is_served_across_two_nodes() {
     let offer = TransportOffer::libp2p(node_a.node_id);
 
     let bytes = transport
-        .fetch(&content, &offer, Some(body.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                body.len() as u64,
+            )),
+            &envelope(),
+        )
         .await
         .expect("an admitted store path is dumped in process and served");
     assert_eq!(
@@ -1096,7 +1159,14 @@ async fn a_slow_process_serve_does_not_block_the_poll_loop() {
     // Kick off the SLOW fetch (drives the ~2s off-loop production on A) without awaiting it.
     let fetch = tokio::spawn(async move {
         transport
-            .fetch(&content, &offer, Some(expected_len), &envelope())
+            .fetch(
+                &content,
+                &offer,
+                Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                    expected_len,
+                )),
+                &envelope(),
+            )
             .await
     });
 
@@ -1193,7 +1263,14 @@ async fn a_rebuilt_store_source_is_declined_and_never_ships_wrong_bytes() {
     let offer = TransportOffer::libp2p(node_a.node_id);
 
     let err = transport
-        .fetch(&content, &offer, Some(announced.len() as u64), &envelope())
+        .fetch(
+            &content,
+            &offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                announced.len() as u64,
+            )),
+            &envelope(),
+        )
         .await
         .expect_err("a rebuilt store source must fail the fetch, never ship wrong bytes");
     // Pass 1 checks the regenerated root before STATUS_NAR, so the wrong bytes never leave A.
@@ -1532,7 +1609,7 @@ async fn adversarial_provider_cannot_select_a_codec_the_request_did_not_offer() 
         .fetch_nar_streaming_measured(
             adv_peer,
             content,
-            Some(0),
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(0)),
             Duration::from_secs(5),
             Duration::from_secs(5),
             false,
@@ -1567,7 +1644,7 @@ async fn v3_only_peer_is_protocol_incompatible_and_v3_is_never_opened() {
         .fetch_nar_streaming_attributed(
             old_peer,
             Blake3Digest::from_bytes([0x4d; 32]),
-            Some(1),
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(1)),
             Duration::from_secs(5),
             Duration::from_secs(5),
             false,

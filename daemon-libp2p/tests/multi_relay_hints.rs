@@ -273,7 +273,14 @@ async fn assert_not_opened(
     size: usize,
 ) {
     let error = transfer
-        .fetch(content, offer, Some(size as u64), &short_failure_envelope())
+        .fetch(
+            content,
+            offer,
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                size as u64,
+            )),
+            &short_failure_envelope(),
+        )
         .await
         .expect_err("wrong/missing/dead relay route must not fetch P");
     match error {
@@ -455,7 +462,9 @@ async fn production_signed_hint_resolves_unknown_r2_and_is_load_bearing() {
         .fetch(
             &content,
             &two_hint_offer,
-            Some(nar.len() as u64),
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
             &SafetyEnvelope::default(),
         )
         .await
@@ -522,7 +531,9 @@ async fn production_signed_hint_resolves_unknown_r2_and_is_load_bearing() {
         .fetch(
             &content,
             &production_offer,
-            Some(nar.len() as u64),
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
             &SafetyEnvelope::default(),
         )
         .await
@@ -556,7 +567,9 @@ async fn production_signed_hint_resolves_unknown_r2_and_is_load_bearing() {
                 .fetch(
                     &a_content,
                     &a_offer,
-                    Some(nar_len as u64),
+                    Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                        nar_len as u64,
+                    )),
                     &SafetyEnvelope::default(),
                 )
                 .await
@@ -585,7 +598,9 @@ async fn production_signed_hint_resolves_unknown_r2_and_is_load_bearing() {
                 .fetch(
                     &b_content,
                     &b_offer,
-                    Some(nar_len as u64),
+                    Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                        nar_len as u64,
+                    )),
                     &SafetyEnvelope::default(),
                 )
                 .await
@@ -665,7 +680,9 @@ async fn production_signed_hint_resolves_unknown_r2_and_is_load_bearing() {
             .fetch(
                 &a_content,
                 &a_offer,
-                Some(nar_len as u64),
+                Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                    nar_len as u64,
+                )),
                 &SafetyEnvelope::default(),
             )
             .await
@@ -694,7 +711,9 @@ async fn production_signed_hint_resolves_unknown_r2_and_is_load_bearing() {
             .fetch(
                 &b_content,
                 &b_offer,
-                Some(nar_len as u64),
+                Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                    nar_len as u64,
+                )),
                 &SafetyEnvelope::default(),
             )
             .await

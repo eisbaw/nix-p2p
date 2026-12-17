@@ -59,7 +59,7 @@ impl NarSource for AlwaysMissP2p {
     async fn resolve(
         &self,
         _key: &NarKey,
-        _expected_size: Option<u64>,
+        _expected_size: Option<daemon_core::SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         // A clean p2p miss: the exact signal FallbackNarSource turns into a CDN
         // fetch (S2). Bounded (immediate), so it does not re-introduce a hang.

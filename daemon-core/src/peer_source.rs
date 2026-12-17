@@ -62,7 +62,8 @@ use http::HeaderMap;
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use peer_fabric::{
-    ContentKey, DiscoveryBudget, Lookup, NarStream, PeerFabric, SafetyEnvelope, TransferError,
+    ContentKey, DiscoveryBudget, Lookup, NarStream, PeerFabric, SafetyEnvelope, SignedNarSize,
+    TransferError,
 };
 
 use crate::claim::NarHashKey;
@@ -253,7 +254,7 @@ impl Body for NarStreamBody {
 /// body is chunked. `declared_size` is UNCOMPRESSED RawNarV1 bytes, never a compressed FileSize.
 fn streaming_response(
     stream: NarStream,
-    expected_size: Option<u64>,
+    expected_size: Option<SignedNarSize>,
     source: String,
 ) -> UpstreamResponse {
     let mut headers = HeaderMap::new();
@@ -265,7 +266,7 @@ fn streaming_response(
         // signed size means a short collected body is seen by the Nix client as a truncation and
         // refetched, upholding the stack-neutral size-agreement contract rather than advertising
         // a wrong (shorter) length. Nix gate-2 (sha256==NarHash) backstops correctness either way.
-        headers.insert(http::header::CONTENT_LENGTH, signed_size.into());
+        headers.insert(http::header::CONTENT_LENGTH, signed_size.get().into());
     }
     // Cold-start `None` path: no Content-Length -> chunked transfer-encoding.
     UpstreamResponse {
@@ -281,7 +282,7 @@ impl NarSource for PeerFabricNarSource {
     async fn resolve(
         &self,
         key: &NarKey,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         // The p2p path resolves ONLY the signed-NarHash key. An UpstreamPath is the
         // wave-1 cold-start fallback (a raw URL) a URL-less p2p source cannot serve -
@@ -408,7 +409,10 @@ impl NarSource for PeerFabricNarSource {
         records.retain(|r| self.fabric.peer_usable(&r.provider));
         records.sort_by_key(|r| {
             stats
-                .estimate_ms(&r.provider.to_hex(), expected_size.unwrap_or(0))
+                .estimate_ms(
+                    &r.provider.to_hex(),
+                    expected_size.map_or(0, |size| size.get()),
+                )
                 .unwrap_or(u64::MAX)
         });
 
@@ -657,7 +661,7 @@ mod shipped_path_tests {
 
     use peer_fabric::{
         DiscoveryBudget, ExposureLedger, ExposureSurface, FakeFabric, FakeProviderDirectory,
-        Lookup, NodeId, SafetyEnvelope, Unavailable,
+        Lookup, NodeId, SafetyEnvelope, SignedNarSize, Unavailable,
     };
 
     use super::PeerFabricNarSource;
@@ -1043,7 +1047,7 @@ mod shipped_path_tests {
             &self,
             _content: &peer_fabric::Blake3Digest,
             offer: &peer_fabric::TransportOffer,
-            expected_size: Option<u64>,
+            expected_size: Option<SignedNarSize>,
             _envelope: &SafetyEnvelope,
         ) -> Result<Vec<u8>, peer_fabric::TransferError> {
             let peer_fabric::TransportOffer::Iroh { node } = offer else {
@@ -1061,7 +1065,7 @@ mod shipped_path_tests {
                 ));
             }
             if Some(*node) == self.oversized {
-                let limit = expected_size.unwrap_or(4);
+                let limit = expected_size.map_or(4, |size| size.get());
                 return Err(peer_fabric::TransferError::TooLarge {
                     limit,
                     streamed: limit + 1,
@@ -1138,7 +1142,7 @@ mod shipped_path_tests {
         let started = tokio::time::Instant::now();
         let resp = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            source.resolve(&signed_key(), Some(8)),
+            source.resolve(&signed_key(), Some(SignedNarSize::from_verified_narinfo(8))),
         )
         .await
         .expect("the live holder must serve instead of waiting on the frozen one")
@@ -1207,7 +1211,7 @@ mod shipped_path_tests {
             directory,
         );
         let resp = source
-            .resolve(&signed_key(), Some(8))
+            .resolve(&signed_key(), Some(SignedNarSize::from_verified_narinfo(8)))
             .await
             .expect("the second known holder serves after the first dropped the stream");
         assert_eq!(
@@ -1255,7 +1259,7 @@ mod shipped_path_tests {
             },
         );
         let resp = source
-            .resolve(&signed_key(), Some(8))
+            .resolve(&signed_key(), Some(SignedNarSize::from_verified_narinfo(8)))
             .await
             .expect("a holder serves");
         assert_eq!(body_of(resp).await, b"some nar");
@@ -1287,7 +1291,7 @@ mod shipped_path_tests {
             )
         };
         let resp = source(0x33)
-            .resolve(&signed_key(), Some(8))
+            .resolve(&signed_key(), Some(SignedNarSize::from_verified_narinfo(8)))
             .await
             .expect("the honest second holder serves");
         assert_eq!(body_of(resp).await, b"good nar");
@@ -1351,7 +1355,7 @@ mod shipped_path_tests {
             async fn resolve(
                 &self,
                 _key: &NarKey,
-                _expected_size: Option<u64>,
+                _expected_size: Option<SignedNarSize>,
             ) -> Result<UpstreamResponse, SourceError> {
                 Ok(UpstreamResponse {
                     status: 200,
@@ -1417,7 +1421,10 @@ mod shipped_path_tests {
             },
         );
         let mut resp = source
-            .resolve(&signed_key(), Some(12))
+            .resolve(
+                &signed_key(),
+                Some(SignedNarSize::from_verified_narinfo(12)),
+            )
             .await
             .expect("peer serves");
         assert_eq!(
@@ -1468,7 +1475,7 @@ mod narstreambody_tests {
     use super::{NarStreamBody, streaming_response};
     use bytes::Bytes;
     use http_body_util::BodyExt;
-    use peer_fabric::{NarChunkSource, NarStream};
+    use peer_fabric::{NarChunkSource, NarStream, SignedNarSize};
     use std::io;
 
     /// Emits `leaves` as verified chunks, then ONE terminal Err (a mid-body peer abort), then EOF.
@@ -1605,7 +1612,11 @@ mod narstreambody_tests {
         // even for a buffering `from_collected` adapter whose body is shorter (Nix then sees a
         // truncation and refetches; gate-2 backstops correctness).
         let stream = NarStream::from_collected(vec![0u8; 50]); // declared/collected = 50
-        let resp = streaming_response(stream, Some(100), "peer:test".to_string()); // signed size = 100
+        let resp = streaming_response(
+            stream,
+            Some(SignedNarSize::from_verified_narinfo(100)),
+            "peer:test".to_string(),
+        ); // signed size = 100
         assert_eq!(
             resp.headers
                 .get(http::header::CONTENT_LENGTH)

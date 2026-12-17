@@ -207,7 +207,7 @@ impl NarSource for CountingUpstreamNar {
     async fn resolve(
         &self,
         _key: &NarKey,
-        _expected_size: Option<u64>,
+        _expected_size: Option<daemon_core::SignedNarSize>,
     ) -> Result<UpstreamResponse, SourceError> {
         self.hits.fetch_add(1, Ordering::SeqCst);
         let mut headers = HeaderMap::new();

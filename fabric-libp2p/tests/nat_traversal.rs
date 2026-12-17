@@ -196,7 +196,9 @@ async fn provider_reachable_only_via_relay_circuit_fetches_byte_identical() {
         .fetch_nar_streaming(
             provider_peer,
             content,
-            Some(nar.len() as u64),
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
             Duration::from_secs(15),
             Duration::from_secs(15),
         )

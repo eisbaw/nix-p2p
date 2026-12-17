@@ -186,7 +186,9 @@ async fn leech_over_content_serves_nothing_until_unwrapped() {
         .fetch_nar_streaming_attributed(
             holder.peer_id(),
             digest,
-            Some(content.len() as u64),
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                content.len() as u64,
+            )),
             Duration::from_secs(5),
             Duration::from_secs(5),
             true,
@@ -219,7 +221,9 @@ async fn leech_over_content_serves_nothing_until_unwrapped() {
         .fetch_nar_streaming_attributed(
             holder.peer_id(),
             digest,
-            Some(content.len() as u64),
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                content.len() as u64,
+            )),
             Duration::from_secs(5),
             Duration::from_secs(5),
             true,

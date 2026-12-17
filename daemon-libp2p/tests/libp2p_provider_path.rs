@@ -289,7 +289,12 @@ async fn provider_serves_and_announces_a_nar_a_consumer_discovers_and_fetches_wi
         },
     };
     let resolved = libp2p_source
-        .resolve(&nar_key, Some(nar.len() as u64))
+        .resolve(
+            &nar_key,
+            Some(daemon_core::SignedNarSize::from_verified_narinfo(
+                nar.len() as u64
+            )),
+        )
         .await
         .expect("consumer resolves the NAR through the discovered+served provider");
     assert_eq!(resolved.status, 200, "resolved 200");

@@ -20,8 +20,8 @@ use fabric_libp2p::metadata::valid_store_hash;
 use fabric_libp2p::NarV4WireAccounting;
 use libfuzzer_sys::fuzz_target;
 use peer_fabric::{
-    decode_provider_assertion, encode_provider_assertion, ContentKey, WireCodec, ACCEPT_RAW,
-    ACCEPT_RAW_AND_ZSTD, ACCEPT_ZSTD, NAR_HASH_LEN,
+    decode_provider_assertion, encode_provider_assertion, ContentKey, SignedNarSize, WireCodec,
+    ACCEPT_RAW, ACCEPT_RAW_AND_ZSTD, ACCEPT_ZSTD, NAR_HASH_LEN,
 };
 
 fn check_holdings_set(set: &HoldingsSet, input_len: usize) {
@@ -144,7 +144,9 @@ fuzz_target!(|data: &[u8]| {
                 _ => 0,
             };
             let expected_size = if selector & 0x20 != 0 && bytes.len() >= 8 {
-                Some(u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")))
+                Some(SignedNarSize::from_verified_narinfo(u64::from_le_bytes(
+                    bytes[..8].try_into().expect("8 bytes"),
+                )))
             } else {
                 None
             };
@@ -164,7 +166,8 @@ fuzz_target!(|data: &[u8]| {
                 );
                 if let Some(expected) = expected_size {
                     assert_eq!(
-                        raw_size, expected,
+                        raw_size,
+                        expected.get(),
                         "accepted raw_size disagreed with expected"
                     );
                 }

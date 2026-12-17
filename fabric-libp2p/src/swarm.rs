@@ -29,7 +29,7 @@ use crate::lan::{LanDialGuard, multiaddr_lan_provenance};
 use crate::nar::{self, ServeGate};
 use peer_fabric::{
     AdmitAllPublication, Blake3Digest, InflightMeter, Lookup, NodeId, PublicationEligibility,
-    RefusePublication, TransferError, Unavailable, WireCodec,
+    RefusePublication, SignedNarSize, TransferError, Unavailable, WireCodec,
 };
 
 /// The shared serve-gate slot (TASK-157): the installed [`ServeGate`], or `None` when this
@@ -713,7 +713,7 @@ pub struct StreamedFetch {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NarFetchRequest {
     content: Blake3Digest,
-    expected_size: Option<u64>,
+    expected_size: Option<SignedNarSize>,
     dial_timeout: Duration,
     body_idle_timeout: Duration,
     offer_zstd: bool,
@@ -722,7 +722,7 @@ pub(crate) struct NarFetchRequest {
 impl NarFetchRequest {
     pub(crate) fn new(
         content: Blake3Digest,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         dial_timeout: Duration,
         body_idle_timeout: Duration,
         offer_zstd: bool,
@@ -1624,7 +1624,7 @@ impl SwarmHandle {
         &self,
         peer: PeerId,
         content: Blake3Digest,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         dial_timeout: Duration,
         body_idle_timeout: Duration,
     ) -> Result<Vec<u8>, TransferError> {
@@ -1658,7 +1658,7 @@ impl SwarmHandle {
         &self,
         peer: PeerId,
         content: Blake3Digest,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         dial_timeout: Duration,
         body_idle_timeout: Duration,
         offer_zstd: bool,
@@ -1698,7 +1698,7 @@ impl SwarmHandle {
         &self,
         peer: PeerId,
         content: Blake3Digest,
-        expected_size: Option<u64>,
+        expected_size: Option<SignedNarSize>,
         dial_timeout: Duration,
         body_idle_timeout: Duration,
         offer_zstd: bool,

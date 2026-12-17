@@ -366,7 +366,9 @@ async fn fetch(args: &[String]) {
         .fetch_nar_streaming_measured(
             provider_peer,
             content,
-            Some(nar_bytes as u64),
+            Some(peer_fabric::SignedNarSize::from_verified_narinfo(
+                nar_bytes as u64,
+            )),
             Duration::from_secs(30),
             Duration::from_secs(30),
             offer_zstd,
