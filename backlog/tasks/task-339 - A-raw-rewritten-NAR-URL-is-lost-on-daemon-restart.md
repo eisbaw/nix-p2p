@@ -1,10 +1,10 @@
 ---
 id: TASK-339
 title: A raw-rewritten NAR URL is lost on daemon restart
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-04T10:15:00Z'
-updated_date: '2026-12-15T00:26:00Z'
+updated_date: '2026-12-17T01:21:00Z'
 labels:
   - reliability
   - lan-share
@@ -33,3 +33,9 @@ Found in the TASK-338 review (review-gpt, review-opus; review-argon noted it). W
 
 Cross-model review of task-353 (#7): after a restart raw_fallback's in-memory catalog misses the store path and UpstreamRawNar delegates the synthetic raw URL to the plain upstream -> 404 again. Fix here: fill the catalog from persisted correlation, or carry the store path in the correlation.
 <!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at b998c9f (merge of f039977). Raw-rewritten NAR URL correlation is now persisted/recovered across daemon restarts from the narinfo disk cache so a freshly restarted daemon (empty NarCatalog, same NarinfoDiskCache dir) still resolves previously raw-rewritten NAR URLs without returning 404. Bite-proven by new restart-recovery unit tests; full gates including Kani (7/7), fuzz-check, check-proptest, and cargo-test (92 suites, 1364 passed) green.
+<!-- SECTION:FINAL_SUMMARY:END -->
