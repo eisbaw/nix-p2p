@@ -3342,21 +3342,65 @@ pub enum SeedResignAuthority {
     Public(Arc<PublicNarAllowlist>),
 }
 
-/// A running seed RE-SIGN task (TASK-285 AC#1). Owning it keeps the SUPERVISOR loop alive; the
-/// provider install path stores it in its guard so the loop lives as long as the serving process.
+/// Shared cancellation state between [`SeedResignTask`] and its supervised loop so dropping the
+/// guard immediately aborts any in-flight cycle child without waiting for the supervisor future to
+/// be polled, while also preventing any new child from starting after drop.
+#[derive(Default)]
+struct ResignCancellation {
+    cancelled: bool,
+    in_flight: Option<tokio::task::AbortHandle>,
+}
+
+/// Guard around a spawned per-cycle child task that aborts the child on drop (including if the
+/// supervisor future itself is aborted mid-await) and clears the active handle slot.
+struct AbortOnDrop<T> {
+    handle: tokio::task::JoinHandle<T>,
+    cancellation: Arc<std::sync::Mutex<ResignCancellation>>,
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.handle.abort();
+        if let Ok(mut state) = self.cancellation.lock() {
+            state.in_flight = None;
+        }
+    }
+}
+
+/// A running periodic re-sign task. Owning it keeps the supervisor loop alive; the provider
+/// install path stores it in its guard so the loop lives as long as the serving process.
 ///
-/// DROP aborts the SUPERVISOR JoinHandle so no further cycles are scheduled. It does NOT cancel a
-/// cycle that is ALREADY IN FLIGHT: the supervisor `await`s each cycle in its own `tokio::spawn`
-/// child, and aborting the supervisor at that await DETACHES the child rather than cancelling it, so
-/// an in-flight re-sign runs to completion and can still publish AFTER the drop. That is harmless
-/// under the TCB — a late but signed, strictly-monotonic positive SUPERSEDE (never a rollback, never
-/// a tombstone) — but it means "no leaked in-flight work" is not guaranteed at the drop instant.
+/// Dropping the guard aborts the supervisor loop AND immediately aborts any in-flight cycle child
+/// task, so no further cycles are scheduled and no parked in-flight cycle can publish after drop.
 pub struct SeedResignTask {
     task: tokio::task::JoinHandle<()>,
+    cancellation: Arc<std::sync::Mutex<ResignCancellation>>,
+}
+
+impl SeedResignTask {
+    fn spawn<F, Fut>(interval: Duration, cycle: F) -> Self
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<SeedResignOutcome, String>> + Send + 'static,
+    {
+        let cancellation = Arc::new(std::sync::Mutex::new(ResignCancellation::default()));
+        let task = tokio::spawn(run_resign_supervised(
+            interval,
+            Arc::clone(&cancellation),
+            cycle,
+        ));
+        Self { task, cancellation }
+    }
 }
 
 impl Drop for SeedResignTask {
     fn drop(&mut self) {
+        if let Ok(mut state) = self.cancellation.lock() {
+            state.cancelled = true;
+            if let Some(child) = state.in_flight.take() {
+                child.abort();
+            }
+        }
         self.task.abort();
     }
 }
@@ -3453,14 +3497,16 @@ pub async fn resign_seed_records_once(
     Ok(outcome)
 }
 
-/// The SUPERVISED re-sign loop (TASK-285 HIGH-3): sleep one interval, then run ONE cycle IN A CHILD
-/// TASK so a panic inside the cycle is caught as a `JoinError`, logged at ERROR, and the loop
-/// CONTINUES - the durability task can never silently die from a cycle panic. All logging is
-/// `tracing` (never `println!`/`eprintln!`, which PANIC on a closed output pipe (EPIPE) - the other
-/// silent-death vector). Generic over the cycle so the supervision (panic isolation + continue) is
-/// unit-testable without a live fabric. Never returns (the caller aborts it on shutdown).
-async fn run_resign_supervised<F, Fut>(interval: Duration, mut cycle: F)
-where
+/// The supervised re-sign loop: sleep one interval, then run one cycle in a guarded child task so
+/// a panic inside the cycle is caught as a `JoinError`, logged at ERROR, and the loop continues.
+/// Wrapping the child in [`AbortOnDrop`] and registering its abort handle ensures that dropping
+/// [`SeedResignTask`] immediately cancels any in-flight cycle rather than detaching it. All
+/// logging uses `tracing` (never `println!`/`eprintln!`, which panic on a closed output pipe).
+async fn run_resign_supervised<F, Fut>(
+    interval: Duration,
+    cancellation: Arc<std::sync::Mutex<ResignCancellation>>,
+    mut cycle: F,
+) where
     F: FnMut() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<SeedResignOutcome, String>> + Send + 'static,
 {
@@ -3468,7 +3514,24 @@ where
         // Sleep FIRST: the initial announce already published; the earliest a record needs a refresh
         // is one interval later.
         tokio::time::sleep(interval).await;
-        match tokio::spawn(cycle()).await {
+        let fut = cycle();
+        let mut child = {
+            let Ok(mut state) = cancellation.lock() else {
+                return;
+            };
+            if state.cancelled {
+                return;
+            }
+            let handle = tokio::spawn(fut);
+            state.in_flight = Some(handle.abort_handle());
+            AbortOnDrop {
+                handle,
+                cancellation: Arc::clone(&cancellation),
+            }
+        };
+        let result = (&mut child.handle).await;
+        drop(child);
+        match result {
             Ok(Ok(outcome)) => {
                 if outcome.failed.is_empty() {
                     tracing::info!(
@@ -3490,6 +3553,19 @@ where
                     error = %e,
                     "LIBP2P-SEED-RESIGN cycle fault (whole cycle retried next interval; prior \
                      records valid until their signed expiry)"
+                );
+            }
+            Err(join_err) if join_err.is_cancelled() => {
+                if cancellation
+                    .lock()
+                    .map(|state| state.cancelled)
+                    .unwrap_or(true)
+                {
+                    return;
+                }
+                tracing::error!(
+                    error = %join_err,
+                    "LIBP2P-SEED-RESIGN cycle cancelled unexpectedly; supervisor loop continues"
                 );
             }
             Err(join_err) => {
@@ -3546,7 +3622,7 @@ pub fn spawn_seed_resign(
     // Share the immutable inputs so each cycle spins up a fresh future in its own child task.
     let seeds = Arc::new(seeds);
     let authority = Arc::new(authority);
-    let task = tokio::spawn(run_resign_supervised(interval, move || {
+    Some(SeedResignTask::spawn(interval, move || {
         let fabric = Arc::clone(&fabric);
         let readiness = readiness.clone();
         let seeds = Arc::clone(&seeds);
@@ -3563,21 +3639,21 @@ pub fn spawn_seed_resign(
             )
             .await
         }
-    }));
-    Some(SeedResignTask { task })
+    }))
 }
 
 #[cfg(test)]
 mod seed_resign_supervision_tests {
-    //! TASK-285 HIGH-3: the supervised re-sign loop must SURVIVE a panicking cycle (never silently
-    //! die), so the durability feature keeps refreshing. Driven through the REAL supervision body
-    //! [`run_resign_supervised`], no live fabric needed.
+    //! Unit tests for the supervised re-sign loop: panic isolation and immediate cancellation of
+    //! an in-flight cycle when [`SeedResignTask`] drops.
 
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::{SeedResignOutcome, run_resign_supervised};
+    use tokio::sync::{Barrier, Notify};
+
+    use super::{SeedResignOutcome, SeedResignTask};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn supervisor_survives_a_panicking_cycle() {
@@ -3586,19 +3662,16 @@ mod seed_resign_supervision_tests {
         // child task and the panic kills the whole loop -> the counter sticks at 1 and this times out.
         let count = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&count);
-        let handle = tokio::spawn(run_resign_supervised(
-            Duration::from_millis(20),
-            move || {
-                let c = Arc::clone(&c);
-                async move {
-                    let n = c.fetch_add(1, Ordering::SeqCst);
-                    if n == 0 {
-                        panic!("cycle 0 panics on purpose");
-                    }
-                    Ok(SeedResignOutcome::default())
+        let _guard = SeedResignTask::spawn(Duration::from_millis(20), move || {
+            let c = Arc::clone(&c);
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    panic!("cycle 0 panics on purpose");
                 }
-            },
-        ));
+                Ok(SeedResignOutcome::default())
+            }
+        });
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -3612,7 +3685,140 @@ mod seed_resign_supervision_tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_resign_task_cancels_in_flight_cycle_with_zero_post_drop_publishes() {
+        // Two complementary checks on the real `SeedResignTask` drop path:
+        //   1. Child parks on a 2-party `Barrier` that is NEVER satisfied: dropping the guard must
+        //      cancel and drop the parked child (a detached child would stay parked forever) with
+        //      zero publishes.
+        //   2. Child parks on a `Notify` that is notified IMMEDIATELY after `drop(guard)`:
+        //      synchronous abort inside `Drop` must still cancel the child so zero post-drop
+        //      publishes occur.
+        struct DropSignal {
+            dropped: Arc<AtomicBool>,
+            notify: Arc<Notify>,
+        }
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+                self.notify.notify_one();
+            }
+        }
+
+        // --- Check 1: parked on an unsatisfied barrier ---
+        {
+            let entered = Arc::new(Notify::new());
+            let barrier = Arc::new(Barrier::new(2));
+            let child_dropped = Arc::new(AtomicBool::new(false));
+            let child_dropped_notify = Arc::new(Notify::new());
+            let publishes = Arc::new(AtomicUsize::new(0));
+
+            let entered_c = Arc::clone(&entered);
+            let barrier_c = Arc::clone(&barrier);
+            let child_dropped_c = Arc::clone(&child_dropped);
+            let child_dropped_notify_c = Arc::clone(&child_dropped_notify);
+            let publishes_c = Arc::clone(&publishes);
+
+            let guard = SeedResignTask::spawn(Duration::from_millis(10), move || {
+                let entered = Arc::clone(&entered_c);
+                let barrier = Arc::clone(&barrier_c);
+                let dropped = Arc::clone(&child_dropped_c);
+                let dropped_notify = Arc::clone(&child_dropped_notify_c);
+                let publishes = Arc::clone(&publishes_c);
+                async move {
+                    let _signal = DropSignal {
+                        dropped,
+                        notify: dropped_notify,
+                    };
+                    entered.notify_one();
+                    barrier.wait().await;
+                    publishes.fetch_add(1, Ordering::SeqCst);
+                    Ok(SeedResignOutcome::default())
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("barrier cycle entered within timeout");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Drop the guard while the child is parked on the barrier (never released).
+            drop(guard);
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !child_dropped.load(Ordering::SeqCst) {
+                    child_dropped_notify.notified().await;
+                }
+            })
+            .await
+            .expect("parked child must be cancelled and dropped when SeedResignTask drops");
+
+            assert_eq!(
+                publishes.load(Ordering::SeqCst),
+                0,
+                "cancelled barrier cycle must perform zero post-drop publishes"
+            );
+        }
+
+        // --- Check 2: immediate wakeup right after drop ---
+        {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let child_dropped = Arc::new(AtomicBool::new(false));
+            let child_dropped_notify = Arc::new(Notify::new());
+            let publishes = Arc::new(AtomicUsize::new(0));
+
+            let entered_c = Arc::clone(&entered);
+            let release_c = Arc::clone(&release);
+            let child_dropped_c = Arc::clone(&child_dropped);
+            let child_dropped_notify_c = Arc::clone(&child_dropped_notify);
+            let publishes_c = Arc::clone(&publishes);
+
+            let guard = SeedResignTask::spawn(Duration::from_millis(10), move || {
+                let entered = Arc::clone(&entered_c);
+                let release = Arc::clone(&release_c);
+                let dropped = Arc::clone(&child_dropped_c);
+                let dropped_notify = Arc::clone(&child_dropped_notify_c);
+                let publishes = Arc::clone(&publishes_c);
+                async move {
+                    let _signal = DropSignal {
+                        dropped,
+                        notify: dropped_notify,
+                    };
+                    entered.notify_one();
+                    release.notified().await;
+                    publishes.fetch_add(1, Ordering::SeqCst);
+                    Ok(SeedResignOutcome::default())
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("notify cycle entered within timeout");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Drop the guard and IMMEDIATELY notify the parked cycle: synchronous abort in Drop
+            // must prevent the child from ever resuming into the publish statement.
+            drop(guard);
+            release.notify_one();
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !child_dropped.load(Ordering::SeqCst) {
+                    child_dropped_notify.notified().await;
+                }
+            })
+            .await
+            .expect("notified child must be cancelled and dropped after SeedResignTask drop");
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                publishes.load(Ordering::SeqCst),
+                0,
+                "dropping SeedResignTask mid-cycle must prevent any post-drop publish"
+            );
+        }
     }
 }
 
