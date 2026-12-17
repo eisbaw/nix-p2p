@@ -1937,6 +1937,17 @@ class Pod:
             die(f"proxy held returned invalid offset: {body!r}")
         return value
 
+    def proxy_held_narinfo(self) -> str | None:
+        """Request path at which the armed `hold_narinfo` fault stopped a narinfo
+        request, or None while nothing is held."""
+        status, body = http_get(f"http://127.0.0.1:{HOST_PROXY}/__testproxy/held")
+        if status != 200:
+            die(f"proxy held returned {status}")
+        value = json.loads(body).get("narinfo_held")
+        if value is not None and not isinstance(value, str):
+            die(f"proxy held returned invalid narinfo path: {body!r}")
+        return value
+
 
 class Libp2pNetnsTopology:
     """S7 SEPARATE-NETNS libp2p topology (TASK-179): the F1 discharge.
@@ -4493,17 +4504,26 @@ def _daemon_reachable_at(index: int, timeout: float = HTTP_HANG_GUARD_S) -> bool
     return status == 200
 
 
-def _wait_proxy_activity(pod: Pod, deadline_s: float = 120.0) -> bool:
-    """Block until the proxy has logged at least one request - the observable
-    signal that the client has begun contacting substituters (it queries the
-    testproxy's /nix-cache-info at startup). Lets the narinfo-phase kill trigger
-    on real activity rather than a blind sleep."""
-    deadline = time.time() + deadline_s
-    while time.time() < deadline:
-        if pod.proxy_log():
-            return True
+def _kill_daemon_at_held_narinfo(
+    pod: Pod,
+    client: BackgroundClient,
+    role: str = "daemon",
+    deadline_s: float = HELD_NAR_DEADLINE_S,
+) -> str | None:
+    """SIGKILL `role` once the proxy is actively holding a narinfo request
+    (`hold_narinfo=1`), and return the held request path (or None if the client
+    exited first or nothing was held before the deadline)."""
+    deadline = time.monotonic() + deadline_s
+    while time.monotonic() < deadline:
+        held_path = pod.proxy_held_narinfo()
+        if held_path is not None:
+            pod.kill(role)
+            return held_path
+        if not client.running():
+            print("  client exited before the proxy held any narinfo", flush=True)
+            return None
         time.sleep(0.02)
-    return False
+    return None
 
 
 def _wait_for_proxy_record(
@@ -4985,11 +5005,6 @@ def scenario_absent_404(ctx: Ctx, expect) -> None:
 
 BIG_ATTR = "big"
 
-# NAR throttle for the narinfo-phase crash case (proxy fault `throttle_nar_bps`):
-# 8 MiB/s makes any NAR that starts before the kill far too slow to finish. The
-# mid-NAR cases hold the stream instead (`hold_nar_at_bytes`).
-THROTTLE_BPS = 8 * 1024 * 1024
-
 
 def _assert_fallback_served_big(
     pod: Pod, fixtures: Fixtures, expect, label: str
@@ -5148,22 +5163,15 @@ def scenario_crash_kill_mid_nar(ctx: Ctx, expect) -> None:
 
 
 def scenario_crash_kill_during_narinfo(ctx: Ctx, expect) -> None:
-    """AC#1(c): lose the daemon in the narinfo phase - before it ever delivers a
-    complete narinfo, and before any NAR.
+    """AC#1(c): lose the daemon in the narinfo phase - while its upstream narinfo
+    request is held by the testproxy (`hold_narinfo=1`, mirroring
+    `hold_nar_at_bytes`), before it ever delivers a complete narinfo and before
+    any NAR can start.
 
-    OBSERVABILITY LIMIT (honest): the daemon serves /nix-cache-info LOCALLY
-    (daemon-core/src/cacheinfo.rs), so the proxy never sees a daemon cache-info, and a
-    narinfo only hits the proxy log on COMPLETION. There is thus no proxy event
-    that means 'the daemon is mid-narinfo'. So this scenario does not claim a
-    microsecond-precise 'during the response' hit; it ENFORCES the property that
-    matters: two independent faults make it impossible for the daemon to have
-    delivered a NAR when killed - `latency_narinfo_ms` holds the narinfo open for
-    3 s, and `throttle_nar_bps` makes any NAR that somehow started far too slow to
-    finish - and the kill fires on the first OBSERVED proxy activity (no blind
-    sleep). The oracle then proves the daemon served NO NAR (from its own log)
-    and the build recovered via fallback. If nix's probe ordering ever let a NAR
-    complete first, the throttle+latency would still prevent it, and the no-NAR
-    oracle would catch a regression rather than pass vacuously."""
+    Because the proxy holds the narinfo response open until the kill lands (no
+    timed latency window), the kill is deterministic regardless of host load:
+    the daemon is provably mid-narinfo when SIGKILLed, serves no NAR, and Nix
+    recovers via the fallback substituter."""
     fixtures = ctx.fixtures
     big = fixtures.store_path(BIG_ATTR)
     big_url = fixtures.entry(BIG_ATTR)["url"]
@@ -5171,19 +5179,19 @@ def scenario_crash_kill_during_narinfo(ctx: Ctx, expect) -> None:
         ctx, "crash-narinfo", fixtures.cache, with_daemon=True, expect=expect
     ) as pod:
         pod.proxy_reset()
-        # Widen the narinfo phase AND throttle any NAR, so a mistimed kill cannot
-        # be beaten by a fast unthrottled NAR completing (review finding #1).
-        pod.proxy_faults(f"latency_narinfo_ms=3000&throttle_nar_bps={THROTTLE_BPS}")
+        # Hold the first narinfo request before any response is written until
+        # the daemon kill has landed; no timed latency window to race under load.
+        pod.proxy_faults("hold_narinfo=1")
         client = pod.client_run_async(
             [big], ctx.substituter_daemon_and_fallback(), fixtures.public_key
         )
+        held_path = _kill_daemon_at_held_narinfo(pod, client)
+        pod.proxy_faults("")  # release the held request; fallback is not held
         expect(
-            _wait_proxy_activity(pod),
-            "crash(c): observed client activity at the proxy (narinfo phase open)",
-            "",
+            held_path is not None and held_path.endswith(".narinfo"),
+            "crash(c): proxy held the daemon's in-flight narinfo request until kill",
+            f"held_path={held_path!r}",
         )
-        pod.kill("daemon")  # fire on the OBSERVED activity, not a blind sleep
-        pod.proxy_faults("")  # clear faults so the fallback path is not delayed
         expect(
             not daemon_reachable(),
             "crash(c): daemon killed in the narinfo phase",
@@ -6626,6 +6634,203 @@ def explicit_barrier_self_test() -> int:
     print(
         "e2e: explicit-barrier self-test passed - staggered starts overlapped "
         f"{overlap}/{len(stagger_s)} and early-exit did not deadlock"
+    )
+    return 0
+
+
+def peer_kill_trigger_self_test() -> int:
+    """Container-free self-test of `_kill_provider_after_engage`: the kill must
+    trigger on an observed in-flight provider dump process (not a blind sleep),
+    ignore baseline dump pids, and refrain from killing when no dump starts."""
+
+    class _FakeClient:
+        def __init__(self, alive: bool = True) -> None:
+            self._alive = alive
+
+        def running(self) -> bool:
+            return self._alive
+
+    class _FakePod:
+        def __init__(self, log_sequence: list[str]) -> None:
+            self._logs = log_sequence
+            self._idx = 0
+            self.killed: list[str] = []
+
+        def logs(self, role: str) -> str:
+            assert role == "lp-consumer"
+            out = self._logs[min(self._idx, len(self._logs) - 1)]
+            self._idx += 1
+            return out
+
+        def kill(self, role: str) -> None:
+            self.killed.append(role)
+
+    # Case 1: discovery happened, but only a stale baseline dump pid exists -> must NOT kill.
+    pod1 = _FakePod([f"{_CONSUMER_DISCOVERY_MARKER} h1\n"])
+    fired1 = _kill_provider_after_engage(
+        pod1,  # type: ignore[arg-type]
+        0,
+        baseline_discoveries=0,
+        baseline_dump_pids={42},
+        client=_FakeClient(True),  # type: ignore[arg-type]
+        deadline_s=0.15,
+        observe_dump_pids=lambda _pod, _role="lp-provider": {42},
+    )
+    if fired1 or pod1.killed:
+        print(
+            f"peer-kill trigger self-test FAILED (no-dump control): "
+            f"fired={fired1} killed={pod1.killed}",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Case 2: discovery advances, then a new dump pid appears -> kills immediately on observation.
+    pod2 = _FakePod(["", f"{_CONSUMER_DISCOVERY_MARKER} h1\n"])
+    polls = 0
+
+    def _observe(_pod, _role: str = "lp-provider") -> set[int]:
+        nonlocal polls
+        polls += 1
+        return {42} if polls < 3 else {42, 99}
+
+    t0 = time.monotonic()
+    fired2 = _kill_provider_after_engage(
+        pod2,  # type: ignore[arg-type]
+        0,
+        baseline_discoveries=0,
+        baseline_dump_pids={42},
+        client=_FakeClient(True),  # type: ignore[arg-type]
+        deadline_s=5.0,
+        observe_dump_pids=_observe,
+    )
+    elapsed = time.monotonic() - t0
+    if not fired2 or pod2.killed != ["lp-provider"] or polls != 3 or elapsed > 0.5:
+        print(
+            f"peer-kill trigger self-test FAILED (observed dump): "
+            f"fired={fired2} killed={pod2.killed} polls={polls} elapsed={elapsed:.3f}s",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Case 3: client exits before provider dump spawns -> exits promptly without killing.
+    pod3 = _FakePod([f"{_CONSUMER_DISCOVERY_MARKER} h1\n"])
+    fired3 = _kill_provider_after_engage(
+        pod3,  # type: ignore[arg-type]
+        0,
+        baseline_discoveries=0,
+        baseline_dump_pids=set(),
+        client=_FakeClient(False),  # type: ignore[arg-type]
+        deadline_s=5.0,
+        observe_dump_pids=lambda _pod, _role="lp-provider": set(),
+    )
+    if fired3 or pod3.killed:
+        print(
+            f"peer-kill trigger self-test FAILED (early client exit): "
+            f"fired={fired3} killed={pod3.killed}",
+            file=sys.stderr,
+        )
+        return 2
+
+    print(
+        "e2e: peer-kill trigger self-test passed - kills only on observed new "
+        f"provider dump pid (elapsed={elapsed:.3f}s)"
+    )
+    return 0
+
+
+def narinfo_hold_kill_self_test() -> int:
+    """Container-free self-test of `_kill_daemon_at_held_narinfo`: kills only
+    once the proxy reports a held narinfo path, and refrains from killing when
+    nothing is held or the client exits early."""
+
+    class _FakeClient:
+        def __init__(self, alive: bool = True) -> None:
+            self._alive = alive
+
+        def running(self) -> bool:
+            return self._alive
+
+    class _FakePod:
+        def __init__(self, sequence: list[str | None]) -> None:
+            self._seq = sequence
+            self._idx = 0
+            self.killed: list[str] = []
+
+        def proxy_held_narinfo(self) -> str | None:
+            out = self._seq[min(self._idx, len(self._seq) - 1)]
+            self._idx += 1
+            return out
+
+        def kill(self, role: str) -> None:
+            self.killed.append(role)
+
+    # Case 1: nothing held before client exits -> returns None, never kills.
+    pod1 = _FakePod([None])
+    got1 = _kill_daemon_at_held_narinfo(
+        pod1,  # type: ignore[arg-type]
+        _FakeClient(False),  # type: ignore[arg-type]
+        deadline_s=5.0,
+    )
+    if got1 is not None or pod1.killed:
+        print(
+            f"narinfo-hold self-test FAILED (no-hold): got={got1!r} killed={pod1.killed}",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Case 2: proxy holds a narinfo after two polls -> kills daemon immediately and returns path.
+    pod2 = _FakePod([None, None, "/abc123.narinfo"])
+    got2 = _kill_daemon_at_held_narinfo(
+        pod2,  # type: ignore[arg-type]
+        _FakeClient(True),  # type: ignore[arg-type]
+        deadline_s=5.0,
+    )
+    if got2 != "/abc123.narinfo" or pod2.killed != ["daemon"]:
+        print(
+            f"narinfo-hold self-test FAILED (held): got={got2!r} killed={pod2.killed}",
+            file=sys.stderr,
+        )
+        return 2
+
+    print("e2e: narinfo-hold kill self-test passed - kills only on held narinfo")
+    return 0
+
+
+def substituter_errors_config_self_test() -> int:
+    """Container-free self-test of `e2e_substituter_errors`: verifies the
+    client script parses cleanly, does not hardcode a load-sensitive 1 s
+    connect-timeout, and passes a generous per-arm connect-timeout."""
+    import ast
+    import e2e_substituter_errors
+
+    ast.parse(e2e_substituter_errors.CLIENT)
+    if e2e_substituter_errors.GENEROUS_CONNECT_TIMEOUT_S < 10:
+        print(
+            "substituter-errors self-test FAILED: generous connect-timeout too low: "
+            f"{e2e_substituter_errors.GENEROUS_CONNECT_TIMEOUT_S}",
+            file=sys.stderr,
+        )
+        return 2
+    if "connect-timeout = 1" in e2e_substituter_errors.CLIENT:
+        print(
+            "substituter-errors self-test FAILED: CLIENT still hardcodes "
+            "connect-timeout = 1",
+            file=sys.stderr,
+        )
+        return 2
+    if (
+        "connect_timeout_s" not in e2e_substituter_errors.CLIENT
+        or "'connect-timeout'" not in e2e_substituter_errors.CLIENT
+    ):
+        print(
+            "substituter-errors self-test FAILED: CLIENT does not parameterize "
+            "and report connect-timeout",
+            file=sys.stderr,
+        )
+        return 2
+    print(
+        "e2e: substituter-errors config self-test passed - per-arm connect-timeout "
+        f"(generous={e2e_substituter_errors.GENEROUS_CONNECT_TIMEOUT_S}s)"
     )
     return 0
 
@@ -9201,58 +9406,110 @@ def scenario_libp2p_dead_holder(ctx: Ctx, expect) -> None:
 
 # The consumer logs this (peer_source.rs, eprintln) the moment it DISCOVERS a provider
 # record, BEFORE the fetch attempt - so a NEW occurrence means 'B has engaged A and is now
-# fetching from it'. That is the reliable, low-latency trigger to kill A while B needs it.
+# fetching from it'.
 _CONSUMER_DISCOVERY_MARKER = "provider record(s) for"
+
+
+def _provider_dump_pids(pod: Pod, role: str = "lp-provider") -> set[int]:
+    """Host-side /proc scan: pids of `role`'s NAR-dump subprocesses (`nix-store --dump`,
+    or the internal `__dump-raw-nar` helper). A store-supply serve spawns ONE dump
+    process PER PASS (pass-1 replay builds the Bao outboard, pass-2 streams the body).
+
+    Read from HOST /proc under the container init pid (rootless podman runs the
+    container as our own uid), NEVER via `podman exec`: the e2e image has no
+    grep/find/ps, so an in-container probe returns rc=127 and reads as vacuous.
+    Fail-closed discipline: an unreadable /proc entry is skipped, a candidate is
+    only accepted after its ppid chain is proven to reach the container init - a
+    stray HOST nix-store can never masquerade as the provider's."""
+    init = pod.host_pid(role)
+    found: set[int] = set()
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cmdline = fh.read()
+        except OSError:
+            continue  # raced exit; "unknown" never reads as a hit
+        if b"nix-store" not in cmdline or b"--dump" not in cmdline:
+            if b"__dump-raw-nar" not in cmdline:
+                continue
+        # Ancestry proof: walk the ppid chain to the container init pid.
+        cursor = pid
+        for _ in range(64):  # bounded walk; a looped/missing chain is not a hit
+            if cursor == init:
+                found.add(pid)
+                break
+            if cursor <= 1:
+                break
+            try:
+                with open(f"/proc/{cursor}/stat") as fh:
+                    stat = fh.read()
+                cursor = int(stat[stat.rfind(")") + 2 :].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+    return found
 
 
 def _kill_provider_after_engage(
     pod: Pod,
     big_size: int,
     baseline_discoveries: int,
+    baseline_dump_pids: set[int] | None = None,
+    client: BackgroundClient | None = None,
     role: str = "lp-provider",
     deadline_s: float = 600.0,
+    observe_dump_pids=_provider_dump_pids,
 ) -> bool:
-    """SIGKILL the libp2p PROVIDER A a short grace after consumer B has engaged it for the
-    110 MiB `big` NAR, tearing down B's in-flight /nar fetch. Two steps:
+    """SIGKILL the libp2p PROVIDER A once consumer B has engaged it AND A's in-flight
+    pass-1 NAR dump process is observed running, tearing down B's active `/nar/4`
+    fetch without any blind sleep. Two observed steps:
 
-      1. Wait for a NEW consumer discovery line (count beyond `baseline_discoveries`) - B has
-         DISCOVERED A and is now fetching. This is logged BEFORE the fetch attempt, reliably
-         and with low latency (a plain log poll, not a race on a short-lived subprocess).
-      2. Give B a SHORT grace to engage A over the wire, then SIGKILL A.
+      1. Wait for a NEW consumer discovery line (count beyond `baseline_discoveries`) -
+         B has discovered A and started fetching.
+      2. Wait for a NEW `nix-store --dump` subprocess under A's container init pid
+         (not in `baseline_dump_pids`) - A has accepted B's `/nar/4` request and is
+         actively generating pass-1 before writing `STATUS_NAR`.
+      3. Immediately SIGKILL A.
 
-    Returns `fired`: True once the discovery marker advanced and A was killed; False if B never
-    discovered/engaged A within the deadline. The caller asserts `fired`.
+    Returns `fired`: True once discovery and the live provider dump were observed and
+    A was killed; False if the client exited early or the deadline expired first.
 
-    WHERE THE KILL LANDS - HONEST SCOPE (inc3, DIRECT evidence). This trigger lands PRE-HEAD, NOT
-    mid-body: killing A a short grace after B engages it makes B's /nar/4 read fail during the
-    HEADER phase - a FRESH failure BEFORE B has a COMPLETE header - so B's `fetch_stream` returns
-    Err before B ever constructs an HTTP 200 head, B falls back to upstream and serves Nix a CLEAN
-    full NAR, and B commits NO head to Nix (the invisible pre-head S2 fallback). This helper does
-    NOT observe A's pass-1 dump phase or any peer mid-body abort: the accepted `"before its
-    codec/size header"` failure means B may ALREADY have received A's STATUS_NAR byte, so it is an
-    incomplete-header failure, NOT "before the status byte / during pass-1". Landing a
-    COMMITTED-HEAD mid-body abort here would need a B-side POST-HEADER marker to key the kill on
-    PLUS a THROTTLED A->B libp2p link (loopback pass-2 is ~0.25 s, too fast to reliably land a kill
-    mid-body) - a filed follow-up (TASK-301). The committed-head mid-body Nix-retry invariant is
-    instead proven DETERMINISTICALLY by `nix-midbody-abort-retry`. `big_size` is the inc3 target
-    that throttle would exercise."""
-    _ = big_size  # documented inc3 target the throttled variant (TASK-301) would use
-    deadline = time.time() + deadline_s
+    WHERE THE KILL LANDS - HONEST SCOPE: A spawns pass-1 before writing `STATUS_NAR`,
+    so killing immediately on observing pass-1 lands PRE-HEAD (before B receives a
+    complete `/nar/4` header). B's `fetch_stream` returns Err before constructing an
+    HTTP 200 head and falls back invisibly to upstream (S2)."""
+    _ = big_size
+    excluded = baseline_dump_pids or set()
+    deadline = time.monotonic() + deadline_s
     engaged = False
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         if (
             pod.logs("lp-consumer").count(_CONSUMER_DISCOVERY_MARKER)
             > baseline_discoveries
         ):
             engaged = True
             break
-        time.sleep(0.05)
+        if client is not None and not client.running():
+            return False
+        time.sleep(0.02)
     if not engaged:
-        return False  # B never discovered/engaged A within the deadline
+        return False
 
-    # B has engaged A; give the fetch a short grace to get on the wire, then kill A. The kill
-    # lands PRE-HEAD (see docstring) - we make NO claim to have observed a mid-body serve.
-    time.sleep(0.6)
+    # Wait until the provider has accepted the /nar/4 request and spawned its
+    # pass-1 dump subprocess (observable in-flight state, no blind sleep).
+    in_flight = False
+    while time.monotonic() < deadline:
+        if observe_dump_pids(pod, role) - excluded:
+            in_flight = True
+            break
+        if client is not None and not client.running():
+            return False
+        time.sleep(0.01)
+    if not in_flight:
+        return False
+
     pod.kill(role)
     return True
 
@@ -9395,6 +9652,7 @@ def scenario_libp2p_peer_kill_mid_nar(ctx: Ctx, expect) -> None:
         baseline_prehead = clog0.count("before its status byte") + clog0.count(
             "before its codec/size header"
         )
+        baseline_dumps = _provider_dump_pids(pod)
         pod.proxy_reset()
         client = pod.client_run_async(
             [target_sp],
@@ -9402,12 +9660,18 @@ def scenario_libp2p_peer_kill_mid_nar(ctx: Ctx, expect) -> None:
             fixtures.public_key,
             integrity=True,
         )
-        fired = _kill_provider_after_engage(pod, big_size, baseline_disc)
+        fired = _kill_provider_after_engage(
+            pod,
+            big_size,
+            baseline_disc,
+            baseline_dump_pids=baseline_dumps,
+            client=client,
+        )
         expect(
             fired,
-            "peer-kill: SIGKILL fired while B was fetching `big` from A (B discovered A, then A "
-            "was killed after a short engage grace) - B's in-flight peer fetch is torn down. This "
-            "kill lands PRE-HEAD, not mid-body (see the MECHANISM assertion below)",
+            "peer-kill: SIGKILL fired while B was fetching `big` from A (observed B "
+            "discover A and A's pass-1 dump running) - B's in-flight peer fetch is torn "
+            "down. This kill lands PRE-HEAD, not mid-body (see the MECHANISM assertion below)",
             f"fired={fired}",
         )
         # A really died: `podman exec` into a killed container fails (nonzero rc).
@@ -9535,48 +9799,6 @@ def scenario_libp2p_peer_kill_mid_nar(ctx: Ctx, expect) -> None:
 _MIDBODY_STALL_MARKER = "stalled: no bytes for"
 _PREHEAD_STALL_A = "stalled before its status byte"
 _PREHEAD_STALL_B = "stalled before its codec/size header"
-
-
-def _provider_dump_pids(pod: Pod, role: str = "lp-provider") -> set[int]:
-    """Host-side /proc scan: pids of `role`'s NAR-dump subprocesses (`nix-store --dump`,
-    or the internal `__dump-raw-nar` helper). A store-supply serve spawns ONE dump
-    process PER PASS (pass-1 replay builds the Bao outboard, pass-2 streams the body).
-
-    Read from HOST /proc under the container init pid (rootless podman runs the
-    container as our own uid), NEVER via `podman exec`: the e2e image has no
-    grep/find/ps, so an in-container probe returns rc=127 and reads as vacuous (the
-    task-18 trap, twice bitten). Fail-closed discipline: an unreadable /proc entry is
-    skipped, a candidate is only accepted after its ppid chain is proven to reach the
-    container init - a stray HOST nix-store can never masquerade as the provider's."""
-    init = pod.host_pid(role)
-    found: set[int] = set()
-    for entry in os.scandir("/proc"):
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        try:
-            with open(f"/proc/{pid}/cmdline", "rb") as fh:
-                cmdline = fh.read()
-        except OSError:
-            continue  # raced exit; "unknown" never reads as a hit
-        if b"nix-store" not in cmdline or b"--dump" not in cmdline:
-            if b"__dump-raw-nar" not in cmdline:
-                continue
-        # Ancestry proof: walk the ppid chain to the container init pid.
-        cursor = pid
-        for _ in range(64):  # bounded walk; a looped/missing chain is not a hit
-            if cursor == init:
-                found.add(pid)
-                break
-            if cursor <= 1:
-                break
-            try:
-                with open(f"/proc/{cursor}/stat") as fh:
-                    stat = fh.read()
-                cursor = int(stat[stat.rfind(")") + 2 :].split()[1])
-            except (OSError, ValueError, IndexError):
-                break
-    return found
 
 
 def _stall_provider_mid_body(
@@ -10415,11 +10637,18 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.self_test:
-        # Bounded, container-free: no-injection bite + explicit barrier self-test.
-        rc = no_injection_self_test()
-        if rc != 0:
-            return rc
-        return explicit_barrier_self_test()
+        # Bounded, container-free harness self-tests.
+        for fn in (
+            no_injection_self_test,
+            explicit_barrier_self_test,
+            peer_kill_trigger_self_test,
+            narinfo_hold_kill_self_test,
+            substituter_errors_config_self_test,
+        ):
+            rc = fn()
+            if rc != 0:
+                return rc
+        return 0
 
     if args.list:
         for name, _ in SCENARIOS:
