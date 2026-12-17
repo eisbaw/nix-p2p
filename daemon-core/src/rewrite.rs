@@ -228,6 +228,14 @@ impl fmt::Display for RewriteError {
 
 impl std::error::Error for RewriteError {}
 
+/// The `nar/`-relative URL token [`to_raw`] emits for a signed `NarHash` value:
+/// strip any leading `<algo>:` prefix (`sha256:<base32>` -> `<base32>`) and append
+/// `.nar`. Returns `None` when the digest part is empty.
+pub fn raw_url_token(nar_hash: &str) -> Option<String> {
+    let digest = nar_hash.split_once(':').map_or(nar_hash, |(_, d)| d);
+    (!digest.is_empty()).then(|| format!("{digest}.nar"))
+}
+
 /// Rewrite a narinfo's UNSIGNED transport fields to describe the RAW nar, leaving
 /// every SIGNED field byte-identical. See the module docs for the full rationale.
 ///
@@ -305,13 +313,8 @@ pub fn to_raw(body: &[u8]) -> Result<RawRewrite, RewriteError> {
     // (`sha256:<base32>` -> `<base32>`) to get the digest, then `.nar`. This is
     // exactly the token an already-`none` narinfo uses, so the rewrite converges
     // onto Nix's canonical uncompressed form and the token correlates to NarHash.
-    let digest = nar_hash
-        .split_once(':')
-        .map_or(nar_hash.as_str(), |(_, d)| d);
-    if digest.is_empty() {
-        return Err(RewriteError::MalformedNarHash(nar_hash.clone()));
-    }
-    let url_token = format!("{digest}.nar");
+    let url_token =
+        raw_url_token(&nar_hash).ok_or_else(|| RewriteError::MalformedNarHash(nar_hash.clone()))?;
 
     // Pass 2: re-emit, substituting only the four transport lines. `split_inclusive`
     // keeps each line's terminator so a non-rewritten line is copied byte-for-byte

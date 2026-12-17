@@ -1180,7 +1180,7 @@ fn hash_n(i: usize) -> String {
 }
 
 /// The sidecar log's magic line (pinned here: a format change must bump it).
-const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t3";
+const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t4";
 
 /// Restart a cache over `dir` (which compacts the sidecar log to one install
 /// record per live entry) and return the sidecar text.
@@ -1545,7 +1545,7 @@ async fn ac2_restart_recovers_live_set_and_tokens_from_the_log_alone() {
     for i in 0..6 {
         let fetched_at = 1_000 + 10 * (i as u64 + 1);
         expected.push_str(&format!(
-            "+\t{}\t{fetched_at}\ttok-{i}.nar.xz\t200\n",
+            "+\t{}\t{fetched_at}\ttok-{i}.nar.xz\tdeadbeef.nar\t200\n",
             hash_n(i)
         ));
     }
@@ -1605,4 +1605,298 @@ async fn eviction_then_restart_does_not_resurrect_evicted_entries() {
         "evicted entries stay evicted across a restart"
     );
     assert_eq!(count_nic(&dir), 3);
+}
+
+// =============================================================================
+// Raw-rewritten NAR URL correlation across daemon restart
+// =============================================================================
+
+/// A compressed upstream file source: serves `compressed` only for `token`, 404
+/// for anything else (including any synthetic raw `.nar` URL).
+struct FakeUpstreamFiles {
+    token: String,
+    compressed: Vec<u8>,
+}
+
+#[async_trait]
+impl NarSource for FakeUpstreamFiles {
+    async fn resolve(
+        &self,
+        key: &NarKey,
+        _expected_size: Option<u64>,
+    ) -> Result<UpstreamResponse, SourceError> {
+        let token = match key {
+            NarKey::SignedNarHash { upstream_hint, .. } => upstream_hint.as_str(),
+            NarKey::UpstreamPath(t) => t.as_str(),
+        };
+        if token == self.token {
+            let mut headers = HeaderMap::new();
+            headers.insert(http::header::CONTENT_LENGTH, self.compressed.len().into());
+            Ok(UpstreamResponse {
+                status: 200,
+                headers,
+                body: full(self.compressed.clone()),
+            })
+        } else {
+            Ok(UpstreamResponse {
+                status: 404,
+                headers: HeaderMap::new(),
+                body: full(b"not found\n".to_vec()),
+            })
+        }
+    }
+}
+
+/// A peer that always declines/fails so fallback to upstream raw decoding runs.
+struct FailingPeer;
+
+#[async_trait]
+impl NarSource for FailingPeer {
+    async fn resolve(
+        &self,
+        _key: &NarKey,
+        _expected_size: Option<u64>,
+    ) -> Result<UpstreamResponse, SourceError> {
+        Err(SourceError::Unreachable("peer unreachable".into()))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SeenRawRequest {
+    hash: String,
+    hint: String,
+    size: Option<u64>,
+    compression: daemon_core::source::NarCompression,
+}
+
+/// A peer that only serves correlated raw requests (`SignedNarHash` + `Raw`).
+struct RawOnlyPeer {
+    hash: String,
+    bytes: Vec<u8>,
+    seen: Arc<Mutex<Vec<SeenRawRequest>>>,
+}
+
+#[async_trait]
+impl NarSource for RawOnlyPeer {
+    async fn resolve(
+        &self,
+        key: &NarKey,
+        expected_size: Option<u64>,
+    ) -> Result<UpstreamResponse, SourceError> {
+        match key {
+            NarKey::SignedNarHash {
+                hash,
+                upstream_hint,
+                transport,
+            } if transport.compression == daemon_core::source::NarCompression::Raw => {
+                self.seen.lock().unwrap().push(SeenRawRequest {
+                    hash: hash.as_str().to_string(),
+                    hint: upstream_hint.as_str().to_string(),
+                    size: expected_size,
+                    compression: transport.compression,
+                });
+                if hash.as_str() != self.hash {
+                    return Err(SourceError::Unreachable("unknown hash".into()));
+                }
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::CONTENT_LENGTH, self.bytes.len().into());
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers,
+                    body: full(self.bytes.clone()),
+                })
+            }
+            _ => Err(SourceError::Unreachable("not a correlated raw key".into())),
+        }
+    }
+}
+
+fn zstd_narinfo(store_path: &str, token: &str, raw_bytes: &[u8]) -> (String, String, Vec<u8>) {
+    let nar_hash = daemon_core::NarHashKey::from_raw_nar(raw_bytes).to_string();
+    let digest = nar_hash.strip_prefix("sha256:").unwrap().to_string();
+    let raw_token = format!("{digest}.nar");
+    let body = format!(
+        "StorePath: /nix/store/{store_path}\n\
+         URL: nar/{token}\n\
+         Compression: zstd\n\
+         FileHash: sha256:0000000000000000000000000000000000000000000000000000\n\
+         FileSize: 100\n\
+         NarHash: {nar_hash}\n\
+         NarSize: {}\n\
+         References: \n\
+         Sig: cache.nixos.org-1:AAAA==\n",
+        raw_bytes.len()
+    )
+    .into_bytes();
+    (nar_hash, raw_token, body)
+}
+
+#[tokio::test]
+async fn raw_rewritten_nar_url_correlates_to_peer_after_restart() {
+    let dir = TempDir::new("raw-rewrite-restart-peer");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let raw_bytes: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+    let (nar_hash, raw_token, upstream_body) = zstd_narinfo(
+        &format!("{HASH}-pkg"),
+        "orig-compressed.nar.zst",
+        &raw_bytes,
+    );
+
+    // Process 1: daemon rewrites the compressed upstream narinfo to raw and caches
+    // the verbatim upstream narinfo on disk.
+    {
+        let upstream = FakeUpstream::new(Behavior::Body(upstream_body.clone()));
+        let cache = Arc::new(NarinfoDiskCache::new(dir.path(), upstream, clock.clone()).unwrap());
+        let app = Arc::new(App {
+            narinfo: cache.clone(),
+            nar: Arc::new(FailingPeer),
+            passthrough: Arc::new(Dead),
+            cache_info: CacheInfo::default(),
+            catalog: Arc::new(NarCatalog::new()),
+            upstream_label: "test-upstream".to_string(),
+            nar_url_base: None,
+            correlation: cache.clone(),
+            raw_serve: Arc::new(daemon_core::AllowlistRawServe::new([nar_hash.clone()])),
+            public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),
+            post_fetch_announce: None,
+        });
+        let (addr, _d) = common::spawn_app(app).await;
+        let r = common::get(addr, &format!("/{HASH}.narinfo")).await;
+        assert_eq!(r.status, Some(200));
+        let text = String::from_utf8(r.body).unwrap();
+        assert!(
+            text.contains(&format!("URL: nar/{raw_token}")),
+            "process 1 handed out the rewritten raw URL: {text}"
+        );
+        assert!(text.contains("Compression: none"));
+        cache.settled().await;
+    }
+
+    // Process 2 (restart): fresh empty in-memory catalog, same disk cache dir.
+    // Warm Nix skips `.narinfo` and requests ONLY the previously handed-out raw URL.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let cache2 = Arc::new(
+        NarinfoDiskCache::new(
+            dir.path(),
+            FakeUpstream::new(Behavior::Missing),
+            clock.clone(),
+        )
+        .unwrap(),
+    );
+    let app = Arc::new(App {
+        narinfo: cache2.clone(),
+        nar: Arc::new(RawOnlyPeer {
+            hash: nar_hash.clone(),
+            bytes: raw_bytes.clone(),
+            seen: seen.clone(),
+        }),
+        passthrough: Arc::new(Dead),
+        cache_info: CacheInfo::default(),
+        catalog: Arc::new(NarCatalog::new()),
+        upstream_label: "test-upstream".to_string(),
+        nar_url_base: None,
+        correlation: cache2.clone(),
+        raw_serve: Arc::new(daemon_core::AllowlistRawServe::new([nar_hash.clone()])),
+        public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),
+        post_fetch_announce: None,
+    });
+    let (addr, _d) = common::spawn_app(app).await;
+    let r = common::get(addr, &format!("/nar/{raw_token}")).await;
+    assert_eq!(
+        r.status,
+        Some(200),
+        "raw URL handed out before restart must correlate to peer after restart"
+    );
+    assert_eq!(r.body, raw_bytes);
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[SeenRawRequest {
+            hash: nar_hash,
+            hint: raw_token,
+            size: Some(raw_bytes.len() as u64),
+            compression: daemon_core::source::NarCompression::Raw,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn raw_rewritten_nar_url_falls_back_to_upstream_without_404_after_restart() {
+    let dir = TempDir::new("raw-rewrite-restart-fallback");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let raw_bytes: Vec<u8> = (0..16_384u32).map(|i| (i % 241) as u8).collect();
+    let compressed = zstd::stream::encode_all(&raw_bytes[..], 1).unwrap();
+    let compressed_token = "orig-compressed.nar.zst";
+    let (nar_hash, raw_token, upstream_body) =
+        zstd_narinfo(&format!("{HASH}-app"), compressed_token, &raw_bytes);
+
+    // Process 1: serve rewritten raw narinfo; upstream's verbatim narinfo lands on disk.
+    {
+        let upstream = FakeUpstream::new(Behavior::Body(upstream_body.clone()));
+        let cache = Arc::new(NarinfoDiskCache::new(dir.path(), upstream, clock.clone()).unwrap());
+        let app = Arc::new(App {
+            narinfo: cache.clone(),
+            nar: Arc::new(FailingPeer),
+            passthrough: Arc::new(Dead),
+            cache_info: CacheInfo::default(),
+            catalog: Arc::new(NarCatalog::new()),
+            upstream_label: "test-upstream".to_string(),
+            nar_url_base: None,
+            correlation: cache.clone(),
+            raw_serve: Arc::new(daemon_core::AllowlistRawServe::new([nar_hash.clone()])),
+            public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),
+            post_fetch_announce: None,
+        });
+        let (addr, _d) = common::spawn_app(app).await;
+        let r = common::get(addr, &format!("/{HASH}.narinfo")).await;
+        assert_eq!(r.status, Some(200));
+        cache.settled().await;
+    }
+
+    // Process 2 (restart): fresh empty catalog, same cache dir, peer declines/fails.
+    // Upstream has ONLY the compressed file (404 on the synthetic raw URL).
+    // Production wiring: FallbackNarSource(BoundedRawPeer(peer, raw_fallback), raw_fallback).
+    let upstream_narinfo = FakeUpstream::new(Behavior::Body(upstream_body));
+    let upstream_files = Arc::new(FakeUpstreamFiles {
+        token: compressed_token.to_string(),
+        compressed,
+    });
+    let cache2 = Arc::new(
+        NarinfoDiskCache::new(dir.path(), upstream_narinfo.clone(), clock.clone()).unwrap(),
+    );
+    let catalog2 = Arc::new(NarCatalog::new());
+    let raw_fallback = Arc::new(daemon_core::raw_fallback::UpstreamRawNar::new(
+        upstream_narinfo,
+        upstream_files.clone(),
+        catalog2.clone(),
+        upstream_files,
+    ));
+    let bounded_peer = Arc::new(daemon_core::raw_fallback::BoundedRawPeer::new(
+        Arc::new(FailingPeer),
+        raw_fallback.clone(),
+    ));
+    let nar = Arc::new(daemon_core::FallbackNarSource::new(
+        bounded_peer,
+        raw_fallback,
+    ));
+    let app = Arc::new(App {
+        narinfo: cache2.clone(),
+        nar,
+        passthrough: Arc::new(Dead),
+        cache_info: CacheInfo::default(),
+        catalog: catalog2,
+        upstream_label: "test-upstream".to_string(),
+        nar_url_base: None,
+        correlation: cache2.clone(),
+        raw_serve: Arc::new(daemon_core::AllowlistRawServe::new([nar_hash])),
+        public_allowlist: Arc::new(daemon_core::PublicNarAllowlist::disabled()),
+        post_fetch_announce: None,
+    });
+    let (addr, _d) = common::spawn_app(app).await;
+    let r = common::get(addr, &format!("/nar/{raw_token}")).await;
+    assert_eq!(
+        r.status,
+        Some(200),
+        "when peer is unusable after restart, raw URL must decode from upstream instead of 404"
+    );
+    assert_eq!(r.body, raw_bytes);
 }
