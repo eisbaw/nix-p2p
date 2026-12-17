@@ -89,11 +89,12 @@ pub const BLOOM_HASHES: u8 = 7;
 /// Most LAN peers whose holdings are kept; a push from one more is not stored (ack 0).
 pub const MAX_HOLDINGS_PEERS: usize = 64;
 /// Ceiling on the holdings ONE peer may leave stored, in set-payload bytes. Sized for
-/// the FULL store index the `store` set now carries: ~130k store entries x 8 B = ~1 MiB,
-/// plus the admitted-only `nar` and `custom` sets (<= 4096 paths x 8 B = 32 KiB each),
-/// rounded up to 2 MiB = 262k fingerprints of headroom. A push whose stored result would
-/// exceed it is refused whole (nothing applied, ack 0).
-pub const MAX_HOLDINGS_BYTES_PER_PEER: usize = 2 * 1024 * 1024;
+/// a desktop store of ~150k servable paths across all three sets: 150k `store` entries
+/// x 8 B = 1.2 MB, plus up to 150k admitted `nar` entries (1.2 MB) and up to 150k
+/// `custom` entries (1.2 MB) = 3.6 MB Exact (or ~549 KiB Bloom), rounded up to 4 MiB =
+/// 524k fingerprints of headroom. A push whose stored result would exceed it is refused
+/// whole (nothing applied, ack 0).
+pub const MAX_HOLDINGS_BYTES_PER_PEER: usize = 4 * 1024 * 1024;
 /// Ceiling on the holdings of ALL peers together: [`MAX_HOLDINGS_BYTES_PER_PEER`] for
 /// each of at most [`MAX_HOLDINGS_PEERS`] peers. Unreachable while both of those hold;
 /// kept as the belt over them, so the total stays bounded if either is relaxed.
@@ -1793,6 +1794,10 @@ mod tests {
         }
     }
 
+    /// Count of exact 8-byte fingerprints guaranteed to exceed
+    /// [`MAX_HOLDINGS_BYTES_PER_PEER`] while staying well under [`MAX_HOLDINGS_MESSAGE`].
+    const OVER_PEER_CEILING_ITEMS: u64 = (MAX_HOLDINGS_BYTES_PER_PEER / 8 + 10_000) as u64;
+
     /// A sequence of individually valid full sets — each far under the message bound —
     /// cannot park more than the per-peer ceiling in the receiver: past the ceiling the
     /// push is refused whole (ack 0, nothing stored).
@@ -1801,11 +1806,12 @@ mod tests {
         let receiver = PeerHoldings::default();
         let peer = PeerId::random();
         for generation in 1u64..=3 {
+            let start = OVER_PEER_CEILING_ITEMS * generation;
             let message = HoldingsMessage::Full {
                 generation,
                 store_quiet: false,
                 store: HoldingsSet::Exact(
-                    items(300_000 * generation..300_000 * (generation + 1))
+                    items(start..start + OVER_PEER_CEILING_ITEMS)
                         .into_iter()
                         .collect(),
                 ),
@@ -1924,7 +1930,7 @@ mod tests {
     fn a_refused_peer_recovers_with_an_in_budget_full_set() {
         let receiver = PeerHoldings::default();
         let peer = PeerId::random();
-        let over = full_with(items(0..300_000).into_iter().collect());
+        let over = full_with(items(0..OVER_PEER_CEILING_ITEMS).into_iter().collect());
         assert!(over.encode().len() <= MAX_HOLDINGS_MESSAGE);
         assert_eq!(receiver.apply(peer, over), 0);
         assert!(receiver.footprint().1 <= MAX_HOLDINGS_BYTES_PER_PEER);
@@ -1954,7 +1960,7 @@ mod tests {
             custom: HoldingsSet::Exact(Vec::new()),
         };
         assert_eq!(receiver.apply(peer, full), 1);
-        let flood: Vec<u64> = items(0..300_000).into_iter().collect();
+        let flood: Vec<u64> = items(0..OVER_PEER_CEILING_ITEMS).into_iter().collect();
         assert_eq!(
             receiver.apply(
                 peer,
@@ -1973,6 +1979,115 @@ mod tests {
         assert_eq!(receiver.may_hold_store(&peer, HELD), Some(true));
         assert_eq!(receiver.may_hold_store(&peer, LATER), Some(true));
         assert_eq!(receiver.generation(&peer), Some(1));
+    }
+
+    /// A desktop-scale peer with 150,000 servable paths fits inside the shipped message
+    /// bound and per-peer retained ceiling in both Exact and Bloom encodings, supports
+    /// delta updates on top, and pins the exact wire and receiver-memory byte counts.
+    #[test]
+    fn holdings_accept_150k_servable_paths_and_verify_wire_and_memory_costs() {
+        const N: usize = 150_000;
+        let synth = |salt: u64, count: usize| -> BTreeSet<u64> {
+            (0..count as u64)
+                .map(|i| {
+                    let mut x = i.wrapping_add(salt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    x ^= x >> 30;
+                    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    x ^= x >> 27;
+                    x
+                })
+                .collect()
+        };
+        let store = synth(1, N);
+        let nar = synth(1_000_001, N);
+        let custom_all = synth(2_000_001, N);
+        assert_eq!(store.len(), N);
+        assert_eq!(nar.len(), N);
+        assert_eq!(custom_all.len(), N);
+
+        let peer = PeerId::random();
+        for (
+            encoding,
+            expected_wire_public,
+            expected_mem_public,
+            expected_wire_all_custom,
+            expected_mem_all_custom,
+        ) in [
+            (
+                HoldingsEncoding::Exact,
+                26 + 2 * N * 8,
+                2 * N * 8,
+                26 + 3 * N * 8,
+                3 * N * 8,
+            ),
+            (
+                HoldingsEncoding::Bloom,
+                29 + 2 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8 + 8,
+                2 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8 + 8,
+                29 + 3 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8,
+                3 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8,
+            ),
+        ] {
+            let receiver = PeerHoldings::default();
+            let mut publisher = HoldingsPublisher::new(encoding);
+            let public_snap = LocalHoldings {
+                store: store.clone(),
+                nar: nar.clone(),
+                custom: BTreeSet::new(),
+                store_quiet: true,
+            };
+            publisher.update(public_snap.clone());
+            let full = publisher.full();
+            let wire = full.encode();
+            assert_eq!(wire.len(), expected_wire_public, "{encoding:?} public wire");
+            assert!(wire.len() <= MAX_HOLDINGS_MESSAGE);
+            let decoded = HoldingsMessage::decode(&wire).expect("decode 150k public full");
+            let ack = receiver.apply(peer, decoded);
+            assert_eq!(
+                ack,
+                publisher.generation(),
+                "{encoding:?} 150k public accepted"
+            );
+            assert_eq!(receiver.footprint(), (1, expected_mem_public));
+
+            // Delta exchange still works at 150k paths: evict 1, add 1.
+            let mut next = public_snap;
+            let evicted_store = *next.store.first().unwrap();
+            let evicted_nar = *next.nar.first().unwrap();
+            next.store.remove(&evicted_store);
+            next.nar.remove(&evicted_nar);
+            let added_store = store_fingerprint(HELD);
+            let added_nar = nar_fingerprint(&[0x5a; 32]);
+            next.store.insert(added_store);
+            next.nar.insert(added_nar);
+            publisher.update(next);
+            let delta = publisher.message_for(ack).expect("delta produced");
+            assert!(matches!(delta, HoldingsMessage::Delta { .. }));
+            let delta_wire = delta.encode();
+            assert!(delta_wire.len() < 256, "delta stays tiny at 150k");
+            let ack2 = receiver.apply(peer, HoldingsMessage::decode(&delta_wire).unwrap());
+            assert_eq!(ack2, publisher.generation());
+            assert_eq!(receiver.may_hold_store(&peer, HELD), Some(true));
+            assert_eq!(receiver.may_hold_nar(&peer, &[0x5a; 32]), Some(true));
+
+            // Worst case: all 150k paths also listed in custom still fits the per-peer ceiling.
+            let mut all_custom_pub = HoldingsPublisher::new(encoding);
+            all_custom_pub.update(LocalHoldings {
+                store: store.clone(),
+                nar: nar.clone(),
+                custom: custom_all.clone(),
+                store_quiet: true,
+            });
+            let custom_wire = all_custom_pub.full().encode();
+            assert_eq!(
+                custom_wire.len(),
+                expected_wire_all_custom,
+                "{encoding:?} all-custom wire"
+            );
+            let custom_ack = receiver.apply(peer, HoldingsMessage::decode(&custom_wire).unwrap());
+            assert_eq!(custom_ack, all_custom_pub.generation());
+            assert_eq!(receiver.footprint(), (1, expected_mem_all_custom));
+        }
     }
 
     // ---- Stateful sequence property tests (honour PROPTEST_CASES) -----------

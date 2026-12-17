@@ -103,7 +103,14 @@ impl LanSigningKey {
     }
 }
 
-const MAX_LAN_STATE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum distinct dynamic servable store paths a LAN node retains in its alias
+/// registry, canonical supply store, and pre-signed answer map. Sized for a desktop
+/// store (~150k paths); past the configured `path_limit` (clamped here), least-recently-used
+/// paths are deterministically evicted on new admissions.
+pub const MAX_LAN_SERVABLE_PATHS: usize = 150_000;
+/// On-disk byte ceiling for the persisted canonical supply store and alias registry
+/// (~220-260 B per path -> ~39 MiB at 150k paths, 64 MiB with headroom).
+const MAX_LAN_STATE_BYTES: usize = 64 * 1024 * 1024;
 /// Upstream signatures carried per LAN narinfo; one per trusted cache is the normal case.
 const MAX_UPSTREAM_SIGS: usize = 4;
 
@@ -112,15 +119,23 @@ struct VerifiedAlias {
     key: NarHashKey,
     path: StorePath,
     derived: daemon_core::DerivedNar,
+    /// Monotonic recency counter for deterministic LRU eviction (in-memory only).
+    last_used: u64,
+}
+
+struct AliasMap {
+    next_use: u64,
+    paths: HashMap<String, VerifiedAlias>,
 }
 
 /// Admitted output paths are the durable source of truth. AvailabilityIndex
 /// keeps one chosen backing per NarHash; this registry retains equal-NAR aliases
 /// so losing that backing does not lose another admitted, still-live output.
+/// When full, valid new admissions evict the least-recently-used alias.
 struct LanAliases {
     file: PathBuf,
     limit: usize,
-    paths: Mutex<HashMap<String, VerifiedAlias>>,
+    state: Mutex<AliasMap>,
 }
 
 impl LanAliases {
@@ -142,6 +157,7 @@ impl LanAliases {
         legacy: &[daemon_core::availability::PersistedRegistration],
         excluded: &HashSet<NarHashKey>,
     ) -> Result<Self, String> {
+        let mut next_use = 1u64;
         let (mut paths, migrated) = match std::fs::File::open(&file) {
             Ok(input) => {
                 let mut bytes = Vec::new();
@@ -149,7 +165,7 @@ impl LanAliases {
                     .read_to_end(&mut bytes)
                     .map_err(|e| format!("reading LAN aliases: {e}"))?;
                 if bytes.len() > MAX_LAN_STATE_BYTES {
-                    return Err("LAN aliases exceed 4 MiB".into());
+                    return Err("LAN aliases exceed state byte limit".into());
                 }
                 // Full store path -> (NarHash, verified BLAKE3, uncompressed NarSize).
                 let raw: BTreeMap<String, (String, String, u64)> =
@@ -166,6 +182,8 @@ impl LanAliases {
                     if size == 0 {
                         return Err("zero LAN alias NarSize".into());
                     }
+                    let last_used = next_use;
+                    next_use += 1;
                     if paths
                         .insert(
                             Self::path_hash(&path)?,
@@ -176,6 +194,7 @@ impl LanAliases {
                                     blake3,
                                     nar_size_uncompressed_nar: size,
                                 },
+                                last_used,
                             },
                         )
                         .is_some()
@@ -186,20 +205,23 @@ impl LanAliases {
                 (paths, false)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let paths = legacy
-                    .iter()
-                    .filter_map(|reg| reg.derived.map(|derived| (reg, derived)))
-                    .map(|(reg, derived)| {
-                        Ok((
-                            Self::path_hash(&reg.store_path)?,
-                            VerifiedAlias {
-                                key: reg.key,
-                                path: reg.store_path.clone(),
-                                derived,
-                            },
-                        ))
-                    })
-                    .collect::<Result<HashMap<_, _>, String>>()?;
+                let mut paths = HashMap::new();
+                for reg in legacy {
+                    let Some(derived) = reg.derived else {
+                        continue;
+                    };
+                    let last_used = next_use;
+                    next_use += 1;
+                    paths.insert(
+                        Self::path_hash(&reg.store_path)?,
+                        VerifiedAlias {
+                            key: reg.key,
+                            path: reg.store_path.clone(),
+                            derived,
+                            last_used,
+                        },
+                    );
+                }
                 (paths, true)
             }
             Err(error) => return Err(format!("opening LAN aliases: {error}")),
@@ -208,12 +230,13 @@ impl LanAliases {
         let registry = Self {
             file,
             limit,
-            paths: Mutex::new(paths),
+            state: Mutex::new(AliasMap { next_use, paths }),
         };
         // Migration records only already-verified bindings. Later boots load the
         // alias set, not merely the index's most recently selected backing.
         if migrated {
-            registry.save(&registry.paths.lock().expect("LAN aliases poisoned"))?;
+            let state = registry.state.lock().expect("LAN aliases poisoned");
+            registry.save(&state.paths)?;
         }
         Ok(registry)
     }
@@ -243,7 +266,7 @@ impl LanAliases {
         let bytes =
             serde_json::to_vec(&raw).map_err(|e| format!("serializing LAN aliases: {e}"))?;
         if bytes.len() > MAX_LAN_STATE_BYTES {
-            return Err("LAN aliases exceed 4 MiB".into());
+            return Err("LAN aliases exceed state byte limit".into());
         }
         let parent = self
             .file
@@ -270,23 +293,45 @@ impl LanAliases {
     }
 
     fn len(&self) -> usize {
-        self.paths.lock().expect("LAN aliases poisoned").len()
+        self.state.lock().expect("LAN aliases poisoned").paths.len()
     }
 
-    fn can_admit(&self, hash: &str) -> bool {
-        let paths = self.paths.lock().expect("LAN aliases poisoned");
-        paths.contains_key(hash) || paths.len() < self.limit
+    /// Record a live access so recently served paths are evicted last.
+    fn touch(&self, hash: &str) {
+        let mut state = self.state.lock().expect("LAN aliases poisoned");
+        let seq = state.next_use;
+        if let Some(alias) = state.paths.get_mut(hash) {
+            alias.last_used = seq;
+            state.next_use = seq + 1;
+        }
     }
 
     fn keys(&self) -> HashSet<NarHashKey> {
-        self.paths
+        self.state
             .lock()
             .expect("LAN aliases poisoned")
+            .paths
             .values()
             .map(|alias| alias.key)
             .collect()
     }
 
+    fn paths_snapshot(&self) -> Vec<PathBuf> {
+        self.state
+            .lock()
+            .expect("LAN aliases poisoned")
+            .paths
+            .values()
+            .map(|alias| alias.path.as_path().to_path_buf())
+            .collect()
+    }
+
+    /// Verify and admit one path, deterministically evicting the least-recently-used
+    /// alias when at `self.limit`. Candidate verification runs BEFORE any eviction so a
+    /// corrupt or cancelled candidate never evicts or replaces a healthy backing.
+    /// Returns `(provisions, evicted)` where `evicted` names the evicted store hash and,
+    /// if no remaining alias shared its NarHash, the unregistered orphaned key.
+    #[allow(clippy::type_complexity)]
     fn admit(
         &self,
         index: &AvailabilityIndex,
@@ -294,26 +339,91 @@ impl LanAliases {
         path: StorePath,
         size: u64,
         cancellation: &dyn daemon_core::availability::CancellationCheck,
-    ) -> Result<Vec<crate::StoreProvision>, String> {
-        let hash = Self::path_hash(&path)?;
-        if !self.can_admit(&hash) {
+    ) -> Result<
+        (
+            Vec<crate::StoreProvision>,
+            Option<(String, Option<NarHashKey>)>,
+        ),
+        String,
+    > {
+        if self.limit == 0 {
             return Err("LAN alias path budget exhausted".into());
         }
-        // Verify before replacement. A corrupt candidate or rejected persistence
-        // cannot retire a healthy sibling's current backing.
+        let hash = Self::path_hash(&path)?;
+        // Verify before replacement or eviction. A corrupt candidate cannot retire a
+        // healthy alias or its current backing.
         let derived = index
-            .verify_and_register(key, path.clone(), size, cancellation)
+            .verify_candidate(key, &path, size, cancellation)
             .map_err(|e| e.to_string())?;
-        {
+        let evicted = {
             // Commit ownership before any further cancellation check. If the
             // requester leaves now, refresh still owns this verified binding.
-            let mut paths = self.paths.lock().expect("LAN aliases poisoned");
-            let mut next = paths.clone();
-            next.insert(hash, VerifiedAlias { key, path, derived });
-            self.save(&next)?;
-            *paths = next;
-        }
-        verify_store_provisions_cancellable(index, &[key], cancellation)
+            let mut state = self.state.lock().expect("LAN aliases poisoned");
+            let mut next = state.paths.clone();
+            let victim = if !next.contains_key(&hash) && next.len() >= self.limit {
+                next.iter()
+                    .min_by(|(h_a, a), (h_b, b)| {
+                        (a.last_used, h_a.as_str()).cmp(&(b.last_used, h_b.as_str()))
+                    })
+                    .map(|(h, a)| (h.clone(), a.clone()))
+            } else {
+                None
+            };
+            let mut orphaned_victim: Option<VerifiedAlias> = None;
+            let evicted_info = if let Some((victim_hash, victim_alias)) = victim {
+                next.remove(&victim_hash);
+                let orphaned = victim_alias.key != key
+                    && !next.values().any(|alias| alias.key == victim_alias.key);
+                if orphaned {
+                    index
+                        .unregister(&victim_alias.key)
+                        .map_err(|e| e.to_string())?;
+                    orphaned_victim = Some(victim_alias.clone());
+                }
+                Some((victim_hash, orphaned.then_some(victim_alias.key)))
+            } else {
+                None
+            };
+            let key_was_present = state.paths.values().any(|alias| alias.key == key);
+            if let Err(error) = index.register_verified(key, path.clone(), derived) {
+                if let Some(victim_alias) = orphaned_victim {
+                    let _ = index.register_verified(
+                        victim_alias.key,
+                        victim_alias.path,
+                        victim_alias.derived,
+                    );
+                }
+                return Err(error.to_string());
+            }
+            let seq = state.next_use;
+            next.insert(
+                hash,
+                VerifiedAlias {
+                    key,
+                    path,
+                    derived,
+                    last_used: seq,
+                },
+            );
+            if let Err(error) = self.save(&next) {
+                if !key_was_present {
+                    let _ = index.unregister(&key);
+                }
+                if let Some(victim_alias) = orphaned_victim {
+                    let _ = index.register_verified(
+                        victim_alias.key,
+                        victim_alias.path,
+                        victim_alias.derived,
+                    );
+                }
+                return Err(error);
+            }
+            state.paths = next;
+            state.next_use = seq + 1;
+            evicted_info
+        };
+        let provisions = verify_store_provisions_cancellable(index, &[key], cancellation)?;
+        Ok((provisions, evicted))
     }
 
     fn reconcile(
@@ -325,9 +435,10 @@ impl LanAliases {
         cancellation: &dyn daemon_core::availability::CancellationCheck,
     ) -> Result<Option<Vec<crate::StoreProvision>>, String> {
         let mut live: Vec<_> = self
-            .paths
+            .state
             .lock()
             .expect("LAN aliases poisoned")
+            .paths
             .values()
             .filter(|alias| alias.key == key && alias.path.exists())
             .cloned()
@@ -363,22 +474,22 @@ impl LanAliases {
                 .map_err(|e| e.to_string())?;
         }
         let provisions = verify_store_provisions_cancellable(index, &[key], cancellation)?;
-        let mut paths = self.paths.lock().expect("LAN aliases poisoned");
-        let mut next = paths.clone();
+        let mut state = self.state.lock().expect("LAN aliases poisoned");
+        let mut next = state.paths.clone();
         next.retain(|_, alias| alias.key != key || alias.path.exists());
-        if next.len() != paths.len() {
+        if next.len() != state.paths.len() {
             self.save(&next)?;
-            *paths = next;
+            state.paths = next;
         }
         Ok(Some(provisions))
     }
 
     fn remove_key(&self, key: NarHashKey) -> Result<(), String> {
-        let mut paths = self.paths.lock().expect("LAN aliases poisoned");
-        let mut next = paths.clone();
+        let mut state = self.state.lock().expect("LAN aliases poisoned");
+        let mut next = state.paths.clone();
         next.retain(|_, alias| alias.key != key);
         self.save(&next)?;
-        *paths = next;
+        state.paths = next;
         Ok(())
     }
 }
@@ -408,11 +519,12 @@ pub struct LocalLanMetadata {
     upstream_keys: TrustedNarKeys,
     work: Arc<tokio::sync::Semaphore>,
     /// Pre-signed metadata of every servable path (admitted, or static supply), by store
-    /// hash. A store path is immutable, so a lookup is answered from here while the path
-    /// exists: no store scan, no `nix path-info`, no lock. This map is also what the LAN
-    /// holdings exchange advertises. Entries leave when the store index loses the path or
-    /// an alias is retired.
-    answers: Mutex<HashMap<String, Signed>>,
+    /// hash, with deterministic LRU eviction at `path_limit + excluded.len()`. A store
+    /// path is immutable, so a lookup is answered from here while the path exists: no
+    /// store scan, no `nix path-info`, no lock. This map is also what the LAN holdings
+    /// exchange advertises. Entries leave when the store index loses the path, an alias
+    /// is retired, or LRU eviction makes room for a newer admission.
+    answers: Mutex<AnswerCache>,
     /// Set once the first store index and the persisted aliases are in `answers`: before
     /// that the holdings exchange publishes nothing (an exact set would omit them).
     holdings_ready: std::sync::atomic::AtomicBool,
@@ -608,8 +720,93 @@ struct Signed {
     custom: bool,
 }
 
-/// Bound on [`LocalLanMetadata`]'s answer map: the alias budget (<= 4096) plus static supply.
-const ANSWER_CACHE_MAX: usize = 8192;
+/// Bounded map of pre-signed servable narinfos with deterministic LRU eviction:
+/// touching or inserting a store hash moves it to most-recently-used; when full,
+/// inserting a new store hash evicts the least-recently-used entry instead of dropping
+/// the new arrival.
+struct AnswerCache {
+    limit: usize,
+    next_use: u64,
+    entries: HashMap<Arc<str>, (u64, Signed)>,
+    order: BTreeMap<u64, Arc<str>>,
+}
+
+impl AnswerCache {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            next_use: 1,
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains_key(&self, hash: &str) -> bool {
+        self.entries.contains_key(hash)
+    }
+
+    fn get_and_touch(&mut self, hash: &str) -> Option<Signed> {
+        let seq = self.next_use;
+        let (old_seq, signed) = self.entries.get_mut(hash)?;
+        let prev = *old_seq;
+        *old_seq = seq;
+        self.next_use = seq + 1;
+        if let Some(key) = self.order.remove(&prev) {
+            self.order.insert(seq, key);
+        }
+        Some(signed.clone())
+    }
+
+    fn insert(&mut self, hash: &str, signed: Signed) -> Option<String> {
+        if self.limit == 0 {
+            return None;
+        }
+        let mut evicted = None;
+        if let Some((old_seq, _)) = self.entries.remove(hash) {
+            self.order.remove(&old_seq);
+        }
+        while self.entries.len() >= self.limit {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+            evicted = Some(oldest.to_string());
+        }
+        let seq = self.next_use;
+        self.next_use = seq + 1;
+        let key: Arc<str> = Arc::from(hash);
+        self.order.insert(seq, key.clone());
+        self.entries.insert(key, (seq, signed));
+        evicted
+    }
+
+    fn remove(&mut self, hash: &str) {
+        if let Some((seq, _)) = self.entries.remove(hash) {
+            self.order.remove(&seq);
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&str, &Signed) -> bool) {
+        self.entries.retain(|hash, (seq, signed)| {
+            let kept = keep(hash, signed);
+            if !kept {
+                self.order.remove(seq);
+            }
+            kept
+        });
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Signed> {
+        self.entries.values().map(|(_, signed)| signed)
+    }
+}
+
+/// Bound on retry-attempt tracking for paths not yet reported valid by `nix path-info`.
+const MAX_ADMISSION_ATTEMPT_ENTRIES: usize = 16_384;
 /// How often the store directory's mtime is checked for added or removed paths. A rescan
 /// that took t waits at least 20 t before the next one (a 130k-entry store lists in about
 /// 200 ms, so a store that changes constantly during a build costs <= 5% of a core).
@@ -753,7 +950,7 @@ impl LocalLanMetadata {
             upstream_keys,
         } = config;
         use daemon_core::IndexStore;
-        let path_limit = path_limit.min(4096);
+        let path_limit = path_limit.min(MAX_LAN_SERVABLE_PATHS);
         let registrations = BoundedLanStore::new(state_file.clone(), path_limit)
             .load()
             .map_err(|e| e.to_string())?;
@@ -771,6 +968,7 @@ impl LocalLanMetadata {
                 index.unregister(&reg.key).map_err(|e| e.to_string())?;
             }
         }
+        let answer_limit = path_limit.saturating_add(excluded.len());
         Ok(Self {
             signer,
             fabric,
@@ -790,7 +988,7 @@ impl LocalLanMetadata {
             excluded,
             upstream_keys,
             work: Arc::new(tokio::sync::Semaphore::new(2)),
-            answers: Mutex::new(HashMap::new()),
+            answers: Mutex::new(AnswerCache::new(answer_limit)),
             holdings_ready: std::sync::atomic::AtomicBool::new(false),
             names: StoreNames::new(store_dir.clone()),
             pending_admission: Mutex::new(Vec::new()),
@@ -885,7 +1083,7 @@ impl LocalLanMetadata {
             return Ok(bytes);
         }
         let _publication = self.key_locks.lock(&nar_hash).await;
-        if !self.aliases.can_admit(hash) {
+        if self.path_limit == 0 {
             return Err("LAN alias path budget exhausted");
         }
         if let Some(ledger_key) = ledger_key
@@ -908,7 +1106,7 @@ impl LocalLanMetadata {
         let started = std::time::Instant::now();
         // Admission commits its verified alias inside the owned worker. A dropped
         // network waiter cannot strand a successful registration without an owner.
-        let provisions = tokio::task::spawn_blocking(move || {
+        let (provisions, evicted) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             aliases
                 .admit(
@@ -924,6 +1122,24 @@ impl LocalLanMetadata {
         .await
         .map_err(|_| "admission worker panicked")?
         .ok_or("store admission failed")?;
+        if let Some((evicted_hash, orphaned_key)) = evicted {
+            self.answers
+                .lock()
+                .expect("LAN answer cache poisoned")
+                .remove(&evicted_hash);
+            if let Some(old_key) = orphaned_key {
+                let fabric = self.fabric.clone();
+                tokio::spawn(async move {
+                    if let Some(announcer) = fabric.announcer() {
+                        let _ = tokio::time::timeout(
+                            LAN_METADATA_TIMEOUT,
+                            announcer.withdraw(&crate::provider_content_key(&old_key)),
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
         let verified_ms = started.elapsed().as_millis() as u64;
         self.announce(&provisions)
             .await
@@ -944,10 +1160,10 @@ impl LocalLanMetadata {
             .answers
             .lock()
             .expect("LAN answer cache poisoned")
-            .get(hash)
-            .cloned()?;
+            .get_and_touch(hash)?;
         // Garbage collection can remove the path before the store index notices.
         if tokio::fs::symlink_metadata(&signed.path).await.is_ok() {
+            self.aliases.touch(hash);
             Some(signed.bytes.to_vec())
         } else {
             self.answers
@@ -966,12 +1182,8 @@ impl LocalLanMetadata {
         bytes: &[u8],
     ) {
         let mut answers = self.answers.lock().expect("LAN answer cache poisoned");
-        if answers.len() >= ANSWER_CACHE_MAX && !answers.contains_key(hash) {
-            tracing::warn!("LAN answer map full; not advertising one more path");
-            return;
-        }
         answers.insert(
-            hash.to_string(),
+            hash,
             Signed {
                 path: path.to_path_buf(),
                 nar_hash,
@@ -1092,11 +1304,8 @@ impl LocalLanMetadata {
     async fn sign_persisted_aliases(&self) {
         let paths: Vec<PathBuf> = self
             .aliases
-            .paths
-            .lock()
-            .expect("LAN aliases poisoned")
-            .values()
-            .map(|alias| alias.path.as_path().to_path_buf())
+            .paths_snapshot()
+            .into_iter()
             .filter(|path| path.exists())
             .collect();
         for chunk in paths.chunks(PATH_INFO_BATCH) {
@@ -1209,7 +1418,7 @@ impl LocalLanMetadata {
             .admission_attempts
             .lock()
             .expect("admission attempts poisoned");
-        if attempts.len() > ANSWER_CACHE_MAX {
+        if attempts.len() > MAX_ADMISSION_ATTEMPT_ENTRIES {
             attempts.clear();
         }
         let mut retry = Vec::new();
@@ -1332,7 +1541,7 @@ impl LocalLanMetadata {
 /// freshness bit. Covering the whole store is what makes a peer's "not held"
 /// trustworthy for absence once its store is quiet.
 fn local_holdings(
-    answers: &HashMap<String, Signed>,
+    answers: &AnswerCache,
     store_names: Option<&HashMap<String, StoreEntry>>,
     store_quiet: bool,
 ) -> fabric_libp2p::holdings::LocalHoldings {
@@ -2254,7 +2463,7 @@ impl BoundedLanStore {
     pub fn new(path: PathBuf, limit: usize) -> Self {
         Self {
             path,
-            limit: limit.min(4096),
+            limit: limit.min(MAX_LAN_SERVABLE_PATHS),
         }
     }
 }
@@ -2266,8 +2475,10 @@ impl daemon_core::IndexStore for BoundedLanStore {
         daemon_core::availability::PersistError,
     > {
         use daemon_core::availability::PersistError;
-        if std::fs::metadata(&self.path).is_ok_and(|m| m.len() > 4 * 1024 * 1024) {
-            return Err(PersistError("LAN supply state exceeds 4 MiB".into()));
+        if std::fs::metadata(&self.path).is_ok_and(|m| m.len() > MAX_LAN_STATE_BYTES as u64) {
+            return Err(PersistError(
+                "LAN supply state exceeds state byte limit".into(),
+            ));
         }
         let entries = daemon_core::JsonFileStore::new(&self.path).load()?;
         if entries.len() > self.limit {
@@ -2379,8 +2590,9 @@ mod tests {
     /// missed it, which is what made absence unprovable.
     #[test]
     fn the_pushed_holdings_cover_every_indexed_store_entry_admitted_or_not() {
-        let answers = HashMap::from([(
-            HELD.to_owned(),
+        let mut answers = AnswerCache::new(16);
+        answers.insert(
+            HELD,
             Signed {
                 path: PathBuf::from(format!("/nix/store/{HELD}-admitted")),
                 nar_hash: NarHashKey::from_sha256_bytes([7; 32]),
@@ -2389,7 +2601,7 @@ mod tests {
                 nar_fingerprint: 7,
                 custom: true,
             },
-        )]);
+        );
         let index = HashMap::from([(
             LATER.to_owned(),
             StoreEntry {
@@ -3194,7 +3406,7 @@ mod tests {
     }
 
     #[test]
-    fn alias_budget_rejects_new_path_without_replacing_healthy_backing() {
+    fn corrupt_candidate_at_alias_budget_does_not_evict_healthy_backing() {
         let fixture = AliasFixture::new();
         let key = NarHashKey::from_raw_nar(&fixture.bytes);
         let digest = Blake3Digest::from_raw_nar(&fixture.bytes);
@@ -3203,6 +3415,8 @@ mod tests {
         aliases
             .admit(&index, key, fixture.first.clone(), size, &NeverCancelled)
             .unwrap();
+        // Corrupt bytes under the expected key must fail verification without evicting `first`.
+        std::fs::write(fixture.second.as_path(), b"corrupt replacement bytes").unwrap();
         assert!(
             aliases
                 .admit(&index, key, fixture.second.clone(), size, &NeverCancelled)
@@ -3220,6 +3434,198 @@ mod tests {
         drop(aliases);
         drop(index);
         assert_eq!(fixture.open(1).1.len(), 1);
+    }
+
+    #[test]
+    fn alias_budget_evicts_lru_on_valid_admission_and_survives_restart() {
+        let fixture = AliasFixture::new();
+        let bytes_a = b"distinct payload alpha".to_vec();
+        let bytes_b = b"distinct payload beta!".to_vec();
+        let bytes_c = b"distinct payload gamma".to_vec();
+        let path_a = StorePath::new(fixture.dir.join("00000000000000000000000000000000-alpha"));
+        let path_b = StorePath::new(fixture.dir.join("11111111111111111111111111111111-beta"));
+        let path_c = StorePath::new(fixture.dir.join("22222222222222222222222222222222-gamma"));
+        std::fs::write(path_a.as_path(), &bytes_a).unwrap();
+        std::fs::write(path_b.as_path(), &bytes_b).unwrap();
+        std::fs::write(path_c.as_path(), &bytes_c).unwrap();
+        let key_a = NarHashKey::from_raw_nar(&bytes_a);
+        let key_b = NarHashKey::from_raw_nar(&bytes_b);
+        let key_c = NarHashKey::from_raw_nar(&bytes_c);
+        let digest_a = Blake3Digest::from_raw_nar(&bytes_a);
+        let digest_b = Blake3Digest::from_raw_nar(&bytes_b);
+        let digest_c = Blake3Digest::from_raw_nar(&bytes_c);
+
+        let (index, aliases) = fixture.open(2);
+        let (_, evicted) = aliases
+            .admit(
+                &index,
+                key_a,
+                path_a.clone(),
+                bytes_a.len() as u64,
+                &NeverCancelled,
+            )
+            .unwrap();
+        assert!(evicted.is_none());
+        let (_, evicted) = aliases
+            .admit(
+                &index,
+                key_b,
+                path_b.clone(),
+                bytes_b.len() as u64,
+                &NeverCancelled,
+            )
+            .unwrap();
+        assert!(evicted.is_none());
+        // Touch `alpha` so `beta` is the least-recently-used entry.
+        aliases.touch("00000000000000000000000000000000");
+
+        let (_, evicted) = aliases
+            .admit(
+                &index,
+                key_c,
+                path_c.clone(),
+                bytes_c.len() as u64,
+                &NeverCancelled,
+            )
+            .unwrap();
+        assert_eq!(
+            evicted,
+            Some(("11111111111111111111111111111111".to_owned(), Some(key_b))),
+            "LRU alias beta must be evicted and its orphaned NarHash unregistered"
+        );
+        assert_eq!(aliases.len(), 2);
+        assert!(aliases.keys().contains(&key_a));
+        assert!(!aliases.keys().contains(&key_b));
+        assert!(aliases.keys().contains(&key_c));
+        assert!(index.supply_catalog().probe_record(&digest_a).is_some());
+        assert!(index.supply_catalog().probe_record(&digest_b).is_none());
+        assert!(index.supply_catalog().probe_record(&digest_c).is_some());
+
+        drop(aliases);
+        drop(index);
+        let (reopened_index, reopened_aliases) = fixture.open(2);
+        assert_eq!(reopened_aliases.len(), 2);
+        assert!(reopened_aliases.keys().contains(&key_a));
+        assert!(!reopened_aliases.keys().contains(&key_b));
+        assert!(reopened_aliases.keys().contains(&key_c));
+        assert!(
+            reopened_index
+                .supply_catalog()
+                .probe_record(&digest_a)
+                .is_some()
+        );
+        assert!(
+            reopened_index
+                .supply_catalog()
+                .probe_record(&digest_b)
+                .is_none()
+        );
+        assert!(
+            reopened_index
+                .supply_catalog()
+                .probe_record(&digest_c)
+                .is_some()
+        );
+    }
+
+    fn synth_store_hash(i: usize) -> String {
+        const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let digest = Blake3Digest::from_raw_nar(&(i as u64).to_be_bytes());
+        digest.as_bytes()[..32]
+            .iter()
+            .map(|b| ALPHABET[(*b & 31) as usize] as char)
+            .collect()
+    }
+
+    /// A node with > 4096 servable paths lists all of them in holdings without dropping,
+    /// and when the configured answer limit is reached, deterministic LRU eviction keeps
+    /// hot and newly-admitted paths instead of silently dropping every new arrival.
+    #[test]
+    fn answer_cache_lists_over_4096_servable_paths_and_evicts_lru() {
+        const COUNT: usize = 5_000;
+        let mut answers = AnswerCache::new(COUNT);
+        for i in 0..COUNT {
+            let hash = synth_store_hash(i);
+            let mut nar_bytes = [0u8; 32];
+            nar_bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let nar_hash = NarHashKey::from_sha256_bytes(nar_bytes);
+            answers.insert(
+                &hash,
+                Signed {
+                    path: PathBuf::from(format!("/nix/store/{hash}-p{i}")),
+                    nar_hash,
+                    bytes: Arc::from(&b"narinfo"[..]),
+                    store_fingerprint: fabric_libp2p::holdings::store_fingerprint(&hash),
+                    nar_fingerprint: fabric_libp2p::holdings::nar_fingerprint(nar_hash.as_bytes()),
+                    custom: i % 10 == 0,
+                },
+            );
+        }
+        assert_eq!(answers.len(), COUNT);
+        let exported = local_holdings(&answers, None, true);
+        assert_eq!(exported.store.len(), COUNT);
+        assert_eq!(exported.nar.len(), COUNT);
+        assert_eq!(exported.custom.len(), COUNT / 10);
+
+        // Deterministic LRU eviction at capacity.
+        let mut small = AnswerCache::new(3);
+        let make = |h: &str, id: u8| Signed {
+            path: PathBuf::from(format!("/nix/store/{h}-x")),
+            nar_hash: NarHashKey::from_sha256_bytes([id; 32]),
+            bytes: Arc::from(&b"narinfo"[..]),
+            store_fingerprint: fabric_libp2p::holdings::store_fingerprint(h),
+            nar_fingerprint: u64::from(id),
+            custom: false,
+        };
+        let h0 = synth_store_hash(0);
+        let h1 = synth_store_hash(1);
+        let h2 = synth_store_hash(2);
+        let h3 = synth_store_hash(3);
+        assert_eq!(small.insert(&h0, make(&h0, 1)), None);
+        assert_eq!(small.insert(&h1, make(&h1, 2)), None);
+        assert_eq!(small.insert(&h2, make(&h2, 3)), None);
+        // Touch h0 so h1 becomes the LRU victim.
+        assert!(small.get_and_touch(&h0).is_some());
+        assert_eq!(small.insert(&h3, make(&h3, 4)), Some(h1.clone()));
+        assert_eq!(small.len(), 3);
+        assert!(small.contains_key(&h0));
+        assert!(!small.contains_key(&h1));
+        assert!(small.contains_key(&h2));
+        assert!(small.contains_key(&h3));
+        let exported = local_holdings(&small, None, true);
+        assert!(exported.nar.contains(&1));
+        assert!(!exported.nar.contains(&2));
+        assert!(exported.nar.contains(&3));
+        assert!(exported.nar.contains(&4));
+    }
+
+    /// BoundedLanStore accepts budgets above 4096 up to MAX_LAN_SERVABLE_PATHS.
+    #[test]
+    fn bounded_lan_store_accepts_over_4096_paths() {
+        use daemon_core::IndexStore;
+        let dir = TempDir::new("bounded-over-4096");
+        let store = BoundedLanStore::new(dir.0.join("supply.json"), 5_000);
+        let entries: Vec<_> = (0..5_000u64)
+            .map(|i| {
+                let mut nar = [0u8; 32];
+                nar[..8].copy_from_slice(&i.to_be_bytes());
+                daemon_core::availability::PersistedRegistration {
+                    key: NarHashKey::from_sha256_bytes(nar),
+                    store_path: StorePath::new(format!(
+                        "/nix/store/{}-item-{i}",
+                        synth_store_hash(i as usize)
+                    )),
+                    derived: None,
+                }
+            })
+            .collect();
+        store
+            .save(&entries)
+            .expect("BoundedLanStore must persist > 4096 paths");
+        let loaded = store
+            .load()
+            .expect("BoundedLanStore must reload > 4096 paths");
+        assert_eq!(loaded.len(), 5_000);
     }
 
     #[test]

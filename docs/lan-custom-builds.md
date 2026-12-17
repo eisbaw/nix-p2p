@@ -171,10 +171,11 @@ directory only when its mtime changes, at most once per 20x the last listing's
 duration (a 130k-entry store lists in ~200 ms).
 
 Custom supply persists registrations and verified digests, not NAR bodies.
-Its path budget is `--libp2p-announce-budget`, capped at 4,096 registrations;
-the canonical index and verified-path alias registry each have a 4 MiB load
-bound. Paths with identical NAR contents share one publication owner; deleting
-one alias does not withdraw another live alias's supply. Known paths are refreshed
+Its path budget is `--libp2p-announce-budget`, capped at 150,000 registrations
+with deterministic LRU eviction once full; the canonical index and verified-path
+alias registry each have a 64 MiB load bound. Paths with identical NAR contents
+share one publication owner; deleting one alias does not withdraw another live
+alias's supply. Known paths are refreshed
 periodically, and surviving aliases remain available across restart. The same owner handles optional
 announce-after-fetch, avoiding competing dynamic publication lifecycles.
 Static seeds/provisions retain their existing owners and remain explicit operator
