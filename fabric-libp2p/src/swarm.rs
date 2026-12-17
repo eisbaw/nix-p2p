@@ -3527,7 +3527,7 @@ async fn accept_loop_core<St, T, G, F>(
 ) where
     St: futures::Stream<Item = (PeerId, ConnectionId, T)> + Unpin,
     G: FnMut() -> Option<Arc<ServeGate>>,
-    F: FnMut(PeerId, ConnectionId, T, Option<Arc<ServeGate>>, Option<nar::ServeCountPermit>),
+    F: FnMut(PeerId, ConnectionId, T, Arc<ServeGate>, Option<nar::ServeCountPermit>),
 {
     while let Some((peer, connection, item)) = incoming.next().await {
         // LAN-confinement serve gate (TASK-280 mitigation #2): see `lan_serve_permitted`. The gate
@@ -3548,8 +3548,10 @@ async fn accept_loop_core<St, T, G, F>(
         // stream (dropped, not spawned), so a peer that opens streams but never sends an admissible
         // request cannot create more than `n` pre-admission serve tasks.
         let gate = snapshot_gate();
-        match ServeGate::admit_accepted_stream(&gate) {
-            nar::StreamAdmission::Spawn { permit } => serve(peer, connection, item, gate, permit),
+        match ServeGate::admit_accepted_stream(gate) {
+            nar::StreamAdmission::Spawn { gate, permit } => {
+                serve(peer, connection, item, gate, permit)
+            }
             nar::StreamAdmission::Decline {
                 cause: nar::DeclineCause::CeilingFull,
             } => {
@@ -5738,7 +5740,7 @@ mod tests {
         use std::sync::atomic::AtomicU64;
 
         assert!(matches!(
-            ServeGate::admit_accepted_stream(&None),
+            ServeGate::admit_accepted_stream(None),
             StreamAdmission::Decline {
                 cause: DeclineCause::NoServeGate
             }
@@ -5757,12 +5759,14 @@ mod tests {
             )
             .with_serve_concurrency(1, Arc::clone(&shared)),
         ));
-        let _held = match ServeGate::admit_accepted_stream(&gate) {
-            StreamAdmission::Spawn { permit: Some(p) } => p,
+        let _held = match ServeGate::admit_accepted_stream(gate.clone()) {
+            StreamAdmission::Spawn {
+                permit: Some(p), ..
+            } => p,
             _ => panic!("the first stream under a ceiling of 1 must admit with a permit"),
         };
         assert!(matches!(
-            ServeGate::admit_accepted_stream(&gate),
+            ServeGate::admit_accepted_stream(gate),
             StreamAdmission::Decline {
                 cause: DeclineCause::CeilingFull
             }
@@ -5799,8 +5803,10 @@ mod tests {
         ));
 
         // Acquire ONE permit through the PRODUCTION admission decision (not a hand-built permit).
-        let permit = match ServeGate::admit_accepted_stream(&gate) {
-            StreamAdmission::Spawn { permit: Some(p) } => p,
+        let permit = match ServeGate::admit_accepted_stream(gate.clone()) {
+            StreamAdmission::Spawn {
+                permit: Some(p), ..
+            } => p,
             _ => panic!("a wired count gate under its ceiling must admit with a permit"),
         };
         assert_eq!(
@@ -5838,8 +5844,10 @@ mod tests {
         // ADDITIONAL PROPERTY — pre-first-poll release: a permit whose task is ABORTED before its first
         // poll still releases (the async block owns the permit; dropping the task drops it). This is why
         // the count bounds streams a peer opens then abandons instantly.
-        let permit2 = match ServeGate::admit_accepted_stream(&gate) {
-            StreamAdmission::Spawn { permit: Some(p) } => p,
+        let permit2 = match ServeGate::admit_accepted_stream(gate) {
+            StreamAdmission::Spawn {
+                permit: Some(p), ..
+            } => p,
             _ => panic!("second acquire under the ceiling must admit"),
         };
         assert_eq!(shared.load(Ordering::Acquire), 1);
