@@ -1368,7 +1368,7 @@ fn build_provider_supply(
                     .as_ref()
                     .expect("validated state directory")
                     .join("lan-custom-supply.json"),
-                cfg.libp2p_announce_budget.min(4096) as usize,
+                usize::try_from(cfg.libp2p_announce_budget).unwrap_or(usize::MAX),
             ))
         } else {
             Arc::new(NullStore)

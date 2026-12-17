@@ -113,10 +113,10 @@ to serve, not on the signing key; the `custom` set stays empty — a key-less pe
 claims a custom path.
 
 A receiver bounds what it retains: one peer's stored sets at
-`MAX_HOLDINGS_BYTES_PER_PEER` (~2 MiB: ~130k store entries x 8 B = ~1 MiB for the full
-store index, plus the admitted-only `nar` and `custom` sets at <= 4096 paths x 8 B =
-32 KiB each, rounded up to 262k fingerprints of headroom) and all peers together at
-`MAX_HOLDINGS_BYTES_TOTAL` (~128 MiB at 64 peers). A push whose
+`MAX_HOLDINGS_BYTES_PER_PEER` (4 MiB: sized for a desktop store of ~150k servable
+paths across all three sets — 150k `store` x 8 B = 1.2 MB, plus up to 150k `nar`
+and up to 150k `custom` = 3.6 MB Exact, or ~549 KiB Bloom — with headroom) and all
+peers together at `MAX_HOLDINGS_BYTES_TOTAL` (256 MiB at 64 peers). A push whose
 stored result would pass a ceiling is refused whole — nothing is applied and the
 ack is 0, the sender's existing "resend a full set" signal — so a peer cannot grow
 the receiver's memory without limit, and the receiver is never left with a
@@ -230,24 +230,41 @@ the store has been quiet for 2 s (so verification never competes with a running
 realise, and its dumps do not pin paths a GC is deleting), two at a time, with
 per-path and per-NarHash locks instead of one global lock. A path `nix path-info`
 does not report valid yet (it returns `null`) is retried up to 10 times. So a
-holder serves what it holds without a first slow lookup. A path present before startup is admitted on demand; persisted
-aliases are re-signed at startup and servable at once. A metadata request never
-scans the store: an index miss lists it again only if it changed.
+holder serves what it holds without a first slow lookup.
+
+Persisted aliases are re-signed at startup and servable at once. Pre-existing valid
+store paths not yet in the alias registry are also backfilled in the background
+after the initial scan: ordered newest-mtime first (skipping `.drv` and invalid
+entries), strictly one verification at a time (always leaving one of the two work
+slots open for live LAN requests), yielding when fresh store arrivals are queued,
+stopping once the configured `path_limit` is reached (never evicting persisted or
+freshly built paths), and aborting cleanly on drop. Between consecutive pre-existing
+paths the task sleeps `max(100 ms, 3 * verify_elapsed)`, bounding startup admission
+CPU to at most 25% of one core (~9.5 paths/s for typical 5 ms verifications, ~1
+path/s for heavy ~235 ms verifications). A metadata request never scans the store:
+an index miss lists it again only if it changed.
 
 ## Encodings: exact vs Bloom
 
 `cargo run --release -p fabric-libp2p --example holdings_bench`; results and the
 VM tournament comparison are in `evidence/task-335/` and the TASK-335 notes. The
-default is **exact**: the servable set is bounded by the announce budget (at most
-4096 paths, a 64 KiB full set once per connection), probes cost the same, and a
-Bloom false positive on the raw-serve path costs a failed peer fetch plus a Nix
-retry. The knob (`--lan-holdings-encoding exact|bloom`, NixOS
+default is **exact**: probes cost the same, a Bloom false positive on the raw-serve
+path costs a failed peer fetch plus a Nix retry, and even at 150k servable paths an
+exact full snapshot is 2.40 MB (3.60 MB if all 150k are custom) once per connection
+while steady-state deltas stay ~100 B (Bloom is 375 KiB / 563 KiB at 150k). The
+knob (`--lan-holdings-encoding exact|bloom`, NixOS
 `services.nix-p2p.libp2p.lanHoldingsEncoding`).
+
+## Servable cap and eviction
+
+* The servable set is bounded by `--libp2p-announce-budget` (default 256, clamped to
+  `MAX_LAN_SERVABLE_PATHS` = 150,000). When full, valid new admissions deterministically
+  evict the least-recently-used path from both the durable alias registry and the
+  in-memory answer map (and unregister orphaned NarHashes), after verifying the new
+  candidate so a corrupt path never evicts a healthy backing.
 
 ## Known gaps
 
-* The servable set is bounded by `--libp2p-announce-budget` (default 256, at most
-  4096) with no eviction: past the budget new paths are not admitted.
 * Background admission verifies every new store path (one NAR dump each); on a
   desktop that builds a lot this is real IO. It is not charged to the peer derive
   ledger (it is not peer-induced).

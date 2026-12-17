@@ -277,7 +277,7 @@ in
       announceBudget = lib.mkOption {
         type = lib.types.nullOr lib.types.ints.positive;
         default = null;
-        description = "Distinct store paths this node announces/serves from its store (`--libp2p-announce-budget`; lan-share caps it at 4096). `null` keeps the daemon default (256).";
+        description = "Distinct store paths this node announces/serves from its store (`--libp2p-announce-budget`; lan-share caps it at 150000 with LRU eviction). `null` keeps the daemon default (256).";
       };
 
       relayServer = lib.mkOption {

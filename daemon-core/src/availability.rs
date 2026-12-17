@@ -1444,6 +1444,50 @@ impl AvailabilityIndex {
         self.register_binding(key, store_path, None)
     }
 
+    /// Dump and verify a candidate backing without mutating the index. Callers admit
+    /// the dump's work before entering this method; on success, pass the returned
+    /// [`DerivedNar`] to [`Self::register_verified`].
+    pub fn verify_candidate(
+        &self,
+        key: NarHashKey,
+        store_path: &StorePath,
+        expected_size: u64,
+        cancellation: &dyn CancellationCheck,
+    ) -> Result<DerivedNar, AvailabilityError> {
+        let raw = self.dumper.dump(store_path, cancellation)?;
+        if cancellation.is_cancelled() {
+            return Err(DumpError("candidate registration cancelled".into()).into());
+        }
+        let computed = NarHashKey::from_raw_nar(&raw);
+        if computed != key {
+            return Err(NarHashMismatch {
+                registered: key,
+                computed,
+                store_path: store_path.clone(),
+            }
+            .into());
+        }
+        if raw.len() as u64 != expected_size {
+            return Err(
+                DumpError("candidate registration NAR size differs from metadata".into()).into(),
+            );
+        }
+        Ok(DerivedNar {
+            blake3: Blake3Digest::from_raw_nar(&raw),
+            nar_size_uncompressed_nar: raw.len() as u64,
+        })
+    }
+
+    /// Persist a pre-verified binding returned by [`Self::verify_candidate`].
+    pub fn register_verified(
+        &self,
+        key: NarHashKey,
+        store_path: StorePath,
+        derived: DerivedNar,
+    ) -> Result<(), PersistError> {
+        self.register_binding(key, store_path, Some(derived))
+    }
+
     /// Verify a candidate backing before replacing a live registration. Callers
     /// admit the dump's work before entering this method. Failure or cancellation
     /// leaves the old binding intact; only verified bytes can mint the persisted
@@ -1455,29 +1499,8 @@ impl AvailabilityIndex {
         expected_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<DerivedNar, AvailabilityError> {
-        let raw = self.dumper.dump(&store_path, cancellation)?;
-        if cancellation.is_cancelled() {
-            return Err(DumpError("candidate registration cancelled".into()).into());
-        }
-        let computed = NarHashKey::from_raw_nar(&raw);
-        if computed != key {
-            return Err(NarHashMismatch {
-                registered: key,
-                computed,
-                store_path,
-            }
-            .into());
-        }
-        if raw.len() as u64 != expected_size {
-            return Err(
-                DumpError("candidate registration NAR size differs from metadata".into()).into(),
-            );
-        }
-        let derived = DerivedNar {
-            blake3: Blake3Digest::from_raw_nar(&raw),
-            nar_size_uncompressed_nar: raw.len() as u64,
-        };
-        self.register_binding(key, store_path, Some(derived))?;
+        let derived = self.verify_candidate(key, &store_path, expected_size, cancellation)?;
+        self.register_verified(key, store_path, derived)?;
         Ok(derived)
     }
 
