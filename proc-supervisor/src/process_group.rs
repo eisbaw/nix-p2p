@@ -561,7 +561,7 @@ struct PreLaunchBarrier {
 }
 
 #[cfg(test)]
-static PRE_LAUNCH_BARRIER: Mutex<Option<PreLaunchBarrier>> = Mutex::new(None);
+static PRE_LAUNCH_BARRIER: Mutex<Vec<PreLaunchBarrier>> = Mutex::new(Vec::new());
 
 /// Arm the pre-launch barrier for `label`. Returns `(reached_rx, proceed_tx)`: the worker sends on
 /// `reached` when it parks at the barrier; the test then does its work (e.g. cancels) and sends on
@@ -573,15 +573,19 @@ fn arm_pre_launch_barrier(
     std::sync::mpsc::Receiver<()>,
     std::sync::mpsc::SyncSender<()>,
 ) {
+    let label = label.into();
     let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(1);
     let (proceed_tx, proceed_rx) = std::sync::mpsc::sync_channel(1);
-    let mut barrier = match PRE_LAUNCH_BARRIER.lock() {
-        Ok(barrier) => barrier,
+    let mut barriers = match PRE_LAUNCH_BARRIER.lock() {
+        Ok(barriers) => barriers,
         Err(poisoned) => poisoned.into_inner(),
     };
-    assert!(barrier.is_none(), "pre-launch barrier already armed");
-    *barrier = Some(PreLaunchBarrier {
-        label: label.into(),
+    assert!(
+        !barriers.iter().any(|armed| armed.label == label),
+        "pre-launch barrier already armed for label {label}"
+    );
+    barriers.push(PreLaunchBarrier {
+        label,
         reached: reached_tx,
         proceed: proceed_rx,
     });
@@ -591,14 +595,14 @@ fn arm_pre_launch_barrier(
 #[cfg(test)]
 fn maybe_block_before_launch(label: &str) {
     let barrier = {
-        let mut barrier = match PRE_LAUNCH_BARRIER.lock() {
-            Ok(barrier) => barrier,
+        let mut barriers = match PRE_LAUNCH_BARRIER.lock() {
+            Ok(barriers) => barriers,
             Err(poisoned) => poisoned.into_inner(),
         };
-        match barrier.as_ref() {
-            Some(armed) if armed.label == label => barrier.take(),
-            _ => None,
-        }
+        barriers
+            .iter()
+            .position(|armed| armed.label == label)
+            .map(|idx| barriers.remove(idx))
     };
     if let Some(armed) = barrier {
         // Announce arrival at the pre-launch point, then block until the test releases us.
