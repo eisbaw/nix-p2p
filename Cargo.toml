@@ -46,6 +46,7 @@ edition = "2024"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 # Debug-info split for disk (dev profile). Most of `target/debug/deps` is dependency
 # DEBUG INFO, not code. Dependencies build with line-tables-only (`debug = 1`) — enough for

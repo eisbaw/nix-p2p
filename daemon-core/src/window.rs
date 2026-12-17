@@ -117,3 +117,30 @@ mod tests {
         assert!(!window_expired(5000, 100, 1000));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_window_clamp_and_expiry_arithmetic() {
+        let secs: u64 = kani::any();
+        let nanos: u32 = kani::any();
+        kani::assume(nanos < 1_000_000_000);
+        let raw = Duration::new(secs, nanos);
+        let clamped = clamp_window(raw);
+        assert!(clamped >= Duration::from_millis(MIN_WINDOW_MS));
+
+        let start_millis: u64 = kani::any();
+        let now: u64 = kani::any();
+        let window_millis: u64 = kani::any();
+        let expired = window_expired(start_millis, now, window_millis);
+
+        if now < start_millis && window_millis > 0 {
+            assert!(!expired);
+        }
+        if now >= start_millis {
+            assert_eq!(expired, now - start_millis >= window_millis);
+        }
+    }
+}

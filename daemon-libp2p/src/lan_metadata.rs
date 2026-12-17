@@ -2078,6 +2078,19 @@ fn delegated_not_found() -> UpstreamResponse {
 /// issued, and this is deliberately independent of peer liveness (`peer_unusable`): a
 /// backed-off, suspect, or frozen peer must not push unrelated absent paths into a cold
 /// upstream relay when Nix's own upstream substituter is right beside this daemon.
+fn ram_delegation_decision(
+    delegate: bool,
+    no_candidates: bool,
+    has_skipped: bool,
+    all_skipped_prove_absence: bool,
+) -> bool {
+    delegate && no_candidates && (!has_skipped || all_skipped_prove_absence)
+}
+
+fn peer_proves_absence(store_quiet: Option<bool>, may_hold_store: Option<bool>) -> bool {
+    store_quiet == Some(true) && may_hold_store == Some(false)
+}
+
 fn ram_delegation_applies(
     delegate: bool,
     no_candidates: bool,
@@ -2085,7 +2098,12 @@ fn ram_delegation_applies(
     holdings: &fabric_libp2p::holdings::PeerHoldings,
     hash: &str,
 ) -> bool {
-    delegate && no_candidates && (skipped.is_empty() || provably_absent(skipped, holdings, hash))
+    ram_delegation_decision(
+        delegate,
+        no_candidates,
+        !skipped.is_empty(),
+        provably_absent(skipped, holdings, hash),
+    )
 }
 
 fn provably_absent(
@@ -2095,8 +2113,10 @@ fn provably_absent(
 ) -> bool {
     !skipped.is_empty()
         && skipped.iter().all(|peer| {
-            holdings.store_quiet(peer) == Some(true)
-                && holdings.may_hold_store(peer, hash) == Some(false)
+            peer_proves_absence(
+                holdings.store_quiet(peer),
+                holdings.may_hold_store(peer, hash),
+            )
         })
 }
 
@@ -3415,5 +3435,59 @@ mod tests {
                 .nar
                 .contains(&fabric_libp2p::holdings::nar_fingerprint(later.as_bytes()))
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_lan_verdict_and_delegation_table() {
+        let public: bool = kani::any();
+        let all_slower: bool = kani::any();
+        let too_slow_custom: bool = kani::any();
+        let verdict = lan_verdict(public, all_slower, too_slow_custom);
+
+        // Custom paths never prefer upstream.
+        if !public {
+            assert_ne!(verdict, LanVerdict::PreferUpstream);
+            if too_slow_custom {
+                assert_eq!(verdict, LanVerdict::Refuse);
+            } else {
+                assert_eq!(verdict, LanVerdict::Use);
+            }
+        } else if all_slower {
+            assert_eq!(verdict, LanVerdict::PreferUpstream);
+        } else {
+            assert_eq!(verdict, LanVerdict::Use);
+        }
+
+        // RAM delegation decision table over all boolean and Option<bool> combinations.
+        let delegate: bool = kani::any();
+        let no_candidates: bool = kani::any();
+        let has_skipped: bool = kani::any();
+        let store_quiet: Option<bool> = kani::any();
+        let may_hold_store: Option<bool> = kani::any();
+
+        let peer_absent = peer_proves_absence(store_quiet, may_hold_store);
+        let ram_delegate =
+            ram_delegation_decision(delegate, no_candidates, has_skipped, peer_absent);
+
+        if !delegate || !no_candidates {
+            assert!(!ram_delegate);
+        }
+        if has_skipped && (store_quiet != Some(true) || may_hold_store != Some(false)) {
+            assert!(!peer_absent);
+            assert!(!ram_delegate);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_head_start_bounded_by_lan_head_start() {
+        let rtts: [Option<u64>; 2] = kani::any();
+        let d = head_start(rtts.into_iter().map(|opt| opt.map(Duration::from_millis)));
+        assert!(d <= LAN_HEAD_START);
+        assert_eq!(head_start(std::iter::empty()), Duration::ZERO);
     }
 }
