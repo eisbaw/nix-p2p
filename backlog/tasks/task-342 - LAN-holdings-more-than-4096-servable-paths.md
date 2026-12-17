@@ -1,9 +1,10 @@
 ---
 id: TASK-342
 title: 'LAN holdings: more than 4096 servable paths'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-04T18:11:00Z'
+updated_date: '2026-12-17T01:54:00Z'
 labels:
   - lan-share
   - performance
@@ -23,3 +24,9 @@ TASK-335 caps the servable holdings set at 4096 paths (64 KiB, sent once per con
 - [ ] #2 Wire and memory cost at 150k paths measured and recorded
 - [ ] #3 Tests for the limit/eviction behaviour
 <!-- AC:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+Landed at 89fb0cf (merge of bf5a465). Raised LAN servable path cap from 4096 to MAX_LAN_SERVABLE_PATHS=150,000 (MAX_LAN_STATE_BYTES=64 MiB, MAX_HOLDINGS_BYTES_PER_PEER=4 MiB) with deterministic LRU eviction in AnswerCache and LanAliases (candidate verification runs before any eviction so corrupt candidates never evict healthy aliases). Measured at 150k paths: Exact store+nar=2.29 MiB wire/RAM (10.41ms build, 1.20ms apply, 255/405ns probe), Exact store+nar+custom=3.43 MiB, Bloom store+nar=366 KiB (0.84% FP), 1% churn delta=24 KiB; host /nix/store 138,544 entries in 206.1ms. Bite-proven by 5 new unit tests; docs/lan-holdings.md, docs/lan-custom-builds.md, nixos/nix-p2p.nix updated.
+<!-- SECTION:FINAL_SUMMARY:END -->
