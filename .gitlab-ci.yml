@@ -156,8 +156,20 @@ cargo-test:
   stage: test
   needs: []
   timeout: 60m
+  # Cargo releases its build lock before executing the test binaries. Other
+  # builds must not replace or unlink them while the suite is still running.
+  resource_group: workspace-cargo-test
+  # A second full incremental debug tree leaves too little room for the VM
+  # and container jobs. Keep debug assertions, but omit debuginfo and the
+  # incremental cache. Only clean this serialized job's own build products.
+  variables:
+    CARGO_PROFILE_TEST_DEBUG: "0"
+    CARGO_PROFILE_TEST_STRIP: "debuginfo"
+    CARGO_INCREMENTAL: "0"
   script:
-    - nix develop -c just cargo-test
+    - '[[ "$CI_PROJECT_ID" =~ ^[0-9]+$ ]]'
+    - nix develop -c cargo clean --target-dir "$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID"
+    - CARGO_TARGET_DIR="$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID" nix develop -c just cargo-test
 
 rewrite-realnix:
   stage: test

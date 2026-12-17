@@ -45,7 +45,7 @@
 //! method and no remote API that would let a peer learn WHICH NARs are allowlisted.
 //! [`status`](PublicNarAllowlist::status) returns only the aggregate COUNT and total
 //! NarSize - never a `StorePath`, a `NarHash`, or a per-entry inventory. The on-disk
-//! file likewise contains NO `StorePath`: only `<NarHash> <NarSize>` pairs. This
+//! file likewise contains NO `StorePath`: only NAR identities, sizes and authenticated signer digests. This
 //! matches the availability index's no-enumeration invariant.
 //!
 //! HONEST LIMIT (documented so it is a known property, not a surprise): being ON the
@@ -160,6 +160,11 @@ impl TrustedNarKeys {
         self.keys.is_empty()
     }
 
+    /// Raw public keys for LAN peer certificate verification.
+    pub fn public_keys(&self) -> Vec<[u8; 32]> {
+        self.keys.values().map(|key| key.to_bytes()).collect()
+    }
+
     /// How many trusted keys are configured.
     pub fn len(&self) -> usize {
         self.keys.len()
@@ -178,6 +183,7 @@ impl TrustedNarKeys {
 /// `store_hash` is a request-correlation witness, never persisted (no `StorePath` on disk).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedPublicNar {
+    signers: Vec<String>,
     /// The signed `NarHash`, parsed to the strict wire key (`sha256:<52 nix-base32>`).
     pub nar_hash: NarHashKey,
     /// The signed `NarSize` - the UNCOMPRESSED NAR length (never a compressed FileSize).
@@ -204,6 +210,9 @@ pub enum PublicProofReject {
     /// The narinfo body did not end in a final newline. Nix writes/parses line-terminated
     /// narinfos; a body without a trailing newline is a truncated / non-canonical response.
     MissingFinalNewline,
+    InvalidStorePath,
+    FingerprintTooLarge,
+    TooManySignatures,
     /// `NarSize` parsed but was zero. A real NAR is never zero bytes; a zero size is
     /// structurally invalid (and would let a degenerate record onto the list).
     ZeroNarSize,
@@ -227,6 +236,13 @@ pub enum PublicProofReject {
 impl fmt::Display for PublicProofReject {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            PublicProofReject::InvalidStorePath => write!(f, "invalid store path or reference"),
+            PublicProofReject::FingerprintTooLarge => {
+                write!(f, "narinfo fingerprint exceeds budget")
+            }
+            PublicProofReject::TooManySignatures => {
+                write!(f, "signature verification budget exhausted")
+            }
             PublicProofReject::MissingField(name) => {
                 write!(
                     f,
@@ -319,6 +335,47 @@ fn fingerprint(store_path: &str, nar_hash: &str, nar_size: u64, references: &str
     format!("1;{store_path};{nar_hash};{nar_size};{}", refs.join(","))
 }
 
+// Bound the expanded form before allocating any prefixed references. A normal
+// /nix/store prefix adds 11 bytes to a basename of at least 34 bytes.
+fn check_fingerprint_budget(
+    path: &str,
+    references: &str,
+    input: usize,
+) -> Result<(), PublicProofReject> {
+    let valid = |base: &str| {
+        base.split_once('-').is_some_and(|(hash, name)| {
+            crate::nixbase32::is_valid_store_hash_bytes(hash.as_bytes())
+                && !name.is_empty()
+                && name.len() <= 211
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+-._?=".contains(&b))
+        })
+    };
+    let (dir, base) = path
+        .rsplit_once('/')
+        .ok_or(PublicProofReject::InvalidStorePath)?;
+    if !dir.starts_with('/') || !valid(base) {
+        return Err(PublicProofReject::InvalidStorePath);
+    }
+    let limit = input
+        .min(crate::source::MAX_NARINFO_BYTES)
+        .saturating_mul(8);
+    // Include separators, canonical sha256 and up to 20 decimal size digits.
+    let mut remaining = limit
+        .checked_sub(path.len() + 85)
+        .ok_or(PublicProofReject::FingerprintTooLarge)?;
+    for reference in references.split_whitespace() {
+        if !valid(reference) {
+            return Err(PublicProofReject::InvalidStorePath);
+        }
+        remaining = remaining
+            .checked_sub(dir.len() + reference.len() + 2)
+            .ok_or(PublicProofReject::FingerprintTooLarge)?;
+    }
+    Ok(())
+}
+
 /// CRYPTOGRAPHICALLY prove a narinfo names a PUBLIC NAR: its trusted-key Nix ed25519
 /// signature over `1;StorePath;NarHash;NarSize;References` verifies. On success returns
 /// the canonical `(NarHash, NarSize)` the signature covered; on ANY failure returns a
@@ -332,6 +389,9 @@ pub fn prove_public(
     narinfo: &[u8],
     trusted: &TrustedNarKeys,
 ) -> Result<VerifiedPublicNar, PublicProofReject> {
+    if trusted.is_empty() {
+        return Err(PublicProofReject::UntrustedKey(String::new()));
+    }
     let text =
         std::str::from_utf8(narinfo).map_err(|_| PublicProofReject::MissingField("StorePath"))?;
 
@@ -385,13 +445,19 @@ pub fn prove_public(
     // Fingerprint over the CANONICAL spelling (parsed hash, decimal size, sorted refs), so
     // a leading-zero size or reordered references cannot change what the signature must
     // cover. The recorded identity is precisely what the trusted signature bound.
+    check_fingerprint_budget(store_path, references, narinfo.len())?;
     let fp = fingerprint(store_path, &nar_hash.to_string(), nar_size, references);
+    #[cfg(test)]
+    tests::FINGERPRINT_BYTES.set(fp.len());
     let store_hash = store_hash_of(store_path);
 
     // Try every Sig line. Track whether we ever SAW a trusted-named signature so the
     // rejection distinguishes "wrong authority" (no trusted signer at all) from "bad
     // signature" (a trusted signer whose bytes did not verify).
-    let mut saw_trusted_named = false;
+    // One response gets a fixed budget across all trusted names.
+    const MAX_VERIFICATIONS: usize = 8;
+    let mut signers = Vec::new();
+    let mut attempts = 0;
     let mut last_untrusted_name = String::new();
     for line in text.lines() {
         let Some(sig_value) = line.strip_prefix("Sig:").map(str::trim) else {
@@ -404,7 +470,10 @@ pub fn prove_public(
             last_untrusted_name = name.to_string();
             continue;
         };
-        saw_trusted_named = true;
+        if attempts == MAX_VERIFICATIONS {
+            return Err(PublicProofReject::TooManySignatures);
+        }
+        attempts += 1;
         let raw = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| PublicProofReject::MalformedSig(format!("{name}: base64: {e}")))?;
@@ -415,6 +484,8 @@ pub fn prove_public(
             ))
         })?;
         let signature = Signature::from_bytes(&sig_bytes);
+        #[cfg(test)]
+        tests::VERIFY_CALLS.set(tests::VERIFY_CALLS.get() + 1);
         // `verify_strict`: the SAME strict policy peer-fabric's record codec uses
         // (rejects small-order A/R and non-canonical S), so the two implementations
         // agree on which signatures are valid.
@@ -422,15 +493,19 @@ pub fn prove_public(
             .verify_strict(fp.as_bytes(), &signature)
             .is_ok()
         {
-            return Ok(VerifiedPublicNar {
-                nar_hash,
-                nar_size,
-                store_hash,
-            });
+            signers.push(signer_id(name, verifying_key));
         }
     }
 
-    if saw_trusted_named {
+    if !signers.is_empty() {
+        return Ok(VerifiedPublicNar {
+            signers,
+            nar_hash,
+            nar_size,
+            store_hash,
+        });
+    }
+    if attempts != 0 {
         // A trusted key was named but its signature did not verify over the
         // fingerprint - tampered signed metadata or a forged signature.
         Err(PublicProofReject::BadSignature)
@@ -497,12 +572,17 @@ pub(crate) trait AllowlistStore: Send + Sync {
     /// Load every COMMITTED record (empty if the file does not exist yet). A record that
     /// was fully written (terminated) but does not parse OR whose MAC does not verify is
     /// CORRUPTION/TAMPERING and fails LOUD; a torn FINAL record (no terminator) is dropped.
-    fn load(&self) -> Result<Vec<(NarHashKey, u64)>, AllowlistPersistError>;
+    fn load(&self) -> Result<Vec<(NarHashKey, u64, String)>, AllowlistPersistError>;
 
     /// Durably APPEND one record. Crash-safe: a torn append loses at most this record and
     /// never creates eligibility (an unterminated tail is dropped on load / truncated on
     /// the next append).
-    fn append(&self, nar_hash: &NarHashKey, nar_size: u64) -> Result<(), AllowlistPersistError>;
+    fn append(
+        &self,
+        signer: &str,
+        nar_hash: &NarHashKey,
+        nar_size: u64,
+    ) -> Result<(), AllowlistPersistError>;
 }
 
 /// An in-memory store: the allowlist does not survive a restart. Used by the DISABLED
@@ -511,10 +591,15 @@ pub(crate) trait AllowlistStore: Send + Sync {
 pub(crate) struct NullAllowlistStore;
 
 impl AllowlistStore for NullAllowlistStore {
-    fn load(&self) -> Result<Vec<(NarHashKey, u64)>, AllowlistPersistError> {
+    fn load(&self) -> Result<Vec<(NarHashKey, u64, String)>, AllowlistPersistError> {
         Ok(Vec::new())
     }
-    fn append(&self, _nar_hash: &NarHashKey, _nar_size: u64) -> Result<(), AllowlistPersistError> {
+    fn append(
+        &self,
+        _signer: &str,
+        _nar_hash: &NarHashKey,
+        _nar_size: u64,
+    ) -> Result<(), AllowlistPersistError> {
         Ok(())
     }
 }
@@ -528,6 +613,17 @@ fn record_canonical(nar_hash: &NarHashKey, nar_size: u64) -> String {
 /// The keyed-blake3 MAC over a record's canonical bytes, as 64 lowercase hex chars.
 /// A modified/injected/foreign line (a flipped nixbase32 char, a size edit, or a line
 /// written under a different node's key) recomputes to a DIFFERENT MAC and fails on load.
+fn signer_id(name: &str, key: &VerifyingKey) -> String {
+    let mut hash = blake3::Hasher::new_derive_key("nix-p2p allowlist signer v1");
+    hash.update(&key.to_bytes());
+    hash.update(name.as_bytes());
+    hash.finalize().to_hex().to_string()
+}
+
+fn signer_mac_key(secret: &[u8; 32], signer: &str) -> [u8; 32] {
+    *blake3::keyed_hash(secret, signer.as_bytes()).as_bytes()
+}
+
 fn record_mac(mac_key: &[u8; 32], nar_hash: &NarHashKey, nar_size: u64) -> String {
     blake3::keyed_hash(mac_key, record_canonical(nar_hash, nar_size).as_bytes())
         .to_hex()
@@ -535,8 +631,13 @@ fn record_mac(mac_key: &[u8; 32], nar_hash: &NarHashKey, nar_size: u64) -> Strin
 }
 
 /// The real store: a single APPEND-ONLY, integrity-protected text file, one record per
-/// line: `sha256:<52 nix-base32> <nar_size> <mac-hex>\n`. No `StorePath`, so the file
+/// line: `sha256:<52 nix-base32> <nar_size> <signer-hex> <mac-hex>\n`. No `StorePath`, so the file
 /// cannot be an inventory of what the node BUILT - only which public NARs it may announce.
+///
+/// The signer digest binds both key name and key bytes. It selects a subkey
+/// of the node MAC key. Only currently trusted signers grant access. Legacy
+/// three-column records still undergo integrity checking but require relearning
+/// from a signed narinfo. Older binaries cannot read the new four-column rows.
 ///
 /// INTEGRITY (TASK-102 security fix, AC#4). Each line carries a keyed-blake3 MAC over its
 /// `<NarHash> <NarSize>` under a PER-NODE secret ([`FileAllowlistStore::new`]'s `mac_key`,
@@ -560,6 +661,7 @@ fn record_mac(mac_key: &[u8; 32], nar_hash: &NarHashKey, nar_size: u64) -> Strin
 /// to be owned by this euid and not group/other-writable. A cross-process `flock` serialises
 /// writers. A file that fails any check is refused (fail-closed) rather than trusted.
 pub(crate) struct FileAllowlistStore {
+    signers: std::collections::BTreeSet<String>,
     path: PathBuf,
     /// The per-node MAC secret (derived from the durable identity seed by the caller).
     mac_key: [u8; 32],
@@ -649,6 +751,7 @@ impl FileAllowlistStore {
     /// directory is created on first append if absent.
     pub(crate) fn new(path: impl Into<PathBuf>, mac_key: [u8; 32]) -> Self {
         FileAllowlistStore {
+            signers: Default::default(),
             path: path.into(),
             mac_key,
         }
@@ -773,10 +876,11 @@ impl FileAllowlistStore {
     fn parse_committed(
         &self,
         bytes: &[u8],
-    ) -> Result<Vec<(NarHashKey, u64)>, AllowlistPersistError> {
+    ) -> Result<Vec<(NarHashKey, u64, String)>, AllowlistPersistError> {
         let text = std::str::from_utf8(bytes).map_err(|e| {
             AllowlistPersistError(format!("{} is not valid UTF-8: {e}", self.path.display()))
         })?;
+        let mut records = 0;
         let mut out = Vec::new();
         // `split_inclusive` keeps each line's `\n`. A final segment WITHOUT a trailing `\n`
         // is a TORN append - drop it (never eligibility). Every COMMITTED line must parse
@@ -789,12 +893,13 @@ impl FileAllowlistStore {
             if line.is_empty() {
                 continue;
             }
-            if out.len() >= MAX_ALLOWLIST_RECORDS {
+            if records >= MAX_ALLOWLIST_RECORDS {
                 return Err(AllowlistPersistError(format!(
                     "{} exceeds the {MAX_ALLOWLIST_RECORDS}-record bound",
                     self.path.display()
                 )));
             }
+            records += 1;
             let mut parts = line.splitn(3, ' ');
             let hash_str = parts.next().unwrap_or("");
             let size_str = parts.next().ok_or_else(|| {
@@ -823,7 +928,14 @@ impl FileAllowlistStore {
             })?;
             // Integrity: recompute the MAC over the canonical bytes and compare. A modified,
             // injected, or foreign line fails HERE and the whole load fails LOUD.
-            let expected = record_mac(&self.mac_key, &nar_hash, nar_size);
+            // Legacy rows lack provenance. Authenticate them for tamper detection
+            // but require a fresh narinfo before granting access again.
+            let (signer, mac_str) = match mac_str.split_once(' ') {
+                Some((id, mac)) => (Some(id), mac),
+                None => (None, mac_str),
+            };
+            let key = signer.map_or(self.mac_key, |id| signer_mac_key(&self.mac_key, id));
+            let expected = record_mac(&key, &nar_hash, nar_size);
             if !constant_time_eq(mac_str.as_bytes(), expected.as_bytes()) {
                 return Err(AllowlistPersistError(format!(
                     "{} has a committed line whose MAC does not verify (modified, injected, \
@@ -831,7 +943,9 @@ impl FileAllowlistStore {
                     self.path.display()
                 )));
             }
-            out.push((nar_hash, nar_size));
+            if let Some(id) = signer.filter(|id| self.signers.contains(*id)) {
+                out.push((nar_hash, nar_size, id.to_owned()));
+            }
         }
         Ok(out)
     }
@@ -851,7 +965,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl AllowlistStore for FileAllowlistStore {
-    fn load(&self) -> Result<Vec<(NarHashKey, u64)>, AllowlistPersistError> {
+    fn load(&self) -> Result<Vec<(NarHashKey, u64, String)>, AllowlistPersistError> {
         use std::io::Read as _;
         let Some(file) = self.open_strict(OpenMode::Read)? else {
             return Ok(Vec::new());
@@ -887,7 +1001,12 @@ impl AllowlistStore for FileAllowlistStore {
         lock.finish(result)
     }
 
-    fn append(&self, nar_hash: &NarHashKey, nar_size: u64) -> Result<(), AllowlistPersistError> {
+    fn append(
+        &self,
+        signer: &str,
+        nar_hash: &NarHashKey,
+        nar_size: u64,
+    ) -> Result<(), AllowlistPersistError> {
         use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
         let parent = self.parent();
         let existed = self.path.exists();
@@ -916,7 +1035,7 @@ impl AllowlistStore for FileAllowlistStore {
             // is everything up to and including the last newline.
             let mut existing = Vec::new();
             (&file)
-                .take(MAX_ALLOWLIST_FILE_BYTES)
+                .take(MAX_ALLOWLIST_FILE_BYTES + 1)
                 .read_to_end(&mut existing)
                 .map_err(|e| {
                     AllowlistPersistError(format!("reading {}: {e}", self.path.display()))
@@ -925,6 +1044,18 @@ impl AllowlistStore for FileAllowlistStore {
                 Some(i) => i + 1,
                 None => 0,
             };
+            let mac = record_mac(&signer_mac_key(&self.mac_key, signer), nar_hash, nar_size);
+            let line = format!("{} {signer} {mac}\n", record_canonical(nar_hash, nar_size));
+            if existing.len() as u64 > MAX_ALLOWLIST_FILE_BYTES
+                || (committed_len + line.len()) as u64 > MAX_ALLOWLIST_FILE_BYTES
+                || existing[..committed_len]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    >= MAX_ALLOWLIST_RECORDS
+            {
+                return Err(AllowlistPersistError("allowlist capacity reached".into()));
+            }
             if committed_len as u64 != existing.len() as u64 {
                 rustix::fs::ftruncate(&file, committed_len as u64).map_err(|e| {
                     AllowlistPersistError(format!(
@@ -939,8 +1070,6 @@ impl AllowlistStore for FileAllowlistStore {
                     AllowlistPersistError(format!("seeking {}: {e}", self.path.display()))
                 })?;
 
-            let mac = record_mac(&self.mac_key, nar_hash, nar_size);
-            let line = format!("{} {mac}\n", record_canonical(nar_hash, nar_size));
             (&file).write_all(line.as_bytes()).map_err(|e| {
                 AllowlistPersistError(format!("appending to {}: {e}", self.path.display()))
             })?;
@@ -996,8 +1125,8 @@ pub enum LearnOutcome {
     /// received a signed narinfo for B). Nothing appended - only the exact requested key's
     /// verified narinfo may learn, so a hostile/misrouted upstream cannot inject B.
     RequestMismatch { requested: String, signed: String },
-    /// Proven public, but persisting the append failed: nothing was admitted in-memory
-    /// either, so disk and memory agree (a restart simply re-verifies on the next request).
+    /// An authority grant could not be persisted. Earlier successful grants
+    /// for the same NAR remain valid in memory and on disk.
     PersistFailed(AllowlistPersistError),
 }
 
@@ -1073,7 +1202,7 @@ pub struct PublicNarAllowlist {
     trusted: TrustedNarKeys,
     /// `NarHash -> NarSize`. The in-memory dedup + query set, guarded by a Mutex held
     /// across check->append->insert so a concurrent duplicate learn cannot double-append.
-    entries: Mutex<BTreeMap<NarHashKey, u64>>,
+    entries: Mutex<BTreeMap<NarHashKey, (u64, std::collections::BTreeSet<String>)>>,
     /// The durable backing.
     store: Box<dyn AllowlistStore>,
 }
@@ -1088,7 +1217,14 @@ impl PublicNarAllowlist {
         store: Box<dyn AllowlistStore>,
     ) -> Result<Self, AllowlistPersistError> {
         let loaded = store.load()?;
-        let entries = loaded.into_iter().collect();
+        let mut entries = BTreeMap::new();
+        for (hash, size, signer) in loaded {
+            entries
+                .entry(hash)
+                .or_insert_with(|| (size, std::collections::BTreeSet::new()))
+                .1
+                .insert(signer);
+        }
         Ok(PublicNarAllowlist {
             trusted,
             entries: Mutex::new(entries),
@@ -1115,7 +1251,13 @@ impl PublicNarAllowlist {
         path: impl Into<PathBuf>,
         mac_key: [u8; 32],
     ) -> Result<Self, AllowlistPersistError> {
-        Self::open(trusted, Box::new(FileAllowlistStore::new(path, mac_key)))
+        let mut store = FileAllowlistStore::new(path, mac_key);
+        store.signers = trusted
+            .keys
+            .iter()
+            .map(|(name, key)| signer_id(name, key))
+            .collect();
+        Self::open(trusted, Box::new(store))
     }
 
     /// A DISABLED allowlist: no trusted keys, in-memory only. Every `learn` is refused
@@ -1152,22 +1294,33 @@ impl PublicNarAllowlist {
             };
         }
         let mut entries = self.entries.lock().expect("allowlist mutex poisoned");
-        if let Some(&existing) = entries.get(&verified.nar_hash) {
-            // Idempotent. A verified duplicate must carry the same size (the signature
-            // binds NarHash and NarSize together), so we do not need to reconcile it.
-            debug_assert_eq!(existing, verified.nar_size);
+        let mut appended = false;
+        for signer in verified.signers {
+            if entries
+                .get(&verified.nar_hash)
+                .is_some_and(|(_, keys)| keys.contains(&signer))
+            {
+                continue;
+            }
+            // Deduplicate per authority so removing A leaves B's proof intact.
+            if let Err(e) = self
+                .store
+                .append(&signer, &verified.nar_hash, verified.nar_size)
+            {
+                return LearnOutcome::PersistFailed(e);
+            }
+            entries
+                .entry(verified.nar_hash)
+                .or_insert_with(|| (verified.nar_size, Default::default()))
+                .1
+                .insert(signer);
+            appended = true;
+        }
+        if !appended {
             return LearnOutcome::AlreadyPresent {
                 nar_hash: verified.nar_hash,
             };
         }
-        // Persist FIRST, then admit in-memory, so a persist failure leaves disk and
-        // memory in agreement (nothing admitted) - never an in-memory entry the next
-        // boot would lose. Holding the map lock across the append makes check+append+insert
-        // atomic, so a concurrent duplicate learn cannot double-append.
-        if let Err(e) = self.store.append(&verified.nar_hash, verified.nar_size) {
-            return LearnOutcome::PersistFailed(e);
-        }
-        entries.insert(verified.nar_hash, verified.nar_size);
         LearnOutcome::Appended {
             nar_hash: verified.nar_hash,
             nar_size: verified.nar_size,
@@ -1218,7 +1371,7 @@ impl PublicNarAllowlist {
             .lock()
             .expect("allowlist mutex poisoned")
             .get(nar_hash)
-            .copied()
+            .map(|(size, _)| *size)
     }
 
     /// CONSULT the allowlist for a NAR a publisher intends to announce, minting an
@@ -1257,7 +1410,7 @@ impl PublicNarAllowlist {
         let entries = self.entries.lock().expect("allowlist mutex poisoned");
         AllowlistStatus {
             count: entries.len(),
-            total_nar_size_bytes: entries.values().copied().sum(),
+            total_nar_size_bytes: entries.values().map(|(size, _)| *size).sum(),
         }
     }
 }
@@ -1278,6 +1431,69 @@ impl fmt::Debug for PublicNarAllowlist {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Per-thread observations of synchronous work, independent of CPU speed and RSS.
+    thread_local! {
+        pub(super) static FINGERPRINT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn security_sec01_reject_amplified_references_before_expansion() {
+        let keys = trusted();
+        prove_public(APP_NARINFO, &keys).unwrap();
+        assert!(FINGERPRINT_BYTES.get() > 0);
+        // Scaled witness. Even the broken implementation only builds about 1 MiB.
+        let hostile = format!(
+            "StorePath: /{}/{APP_STORE_HASH}-x\nURL: nar/x.nar\nNarHash: {APP_NAR_HASH}\nNarSize: 1\nReferences: {}\n",
+            "a".repeat(1024),
+            "x ".repeat(1024)
+        );
+        FINGERPRINT_BYTES.set(0);
+        assert!(prove_public(hostile.as_bytes(), &keys).is_err());
+        let valid_refs = hostile.replace(
+            &"x ".repeat(1024),
+            &format!("{APP_STORE_HASH}-x ").repeat(1024),
+        );
+        assert_eq!(
+            prove_public(valid_refs.as_bytes(), &keys),
+            Err(PublicProofReject::FingerprintTooLarge)
+        );
+        let expanded = FINGERPRINT_BYTES.get();
+        assert!(
+            expanded <= 8 * hostile.len(),
+            "{} input bytes produced {expanded} fingerprint bytes before rejection",
+            hostile.len()
+        );
+    }
+
+    #[test]
+    fn security_sec04_bound_verification_work_for_one_trusted_name() {
+        let keys = trusted();
+        VERIFY_CALLS.set(0);
+        prove_public(APP_NARINFO, &keys).unwrap();
+        assert_eq!(VERIFY_CALLS.get(), 1);
+        // Repeat a real signature on the wrong message. Invalid encodings would
+        // fail before verification.
+        let app = std::str::from_utf8(APP_NARINFO)
+            .unwrap()
+            .split_once("Sig:")
+            .unwrap()
+            .0;
+        let wrong = std::str::from_utf8(LIB_NARINFO)
+            .unwrap()
+            .lines()
+            .find(|line| line.starts_with("Sig:"))
+            .unwrap();
+        let hostile = format!("{app}{}", format!("{wrong}\n").repeat(64));
+        VERIFY_CALLS.set(0);
+        assert!(prove_public(hostile.as_bytes(), &keys).is_err());
+        let attempts = VERIFY_CALLS.get();
+        assert!(
+            attempts <= 8,
+            "{attempts} Ed25519 attempts for one key and one repeated signature"
+        );
+    }
 
     // The committed fixture public key (the generation's test-key.pub, under the gitignored
     // generated fixture tree) and a
@@ -1770,13 +1986,64 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
     // Compose a VALID committed line for a record under TEST_MAC_KEY.
     fn mac_line(nar_hash: &str, nar_size: u64) -> String {
         let key: NarHashKey = nar_hash.parse().unwrap();
-        let mac = record_mac(&TEST_MAC_KEY, &key, nar_size);
-        format!("{nar_hash} {nar_size} {mac}\n")
+        let signer = prove_public(APP_NARINFO, &trusted())
+            .unwrap()
+            .signers
+            .remove(0);
+        let mac = record_mac(&signer_mac_key(&TEST_MAC_KEY, &signer), &key, nar_size);
+        format!("{nar_hash} {nar_size} {signer} {mac}\n")
     }
 
     fn set_0600(path: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn security_sec13_removed_signer_cannot_authorize_after_restart() {
+        let dir = temp_dir("key-removal");
+        let path = dir.join("public-allowlist");
+        let other = base64::engine::general_purpose::STANDARD
+            .encode(untrusted_signing_key().verifying_key().to_bytes());
+        let key_b = format!("other:{other}");
+        let mut both = trusted();
+        both.insert_line(&key_b).unwrap();
+        let list = PublicNarAllowlist::open_file(both, &path, TEST_MAC_KEY).unwrap();
+        assert!(matches!(
+            list.learn(&app_hash(), APP_NARINFO),
+            LearnOutcome::Appended { .. }
+        ));
+        assert!(list.approve(&app_nar_hash(), Some(408)).is_ok());
+        let original = std::str::from_utf8(LIB_NARINFO).unwrap();
+        let path_b = field(original, "StorePath:").unwrap().unwrap();
+        let hash_b = field(original, "NarHash:").unwrap().unwrap();
+        let fp = fingerprint(path_b, hash_b, 66048, "");
+        let signature = ed25519_dalek::Signer::sign(&untrusted_signing_key(), fp.as_bytes());
+        let sig = base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
+        let both_sigs = format!("{original}Sig: other:{sig}\n");
+        assert!(matches!(
+            list.learn(&lib_hash(), LIB_NARINFO),
+            LearnOutcome::Appended { .. }
+        ));
+        assert!(matches!(
+            list.learn(&lib_hash(), both_sigs.as_bytes()),
+            LearnOutcome::Appended { .. }
+        ));
+        drop(list);
+        let remaining = TrustedNarKeys::from_lines([key_b]).unwrap();
+        assert!(matches!(
+            prove_public(APP_NARINFO, &remaining),
+            Err(PublicProofReject::UntrustedKey(_))
+        ));
+        let reopened = PublicNarAllowlist::open_file(remaining, &path, TEST_MAC_KEY).unwrap();
+        assert!(
+            reopened
+                .approve(&hash_b.parse().unwrap(), Some(66048))
+                .is_ok()
+        );
+        let approved = reopened.approve(&app_nar_hash(), Some(408)).is_ok();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!approved, "removed signer still authorizes publication");
     }
 
     #[test]

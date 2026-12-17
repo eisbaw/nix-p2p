@@ -784,8 +784,13 @@ impl Shared {
     /// This is the AC#2 restart path.
     fn load_index(&self) {
         match self.read_sidecar() {
-            Some(book) => *self.book.write().expect("book poisoned") = book,
-            None => self.rebuild_from_scan(),
+            Some(book) if book.records.len() <= self.max_entries.get() => {
+                *self.book.write().expect("book poisoned") = book;
+            }
+            // A torn log can end between an install and its eviction records.
+            // Never delete files based on that prefix. Reconcile actual entries
+            // before trimming, including when the configured cap decreased.
+            _ => self.rebuild_from_scan(),
         }
         // Honour the current cap even if a previous run used a larger one or a
         // legacy dir was over-cap.
@@ -1164,7 +1169,7 @@ impl Shared {
     }
 
     /// Rebuild bookkeeping from a full scan of every `.nic` (the cold/legacy path,
-    /// used ONLY when the sidecar is absent or corrupt). O(entries) - the very cost
+    /// used when the sidecar is absent, corrupt or over cap). O(entries) - the very cost
     /// the sidecar exists to spare a normal restart. Records positive AND negative
     /// entries so both count toward the cap.
     fn rebuild_from_scan(&self) {
@@ -2818,6 +2823,31 @@ NarSize: 40";
         assert_eq!(replayed.raw_token_index, book.raw_token_index);
         drop(book);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn truncated_index_cannot_evict_under_cap_replacements_on_restart() {
+        let dir = TempCacheDir::new("index-truncated-over-cap");
+        let cache = cache_with_cap(dir.path(), 2);
+        let (a, b, c) = (key_n(0), key_n(1), key_n(2));
+        cache.shared.install(&a, &positive(1));
+        cache.shared.install(&b, &positive(2));
+        cache.shared.install(&c, &positive(3));
+        let index = dir.path().join(INDEX_FILE);
+        let log = std::fs::read_to_string(&index).unwrap();
+        let (prefix, _) = log.split_once(&format!("-\t{a}\n")).unwrap();
+        // A is installed again, replacing B. Only the original three install
+        // records survive on disk, so the oldest index row now names fresh A.
+        cache.shared.install(&a, &positive(4));
+        drop(cache);
+        std::fs::write(&index, prefix).unwrap();
+        let restarted = cache_with_cap(dir.path(), 2);
+        let book = restarted.shared.book.read().unwrap();
+        assert_eq!(book.records.len(), 2);
+        for key in [a, c] {
+            assert!(book.records.contains_key(&key));
+            assert!(dir.path().join(format!("{key}.nic")).exists());
+        }
     }
 
     /// A crash mid-append leaves a final line without its newline: it is ignored and

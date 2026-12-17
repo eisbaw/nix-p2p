@@ -185,10 +185,11 @@ impl NetworkBehaviour for LanDialGuard {
         _connection_id: ConnectionId,
         _peer: PeerId,
         _local_addr: &Multiaddr,
-        _remote_addr: &Multiaddr,
+        remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        // Inbound is not confined here: a LAN-only listener already can only be reached from the
-        // LAN, and inbound-serve provenance is enforced separately at the NAR accept loop.
+        if !multiaddr_lan_provenance(remote_addr) {
+            return Err(ConnectionDenied::new("non-LAN inbound address"));
+        }
         Ok(dummy::ConnectionHandler)
     }
 
@@ -370,6 +371,29 @@ mod tests {
         assert!(!multiaddr_lan_provenance(&ma(&format!(
             "/ip4/10.0.0.5/tcp/4001/p2p/{id}/p2p-circuit"
         )))); // trailing hop after the peer id
+    }
+
+    #[test]
+    fn security_sec12_private_listener_does_not_authorize_public_senders() {
+        let mut guard = LanDialGuard {
+            liveness: Default::default(),
+        };
+        let local = ma("/ip4/10.0.0.5/tcp/4001");
+        let mut accepts = |id, remote| {
+            guard
+                .handle_established_inbound_connection(
+                    ConnectionId::new_unchecked(id),
+                    PeerId::random(),
+                    &local,
+                    &ma(remote),
+                )
+                .is_ok()
+        };
+        assert!(accepts(1, "/ip4/10.0.0.6/tcp/5000"));
+        assert!(
+            !accepts(2, "/ip4/8.8.8.8/tcp/5000"),
+            "public source admitted before protocol dispatch"
+        );
     }
 
     #[test]

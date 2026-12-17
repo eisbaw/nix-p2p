@@ -95,6 +95,8 @@ const _: () = assert!(
 
 /// Everything the rendezvous task needs, resolved ONCE in `main` before the loop is spawned.
 pub struct MainlineRendezvousConfig {
+    /// Isolated loopback fixture only. Never inferred from the bootstrap address.
+    pub loopback_only: bool,
     /// LOCAL Mainline entry point(s) (`--libp2p-mainline-bootstrap`). There is deliberately NO
     /// default (we never contact `router.bittorrent.com`); an empty list is rejected at parse time,
     /// so this is non-empty by the time the task is spawned.
@@ -122,10 +124,20 @@ impl Drop for MainlineRendezvousGuard {
 /// BEP5 carries no PeerId, so libp2p dials the bare address and learns the PeerId from the Noise
 /// handshake, after which identify feeds the peer into kad. This is the permitted address-bootstrap
 /// path — the same shape as an explicit `--libp2p-bootstrap` dial — never content discovery.
-fn dial_multiaddr(addr: SocketAddrV4) -> Multiaddr {
-    Multiaddr::empty()
-        .with(Protocol::Ip4(*addr.ip()))
-        .with(Protocol::Tcp(addr.port()))
+fn dial_multiaddr(addr: SocketAddrV4, loopback_only: bool) -> Option<Multiaddr> {
+    let allowed = if loopback_only {
+        *addr.ip() == Ipv4Addr::LOCALHOST
+    } else {
+        fabric_libp2p::ipv4_is_public(*addr.ip())
+    };
+    if !allowed || addr.port() == 0 {
+        return None;
+    }
+    Some(
+        Multiaddr::empty()
+            .with(Protocol::Ip4(*addr.ip()))
+            .with(Protocol::Tcp(addr.port())),
+    )
 }
 
 /// Spawn the opt-in Mainline rendezvous bootstrap loop (TASK-284, AC#1). Builds the strictly-CLIENT
@@ -216,7 +228,9 @@ async fn run_mainline_rendezvous(
                 found.elapsed.as_millis()
             );
             for addr in found.addrs {
-                let ma = dial_multiaddr(addr);
+                let Some(ma) = dial_multiaddr(addr, config.loopback_only) else {
+                    continue;
+                };
                 match handle.dial(ma.clone()).await {
                     Ok(()) => {
                         dialed_any = true;
@@ -251,10 +265,32 @@ mod tests {
     /// AC#13 finding (BEP5 carries no PeerId) made concrete, and the exact shape `SwarmHandle::dial`
     /// accepts for an address-only bootstrap dial.
     #[test]
+    fn security_sec17_public_discovery_must_not_dial_internal_hosts() {
+        for ip in [
+            "127.0.0.1",
+            "10.20.30.40",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+        ] {
+            let addr = SocketAddrV4::new(ip.parse().unwrap(), 80);
+            assert!(
+                dial_multiaddr(addr, false).is_none(),
+                "public DHT produced a dial for {ip}"
+            );
+        }
+    }
+
+    #[test]
     fn discovered_addr_maps_to_a_bare_tcp_dial_multiaddr() {
-        let addr: SocketAddrV4 = "203.0.113.7:14001".parse().unwrap();
-        let ma = dial_multiaddr(addr);
-        assert_eq!(ma.to_string(), "/ip4/203.0.113.7/tcp/14001");
+        let addr: SocketAddrV4 = "1.1.1.1:14001".parse().unwrap();
+        assert!(dial_multiaddr(addr, true).is_none());
+        assert!(dial_multiaddr("127.0.0.1:8080".parse().unwrap(), true).is_some());
+        let ma = dial_multiaddr(addr, false).unwrap();
+        assert_eq!(ma.to_string(), "/ip4/1.1.1.1/tcp/14001");
         // No /p2p/<PeerId> component: BEP5 gives no PeerId, and libp2p learns it from the handshake.
         assert!(
             !ma.iter().any(|p| matches!(p, Protocol::P2p(_))),

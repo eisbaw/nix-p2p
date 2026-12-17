@@ -543,9 +543,29 @@ impl Reader<'_> {
     }
 }
 
+/// A LAN key delegates custom classification only to the authenticated
+/// libp2p identity in this stream. No Nix fingerprint can sign this domain.
+pub fn holdings_certificate_message(peer: PeerId) -> Vec<u8> {
+    [b"nix-p2p/holdings/peer/v1\0".as_slice(), &peer.to_bytes()].concat()
+}
+
+fn certified(peer: PeerId, proof: &[u8; 96], trusted: &[[u8; 32]]) -> bool {
+    let key: &[u8; 32] = proof[..32].try_into().unwrap();
+    if !trusted.contains(key) {
+        return false;
+    }
+    let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(key) else {
+        return false;
+    };
+    let signature = ed25519_dalek::Signature::from_bytes(proof[32..].try_into().unwrap());
+    key.verify_strict(&holdings_certificate_message(peer), &signature)
+        .is_ok()
+}
+
 /// What one remote peer told us it holds.
 #[derive(Debug, Clone)]
 struct PeerState {
+    authenticated: bool,
     generation: u64,
     /// The sender's store was unchanged since the scan its pushed store set reflects.
     store_quiet: bool,
@@ -626,6 +646,24 @@ impl PeerHoldings {
     /// keeps the peer's last accepted set; a sender whose full set is itself over the
     /// ceiling is refused again on every push, at one bounded message per push.
     pub fn apply(&self, peer: PeerId, message: HoldingsMessage) -> u64 {
+        self.apply_inner(peer, message, false)
+    }
+
+    /// The caller obtains peer from the authenticated stream, never the payload.
+    pub fn apply_certified(
+        &self,
+        peer: PeerId,
+        message: HoldingsMessage,
+        proof: &[u8; 96],
+        trusted: &[[u8; 32]],
+    ) -> u64 {
+        if !certified(peer, proof, trusted) {
+            return 0;
+        }
+        self.apply_inner(peer, message, true)
+    }
+
+    fn apply_inner(&self, peer: PeerId, message: HoldingsMessage, authenticated: bool) -> u64 {
         // (ack, the store fingerprints this push newly gained). Computed under the
         // peers lock, notified AFTER it is released, so a slow observer never
         // stalls the holdings receive loop. Every early `return` below is a push
@@ -633,6 +671,12 @@ impl PeerHoldings {
         let (ack, gained) = {
             let mut peers = self.peers.lock().expect("peer holdings poisoned");
             if peers.len() >= MAX_HOLDINGS_PEERS && !peers.contains_key(&peer) {
+                return 0;
+            }
+            if peers
+                .get(&peer)
+                .is_some_and(|s| s.authenticated && !authenticated)
+            {
                 return 0;
             }
             // Bytes retained for every OTHER peer: the aggregate this push competes with.
@@ -663,6 +707,7 @@ impl PeerHoldings {
                     peers.insert(
                         peer,
                         PeerState {
+                            authenticated,
                             generation,
                             store_quiet,
                             store,
@@ -681,6 +726,9 @@ impl PeerHoldings {
                     let Some(state) = peers.get_mut(&peer) else {
                         return 0;
                     };
+                    if state.authenticated != authenticated {
+                        return 0;
+                    }
                     if state.generation != base {
                         return state.generation;
                     }
@@ -762,24 +810,17 @@ impl PeerHoldings {
         peers.get(peer).map(|s| s.custom.contains(item))
     }
 
-    /// Is this path KNOWN CUSTOM from the pushed holdings: at least one peer names it,
-    /// and every peer that names it lists it custom? A peer that never pushed, or one
-    /// whose set does not name the path, has no say. The upstream has no copy of such a
-    /// path, so asking it is a pure round trip that also discloses the custom hash -
-    /// both narinfo and NAR consumers of this rule serve from the LAN only.
+    /// Unsigned positives are routing hints only. An absent custom bit on a
+    /// second copy cannot declassify a trusted producer's private path.
     pub fn known_custom_store(&self, store_hash: &str) -> bool {
         let item = store_fingerprint(store_hash);
-        let peers = self.peers.lock().expect("peer holdings poisoned");
-        let mut any_holder = false;
-        for state in peers.values() {
-            if state.store.contains(item) {
-                any_holder = true;
-                if !state.custom.contains(item) {
-                    return false;
-                }
-            }
-        }
-        any_holder
+        self.peers
+            .lock()
+            .expect("peer holdings poisoned")
+            .values()
+            .any(|state| {
+                state.authenticated && state.store.contains(item) && state.custom.contains(item)
+            })
     }
 
     /// `None`: `peer` never pushed holdings.
@@ -921,7 +962,7 @@ impl HoldingsPublisher {
             store_quiet: self.current.store_quiet,
             store: HoldingsSet::build(self.encoding, &self.current.store),
             nar: HoldingsSet::build(self.encoding, &self.current.nar),
-            custom: HoldingsSet::build(self.encoding, &self.current.custom),
+            custom: HoldingsSet::build(HoldingsEncoding::Exact, &self.current.custom),
         }
     }
 
@@ -1034,6 +1075,9 @@ enum GainedStore {
 /// re-fetches); under-reporting is not, so a first push reports the WHOLE new set
 /// and a Bloom replacement reports "unknown".
 fn gained_by_full(old: Option<&HoldingsSet>, new: &HoldingsSet) -> GainedStore {
+    if old == Some(new) {
+        return GainedStore::Items(Vec::new());
+    }
     let HoldingsSet::Exact(new_items) = new else {
         return GainedStore::Unknown;
     };
@@ -1073,6 +1117,8 @@ pub use crate::swarm::abort::AbortOnDropHandle as LanHoldingsTask;
 struct PushTarget {
     connection: ConnectionId,
     acked: u64,
+    retry_after: Instant,
+    startup_retry_used: bool,
     last_push: Instant,
     in_flight: bool,
 }
@@ -1102,6 +1148,7 @@ async fn push_once(
     connection: ConnectionId,
     protocol: StreamProtocol,
     bytes: Vec<u8>,
+    certificate: Option<[u8; 96]>,
 ) -> Result<u64, PushError> {
     let exchange = async {
         let mut stream = control
@@ -1112,6 +1159,9 @@ async fn push_once(
                 other => PushError::Failed(other.to_string()),
             })?;
         let io = |e: std::io::Error| PushError::Failed(e.to_string());
+        if let Some(proof) = certificate {
+            stream.write_all(&proof).await.map_err(io)?;
+        }
         stream
             .write_all(&(bytes.len() as u32).to_be_bytes())
             .await
@@ -1142,7 +1192,21 @@ impl SwarmHandle {
         &self,
         source: Option<(HoldingsEncoding, Arc<dyn HoldingsSource>)>,
     ) -> Result<LanHoldingsTask, String> {
+        self.run_certified_lan_holdings(source, None, Vec::new())
+    }
+
+    /// Signing publishers send a fixed-size peer certificate before each frame.
+    /// Unsigned v2/v3 streams remain available for keyless routing.
+    pub fn run_certified_lan_holdings(
+        &self,
+        source: Option<(HoldingsEncoding, Arc<dyn HoldingsSource>)>,
+        certificate: Option<[u8; 96]>,
+        trusted: Vec<[u8; 32]>,
+    ) -> Result<LanHoldingsTask, String> {
         let protocol = self.lan_holdings_protocol()?;
+        let signed = StreamProtocol::try_from_owned(format!("{protocol}/certified/1"))
+            .map_err(|e| e.to_string())?;
+        let trusted = Arc::new(trusted);
         // The pre-store_quiet stream is still accepted: a legacy peer's pushes keep its
         // positive routing alive here, and decode gives them store_quiet=false, so an
         // old peer is never trusted for absence (the ask still runs).
@@ -1156,7 +1220,21 @@ impl SwarmHandle {
                 .metadata_control()
                 .accept(legacy)
                 .map_err(|e| e.to_string())?;
-            futures::stream::select(current, old).fuse().boxed()
+            let auth = self
+                .metadata_control()
+                .accept(signed.clone())
+                .map_err(|e| e.to_string())?;
+            futures::stream::select(
+                futures::stream::select(current, old).map(|s| (false, s)),
+                auth.map(|s| (true, s)),
+            )
+            .fuse()
+            .boxed()
+        };
+        let protocol = if certificate.is_some() {
+            signed
+        } else {
+            protocol
         };
         let handle = self.clone();
         let slots = Arc::new(Semaphore::new(4));
@@ -1165,7 +1243,6 @@ impl SwarmHandle {
                 .as_ref()
                 .map(|(encoding, _)| HoldingsPublisher::new(*encoding));
             let mut targets: HashMap<PeerId, PushTarget> = HashMap::new();
-            let mut unsupported: HashMap<PeerId, Instant> = HashMap::new();
             let mut receives = tokio::task::JoinSet::new();
             let mut pushes = tokio::task::JoinSet::new();
             let mut tick = tokio::time::interval(PUSH_TICK);
@@ -1174,37 +1251,49 @@ impl SwarmHandle {
                 tokio::select! {
                     Some(_) = receives.join_next(), if !receives.is_empty() => {}
                     Some(done) = pushes.join_next(), if !pushes.is_empty() => {
-                        let Ok((peer, connection, sent, result)) = done else { continue };
+                        let Ok((peer, connection, sent, generation_sent, result)) = done else { continue };
                         let Some(target) = targets.get_mut(&peer) else { continue };
                         if target.connection != connection { continue; }
                         target.in_flight = false;
                         match result {
                             Ok(ack) => {
                                 tracing::debug!(%peer, sent, ack, "LAN holdings pushed");
-                                target.acked = ack;
+                                target.acked = if ack == generation_sent { ack } else { 0 };
+                                if target.acked == 0 {target.retry_after = Instant::now()+KEEPALIVE;}
                             }
                             Err(PushError::Unsupported) => {
                                 tracing::info!(%peer, "LAN peer does not speak the holdings protocol");
-                                unsupported.insert(peer, Instant::now() + UNSUPPORTED_RETRY);
-                                targets.remove(&peer);
+                                // The remote can finish its bootstrap handshake before
+                                // registering the receive loop. Retry once during startup.
+                                let delay = if target.startup_retry_used { UNSUPPORTED_RETRY }
+                                    else { Duration::from_secs(2) };
+                                target.startup_retry_used = true;
+                                target.retry_after = Instant::now() + delay;
                             }
                             Err(PushError::Failed(why)) => {
                                 tracing::debug!(%peer, %why, "LAN holdings push failed; will retry");
                                 target.acked = 0;
+                                target.retry_after = Instant::now()+KEEPALIVE;
                             }
                         }
                     }
                     item = incoming.next() => {
-                        let Some((peer, connection, mut stream)) = item else { break };
+                        let Some((signed_frame,(peer, connection, mut stream))) = item else { break };
                         if !handle.metadata_connection_permitted(peer, connection) { continue; }
                         let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
                         let holdings = handle.lan_holdings().clone();
+                        let trusted = trusted.clone();
                         receives.spawn(async move {
-                            let _permit = permit;
                             let exchange = async {
+                                let mut proof = [0;96];
+                                if signed_frame {
+                                    stream.read_exact(&mut proof).await.map_err(|e|e.to_string())?;
+                                }
                                 let message = read_message(&mut stream).await?;
                                 let generation = message.generation();
-                                let ack = holdings.apply(peer, message);
+                                let (ack, _permit) = tokio::task::spawn_blocking(move || {
+                                    (holdings.apply_inner(peer, message, signed_frame && certified(peer,&proof,&trusted)),permit)
+                                }).await.map_err(|e|e.to_string())?;
                                 tracing::debug!(%peer, generation, ack, "LAN holdings received");
                                 stream.write_all(&ack.to_be_bytes()).await.map_err(|e| e.to_string())?;
                                 stream.close().await.map_err(|e| e.to_string())
@@ -1237,26 +1326,26 @@ impl SwarmHandle {
                             );
                         }
                         let now = Instant::now();
-                        unsupported.retain(|_, until| *until > now);
                         for (peer, connection) in connected {
-                            if unsupported.contains_key(&peer) { continue; }
                             let target = targets.entry(peer).or_insert(PushTarget {
                                 connection,
                                 acked: 0,
-                                last_push: now,
+                                retry_after: now, startup_retry_used: false, last_push: now,
                                 in_flight: false,
                             });
                             if target.connection != connection {
                                 // A new connection: the receiver may have restarted.
-                                *target = PushTarget { connection, acked: 0, last_push: now, in_flight: false };
+                                *target = PushTarget { connection, acked: 0, retry_after: now, startup_retry_used: false, last_push: now, in_flight: false };
                             }
-                            if target.in_flight { continue; }
+                            if target.in_flight || now < target.retry_after { continue; }
+                            if pushes.len() >= 4 {break;}
                             let message = match publisher.message_for(target.acked) {
                                 Some(message) => message,
                                 None if now.duration_since(target.last_push) >= KEEPALIVE => publisher.keepalive(),
                                 None => continue,
                             };
                             let bytes = message.encode();
+                            let generation_sent=message.generation();
                             let sent = bytes.len();
                             if matches!(message, HoldingsMessage::Full { .. }) {
                                 tracing::info!(%peer, bytes = sent, generation = message.generation(), "LAN holdings full set pushed");
@@ -1266,7 +1355,7 @@ impl SwarmHandle {
                             let control = handle.metadata_control();
                             let protocol = protocol.clone();
                             pushes.spawn(async move {
-                                (peer, connection, sent, push_once(control, peer, connection, protocol, bytes).await)
+                                (peer, connection, sent, generation_sent, push_once(control, peer, connection, protocol, bytes,certificate).await)
                             });
                         }
                     }
@@ -1621,6 +1710,30 @@ mod tests {
     /// TASK-341: the custom bit follows full sets and deltas; a peer that never pushed
     /// answers `None` (the caller treats it as custom).
     #[test]
+    fn prop_security_sec03_replayed_bloom_is_idempotent() {
+        use proptest::prelude::*;
+        prop_runner()
+            .run(&(1usize..64, 1usize..16), |(items, repeats)| {
+                let observer = Arc::new(RecordingObserver::default());
+                let receiver = PeerHoldings::default();
+                receiver.set_store_gain_observer(observer.clone());
+                let peer = PeerId::random();
+                let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+                publisher.update(holdings(0..items as u64));
+                let bytes = publisher.full().encode();
+                for _ in 0..=repeats {
+                    receiver.apply(peer, HoldingsMessage::decode(&bytes).unwrap());
+                }
+                prop_assert_eq!(
+                    observer.unknown.load(std::sync::atomic::Ordering::Relaxed),
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn custom_bit_follows_full_and_delta() {
         let peer = PeerId::random();
         let receiver = PeerHoldings::default();
@@ -1642,24 +1755,21 @@ mod tests {
         assert_eq!(receiver.may_be_custom(&peer, LATER), Some(false));
     }
 
-    /// Known custom from holdings: every pushed set that NAMES the path lists it custom.
-    /// One holder saying public (its copy is upstream-signed) vetoes, a path no set names
-    /// is unknown, and a peer that never pushed has no say.
     #[test]
-    fn known_custom_requires_every_naming_holder_to_say_custom() {
+    fn only_a_certified_holder_can_classify_custom() {
         let receiver = PeerHoldings::default();
         let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
         let mut custom_holder = local(&[HELD]);
         custom_holder.custom.insert(store_fingerprint(HELD));
         publisher.update(custom_holder);
         receiver.apply(PeerId::random(), publisher.full());
+        assert!(!receiver.known_custom_store(HELD));
+        receiver.apply_inner(PeerId::random(), publisher.full(), true);
         assert!(receiver.known_custom_store(HELD));
-        assert!(!receiver.known_custom_store(LATER), "no set names it");
-        // A second holder with an upstream-signed (public) copy vetoes.
-        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        assert!(!receiver.known_custom_store(LATER));
         publisher.update(local(&[HELD]));
         receiver.apply(PeerId::random(), publisher.full());
-        assert!(!receiver.known_custom_store(HELD));
+        assert!(receiver.known_custom_store(HELD));
         // The never-pushed peer (None) has no say: the custom holder alone still counts.
         assert_eq!(receiver.may_be_custom(&PeerId::random(), HELD), None);
     }
@@ -1758,6 +1868,82 @@ mod tests {
         receiver.apply(peer, decoded);
         assert_eq!(receiver.store_quiet(&peer), Some(false));
         assert_eq!(receiver.may_hold_store(&peer, HELD), Some(true));
+    }
+
+    #[tokio::test]
+    async fn security_sec10_zero_ack_must_back_off_full_snapshots() {
+        let publisher = node(201, true);
+        let consumer = node(202, true);
+        publisher
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = publisher.handle.listen_addrs().await.remove(0);
+        let source = Arc::new(FixedSource(Mutex::new(holdings(0..128))));
+        let protocol = consumer.handle.lan_holdings_protocol().unwrap();
+        let mut incoming = consumer.handle.metadata_control().accept(protocol).unwrap();
+        let _push = publisher
+            .handle
+            .run_lan_holdings(Some((HoldingsEncoding::Exact, source)))
+            .unwrap();
+        consumer.handle.dial(address).await.unwrap();
+
+        // Start measuring only once a full snapshot has actually arrived.
+        let mut copies = 0;
+        let mut deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let Ok(item) = tokio::time::timeout_at(deadline, incoming.next()).await else {
+                break;
+            };
+            let (_, _, mut stream) = item.expect("holdings receiver closed");
+            let message = tokio::time::timeout(PUSH_TIMEOUT, read_message(&mut stream))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(message, HoldingsMessage::Full { .. }));
+            if copies == 0 {
+                deadline = tokio::time::Instant::now() + PUSH_TICK * 6;
+            }
+            copies += 1;
+            stream.write_all(&0u64.to_be_bytes()).await.unwrap();
+            stream.close().await.unwrap();
+        }
+        assert!(copies > 0, "missing initial snapshot");
+        assert!(
+            copies <= 3,
+            "{copies} full copies in six ticks despite repeated refusals"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_consumer_can_install_holdings_after_its_bootstrap_connection() {
+        let publisher = node(191, true);
+        let consumer = node(192, true);
+        publisher
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = publisher.handle.listen_addrs().await.remove(0);
+        let source = Arc::new(FixedSource(Mutex::new(LocalHoldings::default())));
+        let _push = publisher
+            .handle
+            .run_lan_holdings(Some((HoldingsEncoding::Exact, source)))
+            .unwrap();
+        consumer.handle.dial(address).await.unwrap();
+        wait_until(|| !publisher.handle.lan_connected_peers().is_empty()).await;
+        // The builder connects before the daemon installs the receive loop.
+        tokio::time::sleep(PUSH_TICK * 4).await;
+        let _accept = consumer.handle.run_lan_holdings(None).unwrap();
+        wait_until(|| {
+            consumer
+                .handle
+                .lan_holdings()
+                .generation(&publisher.peer_id)
+                .is_some()
+        })
+        .await;
     }
 
     /// Two LAN-confined lan-share nodes: the publisher's full set and then its delta reach
@@ -2118,10 +2304,10 @@ mod tests {
             ),
             (
                 HoldingsEncoding::Bloom,
-                29 + 2 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8 + 8,
-                2 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8 + 8,
-                29 + 3 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8,
-                3 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8,
+                28 + 2 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8,
+                2 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8,
+                28 + 2 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8 + N * 8,
+                2 * (N * BLOOM_BITS_PER_ITEM).div_ceil(64) * 8 + N * 8,
             ),
         ] {
             let receiver = PeerHoldings::default();
@@ -2388,7 +2574,7 @@ mod tests {
                             let decoded = HoldingsMessage::decode(&msg.encode())
                                 .map_err(|e| TestCaseError::fail(format!("decode full: {e}")))?;
                             prop_assert_eq!(&decoded, &msg);
-                            let ack = receiver.apply(peer_id, decoded);
+                            let ack = receiver.apply_inner(peer_id, decoded, true);
                             prop_assert_eq!(ack, generation);
                             model.insert(
                                 peer_id,
@@ -2453,7 +2639,7 @@ mod tests {
                             let decoded = HoldingsMessage::decode(&msg.encode())
                                 .map_err(|e| TestCaseError::fail(format!("decode delta: {e}")))?;
                             prop_assert_eq!(&decoded, &msg);
-                            let ack = receiver.apply(peer_id, decoded);
+                            let ack = receiver.apply_inner(peer_id, decoded, true);
 
                             match model.get_mut(&peer_id) {
                                 None => {
@@ -2591,42 +2777,17 @@ mod tests {
                         }
                     }
 
-                    // known_custom_store: >=1 peer names it AND every naming peer lists it custom.
-                    let all_exact = model
-                        .values()
-                        .all(|m| m.encoding == HoldingsEncoding::Exact);
                     for store_hash in PROP_STORES {
                         let sfp = store_fingerprint(store_hash);
-                        let any_naming = model
-                            .keys()
-                            .any(|p| receiver.may_hold_store(p, store_hash) == Some(true));
-                        let every_naming_custom = model.keys().all(|p| {
-                            receiver.may_hold_store(p, store_hash) != Some(true)
-                                || receiver.may_be_custom(p, store_hash) == Some(true)
+                        let expected = model.iter().any(|(peer, m)| {
+                            if m.encoding == HoldingsEncoding::Exact {
+                                m.store.contains(&sfp) && m.custom.contains(&sfp)
+                            } else {
+                                receiver.may_hold_store(peer, store_hash) == Some(true)
+                                    && receiver.may_be_custom(peer, store_hash) == Some(true)
+                            }
                         });
-                        prop_assert_eq!(
-                            receiver.known_custom_store(store_hash),
-                            any_naming && every_naming_custom
-                        );
-                        // One Exact public holder always vetoes known_custom_store.
-                        let exact_public_veto = model.values().any(|m| {
-                            m.encoding == HoldingsEncoding::Exact
-                                && m.store.contains(&sfp)
-                                && !m.custom.contains(&sfp)
-                        });
-                        if exact_public_veto {
-                            prop_assert!(!receiver.known_custom_store(store_hash));
-                        }
-                        if all_exact {
-                            let model_any = model.values().any(|m| m.store.contains(&sfp));
-                            let model_all_custom = model
-                                .values()
-                                .all(|m| !m.store.contains(&sfp) || m.custom.contains(&sfp));
-                            prop_assert_eq!(
-                                receiver.known_custom_store(store_hash),
-                                model_any && model_all_custom
-                            );
-                        }
+                        prop_assert_eq!(receiver.known_custom_store(store_hash), expected);
                     }
                 }
                 Ok(())
@@ -3287,6 +3448,29 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    // A replay of an identical store filter carries no new membership information.
+    // Scope: one legal word, arbitrary bits and every supported probe count.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn proof_security_sec03_identical_bloom_has_no_gain() {
+        let hashes: u8 = kani::any();
+        kani::assume((1..=32).contains(&hashes));
+        let word: u64 = kani::any();
+        let old = HoldingsSet::Bloom {
+            hashes,
+            words: vec![word],
+        };
+        let new = HoldingsSet::Bloom {
+            hashes,
+            words: vec![word],
+        };
+        let gain = gained_by_full(Some(&old), &new);
+        assert!(
+            matches!(gain, GainedStore::Items(items) if items.is_empty()),
+            "an identical Bloom filter must not invalidate cached absences"
+        );
+    }
 
     #[kani::proof]
     fn proof_bloom_sizing_and_bit_location_safe() {

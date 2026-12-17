@@ -248,7 +248,27 @@ impl FloorStore {
         let Some(path) = &self.path else {
             return;
         };
-        match persist::save_floors(path, &self.inner.export_floors()) {
+        // Preserve signed active bytes verbatim. A same-sequence tombstone
+        // after the active row retains only the replay floor beyond its TTL.
+        // On reload the first row wins ties while both extend the guard.
+        let mut floors = self.inner.export_floors();
+        let guards: Vec<_> = floors
+            .iter()
+            .filter_map(|(key, provider, floor)| {
+                let (sequence, expiry) = floor_seq_and_expiry(floor);
+                let until = *self.guard_until.get(&(*key, *provider))?;
+                (until > expiry).then_some((
+                    *key,
+                    *provider,
+                    SlotFloor::Withdrawn {
+                        sequence,
+                        expiry: until,
+                    },
+                ))
+            })
+            .collect();
+        floors.extend(guards);
+        match persist::save_floors(path, &floors) {
             Ok(()) => self.persist_failures = 0,
             Err(why) => {
                 self.persist_failures += 1;
@@ -500,6 +520,27 @@ mod tests {
             1,
             "a refresh updates, never grows"
         );
+    }
+
+    #[test]
+    fn security_sec07_restart_preserves_longest_replay_guard() {
+        let path = std::env::temp_dir().join(format!("floor-{}", PeerId::random()));
+        let sk = signer(6);
+        let peer = peer_of(&sk);
+        let mut store = FloorStore::durable_at(path.clone(), 4, 0);
+        let old = || signed_provide(&sk, 0, 1, 600);
+        assert!(store.admit(peer, old(), 0).is_some());
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 0, 2, 60), 1)
+                .is_some()
+        );
+        assert!(store.admit(peer, old(), 90).is_none());
+        drop(store);
+        let mut restarted = FloorStore::durable_at(path.clone(), 4, 90);
+        let replayed = restarted.admit(peer, old(), 90).is_some();
+        std::fs::remove_file(path).unwrap();
+        assert!(!replayed, "restart resurrected superseded sequence 1");
     }
 
     #[test]

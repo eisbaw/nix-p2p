@@ -5366,6 +5366,26 @@ mod tests {
     /// bug this guards against.
     #[tokio::test]
     async fn a_busy_declined_store_path_serve_performs_zero_filesystem_production() {
+        // /proc/self/io includes all test threads, including unrelated disk cache
+        // tests. Isolate this request while still measuring every worker it uses.
+        const CHILD: &str = "FABRIC_LIBP2P_BUSY_SERVE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "nar::tests::a_busy_declined_store_path_serve_performs_zero_filesystem_production",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "isolated serve check failed: {stdout} {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
         let _guard = DUMP_COUNTER_LOCK.lock().await;
         let (root, nar) = small_store_tree();
         let content = Blake3Digest::from_raw_nar(&nar);

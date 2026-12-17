@@ -385,7 +385,7 @@ impl NarSource for PeerFabricNarSource {
         // below only fires on failure, so a clean success would otherwise leave discovery
         // unobserved). `records` is non-empty here (a `Found` with an empty vec never occurs).
         eprintln!(
-            "daemon: discovered {} provider record(s) for {content_key} via kad",
+            "daemon: discovered {} provider record(s) for requested NAR via kad",
             records.len()
         );
 

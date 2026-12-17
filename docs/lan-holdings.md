@@ -59,6 +59,20 @@ whole mpv closure (182 paths) served 31-62 of them.
 
 ## Protocol
 
+Signing peers use `/nix-p2p/<scope>/lan-holdings/3/certified/1`.
+Each stream starts with the 32-byte LAN public key and its 64-byte Ed25519
+signature over `nix-p2p/holdings/peer/v1`, a zero byte and the binary libp2p
+PeerId. The receiver checks the identity of the authenticated connection and
+its configured LAN keys. The certificate delegates classification to that
+identity for as long as the key remains trusted. The normal framed v3 message
+follows. Only a trusted producer can suppress upstream queries. Any such
+producer listing the path as custom takes precedence over keyless copies.
+
+Upgrade the pool together before relying on custom hash privacy. Older nodes
+cannot receive certified pushes. Unsigned v2 and v3 snapshots provide routing
+hints only. Until the first trusted push arrives the receiver cannot infer
+privacy from holdings. A compromised trusted signer can suppress fallback.
+
 `/nix-p2p/<scope>/lan-holdings/3` (version 3 added the `store_quiet` freshness bit;
 version 2 added the custom set, TASK-341), installed only on a LAN-confined node and
 accepted only on a LAN-provenance connection (the same gate as the LAN metadata
@@ -77,17 +91,17 @@ Mixed versions: the receive side still accepts `/lan-holdings/2`, and a version 
 message (no quiet byte) decodes with `store_quiet` false, so a legacy peer's sets are
 used for positive routing but never trusted for absence — the ask still runs. A
 version 3 sender gets `Unsupported` from an old receiver and is retried as any peer
-that does not speak the protocol (60 s); the old receiver keeps working with its own
+that does not speak the protocol (one retry after 2 s during startup, then every 60 s); the old receiver keeps working with its own
 logic until it upgrades.
 
 Items are 64-bit fingerprints, `blake3(domain || item)[..8]` with domain `s` for
 the 32-character store hash and `n` for the 32 raw NarHash bytes. The custom set
 holds the store fingerprints of held paths whose narinfo carries no upstream signature
-(below); a Bloom false positive there only makes a public path look custom. The publisher
+(below). Publishers encode custom fingerprints exactly even in Bloom mode. The publisher
 diffs its servable set every 200 ms, sends a delta to a peer whose ack is within
 the last 64 generations and a full set otherwise (new connection, restarted
 receiver, Bloom filter stale after churn), and probes in-sync peers every 10 s
-with an empty delta. A receiver drops a peer's holdings when it is no longer
+with an empty delta. At most four pushes run concurrently. A failed exchange or mismatched acknowledgement delays resynchronization by 10 seconds. A receiver drops a peer's holdings when it is no longer
 LAN-connected. Code: `fabric-libp2p/src/holdings.rs` (pure encodings, publisher
 and receiver state, then the stream IO).
 
@@ -115,7 +129,7 @@ claims a custom path.
 A receiver bounds what it retains: one peer's stored sets at
 `MAX_HOLDINGS_BYTES_PER_PEER` (4 MiB: sized for a desktop store of ~150k servable
 paths across all three sets — 150k `store` x 8 B = 1.2 MB, plus up to 150k `nar`
-and up to 150k `custom` = 3.6 MB Exact, or ~549 KiB Bloom — with headroom) and all
+and up to 150k `custom` = 3.6 MB Exact, or ~1.50 MiB Bloom — with headroom) and all
 peers together at `MAX_HOLDINGS_BYTES_TOTAL` (256 MiB at 64 peers). A push whose
 stored result would pass a ceiling is refused whole — nothing is applied and the
 ack is 0, the sender's existing "resend a full set" signal — so a peer cannot grow
@@ -253,7 +267,7 @@ VM tournament comparison are in `evidence/task-335/` and the TASK-335 notes. The
 default is **exact**: probes cost the same, a Bloom false positive on the raw-serve
 path costs a failed peer fetch plus a Nix retry, and even at 150k servable paths an
 exact full snapshot is 2.40 MB (3.60 MB if all 150k are custom) once per connection
-while steady-state deltas stay ~100 B (Bloom is 375 KiB / 563 KiB at 150k). The
+while steady-state deltas stay ~100 B (Bloom is 375 kB / 1.58 MB at 150k). The
 knob (`--lan-holdings-encoding exact|bloom`, NixOS
 `services.nix-p2p.libp2p.lanHoldingsEncoding`).
 

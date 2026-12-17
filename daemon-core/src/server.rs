@@ -105,6 +105,45 @@ pub struct App {
 /// next to it and the two must not be separated.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The public HTTP endpoint. The admin interface always uses TCP.
+pub enum HttpListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+impl From<TcpListener> for HttpListener {
+    fn from(listener: TcpListener) -> Self {
+        Self::Tcp(listener)
+    }
+}
+
+/// Descriptor exhaustion and transient connection errors must not terminate
+/// either HTTP service. Back off to avoid spinning until capacity returns.
+pub(crate) async fn accept_client<T, F: Future<Output = std::io::Result<T>>>(
+    accept: impl Fn() -> F,
+) -> std::io::Result<T> {
+    loop {
+        match accept().await {
+            Err(err)
+                if matches!(
+                    rustix::io::Errno::from_io_error(&err),
+                    Some(
+                        rustix::io::Errno::MFILE
+                            | rustix::io::Errno::NFILE
+                            | rustix::io::Errno::CONNABORTED
+                            | rustix::io::Errno::NOBUFS
+                            | rustix::io::Errno::NOMEM
+                    )
+                ) =>
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Serve on an already-bound listener until it errors. Binding is the caller's
 /// job so tests can grab an OS-assigned port (`127.0.0.1:0`) and read it back.
 pub async fn serve(
@@ -112,17 +151,61 @@ pub async fn serve(
     app: Arc<App>,
     supervisor: TaskSupervisorHandle,
 ) -> std::io::Result<()> {
+    serve_with_diagnostics(listener.into(), app, supervisor, false).await
+}
+
+pub(crate) async fn serve_with_diagnostics(
+    listener: HttpListener,
+    app: Arc<App>,
+    supervisor: TaskSupervisorHandle,
+    diagnostics: bool,
+) -> std::io::Result<()> {
+    match listener {
+        HttpListener::Tcp(listener) => {
+            serve_connections(
+                || async {
+                    let (stream, _) = listener.accept().await?;
+                    // Avoid a delayed ACK stall between headers and the first body bytes.
+                    let _ = stream.set_nodelay(true);
+                    Ok(stream)
+                },
+                app,
+                supervisor,
+                diagnostics,
+            )
+            .await
+        }
+        #[cfg(unix)]
+        HttpListener::Unix(listener) => {
+            serve_connections(
+                || async { listener.accept().await.map(|(stream, _)| stream) },
+                app,
+                supervisor,
+                diagnostics,
+            )
+            .await
+        }
+    }
+}
+
+async fn serve_connections<S, F>(
+    accept: impl Fn() -> F,
+    app: Arc<App>,
+    supervisor: TaskSupervisorHandle,
+    diagnostics: bool,
+) -> std::io::Result<()>
+where
+    F: Future<Output = std::io::Result<S>>,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     loop {
-        let (stream, _peer) = listener.accept().await?;
-        // Nagle + the client's delayed ACK stalled every streamed response (headers, then
-        // body) by ~40 ms, once per NAR and closure level (lan-overhead, 2026-12-04).
-        let _ = stream.set_nodelay(true);
+        let stream = accept_client(&accept).await?;
         let io = TokioIo::new(stream);
         let app = Arc::clone(&app);
         let registration = supervisor.spawn("http-connection", async move {
             let service = service_fn(move |req| {
                 let app = Arc::clone(&app);
-                async move { Ok::<_, Infallible>(handle(req, app).await) }
+                async move { Ok::<_, Infallible>(handle(req, app, diagnostics).await) }
             });
             // The header-read bound: without a Timer hyper ignores it, and a
             // stalled head would hold this slot forever (shedding every NEW
@@ -185,7 +268,7 @@ fn classify(path: &str) -> Route {
     }
 }
 
-async fn handle(req: Request<Incoming>, app: Arc<App>) -> Response<NarBody> {
+async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Response<NarBody> {
     let method = req.method().clone();
     if method != Method::GET && method != Method::HEAD {
         return text_status(StatusCode::METHOD_NOT_ALLOWED, "only GET/HEAD");
@@ -331,7 +414,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>) -> Response<NarBody> {
                 &app.upstream_label,
                 &nar_token,
                 started,
-                stdout_substitution_sink(),
+                stdout_substitution_sink(diagnostics),
             )
         }
         Route::Other => forward(app.passthrough.get_within(&path, hop_budget).await, is_head),
@@ -437,21 +520,18 @@ async fn respond_narinfo(
     // `learn` also correlates the signed StorePath to the EXACT `<requested>.narinfo` key,
     // so a response for a DIFFERENT path than the one requested appends nothing.
     match public_allowlist.learn(requested, &bytes) {
-        crate::public_allowlist::LearnOutcome::Appended { nar_hash, nar_size } => {
-            println!("daemon: public-allowlist appended narhash={nar_hash} nar_size={nar_size}");
+        crate::public_allowlist::LearnOutcome::Appended { nar_size, .. } => {
+            println!("daemon: public-allowlist appended nar_size={nar_size}");
         }
-        crate::public_allowlist::LearnOutcome::PersistFailed(err) => {
-            // Fail-verbose: the entry was NOT admitted (disk and memory agree), so a
-            // later request simply re-verifies. Surface it rather than degrade silently.
-            eprintln!("daemon: public-allowlist append failed (not admitted): {err}");
+        crate::public_allowlist::LearnOutcome::PersistFailed(_) => {
+            eprintln!(
+                "daemon: public-allowlist could not save a signer grant. Previously saved grants remain valid."
+            );
         }
-        crate::public_allowlist::LearnOutcome::RequestMismatch { requested, signed } => {
+        crate::public_allowlist::LearnOutcome::RequestMismatch { .. } => {
             // A response whose signed StorePath does not match the requested key: never
             // learned. Surface it - it is either a misrouted cache or a hostile upstream.
-            eprintln!(
-                "daemon: public-allowlist ignored a mis-correlated narinfo \
-                 (requested {requested}, signed {signed})"
-            );
+            eprintln!("daemon: public-allowlist ignored a mis-correlated narinfo");
         }
         // AlreadyPresent (idempotent duplicate) and Rejected (not proven public - the
         // common case for a non-cache upstream or an unsigned path) are normal and silent.
@@ -613,26 +693,41 @@ type SubstitutionSink = Arc<dyn Fn(&str, &str, &SubstitutionOutcome) + Send + Sy
 ///   * an ABORT prints a DISTINCT `daemon: substitution-aborted ...` line on
 ///     stderr carrying the PARTIAL drained count - fail-verbose, and never the
 ///     `substituted` token, so nothing mistakes it for a full substitution.
-fn stdout_substitution_sink() -> SubstitutionSink {
+fn stdout_substitution_sink(diagnostics: bool) -> SubstitutionSink {
     Arc::new(
-        |source: &str, nar_token: &str, outcome: &SubstitutionOutcome| match outcome {
-            SubstitutionOutcome::Complete { bytes, duration } => {
-                println!(
-                    "daemon: substituted path=/nar/{nar_token} source={source} \
+        move |source: &str, nar_token: &str, outcome: &SubstitutionOutcome| {
+            let nar_token = if diagnostics { nar_token } else { "redacted" };
+            let source = if diagnostics {
+                source
+            } else if source == "peer" || source.starts_with("peer:") {
+                "peer"
+            } else {
+                "upstream"
+            };
+            match outcome {
+                SubstitutionOutcome::Complete { bytes, duration } => {
+                    println!(
+                        "daemon: substituted path=/nar/{nar_token} source={source} \
                      bytes={bytes} duration_ms={}",
-                    duration.as_millis()
-                );
-            }
-            SubstitutionOutcome::Aborted {
-                bytes,
-                duration,
-                reason,
-            } => {
-                eprintln!(
-                    "daemon: substitution-aborted path=/nar/{nar_token} source={source} \
+                        duration.as_millis()
+                    );
+                }
+                SubstitutionOutcome::Aborted {
+                    bytes,
+                    duration,
+                    reason,
+                } => {
+                    let reason = if diagnostics {
+                        reason.as_str()
+                    } else {
+                        "stream-aborted"
+                    };
+                    eprintln!(
+                        "daemon: substitution-aborted path=/nar/{nar_token} source={source} \
                      bytes={bytes} duration_ms={} reason={reason}",
-                    duration.as_millis()
-                );
+                        duration.as_millis()
+                    );
+                }
             }
         },
     )
@@ -940,7 +1035,13 @@ fn must_fail_closed(headers: &HeaderMap) -> bool {
 /// Preserve transport failure as a gateway error, not a cache miss.
 /// Trying another substituter depends on the Nix client version and fallback policy.
 fn gateway_error(err: &SourceError) -> Response<NarBody> {
-    eprintln!("daemon: {err}");
+    // Source errors can carry request URLs and peer-supplied strings.
+    let reason = match err {
+        SourceError::Unreachable(_) => "upstream unreachable",
+        SourceError::TooLarge { .. } => "upstream size exceeds bound",
+        SourceError::Upstream(_) => "upstream error",
+    };
+    eprintln!("daemon: {reason}");
     text_status(StatusCode::BAD_GATEWAY, "upstream unavailable")
 }
 
@@ -958,6 +1059,51 @@ fn text_status(status: StatusCode, message: &str) -> Response<NarBody> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_sec14_default_substitution_logs_hide_raw_nar_hash() {
+        // Capture the real print macros in a child, isolated from parallel tests.
+        const CHILD: &str = "DAEMON_CORE_SUBSTITUTION_LOG_TEST_CHILD";
+        let hash = "1i2wdg3ps36qw4g0nkkl9kwd52grg5kkyb1dyrl56cy99938pgpg";
+        if std::env::var_os(CHILD).is_some() {
+            let sink = stdout_substitution_sink(false);
+            let token = format!("{hash}.nar");
+            sink(
+                "peer",
+                &token,
+                &SubstitutionOutcome::Complete {
+                    bytes: 42,
+                    duration: Duration::ZERO,
+                },
+            );
+            sink(
+                "peer",
+                &token,
+                &SubstitutionOutcome::Aborted {
+                    bytes: 20,
+                    duration: Duration::ZERO,
+                    reason: "disconnect".into(),
+                },
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "security_sec14_default_substitution_logs_hide_raw_nar_hash",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains("daemon: substituted") && stderr.contains("substitution-aborted"));
+        assert!(
+            !stdout.contains(hash) && !stderr.contains(hash),
+            "raw NarHash in default logs"
+        );
+    }
 
     #[test]
     fn classify_covers_the_cache_api() {

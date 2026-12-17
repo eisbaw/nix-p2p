@@ -62,7 +62,7 @@ let
   # ordering does not depend on the advertised nix-cache-info Priority.
   daemonSubstituter = "http://127.0.0.1:${toString cfg.port}?priority=10";
   # The upstream doubles as the direct fallback: when the daemon is down, Nix
-  # skips it (connection refused) and substitutes here instead. Without this an
+  # skips it (proxy closes the connection) and substitutes here instead. Without this an
   # additive-invariant boot would have nowhere to fall back to.
   fallbackSubstituter = "${cfg.upstream}?priority=50";
   # EXCEPT when the upstream IS cache.nixos.org (exact HOST match, any scheme or
@@ -77,6 +77,27 @@ let
     builtins.match "https?://cache[.]nixos[.]org([/?#].*)?" cfg.upstream != null;
   upstreamRelayUrl = "http://127.0.0.1:${toString cfg.upstreamRelay.port}";
   daemonUpstream = if cfg.upstreamRelay.enable then upstreamRelayUrl else cfg.upstream;
+  # Reserve both addresses independently of the workers. Activating a proxy
+  # must never start a stopped worker. A missing backend closes the request.
+  httpSocket = port: {
+    wantedBy = [ "sockets.target" ];
+    listenStreams = [ "127.0.0.1:${toString port}" ];
+    socketConfig.NoDelay = true;
+  };
+  backendPath = name: "/run/${name}/http.sock";
+  httpProxy = name: {
+    serviceConfig = {
+      ExecStart = "${config.systemd.package}/lib/systemd/systemd-socket-proxyd ${backendPath name}";
+      DynamicUser = true;
+      Group = "${name}-ipc";
+      CapabilityBoundingSet = "";
+      NoNewPrivileges = true;
+      ProtectSystem = "strict";
+      ProtectHome = true;
+      PrivateTmp = true;
+      RestrictAddressFamilies = [ "AF_UNIX" ];
+    };
+  };
   # Reject an obvious local loop before either service starts. Hostname aliases
   # still require the operator to point upstream at the actual external cache.
   upstreamLoops = builtins.match
@@ -100,7 +121,8 @@ in
       type = lib.types.port;
       default = 8082;
       description = ''
-        TCP port the daemon listens on. Bound to 127.0.0.1 only: the daemon is
+        Loopback TCP port reserved by nix-p2p-http.socket. Leave the socket
+        active when stopping the daemon. The daemon is
         a local substituter, not a network service.
       '';
     };
@@ -124,7 +146,8 @@ in
         type = lib.types.port;
         default = 8083;
         description = ''
-          Loopback port for the upstream-only service. Must differ from port.
+          Loopback port reserved by nix-p2p-relay-http.socket. Keep this socket
+          active when stopping the relay. Must differ from port.
           This process follows normal host routing, has its own DynamicUser,
           no peer transport, no signing credentials and no persistent cache.
           The configured upstream remains Nix's direct fallback.
@@ -568,10 +591,19 @@ in
     warnings = lib.optional (lcfg.enable && lcfg.identitySeed != null)
       "services.nix-p2p.libp2p.identitySeed is deprecated: the seed is embedded literally in the nix-p2p-daemon ExecStart (world-readable Nix store + /proc/<pid>/cmdline). Migrate to libp2p.identitySeedFile and ROTATE the existing seed.";
 
+    users.groups.nix-p2p-daemon-ipc = { };
+    users.groups.nix-p2p-upstream-ipc = lib.mkIf cfg.upstreamRelay.enable { };
+    systemd.sockets.nix-p2p-http = httpSocket cfg.port;
+    systemd.services.nix-p2p-http = httpProxy "nix-p2p-daemon";
+    systemd.sockets.nix-p2p-relay-http = lib.mkIf cfg.upstreamRelay.enable (httpSocket cfg.upstreamRelay.port);
+    systemd.services.nix-p2p-relay-http = lib.mkIf cfg.upstreamRelay.enable (httpProxy "nix-p2p-upstream");
+
     systemd.services.nix-p2p-daemon = {
       description = "nix-p2p decentralized binary cache daemon";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ] ++ lib.optional cfg.upstreamRelay.enable "nix-p2p-upstream.service";
+      requires = [ "nix-p2p-http.socket" ] ++ lib.optional cfg.upstreamRelay.enable "nix-p2p-relay-http.socket";
+      after = [ "network.target" "nix-p2p-http.socket" ] ++ lib.optionals cfg.upstreamRelay.enable [ "nix-p2p-relay-http.socket" "nix-p2p-upstream.service" ];
+      environment.NIX_CACHE_HTTP_SOCKET = backendPath "nix-p2p-daemon";
       wants = lib.optional cfg.upstreamRelay.enable "nix-p2p-upstream.service";
       # A libp2p PROVIDER serving real store paths (`--libp2p-provide-store`)
       # regenerates each NAR on demand via `nix-store --dump`, so nix must be on
@@ -687,8 +719,9 @@ in
         # while it is down (the S2 additive invariant).
         Restart = "on-failure";
         RestartSec = 1;
-        # No ambient privilege: the daemon only opens a loopback socket and an
-        # outbound HTTP connection.
+        Group = "nix-p2p-daemon-ipc";
+        RuntimeDirectory = "nix-p2p-daemon";
+        RuntimeDirectoryMode = "0750";
         DynamicUser = true;
         # A private, non-world-writable /var/lib/nix-p2p owned 0700 by the
         # DynamicUser: home for the default narinfo disk cache (TASK-29, on by
@@ -699,6 +732,7 @@ in
         # (narinfoCacheDir = null) and libp2p is disabled, in which case no state
         # dir is required at all.
         StateDirectory = lib.mkIf (cfg.narinfoCacheDir != null || lcfg.enable) "nix-p2p";
+        StateDirectoryMode = "0700";
         # SANDBOX, parity with the sibling nix-p2p-upstream unit below: this daemon holds
         # the LAN signing key credential and parses untrusted LAN/upstream input, so it gets
         # the same confinement the upstream relay has, plus what its own duties need.
@@ -710,7 +744,7 @@ in
         #     need rtnetlink; refusing it would silently break LAN mDNS. Anything else is
         #     refused.
         #   * writes: with ProtectSystem="strict" the filesystem hierarchy is read-only; the
-        #     ONLY writable paths are the StateDirectory roots systemd creates (it makes
+        #     writable paths include the HTTP RuntimeDirectory and StateDirectory (systemd makes
         #     them writable automatically), so the default narinfo cache, the libp2p state
         #     dir and the public-NAR allowlist all live under /var/lib/nix-p2p. Credentials
         #     (signing key, identity seed) are READ from %d, never written.
@@ -734,8 +768,13 @@ in
     # Wants+After, deliberately not Requires: its outage must not stop peers.
     systemd.services.nix-p2p-upstream = lib.mkIf cfg.upstreamRelay.enable {
       description = "nix-p2p upstream HTTP forwarding";
-      after = [ "network.target" ];
+      requires = [ "nix-p2p-relay-http.socket" ];
+      after = [ "network.target" "nix-p2p-relay-http.socket" ];
+      environment.NIX_CACHE_HTTP_SOCKET = backendPath "nix-p2p-upstream";
       serviceConfig = {
+        Group = "nix-p2p-upstream-ipc";
+        RuntimeDirectory = "nix-p2p-upstream";
+        RuntimeDirectoryMode = "0750";
         ExecStart = lib.escapeShellArgs [
           (lib.getExe cfg.package)
           "--listen" "127.0.0.1:${toString cfg.upstreamRelay.port}"

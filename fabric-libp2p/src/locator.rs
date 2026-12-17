@@ -592,7 +592,7 @@ fn addr_is_directly_reachable(addr: &Multiaddr) -> bool {
 /// load-bearing: a provider behind a CARRIER NAT (or on a reserved address) is NOT directly
 /// dialable, so it must still get a relay-circuit candidate composed (PRD risk 8 - "fails
 /// behind a real-world NAT"). All checks are integer octet math (no floats, no unstable std).
-fn ipv4_is_public(ip: Ipv4Addr) -> bool {
+pub fn ipv4_is_public(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     let non_public = ip.is_loopback()            // 127.0.0.0/8
         || ip.is_private()                       // 10/8, 172.16/12, 192.168/16
