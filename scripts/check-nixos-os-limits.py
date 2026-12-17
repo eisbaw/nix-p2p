@@ -9,9 +9,8 @@ Evaluates `nixosModules.nix-p2p` into a real config and asserts the systemd unit
     (the coarse total-RSS backstop). Removing the `LimitNOFILE` / `MemoryMax` assignments from
     `nixos/nix-p2p.nix`, or changing their provenance, REDDENS this scan.
 
-  * SELF-TEST (libp2p DISABLED, upstream-only): both attrs are ABSENT (they are gated on
-    `libp2p.enable`) — this exercises the ABSENCE-detection path, proving the real scan would fail
-    if the assignments were removed.
+  * SELF-TEST (libp2p DISABLED, upstream-only) checks that the default descriptor limit
+    remains in effect and the HTTP service still has its profile's memory backstop.
 
 Fail-closed: any eval error, missing attr on the enabled path, or value mismatch is a hard error.
 No floats.
@@ -84,18 +83,15 @@ def enabled_serving_attrs() -> str:
 
 
 def self_test() -> None:
-    # libp2p DISABLED (upstream-only) -> the OS limits are gated OFF, so both attrs are ABSENT.
-    # This proves the check DETECTS absence; if someone removed the assignments from the module,
-    # the real scan (enabled) would see the same absence and FAIL.
+    budget = json.loads(ARTIFACT.read_text())["profiles"]["upstream-only"]
+    want_memmax = 2 * budget["inflight_nar_bytes_uncompressed_nar"]
     res = nix_eval("{ }")
-    if res["hasNofile"] or res["hasMemMax"]:
+    if res["hasNofile"] or not res["hasMemMax"] or int(res["memmax"]) != want_memmax:
         sys.exit(
-            "FAIL self-test: with libp2p disabled the unit must NOT set LimitNOFILE/MemoryMax "
-            f"(byte-identical wave-1 service), got {res}"
+            "FAIL self-test: upstream-only must omit LimitNOFILE "
+            f"and set MemoryMax={want_memmax}, got {res}"
         )
-    print(
-        "  self-test [PASS] libp2p-disabled unit omits LimitNOFILE + MemoryMax (absence detected)"
-    )
+    print(f"  self-test [PASS] upstream-only default fd limit, MemoryMax={want_memmax}")
 
 
 def real_scan() -> None:

@@ -1008,7 +1008,7 @@ mod tests {
     #[test]
     fn security_sec14_default_substitution_logs_hide_raw_nar_hash() {
         // Capture the real print macros in a child, isolated from parallel tests.
-        const CHILD: &str = "NIX_P2P_TEST_LOG_CHILD";
+        const CHILD: &str = "DAEMON_CORE_SUBSTITUTION_LOG_TEST_CHILD";
         let hash = "1i2wdg3ps36qw4g0nkkl9kwd52grg5kkyb1dyrl56cy99938pgpg";
         if std::env::var_os(CHILD).is_some() {
             let sink = stdout_substitution_sink(false);
