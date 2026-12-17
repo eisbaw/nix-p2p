@@ -637,6 +637,240 @@ pub trait RawUpstream: Send + Sync {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::header::{CONNECTION, CONTENT_LENGTH, HeaderName, HeaderValue, TRANSFER_ENCODING};
+    use proptest::prelude::*;
+
+    fn token_strategy() -> impl Strategy<Value = String> {
+        prop::collection::vec(
+            prop::sample::select(vec![
+                'a', 'b', 'x', 'z', '0', '9', '-', '_', 'X', 'H', 'o', 'p',
+            ]),
+            1..=10,
+        )
+        .prop_map(|chars| chars.into_iter().collect())
+    }
+
+    #[derive(Debug, Clone)]
+    enum HostileFramingCase {
+        DualTeAndCl {
+            te: String,
+            cl: u64,
+        },
+        ConflictingDuplicateCl {
+            first: u64,
+            second: u64,
+        },
+        MalformedCl {
+            raw: Vec<u8>,
+        },
+        HostileTe {
+            raw: Vec<u8>,
+        },
+        ConnectionInternalWhitespace {
+            left: String,
+            ws: u8,
+            right: String,
+        },
+        ConnectionControlOrObsText {
+            prefix: String,
+            bad_byte: u8,
+            suffix: String,
+        },
+    }
+
+    fn hostile_framing_strategy() -> impl Strategy<Value = HostileFramingCase> {
+        let dual = (
+            prop::sample::select(vec![
+                "chunked".to_string(),
+                "identity".to_string(),
+                "CHUNKED".to_string(),
+                "gzip, chunked".to_string(),
+            ]),
+            any::<u64>(),
+        )
+            .prop_map(|(te, cl)| HostileFramingCase::DualTeAndCl { te, cl });
+
+        let conflicting_cl = (any::<u64>(), 1u64..=1_000_000).prop_map(|(a, delta)| {
+            let b = a.wrapping_add(delta);
+            HostileFramingCase::ConflictingDuplicateCl {
+                first: a,
+                second: if b == a { a.wrapping_add(1) } else { b },
+            }
+        });
+
+        let malformed_cl = prop_oneof![
+            Just(b"".to_vec()),
+            (0u64..100_000).prop_map(|n| format!("+{n}").into_bytes()),
+            (1u64..100_000).prop_map(|n| format!("-{n}").into_bytes()),
+            (0u64..100_000).prop_map(|n| format!(" {n}").into_bytes()),
+            (0u64..100_000).prop_map(|n| format!("{n} ").into_bytes()),
+            (0u64..1000, 0u64..1000).prop_map(|(a, b)| format!("{a} {b}").into_bytes()),
+            (0u64..1000, 0u64..1000).prop_map(|(a, b)| format!("{a}, {b}").into_bytes()),
+            (1616u64..=9999).prop_map(|tail| format!("1844674407370955{tail:04}").into_bytes()),
+            (0u8..=9).prop_map(|d| format!("18446744073709551615{d}").into_bytes()),
+            token_strategy().prop_map(|t| format!("x{t}").into_bytes()),
+        ]
+        .prop_map(|raw| HostileFramingCase::MalformedCl { raw });
+
+        let hostile_te = prop_oneof![
+            Just(b"".to_vec()),
+            Just(b"   ".to_vec()),
+            Just(b",".to_vec()),
+            Just(b"chunked,".to_vec()),
+            Just(b",chunked".to_vec()),
+            Just(b"chunked, ".to_vec()),
+            Just(b"identity,".to_vec()),
+            Just(b"chunked, chunked".to_vec()),
+            Just(b"chunked, identity".to_vec()),
+            Just(b"gzip, chunked".to_vec()),
+            Just(b"chu nked".to_vec()),
+            Just(b"chunked\tclose".to_vec()),
+            Just(b"deflate".to_vec()),
+        ]
+        .prop_map(|raw| HostileFramingCase::HostileTe { raw });
+
+        let conn_ws = (
+            token_strategy(),
+            prop::sample::select(vec![b' ', b'\t']),
+            token_strategy(),
+        )
+            .prop_map(|(left, ws, right)| {
+                HostileFramingCase::ConnectionInternalWhitespace { left, ws, right }
+            });
+
+        let conn_ctrl = (
+            token_strategy(),
+            prop_oneof![0x00u8..=0x08, 0x0au8..=0x1f, Just(0x7fu8), 0x80u8..=0xff],
+            token_strategy(),
+        )
+            .prop_map(|(prefix, bad_byte, suffix)| {
+                HostileFramingCase::ConnectionControlOrObsText {
+                    prefix,
+                    bad_byte,
+                    suffix,
+                }
+            });
+
+        prop_oneof![
+            2 => dual,
+            2 => conflicting_cl,
+            2 => malformed_cl,
+            2 => hostile_te,
+            2 => conn_ws,
+            2 => conn_ctrl,
+        ]
+    }
+
+    #[test]
+    fn prop_hostile_http_framing_headers_always_fail_closed() {
+        let benign = prop::collection::vec((token_strategy(), token_strategy()), 0..=4);
+        crate::prop_support::runner()
+            .run(&(hostile_framing_strategy(), benign), |(case, extras)| {
+                let mut headers = HeaderMap::new();
+                for (k, v) in &extras {
+                    if let (Ok(name), Ok(val)) = (
+                        HeaderName::from_bytes(format!("x-benign-{k}").as_bytes()),
+                        HeaderValue::from_str(v),
+                    ) {
+                        headers.append(name, val);
+                    }
+                }
+
+                match case {
+                    HostileFramingCase::DualTeAndCl { te, cl } => {
+                        headers.append(TRANSFER_ENCODING, HeaderValue::from_str(&te).unwrap());
+                        headers.append(CONTENT_LENGTH, HeaderValue::from(cl));
+                        prop_assert!(has_ambiguous_framing(&headers));
+                        prop_assert!(headers_must_fail_closed(&headers));
+                    }
+                    HostileFramingCase::ConflictingDuplicateCl { first, second } => {
+                        headers.append(CONTENT_LENGTH, HeaderValue::from(first));
+                        headers.append(CONTENT_LENGTH, HeaderValue::from(second));
+                        prop_assert!(strict_content_length(&headers).is_err());
+                        prop_assert!(has_invalid_content_length(&headers));
+                        prop_assert!(headers_must_fail_closed(&headers));
+                    }
+                    HostileFramingCase::MalformedCl { raw } => {
+                        prop_assert_eq!(parse_content_length(&raw), None);
+                        if let Ok(val) = HeaderValue::from_bytes(&raw) {
+                            headers.append(CONTENT_LENGTH, val);
+                            prop_assert!(strict_content_length(&headers).is_err());
+                            prop_assert!(headers_must_fail_closed(&headers));
+                        }
+                    }
+                    HostileFramingCase::HostileTe { raw } => {
+                        if let Ok(val) = HeaderValue::from_bytes(&raw) {
+                            headers.append(TRANSFER_ENCODING, val);
+                            prop_assert!(has_unsupported_transfer_coding(&headers));
+                            prop_assert!(headers_must_fail_closed(&headers));
+                        }
+                    }
+                    HostileFramingCase::ConnectionInternalWhitespace { left, ws, right } => {
+                        let mut raw = left.into_bytes();
+                        raw.push(ws);
+                        raw.extend_from_slice(right.as_bytes());
+                        prop_assert!(connection_value_is_malformed(&raw));
+                        let val = HeaderValue::from_bytes(&raw).unwrap();
+                        headers.append(CONNECTION, val);
+                        prop_assert!(connection_header_is_malformed(&headers));
+                        prop_assert!(headers_must_fail_closed(&headers));
+                    }
+                    HostileFramingCase::ConnectionControlOrObsText {
+                        prefix,
+                        bad_byte,
+                        suffix,
+                    } => {
+                        let mut raw = prefix.into_bytes();
+                        raw.push(bad_byte);
+                        raw.extend_from_slice(suffix.as_bytes());
+                        prop_assert!(connection_value_is_malformed(&raw));
+                        if let Ok(val) = HeaderValue::from_bytes(&raw) {
+                            headers.append(CONNECTION, val);
+                            prop_assert!(connection_header_is_malformed(&headers));
+                            prop_assert!(headers_must_fail_closed(&headers));
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_well_formed_http_framing_is_accepted_and_strictly_parsed() {
+        let strategy = (
+            any::<bool>(),
+            any::<u64>(),
+            prop::collection::vec(token_strategy(), 0..=4),
+        );
+        crate::prop_support::runner()
+            .run(&strategy, |(use_te, cl, conn_tokens)| {
+                let mut headers = HeaderMap::new();
+                if use_te {
+                    let te = if cl % 2 == 0 { "chunked" } else { "identity" };
+                    headers.insert(TRANSFER_ENCODING, HeaderValue::from_static(te));
+                } else {
+                    headers.insert(CONTENT_LENGTH, HeaderValue::from(cl));
+                }
+                if !conn_tokens.is_empty() {
+                    let joined = conn_tokens.join(", ");
+                    headers.insert(CONNECTION, HeaderValue::from_str(&joined).unwrap());
+                }
+                prop_assert!(!headers_must_fail_closed(&headers));
+                if use_te {
+                    prop_assert_eq!(strict_content_length(&headers), Ok(None));
+                } else {
+                    prop_assert_eq!(strict_content_length(&headers), Ok(Some(cl)));
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;

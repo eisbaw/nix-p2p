@@ -964,6 +964,125 @@ mod tests {
         assert!(stats.peer_known_slower_at_either_end("p", Some(1)));
         assert_eq!(stats.estimate_ms(UPSTREAM, 1_000_000), Some(100));
     }
+
+    /// Construct a bulk transfer `Sample` (`bytes >= BULK_SAMPLE_BYTES`) whose
+    /// `bytes_per_s()` is `<= target_rate` and `>= 1` across `1..=10_000_000_000 B/s`
+    /// (exact for `target_rate >= BULK_SAMPLE_BYTES`).
+    fn bulk_sample_at_rate(target_rate: u64) -> Sample {
+        if target_rate >= BULK_SAMPLE_BYTES {
+            Sample {
+                ttfb_ms: 5,
+                bytes: target_rate,
+                total_ms: 1005,
+            }
+        } else {
+            let body_ms = (BULK_SAMPLE_BYTES * 1000).div_ceil(target_rate.max(1));
+            Sample {
+                ttfb_ms: 5,
+                bytes: BULK_SAMPLE_BYTES,
+                total_ms: 5 + body_ms,
+            }
+        }
+    }
+
+    #[test]
+    fn prop_decayed_bulk_rate_stays_within_sample_bounds() {
+        use proptest::prelude::*;
+        let strategy = prop::collection::vec(1u64..=10_000_000_000, 1..64);
+        crate::props::runner()
+            .run(&strategy, |rates| {
+                let window: VecDeque<Sample> =
+                    rates.iter().copied().map(bulk_sample_at_rate).collect();
+                let actual_rates: Vec<u64> = window.iter().map(Sample::bytes_per_s).collect();
+                let min_actual = *actual_rates.iter().min().unwrap();
+                let max_actual = *actual_rates.iter().max().unwrap();
+                let latest_actual = *actual_rates.last().unwrap();
+
+                let est = decayed_bulk_bytes_per_s(&window)
+                    .expect("non-empty bulk sequence must produce an estimate");
+                prop_assert!(est >= min_actual, "est {est} < min {min_actual}");
+                prop_assert!(est <= max_actual, "est {est} > max {max_actual}");
+                prop_assert!(est >= latest_actual, "est {est} < latest {latest_actual}");
+
+                let direct = fold_decayed_bulk_rates(rates.iter().copied())
+                    .expect("non-empty rate sequence must produce an estimate");
+                let min_raw = *rates.iter().min().unwrap();
+                let max_raw = *rates.iter().max().unwrap();
+                let latest_raw = *rates.last().unwrap();
+                prop_assert!(direct >= min_raw && direct <= max_raw);
+                prop_assert!(direct >= latest_raw);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_decayed_bulk_rate_converges_after_nine_degraded_samples() {
+        use proptest::prelude::*;
+        // (5/8)^9 = 1_953_125 / 134_217_728 (~1 / 68.72): after 9 consecutive degraded
+        // samples <= d, any prior peak P decays to <= max(d, floor(P * 5^9 / 8^9)),
+        // which is guaranteed <= d whenever P / d <= (8/5)^9 (~68.7x degradation).
+        const DECAY9_NUM: u128 = 1_953_125;
+        const DECAY9_DEN: u128 = 134_217_728;
+
+        let strategy =
+            prop::collection::vec(1u64..=10_000_000_000, 1..55).prop_flat_map(|initial| {
+                let initial_window: VecDeque<Sample> =
+                    initial.iter().copied().map(bulk_sample_at_rate).collect();
+                let peak = decayed_bulk_bytes_per_s(&initial_window).unwrap_or(1);
+                let min_convergent_d =
+                    ((u128::from(peak) * DECAY9_NUM).div_ceil(DECAY9_DEN) as u64).max(1);
+                let max_d = peak.max(min_convergent_d);
+                (
+                    Just(initial),
+                    min_convergent_d..=max_d,
+                    1u64..=10_000_000_000,
+                )
+                    .prop_flat_map(|(initial, d, any_d)| {
+                        (
+                            Just(initial),
+                            Just(d),
+                            prop::collection::vec(1u64..=d, 9..=9),
+                            Just(any_d),
+                            prop::collection::vec(1u64..=any_d, 9..=9),
+                        )
+                    })
+            });
+
+        crate::props::runner()
+            .run(&strategy, |(initial, d, degraded, any_d, any_degraded)| {
+                let mut window: VecDeque<Sample> =
+                    initial.iter().copied().map(bulk_sample_at_rate).collect();
+                let peak = decayed_bulk_bytes_per_s(&window).unwrap();
+
+                // Exact <= d convergence after 9 consecutive degraded samples <= d.
+                for rate in &degraded {
+                    window.push_back(bulk_sample_at_rate(*rate));
+                }
+                let est = decayed_bulk_bytes_per_s(&window).unwrap();
+                let latest = window.back().unwrap().bytes_per_s();
+                prop_assert!(
+                    est <= d,
+                    "after 9 degraded samples <= {d} from peak {peak}, estimate {est} must be <= {d}"
+                );
+                prop_assert!(est >= latest);
+
+                // Universal 9-step convergence ceiling for ANY degraded target any_d.
+                let mut window_any: VecDeque<Sample> =
+                    initial.iter().copied().map(bulk_sample_at_rate).collect();
+                for rate in &any_degraded {
+                    window_any.push_back(bulk_sample_at_rate(*rate));
+                }
+                let est_any = decayed_bulk_bytes_per_s(&window_any).unwrap();
+                let ceiling = any_d.max(((u128::from(peak) * DECAY9_NUM) / DECAY9_DEN) as u64);
+                prop_assert!(
+                    est_any <= ceiling,
+                    "est_any {est_any} exceeded universal 9-step decay bound {ceiling} (peak={peak}, any_d={any_d})"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 #[cfg(kani)]

@@ -2632,4 +2632,448 @@ mod tests {
             })
             .unwrap();
     }
+
+    const ADV_UNIVERSE: usize = 32;
+
+    fn adv_store_hash(idx: usize) -> String {
+        // Valid 32-character nixbase32 prefix keyed by idx.
+        const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+        let ch = ALPHABET[idx % ALPHABET.len()] as char;
+        format!("{ch}{ch}23456789abcdfghijklmnpqrsvwxyz")
+    }
+
+    fn adv_nar_hash(idx: usize) -> [u8; 32] {
+        let mut h = [0u8; 32];
+        h[0] = (idx as u8).wrapping_add(0x40);
+        h[15] = (idx as u8).wrapping_mul(19).wrapping_add(7);
+        h[31] = (idx as u8).wrapping_mul(53).wrapping_add(3);
+        h
+    }
+
+    #[derive(Debug, Clone)]
+    enum ExactAdversarialAction {
+        Full {
+            generation: u64,
+            store_quiet: bool,
+            store_idxs: Vec<usize>,
+            nar_idxs: Vec<usize>,
+            custom_idxs: Vec<usize>,
+        },
+        OversizedFull {
+            generation: u64,
+            store_quiet: bool,
+            extra_items: usize,
+        },
+        Delta {
+            base_kind: DeltaBaseKind,
+            step: u64,
+            store_quiet: bool,
+            store_added: Vec<usize>,
+            store_removed: Vec<usize>,
+            nar_added: Vec<usize>,
+            nar_removed: Vec<usize>,
+            custom_added: Vec<usize>,
+            custom_removed: Vec<usize>,
+        },
+        OversizedDelta {
+            step: u64,
+            extra_items: usize,
+        },
+        CorruptWire {
+            raw: Vec<u8>,
+        },
+    }
+
+    fn exact_adversarial_action_strategy()
+    -> impl proptest::strategy::Strategy<Value = ExactAdversarialAction> {
+        use proptest::prelude::*;
+        let idx_list = prop::collection::vec(0usize..ADV_UNIVERSE, 0..=14);
+        let full = (
+            1u64..=20,
+            any::<bool>(),
+            idx_list.clone(),
+            idx_list.clone(),
+            idx_list.clone(),
+        )
+            .prop_map(
+                |(generation, store_quiet, store_idxs, nar_idxs, custom_idxs)| {
+                    ExactAdversarialAction::Full {
+                        generation,
+                        store_quiet,
+                        store_idxs,
+                        nar_idxs,
+                        custom_idxs,
+                    }
+                },
+            );
+        let oversized_full = (1u64..=20, any::<bool>(), 1usize..=16).prop_map(
+            |(generation, store_quiet, extra_items)| ExactAdversarialAction::OversizedFull {
+                generation,
+                store_quiet,
+                extra_items,
+            },
+        );
+        let base_kind = prop_oneof![
+            4 => Just(DeltaBaseKind::Matching),
+            2 => (1u64..=6).prop_map(DeltaBaseKind::Stale),
+            2 => (1u64..=6).prop_map(DeltaBaseKind::Future),
+        ];
+        let delta = (
+            base_kind,
+            0u64..=5,
+            any::<bool>(),
+            (
+                idx_list.clone(),
+                idx_list.clone(),
+                idx_list.clone(),
+                idx_list.clone(),
+                idx_list.clone(),
+                idx_list,
+            ),
+        )
+            .prop_map(
+                |(
+                    base_kind,
+                    step,
+                    store_quiet,
+                    (
+                        store_added,
+                        store_removed,
+                        nar_added,
+                        nar_removed,
+                        custom_added,
+                        custom_removed,
+                    ),
+                )| {
+                    ExactAdversarialAction::Delta {
+                        base_kind,
+                        step,
+                        store_quiet,
+                        store_added,
+                        store_removed,
+                        nar_added,
+                        nar_removed,
+                        custom_added,
+                        custom_removed,
+                    }
+                },
+            );
+        let oversized_delta = (1u64..=4, 1usize..=16).prop_map(|(step, extra_items)| {
+            ExactAdversarialAction::OversizedDelta { step, extra_items }
+        });
+        let corrupt_wire = prop::collection::vec(any::<u8>(), 0..=48)
+            .prop_map(|raw| ExactAdversarialAction::CorruptWire { raw });
+
+        prop_oneof![
+            3 => full,
+            2 => oversized_full,
+            5 => delta,
+            2 => oversized_delta,
+            2 => corrupt_wire,
+        ]
+    }
+
+    #[test]
+    fn prop_exact_holdings_adversarial_sequences_match_model_and_cap() {
+        use proptest::prelude::*;
+        let store_hashes: Vec<String> = (0..ADV_UNIVERSE).map(adv_store_hash).collect();
+        let store_fps: Vec<u64> = store_hashes.iter().map(|s| store_fingerprint(s)).collect();
+        let nar_hashes: Vec<[u8; 32]> = (0..ADV_UNIVERSE).map(adv_nar_hash).collect();
+        let nar_fps: Vec<u64> = nar_hashes.iter().map(nar_fingerprint).collect();
+
+        // Cap in 8..=32 items (64..=256 bytes, always <= MAX_HOLDINGS_BYTES_PER_PEER) so
+        // oversized Full and Delta frames repeatedly exercise transactional ceiling refusal.
+        let strategy = (
+            8usize..=32,
+            prop::collection::vec(exact_adversarial_action_strategy(), 1..=45),
+        );
+
+        prop_runner()
+            .run(&strategy, |(cap_items, actions)| {
+                let cap_bytes = cap_items * 8;
+                prop_assert!(cap_bytes <= MAX_HOLDINGS_BYTES_PER_PEER);
+
+                type ExactModel = (u64, bool, BTreeSet<u64>, BTreeSet<u64>, BTreeSet<u64>);
+                let peer = PeerId::random();
+                let receiver = PeerHoldings::with_ceilings(cap_bytes, cap_bytes);
+                let mut model: Option<ExactModel> = None;
+
+                for action in actions {
+                    match action {
+                        ExactAdversarialAction::Full {
+                            generation,
+                            store_quiet,
+                            store_idxs,
+                            nar_idxs,
+                            custom_idxs,
+                        } => {
+                            let store: BTreeSet<u64> =
+                                store_idxs.iter().map(|&i| store_fps[i]).collect();
+                            let nar: BTreeSet<u64> = nar_idxs.iter().map(|&i| nar_fps[i]).collect();
+                            let custom: BTreeSet<u64> =
+                                custom_idxs.iter().map(|&i| store_fps[i]).collect();
+                            let msg = HoldingsMessage::Full {
+                                generation,
+                                store_quiet,
+                                store: HoldingsSet::build(HoldingsEncoding::Exact, &store),
+                                nar: HoldingsSet::build(HoldingsEncoding::Exact, &nar),
+                                custom: HoldingsSet::build(HoldingsEncoding::Exact, &custom),
+                            };
+                            let decoded = HoldingsMessage::decode(&msg.encode())
+                                .map_err(|e| TestCaseError::fail(format!("decode full: {e}")))?;
+                            prop_assert_eq!(&decoded, &msg);
+
+                            let ack = receiver.apply(peer, decoded);
+                            let total_bytes = (store.len() + nar.len() + custom.len()) * 8;
+                            if total_bytes <= cap_bytes {
+                                prop_assert_eq!(ack, generation);
+                                model = Some((generation, store_quiet, store, nar, custom));
+                            } else {
+                                // Over-cap Full must be refused whole, leaving prior state intact.
+                                prop_assert_eq!(ack, 0);
+                            }
+                        }
+                        ExactAdversarialAction::OversizedFull {
+                            generation,
+                            store_quiet,
+                            extra_items,
+                        } => {
+                            let over_items = cap_items + extra_items;
+                            let over_store: BTreeSet<u64> = (1u64..=(over_items as u64)).collect();
+                            let msg = HoldingsMessage::Full {
+                                generation,
+                                store_quiet,
+                                store: HoldingsSet::build(HoldingsEncoding::Exact, &over_store),
+                                nar: HoldingsSet::Exact(Vec::new()),
+                                custom: HoldingsSet::Exact(Vec::new()),
+                            };
+                            let decoded = HoldingsMessage::decode(&msg.encode()).map_err(|e| {
+                                TestCaseError::fail(format!("decode oversized full: {e}"))
+                            })?;
+                            let ack = receiver.apply(peer, decoded);
+                            prop_assert_eq!(ack, 0);
+                        }
+                        ExactAdversarialAction::Delta {
+                            base_kind,
+                            step,
+                            store_quiet,
+                            store_added,
+                            store_removed,
+                            nar_added,
+                            nar_removed,
+                            custom_added,
+                            custom_removed,
+                        } => {
+                            let cur_gen = model.as_ref().map(|m| m.0);
+                            let base = match (cur_gen, base_kind) {
+                                (Some(g), DeltaBaseKind::Matching) => g,
+                                (Some(g), DeltaBaseKind::Stale(d)) => g.saturating_sub(d),
+                                (Some(g), DeltaBaseKind::Future(d)) => g + d,
+                                (None, DeltaBaseKind::Matching) => 1,
+                                (None, DeltaBaseKind::Stale(d)) => d,
+                                (None, DeltaBaseKind::Future(d)) => d + 1,
+                            };
+                            let effective_step = if base == 0 { step.max(1) } else { step };
+                            let generation = base + effective_step;
+                            // Intentionally keep duplicates & add/remove overlap in Delta lists.
+                            let delta = if effective_step == 0 {
+                                HoldingsDelta::default()
+                            } else {
+                                HoldingsDelta {
+                                    store_added: store_added
+                                        .iter()
+                                        .map(|&i| store_fps[i])
+                                        .collect(),
+                                    store_removed: store_removed
+                                        .iter()
+                                        .map(|&i| store_fps[i])
+                                        .collect(),
+                                    nar_added: nar_added.iter().map(|&i| nar_fps[i]).collect(),
+                                    nar_removed: nar_removed.iter().map(|&i| nar_fps[i]).collect(),
+                                    custom_added: custom_added
+                                        .iter()
+                                        .map(|&i| store_fps[i])
+                                        .collect(),
+                                    custom_removed: custom_removed
+                                        .iter()
+                                        .map(|&i| store_fps[i])
+                                        .collect(),
+                                }
+                            };
+                            let msg = HoldingsMessage::Delta {
+                                base,
+                                generation,
+                                store_quiet,
+                                delta: delta.clone(),
+                            };
+                            let decoded = HoldingsMessage::decode(&msg.encode())
+                                .map_err(|e| TestCaseError::fail(format!("decode delta: {e}")))?;
+                            prop_assert_eq!(&decoded, &msg);
+
+                            let ack = receiver.apply(peer, decoded);
+                            match &mut model {
+                                None => prop_assert_eq!(ack, 0),
+                                Some(m) if m.0 != base => prop_assert_eq!(ack, m.0),
+                                Some(m) if effective_step == 0 => {
+                                    prop_assert_eq!(ack, m.0);
+                                    m.1 = store_quiet;
+                                }
+                                Some(m) => {
+                                    let mut next_store = m.2.clone();
+                                    let mut next_nar = m.3.clone();
+                                    let mut next_custom = m.4.clone();
+                                    next_store.extend(&delta.store_added);
+                                    for r in &delta.store_removed {
+                                        next_store.remove(r);
+                                    }
+                                    next_nar.extend(&delta.nar_added);
+                                    for r in &delta.nar_removed {
+                                        next_nar.remove(r);
+                                    }
+                                    next_custom.extend(&delta.custom_added);
+                                    for r in &delta.custom_removed {
+                                        next_custom.remove(r);
+                                    }
+                                    let next_bytes =
+                                        (next_store.len() + next_nar.len() + next_custom.len()) * 8;
+                                    if next_bytes <= cap_bytes {
+                                        prop_assert_eq!(ack, generation);
+                                        *m = (
+                                            generation,
+                                            store_quiet,
+                                            next_store,
+                                            next_nar,
+                                            next_custom,
+                                        );
+                                    } else {
+                                        // Transactional rollback: over-cap delta changes nothing.
+                                        prop_assert_eq!(ack, 0);
+                                    }
+                                }
+                            }
+                        }
+                        ExactAdversarialAction::OversizedDelta { step, extra_items } => {
+                            if let Some(m) = &model {
+                                let base = m.0;
+                                let generation = base + step;
+                                let add_count = cap_items + extra_items;
+                                let added: Vec<u64> =
+                                    (1_000_000u64..(1_000_000u64 + add_count as u64)).collect();
+                                let msg = HoldingsMessage::Delta {
+                                    base,
+                                    generation,
+                                    store_quiet: !m.1,
+                                    delta: HoldingsDelta {
+                                        store_added: added,
+                                        ..HoldingsDelta::default()
+                                    },
+                                };
+                                let ack = receiver.apply(peer, msg);
+                                prop_assert_eq!(ack, 0);
+                            }
+                        }
+                        ExactAdversarialAction::CorruptWire { raw } => {
+                            // Arbitrary hostile wire bytes must never panic on decode.
+                            let _ = HoldingsMessage::decode(&raw);
+                        }
+                    }
+
+                    // Post-step invariants: strict ceiling + exact BTreeSet equivalence.
+                    let (_, used_bytes) = receiver.footprint();
+                    prop_assert!(
+                        used_bytes <= cap_bytes && used_bytes <= MAX_HOLDINGS_BYTES_PER_PEER,
+                        "footprint {used_bytes} exceeded cap {cap_bytes}"
+                    );
+
+                    match &model {
+                        None => {
+                            prop_assert_eq!(receiver.generation(&peer), None);
+                            prop_assert_eq!(receiver.store_quiet(&peer), None);
+                            prop_assert_eq!(used_bytes, 0);
+                        }
+                        Some((generation, quiet, store, nar, custom)) => {
+                            prop_assert_eq!(receiver.generation(&peer), Some(*generation));
+                            prop_assert_eq!(receiver.store_quiet(&peer), Some(*quiet));
+                            prop_assert_eq!(
+                                used_bytes,
+                                (store.len() + nar.len() + custom.len()) * 8
+                            );
+                            for i in 0..ADV_UNIVERSE {
+                                prop_assert_eq!(
+                                    receiver.may_hold_store(&peer, &store_hashes[i]),
+                                    Some(store.contains(&store_fps[i]))
+                                );
+                                prop_assert_eq!(
+                                    receiver.may_be_custom(&peer, &store_hashes[i]),
+                                    Some(custom.contains(&store_fps[i]))
+                                );
+                                prop_assert_eq!(
+                                    receiver.may_hold_nar(&peer, &nar_hashes[i]),
+                                    Some(nar.contains(&nar_fps[i]))
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn prop_exact_holdings_default_never_exceeds_max_per_peer_bytes() {
+        use proptest::prelude::*;
+        const MAX_ITEMS_PER_PEER: usize = MAX_HOLDINGS_BYTES_PER_PEER / 8;
+
+        let strategy = (
+            prop::collection::vec(0usize..ADV_UNIVERSE, 0..=8),
+            0usize..=MAX_ITEMS_PER_PEER,
+            0usize..=MAX_ITEMS_PER_PEER,
+            1usize..=512,
+        );
+        prop_runner()
+            .run(&strategy, |(seed_idxs, w1, w2, extra)| {
+                let peer = PeerId::random();
+                let receiver = PeerHoldings::default();
+
+                let seed_store: BTreeSet<u64> = seed_idxs
+                    .iter()
+                    .map(|&i| store_fingerprint(&adv_store_hash(i)))
+                    .collect();
+                let seed_ack = receiver.apply(
+                    peer,
+                    HoldingsMessage::Full {
+                        generation: 1,
+                        store_quiet: true,
+                        store: HoldingsSet::build(HoldingsEncoding::Exact, &seed_store),
+                        nar: HoldingsSet::Exact(Vec::new()),
+                        custom: HoldingsSet::Exact(Vec::new()),
+                    },
+                );
+                prop_assert_eq!(seed_ack, 1);
+
+                // Split MAX_ITEMS_PER_PEER + extra across the three Exact sets.
+                let total_over = MAX_ITEMS_PER_PEER + extra;
+                let a = w1.min(total_over);
+                let b = w2.min(total_over - a);
+                let c = total_over - a - b;
+                let refused = receiver.apply(
+                    peer,
+                    HoldingsMessage::Full {
+                        generation: 2,
+                        store_quiet: false,
+                        store: HoldingsSet::Exact(vec![0u64; a]),
+                        nar: HoldingsSet::Exact(vec![0u64; b]),
+                        custom: HoldingsSet::Exact(vec![0u64; c]),
+                    },
+                );
+                prop_assert_eq!(refused, 0);
+                prop_assert!(receiver.footprint().1 <= MAX_HOLDINGS_BYTES_PER_PEER);
+                prop_assert_eq!(receiver.footprint().1, seed_store.len() * 8);
+                prop_assert_eq!(receiver.generation(&peer), Some(1));
+                prop_assert_eq!(receiver.store_quiet(&peer), Some(true));
+                Ok(())
+            })
+            .unwrap();
+    }
 }
