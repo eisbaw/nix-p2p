@@ -545,7 +545,7 @@ impl Observability {
 pub async fn serve_admin(listener: TcpListener, observ: Arc<Observability>) -> std::io::Result<()> {
     let slots = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
-        let (stream, _peer) = crate::server::accept_client(&listener).await?;
+        let (stream, _peer) = crate::server::accept_client(|| listener.accept()).await?;
         let Ok(permit) = slots.clone().try_acquire_owned() else {
             continue;
         };

@@ -190,12 +190,17 @@ pkgs.testers.runNixOSTest {
     assert available(0)
     print([port for port in (8082, 8083) if available(port)])
     """
+        for unit in ["nix-p2p-daemon", "nix-p2p-upstream"]:
+            client.succeed(f"test -S /run/{unit}/http.sock")
+            client.fail(f"su - alice -c 'test -x /run/{unit}'")
         client.succeed("systemctl stop nix-p2p-daemon.service nix-p2p-upstream.service")
+        client.succeed("systemctl is-active nix-p2p-http.socket && systemctl is-active nix-p2p-relay-http.socket")
         command = "python3 -c " + shlex.quote(probe)
         exposed = client.succeed("su - alice -c " + shlex.quote(command)).strip()
         assert exposed == "[]", f"alice could listen on {exposed}"
         for port in [8082, 8083]:
-            client.fail(f"curl --max-time 3 -fsS http://127.0.0.1:{port}/{narinfo}")
+            status, _ = client.execute(f"curl --max-time 3 -fsS http://127.0.0.1:{port}/{narinfo}")
+            assert status in (7, 52, 56), f"expected prompt disconnect on {port}, got curl exit {status}"
         for unit in ["nix-p2p-daemon", "nix-p2p-upstream"]:
             client.fail(f"systemctl is-active {unit}.service")
         client.succeed("systemctl start nix-p2p-daemon.service")

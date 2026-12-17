@@ -2549,6 +2549,34 @@ impl fabric_libp2p::holdings::StoreGainObserver for NarinfoNegativeInvalidator {
     }
 }
 
+/// The NixOS module reserves the advertised loopback address in PID 1.
+/// Only the backend binds here. Never fall back to TCP on a backend error.
+async fn bind_http(
+    addr: SocketAddr,
+) -> std::io::Result<(daemon_core::server::HttpListener, String)> {
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("NIX_CACHE_HTTP_SOCKET") {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::path::PathBuf::from(path);
+        if !addr.ip().is_loopback() || !path.is_absolute() {
+            return Err(std::io::Error::other(
+                "expected a loopback address and absolute socket path",
+            ));
+        }
+        // systemd creates and removes the runtime directory. Do not unlink an
+        // existing entry. The proxy uses its own uid and needs connect access.
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))?;
+        return Ok((
+            daemon_core::server::HttpListener::Unix(listener),
+            path.display().to_string(),
+        ));
+    }
+    let listener = TcpListener::bind(addr).await?;
+    let local = listener.local_addr()?.to_string();
+    Ok((listener.into(), local))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     // Internal process-isolation boundary for raw-file supply, handled before configuration:
@@ -2998,17 +3026,16 @@ async fn main() -> ExitCode {
         None
     };
 
-    let listener = match TcpListener::bind(cfg.listen).await {
-        Ok(l) => l,
+    let (listener, local) = match bind_http(cfg.listen).await {
+        Ok(bound) => bound,
         Err(err) => {
-            eprintln!("daemon-libp2p: cannot bind {}: {err}", cfg.listen);
+            eprintln!(
+                "daemon-libp2p: cannot bind HTTP endpoint for {}: {err}",
+                cfg.listen
+            );
             return ExitCode::FAILURE;
         }
     };
-    let local = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| cfg.listen.to_string());
     println!(
         "daemon-libp2p: listening on {local} -> upstream {}",
         cfg.upstream
