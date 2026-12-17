@@ -230,9 +230,19 @@ the store has been quiet for 2 s (so verification never competes with a running
 realise, and its dumps do not pin paths a GC is deleting), two at a time, with
 per-path and per-NarHash locks instead of one global lock. A path `nix path-info`
 does not report valid yet (it returns `null`) is retried up to 10 times. So a
-holder serves what it holds without a first slow lookup. A path present before startup is admitted on demand; persisted
-aliases are re-signed at startup and servable at once. A metadata request never
-scans the store: an index miss lists it again only if it changed.
+holder serves what it holds without a first slow lookup.
+
+Persisted aliases are re-signed at startup and servable at once. Pre-existing valid
+store paths not yet in the alias registry are also backfilled in the background
+after the initial scan: ordered newest-mtime first (skipping `.drv` and invalid
+entries), strictly one verification at a time (always leaving one of the two work
+slots open for live LAN requests), yielding when fresh store arrivals are queued,
+stopping once the configured `path_limit` is reached (never evicting persisted or
+freshly built paths), and aborting cleanly on drop. Between consecutive pre-existing
+paths the task sleeps `max(100 ms, 3 * verify_elapsed)`, bounding startup admission
+CPU to at most 25% of one core (~9.5 paths/s for typical 5 ms verifications, ~1
+path/s for heavy ~235 ms verifications). A metadata request never scans the store:
+an index miss lists it again only if it changed.
 
 ## Encodings: exact vs Bloom
 
