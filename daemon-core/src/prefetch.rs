@@ -137,9 +137,7 @@ pub fn references(narinfo: &[u8]) -> Vec<(String, String)> {
         .filter_map(|name| {
             let hash = name.get(..32)?;
             let valid = name.as_bytes().get(32) == Some(&b'-')
-                && hash
-                    .bytes()
-                    .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b));
+                && crate::nixbase32::is_valid_store_hash_bytes(hash.as_bytes());
             (valid && hash != own).then(|| (hash.to_string(), name.to_string()))
         })
         .collect()

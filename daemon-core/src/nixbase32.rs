@@ -20,7 +20,25 @@
 //! not itself part of the public API.
 
 /// Nix's base-32 alphabet (lowercase; omits `e o u t`).
-const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+pub(crate) const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+
+/// Length of a Nix store-path hash in base-32 characters.
+pub(crate) const STORE_HASH_LEN: usize = 32;
+
+/// Whether `b` belongs to Nix's lowercase base-32 alphabet (`0-9`, `a-z` minus `e`, `o`, `t`, `u`).
+pub(crate) const fn is_nixbase32_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'0'..=b'9' | b'a'..=b'd' | b'f'..=b'n' | b'p'..=b's' | b'v'..=b'z'
+    )
+}
+
+/// Whether `bytes` is a strict 32-byte Nix store-path hash: exact length and every byte
+/// in the lowercase Nix base-32 alphabet (no path separators, dots, NUL, whitespace,
+/// uppercase, non-ASCII, or omitted letters `e`, `o`, `t`, `u`).
+pub(crate) fn is_valid_store_hash_bytes(bytes: &[u8]) -> bool {
+    bytes.len() == STORE_HASH_LEN && bytes.iter().all(|&b| is_nixbase32_byte(b))
+}
 
 /// The base-32 string length for `byte_len` raw bytes (52 for a 32-byte sha256).
 pub(crate) const fn encoded_len(byte_len: usize) -> usize {
@@ -242,5 +260,66 @@ mod tests {
             decode_fixed::<32>(&s),
             Err(Base32Error::BadChar { .. })
         ));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn proof_is_nixbase32_byte_matches_alphabet_and_rejects_hostile_bytes() {
+        let b: u8 = kani::any();
+        let valid = is_nixbase32_byte(b);
+        assert_eq!(valid, ALPHABET.contains(&b));
+
+        if b == b'/'
+            || b == b'\\'
+            || b == b'.'
+            || b == 0
+            || b.is_ascii_whitespace()
+            || b.is_ascii_uppercase()
+            || b.is_ascii_control()
+            || !b.is_ascii()
+            || matches!(b, b'e' | b'o' | b't' | b'u')
+        {
+            assert!(!valid);
+        }
+        if valid {
+            assert!(b.is_ascii_digit() || b.is_ascii_lowercase());
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(36)]
+    fn proof_store_hash_bytes_rejects_traversal_and_non_nixbase32() {
+        let buf: [u8; 34] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let slice = &buf[..len];
+
+        let accepted = is_valid_store_hash_bytes(slice);
+        if len != STORE_HASH_LEN {
+            assert!(!accepted);
+            return;
+        }
+        if accepted {
+            let idx: usize = kani::any();
+            kani::assume(idx < STORE_HASH_LEN);
+            let b = slice[idx];
+            assert_ne!(b, b'/');
+            assert_ne!(b, b'\\');
+            assert_ne!(b, b'.');
+            assert_ne!(b, 0);
+            assert!(!b.is_ascii_whitespace());
+            assert!(!b.is_ascii_uppercase());
+            assert!(!b.is_ascii_control());
+            assert!(b.is_ascii());
+            assert!(!matches!(b, b'e' | b'o' | b't' | b'u'));
+            if idx + 1 < STORE_HASH_LEN {
+                assert!(!(slice[idx] == b'.' && slice[idx + 1] == b'.'));
+            }
+        }
     }
 }

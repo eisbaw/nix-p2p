@@ -42,6 +42,44 @@ pub struct NarV4WireAccounting {
     pub exchange_protocol_bytes: u64,
 }
 
+/// Exact failure reasons for [`NarV4WireAccounting`] arithmetic, kept allocation-free
+/// so the arithmetic core is directly verifiable without formatting overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireAccountingError {
+    ResponseShorterThanFixed { response: u64, fixed: u64 },
+    LeafPrefixOverflow,
+    ProofOverflow,
+    FramedShorterThanGeometry { framed: u64, fixed_body: u64 },
+    RawEncodedLeafMismatch { encoded: u64, raw_size: u64 },
+    BodyOverflow,
+    ResponseOverflow,
+    ExchangeOverflow,
+    Inconsistent,
+}
+
+impl WireAccountingError {
+    fn into_io_error(self) -> io::Error {
+        let msg = match self {
+            Self::ResponseShorterThanFixed { response, fixed } => format!(
+                "successful /nar/4 response was {response} B, shorter than fixed {fixed} B framing"
+            ),
+            Self::LeafPrefixOverflow => "v4 leaf-prefix bytes overflow u64".to_string(),
+            Self::ProofOverflow => "v4 proof bytes overflow u64".to_string(),
+            Self::FramedShorterThanGeometry { framed, fixed_body } => format!(
+                "framed Bao body {framed} B is shorter than proof+prefix geometry {fixed_body} B"
+            ),
+            Self::RawEncodedLeafMismatch { encoded, raw_size } => {
+                format!("raw /nar/4 encoded-leaf bytes {encoded} differ from raw_size {raw_size}")
+            }
+            Self::BodyOverflow => "v4 body bytes overflow u64".to_string(),
+            Self::ResponseOverflow => "v4 response bytes overflow u64".to_string(),
+            Self::ExchangeOverflow => "v4 exchange bytes overflow u64".to_string(),
+            Self::Inconsistent => "inconsistent /nar/4 protocol-byte accounting".to_string(),
+        };
+        io::Error::new(io::ErrorKind::InvalidData, msg)
+    }
+}
+
 impl NarV4WireAccounting {
     pub const REQUEST_PROTOCOL_BYTES: u64 = 33;
     pub const RESPONSE_HEADER_BYTES: u64 = 10;
@@ -52,18 +90,25 @@ impl NarV4WireAccounting {
         codec: WireCodec,
         response_protocol_bytes: u64,
     ) -> io::Result<Self> {
+        Self::from_response_protocol_bytes_checked(raw_size, codec, response_protocol_bytes)
+            .map_err(WireAccountingError::into_io_error)
+    }
+
+    fn from_response_protocol_bytes_checked(
+        raw_size: u64,
+        codec: WireCodec,
+        response_protocol_bytes: u64,
+    ) -> Result<Self, WireAccountingError> {
         let fixed = Self::RESPONSE_HEADER_BYTES
             .checked_add(Self::COMPLETE_MARKER_BYTES)
             .expect("fixed v4 framing fits u64");
-        let framed_bao_bytes = response_protocol_bytes.checked_sub(fixed).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "successful /nar/4 response was {response_protocol_bytes} B, shorter than fixed {fixed} B framing"
-                ),
-            )
-        })?;
-        Self::from_framed_bao_bytes(raw_size, codec, framed_bao_bytes)
+        let framed_bao_bytes = response_protocol_bytes.checked_sub(fixed).ok_or(
+            WireAccountingError::ResponseShorterThanFixed {
+                response: response_protocol_bytes,
+                fixed,
+            },
+        )?;
+        Self::from_framed_bao_bytes_checked(raw_size, codec, framed_bao_bytes)
     }
 
     pub fn from_framed_bao_bytes(
@@ -71,54 +116,48 @@ impl NarV4WireAccounting {
         codec: WireCodec,
         framed_bao_bytes: u64,
     ) -> io::Result<Self> {
+        Self::from_framed_bao_bytes_checked(raw_size, codec, framed_bao_bytes)
+            .map_err(WireAccountingError::into_io_error)
+    }
+
+    fn from_framed_bao_bytes_checked(
+        raw_size: u64,
+        codec: WireCodec,
+        framed_bao_bytes: u64,
+    ) -> Result<Self, WireAccountingError> {
         let tree = BaoTree::new(raw_size, BAO_BLOCK_SIZE);
         let proof_bytes = tree.outboard_size();
         let leaf_count = raw_size.div_ceil(64 * 1024).max(1);
         let leaf_length_prefix_bytes = match codec {
             WireCodec::Raw => 0,
-            WireCodec::Zstd => leaf_count.checked_mul(4).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "v4 leaf-prefix bytes overflow u64",
-                )
-            })?,
+            WireCodec::Zstd => leaf_count
+                .checked_mul(4)
+                .ok_or(WireAccountingError::LeafPrefixOverflow)?,
         };
         let fixed_body = proof_bytes
             .checked_add(leaf_length_prefix_bytes)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "v4 proof bytes overflow u64")
-            })?;
-        let encoded_leaf_bytes = framed_bao_bytes.checked_sub(fixed_body).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "framed Bao body {framed_bao_bytes} B is shorter than proof+prefix geometry {fixed_body} B"
-                ),
-            )
-        })?;
+            .ok_or(WireAccountingError::ProofOverflow)?;
+        let encoded_leaf_bytes = framed_bao_bytes.checked_sub(fixed_body).ok_or(
+            WireAccountingError::FramedShorterThanGeometry {
+                framed: framed_bao_bytes,
+                fixed_body,
+            },
+        )?;
         if codec == WireCodec::Raw && encoded_leaf_bytes != raw_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "raw /nar/4 encoded-leaf bytes {encoded_leaf_bytes} differ from raw_size {raw_size}"
-                ),
-            ));
+            return Err(WireAccountingError::RawEncodedLeafMismatch {
+                encoded: encoded_leaf_bytes,
+                raw_size,
+            });
         }
         let response_body_bytes = framed_bao_bytes
             .checked_add(Self::COMPLETE_MARKER_BYTES)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "v4 body bytes overflow u64")
-            })?;
+            .ok_or(WireAccountingError::BodyOverflow)?;
         let response_protocol_bytes = Self::RESPONSE_HEADER_BYTES
             .checked_add(response_body_bytes)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "v4 response bytes overflow u64")
-            })?;
+            .ok_or(WireAccountingError::ResponseOverflow)?;
         let exchange_protocol_bytes = Self::REQUEST_PROTOCOL_BYTES
             .checked_add(response_protocol_bytes)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "v4 exchange bytes overflow u64")
-            })?;
+            .ok_or(WireAccountingError::ExchangeOverflow)?;
         let accounting = Self {
             request_protocol_bytes: Self::REQUEST_PROTOCOL_BYTES,
             response_header_bytes: Self::RESPONSE_HEADER_BYTES,
@@ -131,11 +170,16 @@ impl NarV4WireAccounting {
             response_protocol_bytes,
             exchange_protocol_bytes,
         };
-        accounting.validate()?;
+        accounting.validate_checked()?;
         Ok(accounting)
     }
 
     pub fn validate(&self) -> io::Result<()> {
+        self.validate_checked()
+            .map_err(WireAccountingError::into_io_error)
+    }
+
+    fn validate_checked(&self) -> Result<(), WireAccountingError> {
         let framed = self
             .proof_bytes
             .checked_add(self.leaf_length_prefix_bytes)
@@ -150,10 +194,7 @@ impl NarV4WireAccounting {
             || self.response_header_bytes != Self::RESPONSE_HEADER_BYTES
             || self.complete_marker_bytes != Self::COMPLETE_MARKER_BYTES
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "inconsistent /nar/4 protocol-byte accounting",
-            ));
+            return Err(WireAccountingError::Inconsistent);
         }
         Ok(())
     }
@@ -1360,5 +1401,86 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_codec() -> WireCodec {
+        if kani::any() {
+            WireCodec::Raw
+        } else {
+            WireCodec::Zstd
+        }
+    }
+
+    #[kani::proof]
+    fn proof_nar_v4_wire_accounting_from_framed_bao_bytes_never_overflows() {
+        let raw_size: u64 = kani::any();
+        let codec = any_codec();
+        let framed_bao_bytes: u64 = kani::any();
+
+        if let Ok(acc) =
+            NarV4WireAccounting::from_framed_bao_bytes_checked(raw_size, codec, framed_bao_bytes)
+        {
+            assert!(acc.leaf_count >= 1);
+            assert_eq!(
+                acc.leaf_count,
+                BaoTree::new(raw_size, BAO_BLOCK_SIZE).blocks()
+            );
+            assert!(acc.response_body_bytes >= framed_bao_bytes);
+            assert!(acc.response_protocol_bytes >= framed_bao_bytes);
+            assert!(acc.exchange_protocol_bytes >= acc.response_protocol_bytes);
+            assert_eq!(
+                acc.response_protocol_bytes - framed_bao_bytes,
+                NarV4WireAccounting::RESPONSE_HEADER_BYTES
+                    + NarV4WireAccounting::COMPLETE_MARKER_BYTES
+            );
+            assert_eq!(
+                acc.exchange_protocol_bytes - acc.response_protocol_bytes,
+                NarV4WireAccounting::REQUEST_PROTOCOL_BYTES
+            );
+            match codec {
+                WireCodec::Raw => {
+                    assert_eq!(acc.leaf_length_prefix_bytes, 0);
+                    assert_eq!(acc.encoded_leaf_bytes, raw_size);
+                }
+                WireCodec::Zstd => {
+                    assert_eq!(acc.leaf_length_prefix_bytes, acc.leaf_count * 4);
+                }
+            }
+            assert_eq!(acc.validate_checked(), Ok(()));
+        }
+    }
+
+    #[kani::proof]
+    fn proof_nar_v4_wire_accounting_from_response_protocol_bytes_never_overflows() {
+        let raw_size: u64 = kani::any();
+        let codec = any_codec();
+        let response_protocol_bytes: u64 = kani::any();
+
+        let fixed =
+            NarV4WireAccounting::RESPONSE_HEADER_BYTES + NarV4WireAccounting::COMPLETE_MARKER_BYTES;
+        let result = NarV4WireAccounting::from_response_protocol_bytes_checked(
+            raw_size,
+            codec,
+            response_protocol_bytes,
+        );
+        if response_protocol_bytes < fixed {
+            assert!(result.is_err());
+        }
+        if let Ok(acc) = result {
+            assert_eq!(acc.response_protocol_bytes, response_protocol_bytes);
+            let framed = acc
+                .proof_bytes
+                .checked_add(acc.leaf_length_prefix_bytes)
+                .and_then(|n| n.checked_add(acc.encoded_leaf_bytes))
+                .expect("validated framed_bao_bytes fits u64");
+            assert!(acc.response_protocol_bytes >= framed);
+            assert!(acc.exchange_protocol_bytes >= acc.response_protocol_bytes);
+            assert_eq!(acc.validate_checked(), Ok(()));
+        }
     }
 }

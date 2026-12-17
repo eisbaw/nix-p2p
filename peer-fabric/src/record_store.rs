@@ -68,6 +68,55 @@ use crate::content::{ContentKey, ProviderRecord};
 use crate::ids::NodeId;
 use crate::record_codec::ProviderAssertion;
 
+/// Whether `candidate_seq` strictly supersedes an existing `floor_seq` (can replace an
+/// active floor or re-activate a tombstoned slot). Lower or equal sequences are never
+/// accepted as a state transition.
+pub const fn accepts_sequence(floor_seq: u64, candidate_seq: u64) -> bool {
+    candidate_seq > floor_seq
+}
+
+/// Pure slot-transition outcome for an occupied `(key, provider)` floor given the sequence
+/// comparison, existing/incoming slot kinds, and payload equality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotTransition {
+    ReplaceWithActive,
+    ReplaceWithTombstone,
+    Idempotent,
+    RejectStale,
+}
+
+const fn classify_slot_update(
+    floor_seq: u64,
+    floor_is_tombstone: bool,
+    candidate_seq: u64,
+    candidate_is_provide: bool,
+    same_payload: bool,
+) -> SlotTransition {
+    if accepts_sequence(floor_seq, candidate_seq) {
+        if candidate_is_provide {
+            SlotTransition::ReplaceWithActive
+        } else {
+            SlotTransition::ReplaceWithTombstone
+        }
+    } else if candidate_seq == floor_seq
+        && same_payload
+        && (floor_is_tombstone != candidate_is_provide)
+    {
+        SlotTransition::Idempotent
+    } else {
+        SlotTransition::RejectStale
+    }
+}
+
+/// Allocate the next strictly-monotonic sequence after `last`, or `1` when no prior
+/// sequence exists. Returns `None` on `Some(u64::MAX)` rather than wrapping to `0` or `1`.
+pub const fn next_sequence(last: Option<u64>) -> Option<u64> {
+    match last {
+        None => Some(1),
+        Some(seq) => seq.checked_add(1),
+    }
+}
+
 /// What [`ProviderRecordSet::apply`] did with an assertion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyOutcome {
@@ -192,44 +241,43 @@ impl ProviderRecordSet {
             }
             MapEntry::Occupied(mut slot) => {
                 let current = slot.get().sequence();
-                // Same-sequence IDEMPOTENT REFRESH: re-applying the identical current
-                // assertion is a no-op - for BOTH a re-announced record and a
-                // re-broadcast withdrawal (a provider periodically restating its
-                // current state must not be logged as a conflict). Any OTHER
-                // same-sequence assertion is a genuine conflict (one sequence names one
-                // state), rejected as stale.
-                if offered == current {
-                    return match (assertion, slot.get()) {
-                        (ProviderAssertion::Provide(record), Slot::Active(existing))
-                            if record == existing =>
-                        {
-                            ApplyOutcome::Idempotent
-                        }
-                        (ProviderAssertion::Withdraw(w), Slot::Withdrawn { sequence, expiry })
-                            if w.sequence == *sequence && w.expiry == *expiry =>
-                        {
-                            ApplyOutcome::Idempotent
-                        }
-                        _ => ApplyOutcome::RejectedStale { current, offered },
-                    };
-                }
-                if offered < current {
-                    // Replay / stale / resurrection attempt.
-                    return ApplyOutcome::RejectedStale { current, offered };
-                }
-                // Strictly newer: it supersedes whatever is there (active or tombstone).
-                match assertion {
-                    ProviderAssertion::Provide(record) => {
-                        slot.insert(Slot::Active(record.clone()));
-                        ApplyOutcome::Applied
+                let floor_is_tombstone = matches!(slot.get(), Slot::Withdrawn { .. });
+                let candidate_is_provide = matches!(assertion, ProviderAssertion::Provide(_));
+                let same_payload = match (assertion, slot.get()) {
+                    (ProviderAssertion::Provide(record), Slot::Active(existing)) => {
+                        record == existing
                     }
-                    ProviderAssertion::Withdraw(w) => {
-                        slot.insert(Slot::Withdrawn {
-                            sequence: w.sequence,
-                            expiry: w.expiry,
-                        });
-                        ApplyOutcome::Withdrawn
+                    (ProviderAssertion::Withdraw(w), Slot::Withdrawn { sequence, expiry }) => {
+                        w.sequence == *sequence && w.expiry == *expiry
                     }
+                    _ => false,
+                };
+                match classify_slot_update(
+                    current,
+                    floor_is_tombstone,
+                    offered,
+                    candidate_is_provide,
+                    same_payload,
+                ) {
+                    SlotTransition::Idempotent => ApplyOutcome::Idempotent,
+                    SlotTransition::RejectStale => ApplyOutcome::RejectedStale { current, offered },
+                    SlotTransition::ReplaceWithActive => match assertion {
+                        ProviderAssertion::Provide(record) => {
+                            slot.insert(Slot::Active(record.clone()));
+                            ApplyOutcome::Applied
+                        }
+                        ProviderAssertion::Withdraw(_) => unreachable!(),
+                    },
+                    SlotTransition::ReplaceWithTombstone => match assertion {
+                        ProviderAssertion::Withdraw(w) => {
+                            slot.insert(Slot::Withdrawn {
+                                sequence: w.sequence,
+                                expiry: w.expiry,
+                            });
+                            ApplyOutcome::Withdrawn
+                        }
+                        ProviderAssertion::Provide(_) => unreachable!(),
+                    },
                 }
             }
         }
@@ -700,5 +748,69 @@ mod tests {
             }
         );
         assert!(restarted.find_providers(&k, 500).is_empty());
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_anti_rollback_sequence_never_accepts_lower_or_equal() {
+        let floor_seq: u64 = kani::any();
+        let candidate_seq: u64 = kani::any();
+        let floor_is_tombstone: bool = kani::any();
+        let candidate_is_provide: bool = kani::any();
+        let same_payload: bool = kani::any();
+
+        let accepted = accepts_sequence(floor_seq, candidate_seq);
+        assert_eq!(accepted, candidate_seq > floor_seq);
+
+        let transition = classify_slot_update(
+            floor_seq,
+            floor_is_tombstone,
+            candidate_seq,
+            candidate_is_provide,
+            same_payload,
+        );
+
+        if candidate_seq <= floor_seq {
+            assert!(!accepted);
+            // A lower or equal sequence can never roll back an active floor or
+            // resurrect a tombstone into an active record.
+            assert_ne!(transition, SlotTransition::ReplaceWithActive);
+            assert_ne!(transition, SlotTransition::ReplaceWithTombstone);
+            if floor_is_tombstone && candidate_is_provide {
+                assert_eq!(transition, SlotTransition::RejectStale);
+            }
+            if candidate_seq < floor_seq {
+                assert_eq!(transition, SlotTransition::RejectStale);
+            }
+        } else {
+            assert!(accepted);
+            if candidate_is_provide {
+                assert_eq!(transition, SlotTransition::ReplaceWithActive);
+            } else {
+                assert_eq!(transition, SlotTransition::ReplaceWithTombstone);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn proof_next_sequence_monotonic_and_never_wraps() {
+        assert_eq!(next_sequence(None), Some(1));
+        assert_eq!(next_sequence(Some(u64::MAX)), None);
+
+        let last: u64 = kani::any();
+        match next_sequence(Some(last)) {
+            None => assert_eq!(last, u64::MAX),
+            Some(next) => {
+                assert!(next > last);
+                assert_eq!(next, last + 1);
+                assert_ne!(next, 0);
+                assert!(accepts_sequence(last, next));
+                assert!(!accepts_sequence(next, last));
+            }
+        }
     }
 }
