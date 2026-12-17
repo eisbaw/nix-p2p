@@ -311,6 +311,10 @@ impl State {
 
 #[async_trait]
 impl NarinfoSource for PrefetchingNarinfoSource {
+    fn lan_classifier(self: std::sync::Arc<Self>) -> Option<crate::source::LanClassifier> {
+        self.state.inner.clone().lan_classifier()
+    }
+
     async fn fetch(&self, store_hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
         self.fetch_within(store_hash, None).await
     }

@@ -2218,8 +2218,21 @@ impl LanNarinfoSource {
     }
 }
 
+// An upstream signature also carried by a LAN peer proves public origin.
+// The disk cache is namespaced by LAN keys, so this applies to older entries too.
+fn lan_only_metadata(narinfo: &[u8], lan: &TrustedNarKeys, upstream: &TrustedNarKeys) -> bool {
+    daemon_core::public_allowlist::prove_public(narinfo, lan).is_ok()
+        && daemon_core::public_allowlist::prove_public(narinfo, upstream).is_err()
+}
+
 #[async_trait]
 impl NarinfoSource for LanNarinfoSource {
+    fn lan_classifier(self: Arc<Self>) -> Option<daemon_core::source::LanClassifier> {
+        Some(Arc::new(move |narinfo| {
+            lan_only_metadata(narinfo, &self.keys, &self.upstream_keys)
+        }))
+    }
+
     async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
         self.fetch_within(hash, None).await
     }
@@ -3500,6 +3513,11 @@ mod tests {
             &[format!("cache.example-1:{}", "A".repeat(88))],
         );
         assert!(!public(&forged));
+        let only_lan =
+            validate_lan_metadata(&lan.sign(path, hash, 120, &[], &[]), &store, &lan_keys).unwrap();
+        assert!(lan_only_metadata(&only_lan, &lan_keys, &upstream_keys));
+        assert!(lan_only_metadata(&forged, &lan_keys, &upstream_keys));
+        assert!(!lan_only_metadata(&carried, &lan_keys, &upstream_keys));
     }
 
     /// The peer side carries the path's other signatures, never its own key's twice.

@@ -1457,6 +1457,11 @@ impl NarSource for UpstreamHttp {
         expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
+        if key.lan_only() {
+            return Err(SourceError::Unreachable(
+                "custom path: LAN-only metadata".to_owned(),
+            ));
+        }
         // The content identity becomes an upstream URL HERE and nowhere else -
         // the seam that lets wave 2 swap in an iroh source (which resolves the
         // SignedNarHash over p2p, and rejects UpstreamPath) behind the same

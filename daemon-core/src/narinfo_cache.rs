@@ -1244,7 +1244,11 @@ impl Shared {
     /// index (`<narhash-digest>.nar`, yielding `NarCompression::Raw`).
     /// The bounded read + decode here is the disk I/O the async trait impl runs
     /// off-worker (TASK-28).
-    fn meta_for_token(&self, token: &str) -> Option<NarMeta> {
+    fn meta_for_token(
+        &self,
+        token: &str,
+        classifier: Option<&crate::source::LanClassifier>,
+    ) -> Option<NarMeta> {
         // TTL ASYMMETRY (intentional): unlike `fetch`, correlation does NOT honour
         // the positive TTL - a present positive entry yields correlation even past
         // 30 days. `token -> NarHash` is effectively immutable (the token embeds
@@ -1260,19 +1264,25 @@ impl Shared {
             )
         };
         if let Some(store_hash) = primary
-            && let Some(meta) = self.read_correlation(&store_hash, token, false)
+            && let Some(meta) = self.read_correlation(&store_hash, token, false, classifier)
         {
             return Some(meta);
         }
         if let Some(store_hash) = raw
-            && let Some(meta) = self.read_correlation(&store_hash, token, true)
+            && let Some(meta) = self.read_correlation(&store_hash, token, true, classifier)
         {
             return Some(meta);
         }
         None
     }
 
-    fn read_correlation(&self, store_hash: &str, token: &str, as_raw: bool) -> Option<NarMeta> {
+    fn read_correlation(
+        &self,
+        store_hash: &str,
+        token: &str,
+        as_raw: bool,
+        classifier: Option<&crate::source::LanClassifier>,
+    ) -> Option<NarMeta> {
         let path = self.entry_path(store_hash)?;
         // Over the bound = corrupt/invalid (treated as absent), same as unreadable.
         let raw = read_bounded(&path, MAX_ENTRY_FILE_BYTES).ok()??;
@@ -1296,6 +1306,7 @@ impl Shared {
             c.transport
         };
         Some(NarMeta {
+            lan_only: classifier.is_some_and(|classify| classify(&entry.body)),
             nar_hash: NarHash::new(c.nar_hash.as_str()),
             nar_size: c.nar_size,
             transport,
@@ -1310,6 +1321,10 @@ impl Shared {
 
 #[async_trait]
 impl NarinfoSource for NarinfoDiskCache {
+    fn lan_classifier(self: std::sync::Arc<Self>) -> Option<crate::source::LanClassifier> {
+        self.inner.clone().lan_classifier()
+    }
+
     async fn fetch(&self, store_hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
         // A budget-less fetch (lone daemon / no downstream chain client): the
         // MISS path seeds the inner upstream from its own header_timeout.
@@ -1460,7 +1475,8 @@ impl CorrelationStore for NarinfoDiskCache {
         // are unchanged - only the thread differs.
         let shared = std::sync::Arc::clone(&self.shared);
         let token = token.to_string();
-        tokio::task::spawn_blocking(move || shared.meta_for_token(&token))
+        let classifier = self.inner.clone().lan_classifier();
+        tokio::task::spawn_blocking(move || shared.meta_for_token(&token, classifier.as_ref()))
             .await
             .expect("narinfo cache correlation task panicked")
     }

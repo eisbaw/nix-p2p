@@ -46,6 +46,8 @@ use crate::source::{NarCompression, NarHash, NarPathToken, NarinfoTransport};
 /// What the catalog remembers about one NAR, learned from its narinfo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NarMeta {
+    /// Retain the origin policy even after the last peer disconnects.
+    pub lan_only: bool,
     pub nar_hash: NarHash,
     /// Signed `NarSize` (uncompressed NAR bytes) - the wave-2 abort bound.
     pub nar_size: u64,
@@ -188,17 +190,22 @@ impl NarCatalog {
         transport: NarinfoTransport,
         store_path: Option<String>,
     ) {
-        let key = token.as_str().to_string();
-        let mut inner = self.inner.write().expect("catalog lock poisoned");
-        inner.touch(
-            &key,
+        self.record_meta(
+            token,
             NarMeta {
                 nar_hash,
                 nar_size,
                 transport,
                 store_path,
+                lan_only: false,
             },
         );
+    }
+
+    pub(crate) fn record_meta(&self, token: NarPathToken, meta: NarMeta) {
+        let key = token.as_str().to_string();
+        let mut inner = self.inner.write().expect("catalog lock poisoned");
+        inner.touch(&key, meta);
         // Evict the least-recently-used entries while over the cap. The
         // just-recorded token is never a victim (the disk cache's spare rule):
         // the newest always survives its own eviction pass, and an evicted entry

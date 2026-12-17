@@ -374,8 +374,11 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
             let response = respond_narinfo(
                 fetched,
                 &hash,
-                &app.catalog,
-                app.raw_serve.as_ref(),
+                NarinfoRouting {
+                    catalog: &app.catalog,
+                    raw_serve: app.raw_serve.as_ref(),
+                    classifier: app.narinfo.clone().lan_classifier(),
+                },
                 &app.public_allowlist,
                 app.nar_url_base.as_deref(),
                 is_head,
@@ -414,13 +417,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
                         // Warm the in-memory catalog from persisted correlation so downstream
                         // consumers sharing the catalog (e.g. raw-NAR upstream fallback looking up
                         // the store path) see the recovered entry without re-reading disk.
-                        app.catalog.record(
-                            token.clone(),
-                            meta.nar_hash.clone(),
-                            meta.nar_size,
-                            meta.transport,
-                            meta.store_path.clone(),
-                        );
+                        app.catalog.record_meta(token.clone(), meta.clone());
                     }
                     persisted
                 }
@@ -443,7 +440,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
                 Some(meta) => (
                     NarKey::SignedNarHash {
                         hash: meta.nar_hash,
-                        upstream_hint: token,
+                        upstream_hint: token.restrict_to_lan(meta.lan_only),
                         // The AUTHORITATIVE narinfo transport descriptor (TASK-25): the
                         // HTTP source bounds the on-wire body by NarSize ONLY when this
                         // says Compression: none - never by the URL suffix.
@@ -533,6 +530,12 @@ fn respond_cache_info(info: &CacheInfo, is_head: bool) -> Response<NarBody> {
         .expect("cache-info response is well-formed")
 }
 
+struct NarinfoRouting<'a> {
+    catalog: &'a NarCatalog,
+    raw_serve: &'a dyn rewrite::RawServeDecision,
+    classifier: Option<crate::source::LanClassifier>,
+}
+
 /// Narinfo: buffered so the (empty, wave-1) rewrite allowlist runs and
 /// byte-fidelity is guaranteed. Non-200 statuses forward verbatim (AC#4).
 ///
@@ -545,12 +548,16 @@ fn respond_cache_info(info: &CacheInfo, is_head: bool) -> Response<NarBody> {
 async fn respond_narinfo(
     result: Result<UpstreamResponse, SourceError>,
     requested: &StoreHash,
-    catalog: &NarCatalog,
-    raw_serve: &dyn rewrite::RawServeDecision,
+    routing: NarinfoRouting<'_>,
     public_allowlist: &Arc<crate::public_allowlist::PublicNarAllowlist>,
     nar_url_base: Option<&str>,
     is_head: bool,
 ) -> Response<NarBody> {
+    let NarinfoRouting {
+        catalog,
+        raw_serve,
+        classifier,
+    } = routing;
     let resp = match result {
         Ok(resp) => resp,
         Err(err) => return gateway_error(&err),
@@ -597,7 +604,10 @@ async fn respond_narinfo(
     // no configured trusted keys uses a disabled allowlist and this is a cheap no-op.
     // `learn` also correlates the signed StorePath to the EXACT `<requested>.narinfo` key,
     // so a response for a DIFFERENT path than the one requested appends nothing.
-    match public_allowlist.learn_async(requested, &bytes).await {
+    let (outcome, lan_only) = public_allowlist
+        .learn_async(requested, &bytes, classifier)
+        .await;
+    match outcome {
         crate::public_allowlist::LearnOutcome::Appended { nar_size, .. } => {
             println!("daemon: public-allowlist appended nar_size={nar_size}");
         }
@@ -648,17 +658,20 @@ async fn respond_narinfo(
                 // compressed token. FileHash == NarHash and FileSize == NarSize by
                 // construction (Compression: none), so the client's transport gate
                 // passes against the raw bytes and its NarHash gate passes unchanged.
-                catalog.record(
+                catalog.record_meta(
                     NarPathToken::new(rw.url_token),
-                    NarHash::new(rw.nar_hash),
-                    rw.nar_size,
-                    // The rewritten narinfo is `Compression: none`, so the follow-up raw
-                    // NAR fetch is bounded by the signed NarSize (like-for-like) - the
-                    // authoritative transport for the raw token.
-                    NarinfoTransport {
-                        compression: NarCompression::Raw,
+                    crate::catalog::NarMeta {
+                        lan_only,
+                        nar_hash: NarHash::new(rw.nar_hash),
+                        nar_size: rw.nar_size,
+                        // The rewritten narinfo is `Compression: none`, so the follow-up raw
+                        // NAR fetch is bounded by the signed NarSize (like-for-like) - the
+                        // authoritative transport for the raw token.
+                        transport: NarinfoTransport {
+                            compression: NarCompression::Raw,
+                        },
+                        store_path: correlated_store_path.clone(),
                     },
-                    correlated_store_path.clone(),
                 );
                 (rw.body, true)
             }
@@ -690,7 +703,16 @@ async fn respond_narinfo(
             })
             .map(|base| rewrite::absolute_url(&bytes, base).into_owned());
         if let Some(c) = correlation {
-            catalog.record(c.token, c.nar_hash, c.nar_size, c.transport, c.store_path);
+            catalog.record_meta(
+                c.token,
+                crate::catalog::NarMeta {
+                    lan_only,
+                    nar_hash: c.nar_hash,
+                    nar_size: c.nar_size,
+                    transport: c.transport,
+                    store_path: c.store_path,
+                },
+            );
         }
         match absolute {
             Some(rewritten) => (rewritten, true),
@@ -1238,8 +1260,11 @@ mod tests {
                 source: None,
             }),
             &lib_hash(),
-            &NarCatalog::new(),
-            &rewrite::NoRawServe,
+            NarinfoRouting {
+                catalog: &NarCatalog::new(),
+                raw_serve: &rewrite::NoRawServe,
+                classifier: None,
+            },
             &list,
             None,
             false,
@@ -1367,8 +1392,11 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
         let response = respond_narinfo(
             Ok(resp),
             &requested,
-            &catalog,
-            &raw_serve,
+            NarinfoRouting {
+                catalog: &catalog,
+                raw_serve: &raw_serve,
+                classifier: None,
+            },
             &public,
             None,
             false,
