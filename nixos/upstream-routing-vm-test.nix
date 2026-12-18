@@ -61,6 +61,26 @@ pkgs.testers.runNixOSTest {
       imports = [ (clientModule "2") ];
       services.nix-p2p.upstreamRelay.enable = true;
     };
+    # Activate the module on a running multi-user machine where both ports
+    # already belong to an ordinary user. No test listener runs on the host.
+    contested = { ... }: {
+      imports = [ ./nix-p2p.nix ];
+      networking.interfaces.eth2.ipv4.addresses = [{ address = "10.90.2.4"; prefixLength = 24; }];
+      users.users.alice.isNormalUser = true;
+      nix.settings = {
+        max-jobs = 0;
+        builders = lib.mkForce "";
+        download-attempts = 1;
+        trusted-public-keys = lib.mkForce [ publicKey ];
+      };
+      specialisation.guarded.configuration.services.nix-p2p = {
+        enable = true;
+        package = daemonLibp2p;
+        inherit upstream;
+        upstreamRelay.enable = true;
+        narinfoCacheDir = null;
+      };
+    };
     origin = { ... }: {
       networking.interfaces.eth1.ipv4.addresses = [{ address = "10.90.1.3"; prefixLength = 24; }];
       networking.interfaces.eth2.ipv4.addresses = [{ address = "10.90.2.3"; prefixLength = 24; }];
@@ -108,6 +128,48 @@ pkgs.testers.runNixOSTest {
         node.succeed(f"test ! -e {target}")
         status, error = node.execute(f"nix-store --check-validity {target} 2>&1")
         assert status != 0 and "is not valid" in error, error
+
+    with subtest("live enable refuses pre-existing unprivileged cache listeners"):
+        contested.wait_for_unit("multi-user.target")
+        contested.fail("systemctl is-active nix-p2p-http.socket")
+        contested.succeed("curl -fsS ${upstream}/nix-cache-info")
+        canary = """
+    import http.server, pathlib, sys
+    class Canary(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            pathlib.Path("/tmp/received-" + sys.argv[1]).write_text(self.path)
+            self.send_error(404)
+    http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Canary).serve_forever()
+    """
+        ports = [8082, 8083]
+        sockets = ["nix-p2p-http.socket", "nix-p2p-relay-http.socket"]
+        try:
+            for port in ports:
+                contested.succeed(f"systemd-run --unit=canary-{port} --uid=alice -- ${pkgs.python3}/bin/python3 -c " + shlex.quote(canary) + f" {port}")
+                contested.wait_until_succeeds(f"test $(curl -s -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{port}/control) = 404")
+                contested.succeed(f"grep -Fx /control /tmp/received-{port} && rm /tmp/received-{port}")
+            # A failed socket unit may make switch-to-configuration exit 4.
+            code, output = contested.execute("/run/current-system/specialisation/guarded/bin/switch-to-configuration test 2>&1")
+            assert code in (0, 4), output
+            contested.succeed("grep -F '127.0.0.1:8082?priority=10' /etc/nix/nix.conf")
+            for unit in sockets:
+                contested.succeed(f"systemctl is-failed {unit}")
+            for port in ports:
+                contested.succeed(f"systemctl is-active canary-{port}.service")
+                contested.execute(f"curl --max-time 3 -fsS http://127.0.0.1:{port}/{narinfo}")
+            caches = shlex.quote("${primary}?priority=10 ${upstream}?priority=50")
+            contested.succeed(f"timeout 45 nix-store --realise {target} --option substituters {caches}")
+            assert contested.succeed(f"nix-store -q --hash {target}").strip() == expected_hash
+            for port in ports:
+                leaked = contested.succeed(f"cat /tmp/received-{port} 2>/dev/null || true")
+                assert not leaked, f"cache request reached alice on {port}: {leaked}"
+        finally:
+            for port in ports:
+                contested.execute(f"systemctl stop canary-{port}.service")
+                contested.execute(f"rm -f /tmp/received-{port}")
+        contested.succeed("systemctl reset-failed && systemctl start nix-p2p-daemon.service")
+        for port in ports:
+            contested.wait_until_succeeds(f"curl --max-time 3 -fsS http://127.0.0.1:{port}/{narinfo}")
 
     with subtest("old confinement blocks primary although upstream is healthy"):
         code = legacy.succeed(
