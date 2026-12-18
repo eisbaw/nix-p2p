@@ -2431,6 +2431,70 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn perf57_inbound_push_is_acked_while_local_snapshot_is_stalled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        struct StalledSource {
+            calls: AtomicUsize,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl HoldingsSource for StalledSource {
+            fn holdings(&self) -> Option<LocalHoldings> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let first = self.release.lock().unwrap().take();
+                if let Some(release) = first {
+                    // Bound even the broken case where the sole runtime thread
+                    // cannot poll the test until this synchronous call returns.
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
+                None
+            }
+        }
+
+        let receiver = node(158, true);
+        let publisher = node(159, true);
+        let (release, stalled) = mpsc::channel();
+        let source = Arc::new(StalledSource {
+            calls: AtomicUsize::new(0),
+            release: Mutex::new(Some(stalled)),
+        });
+        let _task = receiver
+            .handle
+            .run_lan_holdings(Some((HoldingsEncoding::Exact, source.clone())))
+            .unwrap();
+        receiver
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = receiver.handle.listen_addrs().await.remove(0);
+        publisher.handle.dial(address).await.unwrap();
+        wait_until(|| {
+            source.calls.load(Ordering::SeqCst) != 0
+                && !publisher.handle.lan_connected_peers().is_empty()
+        })
+        .await;
+        let (peer, connection) = publisher.handle.lan_connected_peers()[0];
+        let ack = push_once(
+            publisher.handle.metadata_control(),
+            peer,
+            connection,
+            publisher.handle.lan_holdings_protocol().unwrap(),
+            exact_store(vec![store_fingerprint(HELD)]).encode(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, 1);
+        tokio::time::sleep(PUSH_TICK * 2).await;
+        release
+            .send(())
+            .expect("snapshot watchdog expired before inbound ACK and subsequent ticks");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+    }
+
     const HELD: &str = "0123456789abcdfghijklmnpqrsvwxyz";
     const LATER: &str = "zyxwvsrqpnmlkjihgfdcba9876543210";
 

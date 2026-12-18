@@ -5694,6 +5694,116 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct StalledFirstBatch {
+        entered: tokio::sync::Notify,
+        sizes: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl PathInfoLookup for StalledFirstBatch {
+        async fn query_one(&self, _: &str) -> Option<serde_json::Value> {
+            None
+        }
+
+        async fn query_many(&self, paths: &[String]) -> Vec<(String, serde_json::Value)> {
+            let first = {
+                let mut sizes = self.sizes.lock().unwrap();
+                sizes.push(paths.len());
+                sizes.len() == 1
+            };
+            if first {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Vec::new()
+        }
+    }
+
+    impl StalledFirstBatch {
+        async fn advance_past_deadline(&self) {
+            // Leave real loopback bootstrap and disk setup on the real clock.
+            tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+                .await
+                .expect("the batch must actually reach the stalled lookup");
+            tokio::time::pause();
+            tokio::time::advance(LAN_METADATA_TIMEOUT + Duration::from_secs(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn perf56_stalled_persisted_batch_cannot_prevent_holdings_readiness() {
+        let name = "00000000000000000000000000000000-persisted";
+        let bytes = b"persisted";
+        let mut fixture = StartupAdmissionFixture::start(
+            141,
+            "perf56-restart",
+            16,
+            StartupAdmissionPace::DEFAULT,
+            &[(name, bytes, Duration::ZERO, true)],
+        )
+        .await;
+        let stalled = Arc::new(StalledFirstBatch::default());
+        Arc::get_mut(&mut fixture.metadata).unwrap().path_info = stalled.clone();
+        let source = &fixture.metadata;
+        source
+            .aliases
+            .admit(
+                &source.index,
+                NarHashKey::from_raw_nar(bytes),
+                StorePath::new(source.store_dir.join(name)),
+                bytes.len() as u64,
+                &NeverCancelled,
+            )
+            .unwrap();
+        let _index_task = source.start_store_index();
+        stalled.advance_past_deadline().await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !source
+                .holdings_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stalled persisted path-info prevented holdings readiness");
+        assert_eq!(source.store_len(), 1);
+        assert_eq!(source.servable_len(), 0, "no metadata was returned");
+    }
+
+    #[tokio::test]
+    async fn perf56_stalled_fresh_batch_retries_and_allows_the_next_chunk() {
+        let mut fixture = StartupAdmissionFixture::start(
+            143,
+            "perf56-fresh",
+            16,
+            StartupAdmissionPace::DEFAULT,
+            &[],
+        )
+        .await;
+        let stalled = Arc::new(StalledFirstBatch::default());
+        Arc::get_mut(&mut fixture.metadata).unwrap().path_info = stalled.clone();
+        let source = fixture.metadata.clone();
+        let batch = (0..=PATH_INFO_BATCH)
+            .map(|i| PendingAdmission::new(format!("{i:032}-fresh")))
+            .collect();
+        let admission = tokio::spawn(async move { source.admit_new(batch).await });
+        stalled.advance_past_deadline().await;
+        tokio::time::timeout(Duration::from_secs(1), admission)
+            .await
+            .expect("stalled path-info blocked the next admission chunk")
+            .unwrap();
+        assert_eq!(*stalled.sizes.lock().unwrap(), [PATH_INFO_BATCH, 1]);
+        let retries = fixture.metadata.pending_admission.lock().unwrap().drain();
+        assert_eq!(retries.len(), PATH_INFO_BATCH + 1);
+        assert!(
+            retries
+                .iter()
+                .all(|entry| entry.remaining == ADMISSION_ATTEMPTS - 1)
+        );
+    }
+
     async fn committed_eviction_retires_old_answer(cancel: bool) {
         let old = "00000000000000000000000000000000-old";
         let new = "11111111111111111111111111111111-new";
