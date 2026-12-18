@@ -128,9 +128,9 @@ use crate::source::{
     UpstreamResponse,
 };
 
-use crate::nixbase32::is_valid_store_hash_bytes;
 #[cfg(test)]
-use crate::nixbase32::{ALPHABET as NIX_BASE32, STORE_HASH_LEN};
+use crate::nixbase32::ALPHABET as NIX_BASE32;
+use crate::nixbase32::{STORE_HASH_LEN, is_valid_store_hash_bytes};
 
 /// Positive narinfo TTL: 30 days, matching Nix's default `narinfo-cache-positive-ttl`.
 pub const POSITIVE_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -164,9 +164,19 @@ const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t4";
 const INDEX_COMPACT_SLACK: usize = 64;
 
 /// Upper bound on ONE sidecar record's bytes: the op, separators, the 32-char
-/// store hash, a Unix-seconds stamp, a 3-char status, and a narinfo URL token
-/// (which embeds a store-path NAME, a few hundred chars at the extreme).
+/// store hash, a Unix-seconds stamp, a 3-char status and both URL tokens.
 const MAX_INDEX_RECORD_BYTES: usize = 512;
+const _: () = assert!(
+    1 + 5
+        + STORE_HASH_LEN
+        + 20
+        + 3
+        + 1
+        + crate::catalog::MAX_TOKEN_BYTES
+        + crate::catalog::MAX_NAR_HASH_BYTES
+        + ".nar".len()
+        <= MAX_INDEX_RECORD_BYTES
+);
 
 /// Upper bound on one entry FILE's bytes: the verbatim narinfo body (bounded at
 /// [`crate::source::MAX_NARINFO_BYTES`] on every network write path) plus the
@@ -858,16 +868,19 @@ impl Shared {
         replay_index(&raw)
     }
 
-    /// The sidecar's byte bound: one record per live entry plus the compaction
+    /// The sidecar's byte bound: two records per live entry plus the compaction
     /// slack, each at most [`MAX_INDEX_RECORD_BYTES`], plus the magic line. The
     /// bound is derived from the RECORD format, not the narinfo bound: a sidecar
     /// holds one short record per entry, not a narinfo, so the narinfo bound
     /// would falsely "corrupt" a legitimately large index and force a rescan on
     /// every start.
     fn index_byte_bound(&self) -> usize {
-        (self.max_entries.get() + INDEX_COMPACT_SLACK) * MAX_INDEX_RECORD_BYTES
-            + INDEX_MAGIC.len()
-            + 1
+        self.max_entries
+            .get()
+            .saturating_mul(2)
+            .saturating_add(INDEX_COMPACT_SLACK)
+            .saturating_mul(MAX_INDEX_RECORD_BYTES)
+            .saturating_add(INDEX_MAGIC.len() + 1)
     }
 
     /// Serialise the current bookkeeping as a compact log: the magic line, then one
@@ -1706,6 +1719,12 @@ fn replay_index(raw: &[u8]) -> Option<Bookkeeping> {
     }
     let mut book = Bookkeeping::default();
     for line in lines {
+        // Account for the newline stripped by split_terminator. Older
+        // writers could index arbitrary upstream strings. Rescan the
+        // authoritative entries through the bounded parser in that case.
+        if line.len() >= MAX_INDEX_RECORD_BYTES {
+            return None;
+        }
         let (op, rest) = line.split_once('\t')?;
         match op {
             "+" => {
@@ -1716,6 +1735,11 @@ fn replay_index(raw: &[u8]) -> Option<Bookkeeping> {
                 // so a token containing a tab survives, exactly as the writer intended.
                 let (before_status, status) = cols.next()?.rsplit_once('\t')?;
                 let (token, raw_token) = before_status.rsplit_once('\t')?;
+                if token.len() > crate::catalog::MAX_TOKEN_BYTES
+                    || raw_token.len() > crate::catalog::MAX_NAR_HASH_BYTES + ".nar".len()
+                {
+                    return None;
+                }
                 let kind = match status {
                     "200" => EntryKind::Positive,
                     "404" => EntryKind::Negative,
@@ -2990,6 +3014,39 @@ NarSize: 40";
             written.max(compacted) <= MAX_INDEX_RECORD_BYTES && readable && !retained,
             "written={written}, compacted={compacted}, replayable={readable}, oversized correlation retained={retained}"
         );
+    }
+
+    #[test]
+    fn prop_security_sec56_correlation_fields_fit_replay_budget() {
+        use proptest::prelude::*;
+        let sizes = (1usize..400, 8usize..160, 1usize..1200);
+        crate::prop_support::runner()
+            .run(&sizes, |(url, hash, path)| {
+                let info = format!(
+                    "URL: nar/{}\nNarHash: sha256:{}\nNarSize: 1\nStorePath: {}\n",
+                    "a".repeat(url),
+                    "b".repeat(hash - 7),
+                    "c".repeat(path)
+                );
+                let (token, raw) = entry_tokens(info.as_bytes());
+                let expected = url <= 320 && hash <= 120 && path <= 1024;
+                prop_assert_eq!(token.is_some(), expected);
+                prop_assert_eq!(raw.is_some(), expected);
+                let mut line = String::new();
+                push_install_record(
+                    &mut line,
+                    VALID_KEY,
+                    u64::MAX,
+                    token.as_deref(),
+                    raw.as_deref(),
+                    200,
+                );
+                prop_assert!(line.len() <= MAX_INDEX_RECORD_BYTES);
+                let log = format!("{INDEX_MAGIC}\n{line}");
+                prop_assert!(replay_index(log.as_bytes()).is_some());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

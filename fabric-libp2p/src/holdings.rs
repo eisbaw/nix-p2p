@@ -1172,11 +1172,13 @@ pub use crate::swarm::abort::AbortOnDropHandle as LanHoldingsTask;
 
 #[derive(Debug)]
 struct PushTarget {
+    turn: u64,
+    restart_after: Instant,
     connection: ConnectionId,
     acked: u64,
     retry_after: Instant,
     startup_retry_used: bool,
-    last_push: Instant,
+    last_push: Option<Instant>,
     in_flight: bool,
 }
 
@@ -1243,12 +1245,31 @@ enum PushError {
 
 #[derive(Default)]
 struct PushSchedule {
+    next_turn: u64,
     targets: HashMap<PeerId, PushTarget>,
 }
 
 impl PushSchedule {
-    fn retain(&mut self, live: &HashMap<PeerId, ConnectionId>) {
-        self.targets.retain(|peer, _| live.contains_key(peer));
+    fn retain(&mut self, live: &HashMap<PeerId, ConnectionId>, now: Instant) {
+        // A disappearing connection must not erase a pending completion or
+        // its retry deadline. Keep only peers still paying down a delay.
+        // Four sends per 200ms tick and a maximum 60s retry normally leave
+        // at most 1200 such peers. Enforce an independent memory bound too.
+        const MAX_DETACHED: usize = 2048;
+        let mut detached = 0;
+        self.targets.retain(|peer, target| {
+            if live.contains_key(peer) || target.in_flight {
+                return true;
+            }
+            if (now < target.retry_after
+                || target.last_push.is_some_and(|last| now < last + KEEPALIVE))
+                && detached < MAX_DETACHED
+            {
+                detached += 1;
+                return true;
+            }
+            false
+        });
     }
 
     fn complete(
@@ -1295,6 +1316,74 @@ impl PushSchedule {
         }
     }
 
+    fn pending(
+        &mut self,
+        publisher: &mut HoldingsPublisher,
+        mut connected: Vec<(PeerId, ConnectionId)>,
+        in_flight: usize,
+        now: Instant,
+    ) -> impl Iterator<Item = (PeerId, ConnectionId, HoldingsMessage)> {
+        // Ticket new peers at the tail, then serve the oldest ready peer.
+        // Hash map iteration order can change even for a stable peer set.
+        for &(peer, connection) in &connected {
+            self.targets.entry(peer).or_insert_with(|| {
+                self.next_turn += 1;
+                PushTarget {
+                    turn: self.next_turn,
+                    restart_after: now,
+                    connection,
+                    acked: 0,
+                    retry_after: now,
+                    startup_retry_used: false,
+                    last_push: None,
+                    in_flight: false,
+                }
+            });
+        }
+        connected.sort_by_cached_key(|(peer, _)| self.targets[peer].turn);
+        // Produce and encode just one message at a time. Never materialize
+        // a full snapshot merely to decide which peer gets a slot.
+        connected
+            .into_iter()
+            .filter_map(move |(peer, connection)| {
+                let target = self.targets.get_mut(&peer)?;
+                if target.in_flight || now < target.retry_after {
+                    return None;
+                }
+                if target.connection != connection {
+                    // A restart needs a full set. Wait for any old connection's
+                    // completion and cooldown before resetting the generation.
+                    // Allow one quick recovery. Repeated connection churn
+                    // must not buy a full set per tick even with valid acks.
+                    if target.last_push.is_some() {
+                        if now < target.restart_after {
+                            return None;
+                        }
+                        target.restart_after = now + KEEPALIVE;
+                    }
+                    target.connection = connection;
+                    target.acked = 0;
+                }
+                let message = match publisher.message_for(target.acked) {
+                    Some(message) => message,
+                    None if target
+                        .last_push
+                        .is_some_and(|last| now.duration_since(last) >= KEEPALIVE) =>
+                    {
+                        publisher.keepalive()
+                    }
+                    None => return None,
+                };
+                self.next_turn += 1;
+                target.turn = self.next_turn;
+                target.in_flight = true;
+                target.last_push = Some(now);
+                Some((peer, connection, message))
+            })
+            .take(4usize.saturating_sub(in_flight))
+    }
+
+    #[cfg(test)]
     fn batch(
         &mut self,
         publisher: &mut HoldingsPublisher,
@@ -1302,44 +1391,7 @@ impl PushSchedule {
         in_flight: usize,
         now: Instant,
     ) -> Vec<(PeerId, ConnectionId, HoldingsMessage)> {
-        let mut batch = Vec::new();
-        for (peer, connection) in connected {
-            let target = self.targets.entry(peer).or_insert(PushTarget {
-                connection,
-                acked: 0,
-                retry_after: now,
-                startup_retry_used: false,
-                last_push: now,
-                in_flight: false,
-            });
-            if target.connection != connection {
-                // A new connection: the receiver may have restarted.
-                *target = PushTarget {
-                    connection,
-                    acked: 0,
-                    retry_after: now,
-                    startup_retry_used: false,
-                    last_push: now,
-                    in_flight: false,
-                };
-            }
-            if target.in_flight || now < target.retry_after {
-                continue;
-            }
-            if in_flight + batch.len() >= 4 {
-                break;
-            }
-            let message = match publisher.message_for(target.acked) {
-                Some(message) => message,
-                None if now.duration_since(target.last_push) >= KEEPALIVE => publisher.keepalive(),
-                None => continue,
-            };
-
-            target.in_flight = true;
-            target.last_push = now;
-            batch.push((peer, connection, message));
-        }
-        batch
+        self.pending(publisher, connected, in_flight, now).collect()
     }
 }
 
@@ -1404,13 +1456,19 @@ impl SwarmHandle {
             let mut schedule = PushSchedule::default();
             let mut receives = tokio::task::JoinSet::new();
             let mut pushes = tokio::task::JoinSet::new();
+            // The peer must be recoverable even when a push task panics.
+            let mut owners = HashMap::new();
             let mut tick = tokio::time::interval(PUSH_TICK);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     Some(_) = receives.join_next(), if !receives.is_empty() => {}
-                    Some(done) = pushes.join_next(), if !pushes.is_empty() => {
-                        let Ok((peer, connection, sent, generation_sent, result)) = done else { continue };
+                    Some(done) = pushes.join_next_with_id(), if !pushes.is_empty() => {
+                        let (id, result) = match done {
+                            Ok(pair) => pair,
+                            Err(err) => (err.id(), Err(PushError::Failed(err.to_string()))),
+                        };
+                        let (peer, connection, sent, generation_sent) = owners.remove(&id).expect("push owner missing");
                         schedule.complete(peer,connection,sent,generation_sent,result,Instant::now());
                     }
                     item = incoming.next() => {
@@ -1447,7 +1505,7 @@ impl SwarmHandle {
                         // Holdings of a peer we are no longer LAN-connected to are dropped; it
                         // pushes a full set again on its next connection.
                         handle.lan_holdings().retain(|peer| live.contains_key(peer));
-                        schedule.retain(&live);
+                        schedule.retain(&live, Instant::now());
                         let (Some(publisher), Some((_, source))) = (publisher.as_mut(), source.as_ref()) else {
                             continue;
                         };
@@ -1463,7 +1521,7 @@ impl SwarmHandle {
                             );
                         }
                         let now = Instant::now();
-                        for (peer, connection, message) in schedule.batch(publisher,connected,pushes.len(),now) {
+                        for (peer, connection, message) in schedule.pending(publisher,connected,pushes.len(),now) {
                             let bytes = message.encode();
                             let generation_sent=message.generation();
                             let sent = bytes.len();
@@ -1472,9 +1530,8 @@ impl SwarmHandle {
                             }
                             let control = handle.metadata_control();
                             let protocol = protocol.clone();
-                            pushes.spawn(async move {
-                                (peer, connection, sent, generation_sent, push_once(control, peer, connection, protocol, bytes,certificate).await)
-                            });
+                            let task = pushes.spawn(push_once(control, peer, connection, protocol, bytes,certificate));
+                            owners.insert(task.id(), (peer, connection, sent, generation_sent));
                         }
                     }
                 }
@@ -1502,9 +1559,9 @@ mod tests {
             let bytes = initial[0].2.encode().len();
             schedule.complete(peer, old, bytes, initial[0].2.generation(), Ok(0), start);
             if disconnect {
-                schedule.retain(&HashMap::new());
+                schedule.retain(&HashMap::new(), start);
             }
-            schedule.retain(&HashMap::from([(peer, new)]));
+            schedule.retain(&HashMap::from([(peer, new)]), start);
             let early = schedule.batch(&mut publisher, vec![(peer, new)], 0, start + PUSH_TICK);
             assert!(
                 early.is_empty(),
@@ -1548,6 +1605,149 @@ mod tests {
             }
         }
         panic!("healthy peer did not receive a slot in three rounds");
+    }
+
+    #[test]
+    fn prop_security_sec55_fair_even_when_peer_order_changes() {
+        use proptest::prelude::*;
+        prop_runner()
+            .run(&(1usize..33, any::<[u8; 8]>()), |(count, rotations)| {
+                let mut connected: Vec<_> = (0..count)
+                    .map(|id| (PeerId::random(), ConnectionId::new_unchecked(id)))
+                    .collect();
+                let mut schedule = PushSchedule::default();
+                let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+                publisher.update(holdings(0..4));
+                let mut now = Instant::now();
+                let mut seen = BTreeSet::new();
+                for rotation in rotations.into_iter().take(count.div_ceil(4)) {
+                    connected.rotate_left(usize::from(rotation) % count);
+                    let batch = schedule.batch(&mut publisher, connected.clone(), 0, now);
+                    prop_assert!(batch.len() <= 4);
+                    for (peer, connection, message) in batch {
+                        seen.insert(peer);
+                        schedule.complete(
+                            peer,
+                            connection,
+                            message.encode().len(),
+                            message.generation(),
+                            Ok(0),
+                            now,
+                        );
+                    }
+                    now += KEEPALIVE;
+                }
+                prop_assert_eq!(seen.len(), count);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn security_sec55_disconnect_before_completion_keeps_retry_and_restart_semantics() {
+        for success in [true, false] {
+            let mut schedule = PushSchedule::default();
+            let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+            publisher.update(holdings(0..4));
+            let peer = PeerId::random();
+            let start = Instant::now();
+            let old = ConnectionId::new_unchecked(1);
+            let new = ConnectionId::new_unchecked(2);
+            let batch = schedule.batch(&mut publisher, vec![(peer, old)], 0, start);
+            let generation = batch[0].2.generation();
+            schedule.retain(&HashMap::new(), start);
+            let now = start + PUSH_TICK;
+            assert!(
+                schedule
+                    .batch(&mut publisher, vec![(peer, new)], 1, now)
+                    .is_empty()
+            );
+            schedule.complete(
+                peer,
+                old,
+                batch[0].2.encode().len(),
+                generation,
+                Ok(if success { generation } else { 0 }),
+                now,
+            );
+            if !success {
+                schedule.retain(&HashMap::new(), now);
+                assert!(
+                    schedule
+                        .batch(&mut publisher, vec![(peer, new)], 0, now)
+                        .is_empty()
+                );
+            }
+            let retry = now + if success { Duration::ZERO } else { KEEPALIVE };
+            let batch = schedule.batch(&mut publisher, vec![(peer, new)], 0, retry);
+            assert!(
+                matches!(batch.as_slice(), [(_, c, HoldingsMessage::Full { .. })] if *c == new)
+            );
+            schedule.complete(
+                peer,
+                new,
+                batch[0].2.encode().len(),
+                generation,
+                Ok(0),
+                retry,
+            );
+            schedule.retain(&HashMap::new(), retry + KEEPALIVE);
+            assert!(schedule.targets.is_empty());
+        }
+    }
+
+    #[test]
+    fn security_sec55_unsent_peers_do_not_consume_detached_cooldowns() {
+        let mut schedule = PushSchedule::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..4));
+        let now = Instant::now();
+        let peers = (0..64)
+            .map(|i| (PeerId::random(), ConnectionId::new_unchecked(i)))
+            .collect();
+        let sent = schedule.batch(&mut publisher, peers, 3, now);
+        assert_eq!(sent.len(), 1);
+        let (peer, connection, message) = &sent[0];
+        schedule.complete(
+            *peer,
+            *connection,
+            message.encode().len(),
+            message.generation(),
+            Ok(0),
+            now,
+        );
+        schedule.retain(&HashMap::new(), now);
+        assert_eq!(schedule.targets.len(), 1);
+        assert!(schedule.targets.contains_key(peer));
+    }
+
+    #[test]
+    fn security_sec55_acked_reconnects_allow_one_immediate_restart() {
+        let start = Instant::now();
+        let peer = PeerId::random();
+        let mut schedule = PushSchedule::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..4));
+        for n in 0..=51 {
+            let now = start + PUSH_TICK * n;
+            let conn = ConnectionId::new_unchecked(n as usize);
+            schedule.retain(&HashMap::new(), now);
+            let batch = schedule.batch(&mut publisher, vec![(peer, conn)], 0, now);
+            let due = n < 2 || now >= start + PUSH_TICK + KEEPALIVE;
+            assert_eq!(batch.len(), usize::from(due), "reconnect {n}");
+            if due {
+                let message = &batch[0].2;
+                assert!(matches!(message, HoldingsMessage::Full { .. }));
+                schedule.complete(
+                    peer,
+                    conn,
+                    message.encode().len(),
+                    message.generation(),
+                    Ok(message.generation()),
+                    now,
+                );
+            }
+        }
     }
 
     fn items(range: std::ops::Range<u64>) -> BTreeSet<u64> {

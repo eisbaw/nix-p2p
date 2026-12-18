@@ -647,6 +647,11 @@ async fn respond_narinfo(
     // back to UpstreamPath - safe, never a hard failure. The rewrite decision is
     // keyed on the SIGNED NarHash the correlation carries.
     let correlation = parse_correlation(&bytes);
+    // A private rewrite must retain a bounded association with its raw
+    // locator. Never send an uncorrelatable private URL to the client.
+    if lan_only && correlation.is_none() {
+        return text_status(StatusCode::BAD_GATEWAY, "invalid private narinfo");
+    }
     // The rewrite decision is ASYNC: for a decentralized backend "will I serve this
     // raw?" is a discovery probe (TASK-164), not a static lookup. Await it only when
     // the narinfo actually correlated (a malformed narinfo is never rewritten).
@@ -1245,6 +1250,28 @@ mod tests {
         // The next daemon has neither the previous catalog nor a disk cache.
         let public = Arc::new(crate::public_allowlist::PublicNarAllowlist::disabled());
         let catalog = NarCatalog::new();
+        let oversized = std::str::from_utf8(LIB_NARINFO)
+            .unwrap()
+            .replace("URL: ", &format!("URL: nar/{}", "a".repeat(4096)));
+        let rejected = respond_narinfo(
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: full(Bytes::from(oversized)),
+                source: None,
+            }),
+            &lib_hash(),
+            NarinfoRouting {
+                catalog: &catalog,
+                raw_serve: &rewrite::NoRawServe,
+                classifier: Some(Arc::new(|_| true)),
+            },
+            &public,
+            Some("http://up.example"),
+            false,
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);
         let response = respond_narinfo(
             Ok(UpstreamResponse {
                 status: 200,

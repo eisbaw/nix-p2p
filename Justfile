@@ -224,7 +224,7 @@ referral-canaries: _toolchain _headroom
       for ip in 10.77.0.2 169.254.77.2 1.1.1.1; do
         ip addr add "$ip/32" dev lo
       done
-      ISOLATED_CANARIES=1 cargo test --offline --locked -p daemon-libp2p --lib security_sec22_ -- --include-ignored
+      ISOLATED_CANARIES=1 cargo test --offline --locked -p daemon-libp2p --lib mainline_bootstrap::tests::security_sec -- --include-ignored
     '
 
 # Real nix accepts the daemon's rewritten narinfo + raw nar (none/xz/zstd) and

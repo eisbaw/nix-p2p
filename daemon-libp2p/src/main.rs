@@ -5822,6 +5822,84 @@ Sig: k:AAAA==\n";
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn security_sec03_changing_bloom_bursts_coalesce_and_flush_refilled_negatives() {
+        use std::time::Duration;
+        use tokio::time::{advance, timeout};
+
+        let root = std::env::temp_dir().join(format!(
+            "nixp2p-bloom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let source = Arc::new(LaterGoodSource {
+            not_yet: std::sync::Mutex::new([ABSENT.to_string()].into()),
+            asked: std::sync::atomic::AtomicU64::new(0),
+        });
+        let cache =
+            Arc::new(NarinfoDiskCache::new(&root, source.clone(), Arc::new(SystemClock)).unwrap());
+        let observer = Arc::new(NarinfoNegativeInvalidator::new(cache.clone()));
+        let holdings = PeerHoldings::default();
+        holdings.set_store_gain_observer(observer.clone());
+        let peer = fabric_libp2p::PeerId::random();
+        let push = |generation| {
+            let message = HoldingsMessage::Full {
+                generation,
+                store_quiet: false,
+                store: HoldingsSet::Bloom {
+                    hashes: fabric_libp2p::holdings::BLOOM_HASHES,
+                    words: vec![generation],
+                },
+                nar: HoldingsSet::Exact(vec![]),
+                custom: HoldingsSet::Exact(vec![]),
+            };
+            assert_eq!(holdings.apply(peer, message), generation);
+        };
+        let positive = StoreHash::new(GAINED);
+        let negative = StoreHash::new(ABSENT);
+        let on_disk = root.join(format!("{ABSENT}.nic"));
+        assert_eq!(cache.fetch(&positive).await.unwrap().status, 200);
+        assert_eq!(cache.fetch(&negative).await.unwrap().status, 404);
+        cache.settled().await;
+        assert!(on_disk.is_file());
+        push(1);
+        assert!(!on_disk.exists(), "first gain must sweep immediately");
+
+        // Reinstall a real negative after each sweep. Each subsequent burst
+        // must leave it untouched until the timer fires, even when the last
+        // burst is followed by silence. Positives always remain cache hits.
+        for round in 0..2 {
+            assert_eq!(cache.fetch(&negative).await.unwrap().status, 404);
+            cache.settled().await;
+            assert!(on_disk.is_file());
+            for index in 0..256 {
+                push(2 + round * 256 + index);
+            }
+            advance(Duration::from_millis(500)).await;
+            assert!(observer.state.lock().unwrap().pending.all);
+            assert!(on_disk.is_file(), "burst performed an early sweep");
+            assert_eq!(cache.fetch(&negative).await.unwrap().status, 404);
+            assert_eq!(cache.fetch(&positive).await.unwrap().status, 200);
+            assert_eq!(source.asked(), 3 + round);
+            timeout(Duration::from_secs(2), async {
+                while on_disk.exists() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("missing trailing invalidation");
+        }
+        source.publish(ABSENT);
+        assert_eq!(cache.fetch(&negative).await.unwrap().status, 200);
+        assert_eq!(cache.fetch(&positive).await.unwrap().status, 200);
+        assert_eq!(source.asked(), 5);
+        cache.settled().await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// AC: a negative entry does not hide a path a LAN peer lists in its holdings -
     /// miss, the provider publishes (a holdings push naming the hash reaches the
     /// running consumer), and the SAME hash on the SAME running consumer is served.
