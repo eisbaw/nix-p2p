@@ -1126,6 +1126,7 @@ class Lab:
                      "--libp2p-bootstrap",
                      f"{e2e.LIBP2P_BOOT_PEER_ID}@/ip4/{IPS['bootstrap']}/tcp/{LIBP2P_PORT}",
                      "--lan-trusted-public-key", self.lan_public,
+                     "--lan-upstream-public-key", self.trusted_keys.split()[0],
                      "--lan-share-custom-builds",
                      "--lan-signing-key-file", f"{LAB_MOUNT}/lan.sec"]  # fmt: skip
         else:

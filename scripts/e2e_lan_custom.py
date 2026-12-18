@@ -14,6 +14,23 @@ import time
 import uuid
 
 
+# A real HTTP miss establishes that the upstream does not have the path.
+# A transient server error must never grant the same authority to a peer.
+EMPTY_ORIGIN = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+class Origin(BaseHTTPRequestHandler):
+    def do_GET(self):
+        outage = self.path.endswith(".narinfo") and Path("/tmp/metadata-outage").exists()
+        self.send_error(503 if outage else 404)
+
+    do_HEAD = do_GET
+
+ThreadingHTTPServer(("127.0.0.1", 8081), Origin).serve_forever()
+"""
+
+
 def scenario_lan_custom_private_bootstrap(ctx, expect):
     scenario_lan_custom(ctx, expect, private_bootstrap=True)
 
@@ -301,12 +318,12 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         foreign = execute("untrusted", "cat", "/tmp/foreign.pub").stdout.strip()
         # Only the PUBLIC half crosses nodes. The secret never leaves A.
         for role in roles:
-            execute(role, "mkdir", "/tmp/empty-cache")
             execute(
                 role,
                 "bash",
                 "-c",
-                "python3 -m http.server 8081 --bind 127.0.0.1 --directory /tmp/empty-cache >/tmp/upstream.log 2>&1 &",
+                shlex.join(["python3", "-c", EMPTY_ORIGIN])
+                + " >/tmp/upstream.log 2>&1 &",
             )
             start(role, key)
 
@@ -438,9 +455,12 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             execute(role, "nix-store", "--query", "--hash", output).stdout.strip()
             for role in ("producer", "consumer")
         ]
+        metadata_get = rf'"GET /{re.escape(store_hash)}\.narinfo HTTP/[^"]+" '
+        origin_log = execute("consumer", "cat", "/tmp/upstream.log").stdout
         expect(
-            ".narinfo" not in execute("consumer", "cat", "/tmp/upstream.log").stdout,
-            "custom LAN: no upstream metadata dependency",
+            bool(re.search(metadata_get + "404 ", origin_log)),
+            "custom LAN: consumer checks this exact path and receives upstream 404",
+            origin_log,
         )
         expect(
             hashes[0] == hashes[1], "custom LAN: producer and consumer NarHash match"
@@ -620,6 +640,30 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         execute("consumer", "test", "!", "-e", "/tmp/custom-builder-invoked")
 
         if not baseline:
+            # This node trusts the producer and has never requested this path.
+            # The next realization exercises the same peer once the origin
+            # recovers, with Nix independently checking a different key.
+            execute("untrusted", "touch", "/tmp/metadata-outage")
+            try:
+                status = execute(
+                    "untrusted",
+                    "python3",
+                    "-c",
+                    "import http.client, sys\n"
+                    "conn = http.client.HTTPConnection('127.0.0.1', 8082, timeout=60)\n"
+                    "conn.request('GET', sys.argv[1])\n"
+                    "print(conn.getresponse().status)",
+                    f"/{store_hash}.narinfo",
+                ).stdout.strip()
+            finally:
+                execute("untrusted", "rm", "/tmp/metadata-outage")
+            origin_log = execute("untrusted", "cat", "/tmp/upstream.log").stdout
+            expect(
+                bool(re.search(metadata_get + "503 ", origin_log))
+                and (status == "404" or 500 <= int(status) < 600),
+                "custom LAN: upstream outage cannot authorize peer-only metadata",
+                f"daemon status={status}\n{origin_log}",
+            )
             rejected = realize("untrusted", drv, foreign)
             expect(
                 rejected.returncode != 0,

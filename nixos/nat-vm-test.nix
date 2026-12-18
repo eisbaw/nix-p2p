@@ -6,8 +6,8 @@
 # (2) the relay circuit-v2 RESERVATION path over that NAT (a genuine
 # ReservationReqAccepted), (3) decentralized DISCOVERY of the provider RECORD over the
 # real-NAT DHT PLUS the end-to-end AC#1 byte-fetch - the consumer RESOLVES the
-# provider's /p2p-circuit dial-address (kad-discovered PeerId + a bootstrap-known
-# relay, ROUTE 1) and fetches the NAR BYTE-IDENTICAL THROUGH the relay (TASK-218
+# provider's /p2p-circuit dial-address (kad-discovered PeerId + a signed relay
+# hint resolved via kad) and fetches the NAR BYTE-IDENTICAL THROUGH the relay (TASK-218
 # landed), and (4) the LOAD-BEARING consumer-side reachability bite: the same consumer
 # fetches byte-identical with the relay UP and FAILS with the relay DOWN (relay carries
 # the NAR bytes, not incidental). The relay DATA path is also proven at the fabric API
@@ -86,7 +86,7 @@
 #      bootstrapped only to the public segment, discovers the provider RECORD via kad
 #      get_providers (>=1 record, observed via the "discovered N provider record(s) ...
 #      via kad" log), RESOLVES the provider's /p2p-circuit dial-address by CONSTRUCTING
-#      it from the discovered PeerId + a bootstrap-known relay (ROUTE 1, no injection),
+#      it from the discovered PeerId + the signed relay hint resolved via kad,
 #      and fetches the NAR BYTE-IDENTICAL THROUGH the relay (the narinfo upstream holds
 #      no NAR body + the direct path is B1-blocked, so the bytes can ONLY be relay-
 #      carried). GATED: a NarHash-equality byte oracle.
@@ -425,8 +425,7 @@ pkgs.testers.runNixOSTest {
           # consumer - get_closest_peers returns only the provider's DIRECT (private,
           # NAT-unreachable) address; the circuit addr is dropped in the identify->kad->
           # FIND_NODE path (libp2p 0.54). The consumer instead RESOLVES the circuit by
-          # CONSTRUCTING it (ROUTE 1: the kad-discovered provider PeerId + a relay it
-          # already knows from bootstrap config) - no injection, discovery stays kad-only.
+          # combining the provider PeerId with the signed relay hint resolved via kad.
           externalAddresses = [ circuitListen ];
           # kad bootstrap roots: the relay AND the independent zboot (TASK-207 B2). The
           # relay is a reliable DHT rendezvous because the provider holds a persistent
@@ -509,7 +508,7 @@ pkgs.testers.runNixOSTest {
     # ---- relay: public vlan1, the circuit-v2 relay + kad bootstrap root, AND the
     # runtime-mutable HTTP upstream. It starts narinfo-only, is a separate service
     # that SURVIVES the relay-down mutation, and gains the staged NAR only after B2. ----
-    relay = { ... }: {
+    relay = { config, ... }: {
       imports = [ libp2pNode ];
       virtualisation.vlans = [ 1 ];
       networking.firewall.enable = false;
@@ -533,6 +532,20 @@ pkgs.testers.runNixOSTest {
           # A genesis router bootstraps to an unreachable dummy: its self-lookup
           # fails best-effort and it still binds as a lone kad router + relay server.
           bootstrap = [ "12D3KooWPMRVzCGYHwfnPZAWzDX2A7YvyESXGYZx5WrBvc4vgsze@/ip4/127.0.0.1/tcp/1" ];
+        };
+      };
+      # During B2 keep the signed relay PeerId discoverable by Kad, with no
+      # circuit-v2 server. Reuse the exact identity, listener and service sandbox.
+      systemd.services.kad-only = let
+        daemon = config.systemd.services.nix-p2p-daemon;
+      in {
+        conflicts = [ "nix-p2p-daemon.service" ];
+        after = [ "nix-p2p-daemon.service" ];
+        path = [ config.nix.package ];
+        environment = builtins.removeAttrs daemon.environment [ "PATH" ];
+        serviceConfig = daemon.serviceConfig // {
+          ExecStart = daemon.serviceConfig.ExecStart
+            + " --libp2p-no-relay-server --libp2p-bootstrap ${bootBootstrap}";
         };
       };
       systemd.services.narinfo-upstream = {
@@ -735,7 +748,7 @@ pkgs.testers.runNixOSTest {
 
         # AC#1 GATE (TASK-218): ONE convergence budget. A successful realise REQUIRES the full
         # chain - kad discovery of the provider record, RESOLUTION of the /p2p-circuit
-        # dial-address (kad-discovered PeerId + a bootstrap-known relay, ROUTE 1), and a
+        # dial-address (kad-discovered PeerId + a signed relay hint resolved via kad), and a
         # byte-verified NAR fetch THROUGH the relay. The narinfo upstream holds NO NAR body
         # (nar/ stripped), and the direct path is blocked (B1 negative control), so the ONLY
         # way these bytes arrive is the relay circuit. kad bootstrap convergence through TWO
@@ -875,6 +888,15 @@ pkgs.testers.runNixOSTest {
         nodea.fail("nc -z -w 5 ${ipRelay} ${toString libp2pPort}")
         nodeb.fail("nc -z -w 5 ${ipRelay} ${toString libp2pPort}")
         nodeb.succeed("sleep 10")
+
+        # TASK-219 resolves signed hints through live Kad queries. Leaving the
+        # identity offline would test a lookup miss before any circuit dial.
+        relay.systemctl("start kad-only.service")
+        relay.wait_for_unit("kad-only.service")
+        relay.fail("systemctl is-active --quiet nix-p2p-daemon.service")
+        relay.succeed("systemctl show -p ExecStart kad-only | grep -F -- --libp2p-no-relay-server")
+        zboot.wait_until_succeeds("nc -z -w 5 ${ipRelay} ${toString libp2pPort}", timeout=30)
+        relay.wait_until_succeeds("ss -Htn state established | grep -F '${ipBoot}:${toString libp2pPort}'", timeout=30)
 
         # (c) Drop the path so the re-fetch is a REAL fetch (not a store no-op). narinfo still
         #     resolves (the narinfo-upstream HTTP server on the relay VM is a SEPARATE service
