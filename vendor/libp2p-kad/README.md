@@ -16,3 +16,15 @@ are independent of remote hints.
 SEC-45 and SEC-47 queue identifiers across polls. Both jobs check the live
 store before expiring or sending a record so a withdrawal or replacement
 that occurred between polls takes effect.
+
+SEC-48 limits each received peer to eight distinct addresses and 512 bytes
+after adding peer IDs. The provider store applies the same limits on insert.
+
+SEC-49 bounds each reply before query address insertion and iterative
+dialing. Closer peers use K and providers use the configured replication
+factor. Each list counts distinct, successfully decoded, nonlocal peers.
+
+SEC-51 keeps outbound Kademlia payloads within the configured decoder limit.
+Oversized replies preserve the record and prioritize providers over closer
+peers. Address selection accounts for protobuf length prefixes. Oversized
+requests and records that cannot fit on their own fail locally.

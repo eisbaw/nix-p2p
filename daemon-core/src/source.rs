@@ -511,7 +511,7 @@ pub(crate) fn connection_header_is_malformed(headers: &HeaderMap) -> bool {
 /// narinfo disk cache: reject unsupported transfer codings, malformed `Connection`
 /// tokens, dual `Transfer-Encoding` + `Content-Length` framing, and malformed or
 /// conflicting `Content-Length` headers.
-pub(crate) fn headers_must_fail_closed(headers: &HeaderMap) -> bool {
+pub fn headers_must_fail_closed(headers: &HeaderMap) -> bool {
     has_unsupported_transfer_coding(headers)
         || connection_header_is_malformed(headers)
         || has_ambiguous_framing(headers)
@@ -582,6 +582,12 @@ pub type LanClassifier = std::sync::Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 /// cache in front; v2 adds a p2p relay - all behind this one method.
 #[async_trait]
 pub trait NarinfoSource: Send + Sync {
+    /// A previous upstream miss must never authorize a custom answer on a
+    /// subsequent request. Disk correlation for NAR URLs remains available.
+    fn requires_fresh_authority(&self) -> bool {
+        false
+    }
+
     /// Whether a raw fallback would reveal a pool-only store path. Classify
     /// signed bytes, including cache hits, independently of live peers.
     fn lan_classifier(self: std::sync::Arc<Self>) -> Option<LanClassifier> {
@@ -611,6 +617,21 @@ pub trait NarinfoSource: Send + Sync {
     ) -> Result<UpstreamResponse, SourceError> {
         let _ = budget;
         self.fetch(store_hash).await
+    }
+}
+
+/// Outcome of an attempt in the primary slot of a fallback chain.
+/// An upstream hedge is already the secondary attempt, even if it failed.
+pub enum PrimaryOutcome {
+    Primary(Result<UpstreamResponse, SourceError>),
+    HedgedUpstream(Result<UpstreamResponse, SourceError>),
+}
+
+impl PrimaryOutcome {
+    pub(crate) fn into_result(self) -> Result<UpstreamResponse, SourceError> {
+        match self {
+            Self::Primary(result) | Self::HedgedUpstream(result) => result,
+        }
     }
 }
 
@@ -649,6 +670,17 @@ pub trait NarSource: Send + Sync {
     ) -> Result<UpstreamResponse, SourceError> {
         let _ = budget;
         self.resolve(key, expected_size).await
+    }
+
+    /// Primary sources which can race their own upstream must identify its
+    /// answer so the outer fallback does not repeat the same HTTP request.
+    async fn resolve_primary(
+        &self,
+        key: &NarKey,
+        expected_size: Option<SignedNarSize>,
+        budget: Option<Duration>,
+    ) -> PrimaryOutcome {
+        PrimaryOutcome::Primary(self.resolve_within(key, expected_size, budget).await)
     }
 }
 

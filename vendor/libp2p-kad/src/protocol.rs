@@ -37,7 +37,6 @@ use libp2p_core::{
 };
 use libp2p_identity::PeerId;
 use libp2p_swarm::StreamProtocol;
-use tracing::debug;
 use web_time::Instant;
 
 use crate::{
@@ -99,6 +98,42 @@ pub struct KadPeer {
     pub connection_ty: ConnectionType,
 }
 
+const ADDRESS_BUDGET: usize = 512;
+
+impl KadPeer {
+    /// Keep a small distinct set, charging the final address including its peer ID.
+    /// Use the same policy for decoding and storing a remote provider.
+    pub fn bounded_addresses(addresses: impl IntoIterator<Item = Multiaddr>) -> Vec<Multiaddr> {
+        let mut remaining = ADDRESS_BUDGET;
+        let mut result = Vec::new();
+        for addr in addresses {
+            if addr.is_empty() || addr.len() > remaining || result.contains(&addr) {
+                continue;
+            }
+            remaining -= addr.len();
+            result.push(addr);
+            if result.len() == 8 || remaining == 0 {
+                break;
+            }
+        }
+        result
+    }
+}
+
+#[cfg(feature = "test-injection")]
+pub(crate) fn decode_reply_for_test(reply: proto::Message) -> KadResponseMsg {
+    assert!(prost::Message::encoded_len(&reply) < DEFAULT_MAX_PACKET_SIZE);
+    proto_to_resp_msg(reply).unwrap()
+}
+
+#[cfg(feature = "test-injection")]
+impl KadPeer {
+    #[doc(hidden)]
+    pub fn from_wire_addresses(node_id: PeerId, addrs: Vec<Vec<u8>>) -> io::Result<Self> {
+        Self::try_from(proto::Peer { id: node_id.to_bytes(), addrs, connection: 0 })
+    }
+}
+
 // Builds a `KadPeer` from a corresponding protobuf message.
 impl TryFrom<proto::Peer> for KadPeer {
     type Error = io::Error;
@@ -108,16 +143,14 @@ impl TryFrom<proto::Peer> for KadPeer {
         //       as a special case here
         let node_id = PeerId::from_bytes(&peer.id).map_err(|_| invalid_data("invalid peer id"))?;
 
-        let mut addrs = Vec::with_capacity(peer.addrs.len());
-        for addr in peer.addrs.into_iter() {
-            match Multiaddr::try_from(addr).map(|addr| addr.with_p2p(node_id)) {
-                Ok(Ok(a)) => addrs.push(a),
-                Ok(Err(a)) => {
-                    debug!("Unable to parse multiaddr: {a} is not compatible with {node_id}")
-                }
-                Err(e) => debug!("Unable to parse multiaddr: {e}"),
-            };
-        }
+        // Empty wire addresses turn into peer-ID-only addresses if normalized.
+        // Drop them before allocation and do not reserve the advertised count.
+        let addrs = Self::bounded_addresses(peer.addrs.into_iter().filter_map(|raw| {
+            if raw.is_empty() || raw.len() > ADDRESS_BUDGET {
+                return None;
+            }
+            Multiaddr::try_from(raw).ok()?.with_p2p(node_id).ok()
+        }));
 
         let connection_ty = proto::ConnectionType::try_from(peer.connection)
             .map_err(|e| invalid_data(format!("unknown connection type: {e}")))?
@@ -198,12 +231,14 @@ impl UpgradeInfo for ProtocolConfig {
 /// Codec for Kademlia inbound and outbound message framing.
 pub struct Codec<A, B> {
     codec: prost_codec::Codec<proto::Message>,
+    max_packet_size: usize,
     __phantom: PhantomData<(A, B)>,
 }
 impl<A, B> Codec<A, B> {
     fn new(max_packet_size: usize) -> Self {
         Codec {
             codec: prost_codec::Codec::new(max_packet_size),
+            max_packet_size,
             __phantom: PhantomData,
         }
     }
@@ -214,9 +249,65 @@ impl<A: Into<proto::Message>, B> Encoder for Codec<A, B> {
     type Item<'a> = A;
 
     fn encode(&mut self, item: Self::Item<'_>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        Ok(self.codec.encode(item.into(), dst)?)
+        let mut message = item.into();
+        if prost::Message::encoded_len(&message) > self.max_packet_size {
+            fit_reply(&mut message, self.max_packet_size)?;
+        }
+        Ok(self.codec.encode(message, dst)?)
     }
 }
+
+// prost-codec limits incoming messages only. Keep the answer itself intact
+// and allocate space for providers before routing hints. Never trim a request.
+fn fit_reply(message: &mut proto::Message, limit: usize) -> io::Result<()> {
+    use proto::MessageType::*;
+    if !matches!(proto::MessageType::try_from(message.r#type), Ok(FindNode | GetProviders | GetValue)) {
+        return Err(invalid_data("oversized Kademlia message"));
+    }
+
+    let providers = std::mem::take(&mut message.provider_peers);
+    let closer = std::mem::take(&mut message.closer_peers);
+    let mut remaining = limit
+        .checked_sub(prost::Message::encoded_len(message))
+        .ok_or_else(|| invalid_data("oversized Kademlia answer"))?;
+    message.provider_peers = fit_peers(providers, &mut remaining);
+    message.closer_peers = fit_peers(closer, &mut remaining);
+    debug_assert!(prost::Message::encoded_len(message) <= limit);
+    Ok(())
+}
+
+fn fit_peers(mut peers: Vec<proto::Peer>, remaining: &mut usize) -> Vec<proto::Peer> {
+    // Peer fields 8 and 9 and address field 2 all have single-byte keys.
+    // Charge both length prefixes, including varint-width transitions, in
+    // one pass instead of encoding the entire response after each removal.
+    let field_size = |len| 1 + prost::length_delimiter_len(len) + len;
+    let mut left = peers.len();
+    peers.retain_mut(|peer| {
+        let share = *remaining / left;
+        left -= 1;
+        let addresses = std::mem::take(&mut peer.addrs);
+        let mut size = prost::Message::encoded_len(peer);
+        let had_addresses = !addresses.is_empty();
+        for address in addresses {
+            let next = size + field_size(address.len());
+            // Keep at least one usable route when possible, sharing space
+            // for alternate routes fairly among the remaining peers.
+            let budget = if peer.addrs.is_empty() { *remaining } else { share };
+            if field_size(next) <= budget {
+                peer.addrs.push(address);
+                size = next;
+            }
+        }
+        let cost = field_size(size);
+        if cost > *remaining || (had_addresses && peer.addrs.is_empty()) {
+            return false;
+        }
+        *remaining -= cost;
+        true
+    });
+    peers
+}
+
 impl<A, B: TryFrom<proto::Message, Error = io::Error>> Decoder for Codec<A, B> {
     type Error = io::Error;
     type Item = B;
@@ -297,6 +388,29 @@ pub enum KadRequestMsg {
 
     /// Request to put a value into the dht records.
     PutValue { record: Record },
+}
+
+#[cfg(feature = "test-injection")]
+impl KadResponseMsg {
+    #[doc(hidden)]
+    pub fn roundtrip_for_test(self) -> Self {
+        self.roundtrip_with_limit_for_test(DEFAULT_MAX_PACKET_SIZE)
+    }
+
+    #[doc(hidden)]
+    pub fn roundtrip_with_limit_for_test(self, limit: usize) -> Self {
+        let mut frame = BytesMut::new();
+        Codec::<KadResponseMsg, KadRequestMsg>::new(limit)
+            .encode(self, &mut frame)
+            .expect("encode reply within the configured Kademlia wire limit");
+        let size = frame.len();
+        let reply = Codec::<KadRequestMsg, KadResponseMsg>::new(limit)
+            .decode(&mut frame)
+            .unwrap_or_else(|e| panic!("cannot read {size}-byte Kademlia frame: {e}"))
+            .expect("complete response");
+        assert!(frame.is_empty());
+        reply
+    }
 }
 
 /// Response that we can send to a peer or that we received from a peer.

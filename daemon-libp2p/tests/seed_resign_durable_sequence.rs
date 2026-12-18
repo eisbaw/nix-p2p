@@ -104,13 +104,16 @@ fn on_disk_floor_sequence(state_dir: &std::path::Path, content_key: &ContentKey)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    for line in text.lines() {
-        let mut parts = line.split(' ');
-        if parts.next() == Some(key_hex.as_str()) {
-            return parts.next().and_then(|s| s.parse::<u64>().ok());
-        }
-    }
-    None
+    // The v1 log can contain several durable advances before compaction.
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split(' ');
+            if parts.next()? != key_hex {
+                return None;
+            }
+            parts.next()?.parse::<u64>().ok()
+        })
+        .max()
 }
 
 /// Stand up a serving durable provider and announce `nar` ONCE through the SHIPPED SSOT loop
