@@ -21,6 +21,9 @@
 mod dns;
 mod query;
 
+#[cfg(feature = "test-injection")]
+pub(super) use query::additional_visits;
+
 use std::{
     collections::VecDeque,
     future::Future,

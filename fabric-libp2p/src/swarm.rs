@@ -5132,6 +5132,54 @@ mod tests {
     }
 
     #[test]
+    fn perf44_distinct_mdns_targets_share_one_scan_of_additionals() {
+        // DNS compression lets distinct PTR names share a long common suffix.
+        // Each additional is a small TXT record naming the first target.
+        const TXT: u16 = 110;
+        for targets in [1u16, 8, 96] {
+            let mut wire = vec![0, 0, 0x84, 0, 0, 0];
+            wire.extend(targets.to_be_bytes());
+            wire.extend([0, 0]);
+            wire.extend(TXT.to_be_bytes());
+            let mut first = 0u16;
+            for i in 0..targets {
+                if i == 0 {
+                    wire.extend(b"\x04_p2p\x04_udp\x05local\0");
+                } else {
+                    wire.extend([0xc0, 12]); // service name
+                }
+                wire.extend([0, 12, 0, 1, 0, 0, 0, 60]); // PTR IN TTL 60
+                let len: u16 = if i == 0 { 3 + 4 * 61 + 1 } else { 5 };
+                wire.extend(len.to_be_bytes());
+                if i == 0 {
+                    first = 0xc000 | u16::try_from(wire.len()).unwrap();
+                }
+                wire.push(2);
+                wire.extend(format!("{i:02x}").bytes());
+                if i == 0 {
+                    for _ in 0..4 {
+                        wire.push(60);
+                        wire.extend([b'a'; 60]);
+                    }
+                    wire.push(0);
+                } else {
+                    wire.extend((first + 3).to_be_bytes()); // skip the unique prefix
+                }
+            }
+            for _ in 0..TXT {
+                wire.extend(first.to_be_bytes());
+                wire.extend([0, 16, 0, 1, 0, 0, 0, 60, 0, 2, 1, b'x']);
+            }
+            assert!(wire.len() <= 4096);
+            assert_eq!(
+                mdns::tokio::Behaviour::additional_visits(&wire),
+                usize::from(TXT),
+                "{targets} distinct targets"
+            );
+        }
+    }
+
+    #[test]
     fn perf40_repeated_mdns_ptrs_do_not_multiply_txt_discoveries() {
         let peer = PeerId::random();
         let addresses: Vec<_> = (9000..9008).map(discovered_address).collect();

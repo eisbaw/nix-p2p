@@ -37,6 +37,22 @@ use libp2p_swarm::_address_translation;
 use super::dns;
 use crate::{META_QUERY_SERVICE_FQDN, SERVICE_NAME_FQDN};
 
+#[cfg(feature = "test-injection")]
+thread_local! {
+    static ADDITIONAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-injection")]
+pub(crate) fn additional_visits(wire: &[u8]) -> usize {
+    let from = "192.168.1.2:5353".parse().unwrap();
+    ADDITIONAL_VISITS.set(0);
+    assert!(matches!(
+        MdnsPacket::new_from_bytes(wire, from).unwrap(),
+        Some(MdnsPacket::Response(_))
+    ));
+    ADDITIONAL_VISITS.get()
+}
+
 /// A valid mDNS packet received by the service.
 #[derive(Debug)]
 pub(crate) enum MdnsPacket {
@@ -255,6 +271,8 @@ impl MdnsPeer {
             .additionals
             .iter()
             .filter_map(|add_record| {
+                #[cfg(feature = "test-injection")]
+                ADDITIONAL_VISITS.set(ADDITIONAL_VISITS.get() + 1);
                 if &add_record.name != record_value {
                     return None;
                 }

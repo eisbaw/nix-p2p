@@ -260,6 +260,12 @@ where
 
     #[cfg(feature = "test-injection")]
     #[doc(hidden)]
+    pub fn additional_visits(wire: &[u8]) -> usize {
+        iface::additional_visits(wire)
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
     pub fn repeated_ptr_response(
         peer: PeerId,
         addresses: &[Multiaddr],

@@ -4,7 +4,7 @@ title: SEC-34 Bound mDNS discovery retention before application admission
 status: In Progress
 assignee: []
 created_date: '2026-12-17T23:32:00Z'
-updated_date: '2026-12-18T10:08:00Z'
+updated_date: '2026-12-18T10:10:00Z'
 labels:
   - security
   - review-followup
@@ -24,6 +24,8 @@ Static review at 2a51d95. Re-confirm against current HEAD before fixing. The pin
 - [x] #2 If confirmed, fix with a failing regression first. Flood discoveries with rotating identities and ports. Bound retained addresses per peer and in total, expiry, event batches and processing per poll. Exercise refresh and expiry.
 - [x] #3 Re-confirm PERF-40 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #4 If confirmed, fix with a failing regression first. Exercise serialized repeated targets within the receive size limit. Verify bounded expansion, distinct peers and correct expiration.
+- [ ] #5 Re-confirm PERF-44 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #6 If confirmed, fix with a failing regression first. Count records inspected using a wire-sized distinct-target packet. Preserve successful resolution and TTL ordering.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -36,4 +38,6 @@ GitLab pipeline 1354 passed all 114 scheduled jobs on a9f16f1, including cargo-t
 PERF-40 review at 886d6b8. Deduplicate repeated mDNS PTR targets before parsing addresses. The mDNS parser reparses matching TXT addresses for each identical PTR record and emits duplicate discoveries before downstream limits.
 
 Reconfirmed at HEAD 8f07c18 before fixing. MdnsResponse creates a peer per PTR and reparses TXT for each match. The serialized fixture repeats an identical target up to 32 times.
+
+PERF-44 review at 457c0af. Index mDNS additional records for distinct targets. Distinct compressed PTR targets with long shared suffixes trigger a full scan of all additional records each. Duplicate target deduplication alone leaves quadratic work.
 <!-- SECTION:NOTES:END -->
