@@ -3848,6 +3848,7 @@ version = "0.0.1"
 dependencies = [
  "native-tls",
  "rcgen 0.14.8",
+ "rustix",
 ]
 
 [[package]]

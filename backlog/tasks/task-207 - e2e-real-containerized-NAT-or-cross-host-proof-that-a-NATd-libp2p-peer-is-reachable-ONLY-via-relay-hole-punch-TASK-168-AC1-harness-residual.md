@@ -6,8 +6,8 @@ title: >-
 status: Done
 assignee:
   - phase3-task207
-created_date: '2026-08-14 17:19'
-updated_date: '2026-08-17 23:17'
+created_date: 2026-08-14 17:19
+updated_date: '2026-12-18T12:26:00Z'
 labels:
   - libp2p
   - fabric
@@ -30,6 +30,7 @@ TASK-168 AC#1 CODE landed (commit e2dcbac): AutoNAT/DCUtR/relay circuit-v2 are w
 <!-- AC:BEGIN -->
 - [x] #1 A libp2p peer with NO directly-dialable address (behind a real NAT or on a second host) is discovered via kad and fetched byte-identical ONLY via relay/hole-punch, against a NAT topology not loopback/mutually-routable
 - [x] #2 Warm single-variable delta: after proving no DCUtR direct upgrade occurred, stopping the sole provider relay makes a fresh fetch fail with circuit UNREACHABLE on the same converged consumer and unchanged daemon; only then, exposing the same signed raw NAR at the unchanged Compression:none fixed-point HTTP URL makes production upstream fallback realise the byte-identical path
+- [x] #3 Re-confirm on current HEAD before edits and keep the signed relay resolvable while removing only circuit service. Retain the fresh dial, unreachable, and verified HTTP fallback assertions.
 <!-- AC:END -->
 
 ## Implementation Plan
@@ -145,6 +146,10 @@ REPOSITORY GATES: nix develop -c just build lint test exit 0 in 711.88s (workspa
 2026-08-17 warm-consumer PID mutation: after AC#1 convergence and a successful relay-UP byte fetch, a temporary deliberate restart of nodeb nix-p2p-daemon changed MainPID 725 -> 1121. The fresh VM run went RED exactly at the new B2 warm-process assertion with `AssertionError: B2 relay-UP must use the converged nodeb daemon`; upstream stayed 404 through AC#1 and the relay byte oracle passed first. Wall 374.06s, expected exit 1. The restart mutation was removed before the final green re-gate.
 
 2026-08-17 FINAL REVIEWED GREEN: qa-test-runner GO and mped-architect GO with no remaining findings. Final fresh six-VM run exit 0: 360.64s VM / 390.57s wall; nodeb MainPID 720 remained identical from post-AC#1 convergence through relay-UP, relay-DOWN, and already-raw fallback. Final build/lint/test exit 0 in 104.29s. Required exact just e2e exit 0: 9/9 scenarios, 107/107 checks, 249.8s harness / 274.22s wall. git diff checks clean; no mutation remains.
+
+Reconfirmed at c801f07 in GitLab job 28216. Both transfers passed but stopping the sole relay also removed its live Kad identity. Signed relay hints require live exact peer resolution, so the subsequent miss did not prove a circuit dial.
+
+GitLab 28339 on 2b85ed1 passed the NAT VM. With only Kad restored at the same identity, the original consumer resolved and attempted the circuit, recorded UNREACHABLE, then used the same HTTP origin and verified the exact NAR.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

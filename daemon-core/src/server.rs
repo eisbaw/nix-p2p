@@ -360,12 +360,43 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
     // each hop re-granting a fresh `header_timeout`.
     let hop_budget = parse_hop_budget(req.headers());
 
+    let route = classify(&path);
+    let bounded = matches!(route, Route::Narinfo(_) | Route::Nar(_));
+    let response = serve_route(route, &path, app, is_head, diagnostics, hop_budget);
+    // The client has no headers until correlation, metadata buffering, grant
+    // persistence and rewriting finish. Bound that whole wait, leaving the
+    // returned streaming NAR body under its separate progress limits.
+    match hop_budget {
+        Some(grant) if bounded => {
+            if grant.is_zero() {
+                return header_deadline_expired();
+            }
+            tokio::time::timeout(grant, response)
+                .await
+                .unwrap_or_else(|_| header_deadline_expired())
+        }
+        _ => response.await,
+    }
+}
+
+fn header_deadline_expired() -> Response<NarBody> {
+    text_status(StatusCode::BAD_GATEWAY, "upstream unavailable")
+}
+
+async fn serve_route(
+    route: Route,
+    path: &str,
+    app: Arc<App>,
+    is_head: bool,
+    diagnostics: bool,
+    hop_budget: Option<Duration>,
+) -> Response<NarBody> {
     // Wave-1 choice: HEAD is answered by fetching upstream via GET (the source
     // traits carry no method) and dropping the body. Status/headers are correct,
     // but a HEAD narinfo still buffers the upstream body and a HEAD NAR still
     // opens the stream. Threading the method through the traits is a wave-2
     // refinement; documented here so it is a choice, not an oversight.
-    match classify(&path) {
+    match route {
         Route::CacheInfo => respond_cache_info(&app.cache_info, is_head),
         Route::Narinfo(hash) => {
             let started = Instant::now();
@@ -395,6 +426,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
             response
         }
         Route::Nar(token) => {
+            let correlation_started = tokio::time::Instant::now();
             let nar_token = token.as_str().to_string();
             let scoped = nar_token.strip_prefix(rewrite::LAN_RAW_PREFIX);
             let token = match scoped {
@@ -465,6 +497,13 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
                 ),
                 None => (NarKey::UpstreamPath(token), None),
             };
+            // A timeout must never be treated as an ordinary correlation miss:
+            // the missing entry could have required LAN-only routing.
+            let hop_budget =
+                hop_budget.map(|grant| grant.saturating_sub(correlation_started.elapsed()));
+            if hop_budget == Some(Duration::ZERO) {
+                return header_deadline_expired();
+            }
             let started = Instant::now();
             let result = app
                 .nar
@@ -487,8 +526,10 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
             // imports leaves the path unmaterialised, so nothing is ever announced (fail-safe). A
             // consume-only (leech) node has `post_fetch_announce == None` and never reaches here.
             // A 302 to the upstream file (TASK-352) is the same fetch, carried by Nix itself.
-            if let (Some(hook), Some((nar_hash, store_path)), Ok(resp)) =
-                (&app.post_fetch_announce, &announce_target, &result)
+            // HEAD transfers no NAR, so it must never reserve an announce slot.
+            if !is_head
+                && let (Some(hook), Some((nar_hash, store_path)), Ok(resp)) =
+                    (&app.post_fetch_announce, &announce_target, &result)
                 && (resp.status == 200 || resp.status == 302)
             {
                 hook.on_fetched(nar_hash, store_path);
@@ -507,7 +548,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
                 stdout_substitution_sink(diagnostics),
             )
         }
-        Route::Other => forward(app.passthrough.get_within(&path, hop_budget).await, is_head),
+        Route::Other => forward(app.passthrough.get_within(path, hop_budget).await, is_head),
     }
 }
 
@@ -647,6 +688,11 @@ async fn respond_narinfo(
     // back to UpstreamPath - safe, never a hard failure. The rewrite decision is
     // keyed on the SIGNED NarHash the correlation carries.
     let correlation = parse_correlation(&bytes);
+    // A private rewrite must retain a bounded association with its raw
+    // locator. Never send an uncorrelatable private URL to the client.
+    if lan_only && correlation.is_none() {
+        return text_status(StatusCode::BAD_GATEWAY, "invalid private narinfo");
+    }
     // The rewrite decision is ASYNC: for a decentralized backend "will I serve this
     // raw?" is a discovery probe (TASK-164), not a static lookup. Await it only when
     // the narinfo actually correlated (a malformed narinfo is never rewritten).
@@ -1180,11 +1226,164 @@ fn text_status(status: StatusCode, message: &str) -> Response<NarBody> {
 mod tests {
     use super::*;
 
+    async fn get(app: Arc<App>, path: &str) -> String {
+        get_with_budget(app, path, None).await
+    }
+
+    async fn get_with_budget(app: Arc<App>, path: &str, budget: Option<Duration>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let header = budget.map_or_else(String::new, |grant| {
+            format!(
+                "{}: {}\r\n",
+                crate::upstream::HOP_BUDGET_HEADER,
+                grant.as_millis()
+            )
+        });
+        let (mut client, stream) = tokio::io::duplex(8192);
+        let service = service_fn(move |req| {
+            let app = app.clone();
+            async move { Ok::<_, Infallible>(handle(req, app, false).await) }
+        });
+        let server = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+        let request = async {
+            client
+                .write_all(
+                    format!(
+                        "GET /{path} HTTP/1.1\r\nHost: test\r\n{header}Connection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        let (served, response) = tokio::join!(server, request);
+        served.unwrap();
+        response
+    }
+
+    fn test_app(public_allowlist: Arc<crate::public_allowlist::PublicNarAllowlist>) -> Arc<App> {
+        let upstream = Arc::new(crate::upstream::UpstreamHttp::new("http://127.0.0.1:1").unwrap());
+        Arc::new(App {
+            narinfo: upstream.clone(),
+            nar: upstream.clone(),
+            passthrough: upstream,
+            cache_info: CacheInfo::default(),
+            catalog: Arc::new(NarCatalog::new()),
+            upstream_label: "unused".into(),
+            nar_url_base: None,
+            correlation: Arc::new(crate::NullCorrelation),
+            raw_serve: Arc::new(rewrite::NoRawServe),
+            public_allowlist,
+            post_fetch_announce: None,
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn perf45_disk_correlation_spends_the_nar_header_grant() {
+        struct Disk;
+        #[async_trait::async_trait]
+        impl CorrelationStore for Disk {
+            async fn meta_for_token(&self, _: &str) -> Option<crate::catalog::NarMeta> {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                None
+            }
+        }
+        #[derive(Default)]
+        struct Origin(Mutex<Vec<Option<Duration>>>);
+        #[async_trait::async_trait]
+        impl NarSource for Origin {
+            async fn resolve(
+                &self,
+                key: &NarKey,
+                size: Option<SignedNarSize>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.resolve_within(key, size, None).await
+            }
+            async fn resolve_within(
+                &self,
+                _: &NarKey,
+                _: Option<SignedNarSize>,
+                budget: Option<Duration>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.0.lock().unwrap().push(budget);
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: HeaderMap::new(),
+                    body: full(Bytes::from_static(b"public")),
+                    source: None,
+                })
+            }
+        }
+        let origin = Arc::new(Origin::default());
+        let mut app = test_app(Arc::new(
+            crate::public_allowlist::PublicNarAllowlist::disabled(),
+        ));
+        let state = Arc::get_mut(&mut app).unwrap();
+        state.correlation = Arc::new(Disk);
+        state.nar = origin.clone();
+        let grant = Duration::from_millis(100);
+        for budget in [None, Some(grant), Some(Duration::from_millis(u64::MAX))] {
+            assert!(
+                get_with_budget(app.clone(), "nar/public.nar", budget)
+                    .await
+                    .starts_with("HTTP/1.1 200")
+            );
+        }
+        // Expiry must not turn a pending correlation into a public miss.
+        for token in ["nar/unknown.nar", "nar/nix-p2p-lan-private.nar"] {
+            let started = tokio::time::Instant::now();
+            let result = get_with_budget(app.clone(), token, Some(Duration::from_millis(20))).await;
+            assert!(result.starts_with("HTTP/1.1 5"), "{result}");
+            assert!(started.elapsed() < Duration::from_millis(40));
+        }
+        let calls = origin.0.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], None);
+        let remaining = calls[1].unwrap();
+        assert!(
+            !remaining.is_zero() && remaining <= Duration::from_millis(60),
+            "{remaining:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn perf45_uncached_narinfo_body_cannot_outlive_the_header_grant() {
+        use crate::public_allowlist::tests::{LIB_NARINFO, lib_hash};
+        struct Metadata;
+        #[async_trait::async_trait]
+        impl NarinfoSource for Metadata {
+            async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: HeaderMap::new(),
+                    body: StepBody::new(
+                        vec![Step::Data(LIB_NARINFO.to_vec())],
+                        Duration::from_millis(500),
+                    )
+                    .boxed(),
+                    source: None,
+                })
+            }
+        }
+        let mut app = test_app(Arc::new(
+            crate::public_allowlist::PublicNarAllowlist::disabled(),
+        ));
+        Arc::get_mut(&mut app).unwrap().narinfo = Arc::new(Metadata);
+        let path = format!("{}.narinfo", lib_hash().as_str());
+        assert!(get(app.clone(), &path).await.starts_with("HTTP/1.1 200"));
+        let started = tokio::time::Instant::now();
+        let response = get_with_budget(app, &path, Some(Duration::from_millis(50))).await;
+        assert!(response.starts_with("HTTP/1.1 5"), "{response}");
+        assert!(started.elapsed() <= Duration::from_millis(52));
+    }
+
     #[tokio::test]
     async fn security_sec19_private_raw_url_survives_loss_of_both_correlations() {
         use crate::public_allowlist::tests::{LIB_NARINFO, lib_hash};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         #[derive(Default)]
         struct Origin(AtomicUsize);
@@ -1200,34 +1399,32 @@ mod tests {
             }
         }
 
-        async fn get(app: Arc<App>, path: &str) -> String {
-            let (mut client, stream) = tokio::io::duplex(8192);
-            let service = service_fn(move |req| {
-                let app = app.clone();
-                async move { Ok::<_, Infallible>(handle(req, app, false).await) }
-            });
-            let server = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
-            let request = async {
-                client
-                    .write_all(
-                        format!("GET /{path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
-                            .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                let mut response = String::new();
-                client.read_to_string(&mut response).await.unwrap();
-                response
-            };
-            let (served, response) = tokio::join!(server, request);
-            served.unwrap();
-            response
-        }
-
         // The client keeps the actual URL returned by a LAN-only narinfo.
         // The next daemon has neither the previous catalog nor a disk cache.
         let public = Arc::new(crate::public_allowlist::PublicNarAllowlist::disabled());
         let catalog = NarCatalog::new();
+        let oversized = std::str::from_utf8(LIB_NARINFO)
+            .unwrap()
+            .replace("URL: ", &format!("URL: nar/{}", "a".repeat(4096)));
+        let rejected = respond_narinfo(
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: full(Bytes::from(oversized)),
+                source: None,
+            }),
+            &lib_hash(),
+            NarinfoRouting {
+                catalog: &catalog,
+                raw_serve: &rewrite::NoRawServe,
+                classifier: Some(Arc::new(|_| true)),
+            },
+            &public,
+            Some("http://up.example"),
+            false,
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);
         let response = respond_narinfo(
             Ok(UpstreamResponse {
                 status: 200,
@@ -1301,45 +1498,33 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn security_sec21_stalled_response_releases_http_slot() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // One duplex buffer cannot hold even the response headers. A client
-        // that drains the response is the control for the stalled reader.
-        for drain in [true, false] {
-            let upstream =
-                Arc::new(crate::upstream::UpstreamHttp::new("http://127.0.0.1:1").unwrap());
-            let app = Arc::new(App {
-                narinfo: upstream.clone(),
-                nar: upstream.clone(),
-                passthrough: upstream,
-                cache_info: CacheInfo::default(),
-                catalog: Arc::new(NarCatalog::new()),
-                upstream_label: "unused".into(),
-                nar_url_base: None,
-                correlation: Arc::new(crate::NullCorrelation),
-                raw_serve: Arc::new(rewrite::NoRawServe),
-                public_allowlist: Arc::new(crate::public_allowlist::PublicNarAllowlist::disabled()),
-                post_fetch_announce: None,
-            });
-            let supervisor = crate::TaskSupervisor::new();
-            let handle = supervisor.handle();
-            let (mut client, stream) = tokio::io::duplex(16);
-            let one = std::sync::Mutex::new(Some(stream));
-            let server = tokio::spawn(async move {
-                serve_connections(
-                    || {
-                        let socket = one.lock().unwrap().take();
-                        async move {
-                            match socket {
-                                Some(stream) => Ok(stream),
-                                None => std::future::pending().await,
-                            }
+        let app = test_app(Arc::new(
+            crate::public_allowlist::PublicNarAllowlist::disabled(),
+        ));
+        let supervisor = crate::TaskSupervisor::new();
+        let handle = supervisor.handle();
+        // Four nonreaders plus a progressing reader and a fast control.
+        let (mut clients, streams): (Vec<_>, Vec<_>) =
+            (0..6).map(|_| tokio::io::duplex(16)).unzip();
+        let pending = std::sync::Mutex::new(streams);
+        let server = tokio::spawn(async move {
+            serve_connections(
+                || {
+                    let socket = pending.lock().unwrap().pop();
+                    async move {
+                        match socket {
+                            Some(stream) => Ok(stream),
+                            None => std::future::pending().await,
                         }
-                    },
-                    app,
-                    handle,
-                    false,
-                )
-                .await
-            });
+                    }
+                },
+                app,
+                handle,
+                false,
+            )
+            .await
+        });
+        for client in &mut clients {
             client
                 .write_all(
                     b"GET /nix-cache-info HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
@@ -1349,23 +1534,39 @@ mod tests {
             let mut prefix = [0; 12];
             client.read_exact(&mut prefix).await.unwrap();
             assert_eq!(&prefix, b"HTTP/1.1 200");
-            assert_eq!(supervisor.active_task_count(), 1);
-            if drain {
-                let mut rest = Vec::new();
-                client.read_to_end(&mut rest).await.unwrap();
-                assert!(String::from_utf8(rest).unwrap().contains("StoreDir:"));
-            }
-            // Keep the socket open. Yield via timers so virtual time advances
-            // while the actual supervised connection waits on a blocked write.
-            let released = tokio::time::timeout(Duration::from_secs(120), async {
-                while supervisor.active_task_count() != 0 {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            })
-            .await;
-            server.abort();
-            assert!(released.is_ok(), "HTTP slot pinned for 120s, drain={drain}");
         }
+        assert_eq!(supervisor.active_task_count(), clients.len());
+        let mut fast = clients.pop().unwrap();
+        let mut slow = clients.pop().unwrap();
+        let mut rest = Vec::new();
+        fast.read_to_end(&mut rest).await.unwrap();
+        assert!(String::from_utf8(rest).unwrap().contains("StoreDir:"));
+
+        // Read less than a buffer each tick. Total duration exceeds the
+        // stall deadline, but the writer can make progress each tick.
+        let mut rest = Vec::new();
+        let mut chunk = [0; 8];
+        let start = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(WRITE_STALL_TIMEOUT / 4).await;
+            let n = slow.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            rest.extend_from_slice(&chunk[..n]);
+        }
+        assert!(start.elapsed() > WRITE_STALL_TIMEOUT);
+        assert!(String::from_utf8(rest).unwrap().contains("StoreDir:"));
+        // Do not drop the four stalled sockets until all slots have returned.
+        tokio::time::timeout(WRITE_STALL_TIMEOUT, async {
+            while supervisor.active_task_count() != 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("nonreaders pinned HTTP slots");
+        drop(clients);
+        server.abort();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1373,7 +1574,10 @@ mod tests {
         use crate::public_allowlist::tests::{LIB_NARINFO, lib_hash, trusted};
         use crate::public_allowlist::{AllowlistPersistError, AllowlistStore, PublicNarAllowlist};
         use std::thread::{ThreadId, current};
-        struct Probe(std::sync::mpsc::Sender<ThreadId>);
+        struct Probe {
+            writer: tokio::sync::mpsc::UnboundedSender<ThreadId>,
+            resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
         impl AllowlistStore for Probe {
             fn load(&self) -> Result<Vec<(crate::NarHashKey, u64, String)>, AllowlistPersistError> {
                 Ok(Vec::new())
@@ -1384,34 +1588,61 @@ mod tests {
                 _: &crate::NarHashKey,
                 _: u64,
             ) -> Result<(), AllowlistPersistError> {
-                self.0.send(current().id()).unwrap();
+                self.writer.send(current().id()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("unrelated HTTP request stalled behind persistence");
                 Ok(())
             }
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let list = Arc::new(PublicNarAllowlist::open(trusted(), Box::new(Probe(tx))).unwrap());
-        let response = respond_narinfo(
-            Ok(UpstreamResponse {
-                status: 200,
-                headers: HeaderMap::new(),
-                body: full(Bytes::from_static(LIB_NARINFO)),
-                source: None,
-            }),
-            &lib_hash(),
-            NarinfoRouting {
-                catalog: &NarCatalog::new(),
-                raw_serve: &rewrite::NoRawServe,
-                classifier: None,
-            },
-            &list,
-            None,
-            false,
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let writer = rx
-            .try_recv()
-            .expect("signed metadata must persist before the answer");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let list = Arc::new(
+            PublicNarAllowlist::open(
+                trusted(),
+                Box::new(Probe {
+                    writer: tx,
+                    resume: std::sync::Mutex::new(wait),
+                }),
+            )
+            .unwrap(),
+        );
+        let app = test_app(list.clone());
+        let unrelated = async move {
+            let writer = rx.recv().await.unwrap();
+            let response = get(app, "nix-cache-info").await;
+            assert!(response.starts_with("HTTP/1.1 200"));
+            resume.send(()).unwrap();
+            writer
+        };
+        let signed = async {
+            let response = respond_narinfo(
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: HeaderMap::new(),
+                    body: full(Bytes::from_static(LIB_NARINFO)),
+                    source: None,
+                }),
+                &lib_hash(),
+                NarinfoRouting {
+                    catalog: &NarCatalog::new(),
+                    raw_serve: &rewrite::NoRawServe,
+                    classifier: None,
+                },
+                &list,
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        };
+        let ((), writer) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(signed, unrelated)
+        })
+        .await
+        .expect("signed response must persist");
         assert_ne!(
             writer,
             current().id(),

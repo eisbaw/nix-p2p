@@ -28,9 +28,9 @@
 //!     `tls-upstream-v1` connect budget that stops a stalled peer hanging.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -206,6 +206,7 @@ pub struct UpstreamResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Box<dyn Read + Send>,
+    pub(crate) nar_deadline: Option<ResponseDeadline>,
 }
 
 impl UpstreamResponse {
@@ -306,18 +307,26 @@ impl<T: Read + Write> ReadWrite for T {}
 
 /// Fetch `path` from the upstream cache at `base`.
 ///
-/// `http://` connects in plain TCP (the wave-1 path); `https://` wraps the same
-/// connection in a native-tls-validated TLS session (TASK-22) BEFORE the
-/// hand-rolled request/response, bounded by the FROZEN `tls-upstream-v1` budget.
+/// HTTP and HTTPS share a bounded resolver pool and DNS + TCP deadline.
+/// HTTPS also validates the TLS session under the `tls-upstream-v1` budget.
 /// The response body is returned as a lazy reader (leftover header-buffer bytes
 /// chained ahead of the live connection) so the caller streams it straight
 /// through to the client and the disk cache without ever holding a whole NAR in
 /// memory - the same for TLS, since native-tls is a byte transport.
 pub fn upstream_get(base: &str, path: &str) -> io::Result<UpstreamResponse> {
+    upstream_get_with_budget(base, path, TlsBudget::default())
+}
+
+fn upstream_get_with_budget(
+    base: &str,
+    path: &str,
+    budget: TlsBudget,
+) -> io::Result<UpstreamResponse> {
     let (scheme, host, port) = parse_authority(base)?;
     match scheme {
         Scheme::Http => {
-            let stream = TcpStream::connect((host.as_str(), port))?;
+            let connect_cap = stage_budget(budget.total, Duration::ZERO, budget.connect);
+            let stream = connect_within(&host, port, connect_cap)?;
             // A dead-slow upstream must not hang the fixture forever; the
             // "unreachable" fault models a down upstream cleanly, this just
             // bounds pathological hangs.
@@ -337,7 +346,7 @@ pub fn upstream_get(base: &str, path: &str) -> io::Result<UpstreamResponse> {
             // `#[cfg(test)]` to prove the negatives bite.
             let connector = TlsConnector::new()
                 .map_err(|e| io::Error::other(format!("build tls connector: {e}")))?;
-            fetch_https(&host, port, &connector, &host, TlsBudget::default(), path)
+            fetch_https(&host, port, &connector, &host, budget, path)
         }
     }
 }
@@ -446,21 +455,55 @@ fn fetch_https(
 /// connect within `cap`. std's `to_socket_addrs` (blocking getaddrinfo) has no
 /// timeout, so the resolve+connect runs on a worker thread and the caller waits
 /// at most `cap`: a stalled DNS or a black-holed connect both fail within the
-/// budget instead of hanging. The inner `connect_timeout` bounds the worker
-/// itself so a stalled connect cannot leak the thread indefinitely.
+/// budget instead of hanging. A stalled resolver keeps its process-wide
+/// slot until it exits, even after the caller has stopped waiting.
 fn connect_within(host: &str, port: u16, cap: Duration) -> io::Result<TcpStream> {
+    static SLOTS: std::sync::LazyLock<Arc<AtomicUsize>> =
+        std::sync::LazyLock::new(|| Arc::new(AtomicUsize::new(crate::server::DATA_LIMIT)));
+    let host = host.to_string();
+    connect_worker(&SLOTS, cap, move |start| {
+        resolve_and_connect(
+            &host,
+            port,
+            cap,
+            || start.elapsed(),
+            || (host.as_str(), port).to_socket_addrs(),
+            TcpStream::connect_timeout,
+        )
+    })
+}
+
+struct ConnectSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnectSlot {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn connect_worker(
+    slots: &Arc<AtomicUsize>,
+    cap: Duration,
+    work: impl FnOnce(Instant) -> io::Result<TcpStream> + Send + 'static,
+) -> io::Result<TcpStream> {
+    let start = Instant::now();
     if cap.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "connect budget exhausted",
         ));
     }
+    slots
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "connect workers busy"))?;
+    // Capture the permit before spawning so a spawn failure also releases it.
+    let slot = ConnectSlot(Arc::clone(slots));
     let (tx, rx) = mpsc::sync_channel(1);
-    let host = host.to_string();
-    thread::spawn(move || {
-        let _ = tx.send(resolve_and_connect(&host, port, cap));
-    });
-    match rx.recv_timeout(cap) {
+    thread::Builder::new().spawn(move || {
+        let _slot = slot;
+        let _ = tx.send(work(start));
+    })?;
+    match rx.recv_timeout(cap.saturating_sub(start.elapsed())) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -472,13 +515,26 @@ fn connect_within(host: &str, port: u16, cap: Duration) -> io::Result<TcpStream>
     }
 }
 
-fn resolve_and_connect(host: &str, port: u16, cap: Duration) -> io::Result<TcpStream> {
+fn resolve_and_connect<I: Iterator<Item = SocketAddr>>(
+    host: &str,
+    port: u16,
+    cap: Duration,
+    elapsed: impl Fn() -> Duration,
+    resolve: impl FnOnce() -> io::Result<I>,
+    mut dial: impl FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
+) -> io::Result<TcpStream> {
     let mut last_err = io::Error::new(
         io::ErrorKind::NotFound,
         format!("no address for {host}:{port}"),
     );
-    for addr in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, cap) {
+    let remaining = || {
+        cap.checked_sub(elapsed())
+            .filter(|time| !time.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "connect budget exhausted"))
+    };
+    remaining()?;
+    for addr in resolve()? {
+        match dial(&addr, remaining()?) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_err = err,
         }
@@ -486,33 +542,95 @@ fn resolve_and_connect(host: &str, port: u16, cap: Duration) -> io::Result<TcpSt
     Err(last_err)
 }
 
+enum DeadlineUpdate {
+    BeginFill {
+        expires: Instant,
+        downstream: TcpStream,
+    },
+    Pause,
+    Resume(Instant),
+}
+
 /// A slow drip can indefinitely reset a socket idle timeout, including
-/// inside native TLS. Interrupt the socket at one absolute deadline.
+/// inside native TLS or a downstream write_all. Interrupt both ends of a
+/// cold fill at the same deadline, accounting for deliberate fault pauses.
 /// Dropping the sender cancels the watchdog. A shutdown-induced EOF must
 /// never be interpreted as a complete close-delimited response.
-struct ResponseDeadline {
-    _cancel: mpsc::Sender<()>,
+pub(crate) struct ResponseDeadline {
+    update: mpsc::SyncSender<DeadlineUpdate>,
     expires: Instant,
 }
 impl ResponseDeadline {
     fn start(socket: TcpStream, budget: Duration) -> io::Result<Self> {
         let expires = Instant::now() + budget;
-        let (cancel, receiver) = mpsc::channel();
+        // A new fill must be accepted by the live watchdog. A buffered send
+        // could otherwise succeed after timeout but before socket shutdown.
+        let (update, receiver) = mpsc::sync_channel(0);
         thread::Builder::new().spawn(move || {
-            if matches!(
-                receiver.recv_timeout(expires.saturating_duration_since(Instant::now())),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                let _ = socket.shutdown(std::net::Shutdown::Both);
+            let mut end = Some(expires);
+            let mut client: Option<TcpStream> = None;
+            loop {
+                let update = if let Some(at) = end {
+                    match receiver.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(next) => next,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let _ = socket.shutdown(std::net::Shutdown::Both);
+                            if let Some(stream) = client {
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    // Only an explicit fixture fault can pause the watchdog.
+                    let Ok(next) = receiver.recv() else { return };
+                    next
+                };
+                end = match update {
+                    DeadlineUpdate::BeginFill {
+                        expires,
+                        downstream,
+                    } => {
+                        client = Some(downstream);
+                        Some(expires)
+                    }
+                    DeadlineUpdate::Pause => None,
+                    DeadlineUpdate::Resume(at) => Some(at),
+                };
             }
         })?;
-        Ok(Self {
-            _cancel: cancel,
-            expires,
-        })
+        Ok(Self { update, expires })
     }
 
-    fn check(&self) -> io::Result<()> {
+    pub(crate) fn begin_fill(&mut self, budget: Duration, stream: &TcpStream) -> io::Result<()> {
+        self.check()?;
+        self.expires = Instant::now() + budget;
+        self.update
+            .send(DeadlineUpdate::BeginFill {
+                expires: self.expires,
+                downstream: stream.try_clone()?,
+            })
+            .map_err(|_| io::ErrorKind::TimedOut.into())
+    }
+
+    pub(crate) fn during_fault(&mut self, fault: impl FnOnce()) {
+        let remaining = self.expires.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || self.update.send(DeadlineUpdate::Pause).is_err() {
+            return;
+        }
+        fault();
+        self.expires = Instant::now() + remaining;
+        if self
+            .update
+            .send(DeadlineUpdate::Resume(self.expires))
+            .is_err()
+        {
+            self.expires = Instant::now();
+        }
+    }
+
+    pub(crate) fn check(&self) -> io::Result<()> {
         if Instant::now() >= self.expires {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -606,9 +724,12 @@ fn fetch_over(
     let inner = io::Cursor::new(leftover)
         .chain(conn)
         .take(declared_len.unwrap_or(u64::MAX));
-    // Large successful NARs retain only the transport's idle timeout.
+    // The streaming caller owns the NAR watchdog so intentional fixture
+    // delays can pause it without renewing the remaining upstream budget.
+    let mut nar_deadline = None;
     let body: Box<dyn Read + Send> =
         if status == 200 && crate::kind::classify(path) == crate::kind::Kind::Nar {
+            nar_deadline = Some(deadline);
             Box::new(inner)
         } else {
             Box::new(DeadlineBody { inner, deadline })
@@ -617,6 +738,7 @@ fn fetch_over(
         status,
         headers,
         body,
+        nar_deadline,
     })
 }
 
@@ -701,6 +823,126 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf21_plain_http_respects_exhausted_connect_budget() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests = hits.clone();
+        let origin = crate::server::spawn("127.0.0.1:0".parse().unwrap(), move |_, mut stream| {
+            requests.fetch_add(1, Ordering::SeqCst);
+            write_response(&mut stream, 200, "text/plain", b"ok").unwrap();
+        })
+        .unwrap();
+        let base = format!("http://{}", origin.addr);
+        assert_eq!(upstream_get(&base, "/").unwrap().status, 200);
+        for budget in [
+            TlsBudget {
+                connect: Duration::ZERO,
+                ..TlsBudget::default()
+            },
+            TlsBudget {
+                total: Duration::ZERO,
+                ..TlsBudget::default()
+            },
+        ] {
+            let result = upstream_get_with_budget(&base, "/", budget);
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "dialed after the connect deadline"
+            );
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        }
+    }
+
+    #[test]
+    fn perf19_timed_out_resolver_still_occupies_its_slot() {
+        let slots = Arc::new(AtomicUsize::new(1));
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let err = connect_worker(&slots, Duration::from_millis(20), move |_| {
+            let _ = entered.send(());
+            let _ = blocked.recv();
+            Err(io::ErrorKind::NotFound.into())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The first caller has returned, but its resolver cannot be cancelled.
+        let retry = connect_worker(&slots, Duration::from_secs(5), |_| {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        });
+        drop(release);
+        assert_eq!(retry.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        let until = Instant::now() + Duration::from_secs(5);
+        while slots.load(Ordering::Relaxed) == 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(slots.load(Ordering::Relaxed), 1);
+        let admitted = connect_worker(&slots, Duration::from_secs(5), |_| {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        });
+        assert_eq!(
+            admitted.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+    }
+
+    #[test]
+    fn perf19_resolution_and_all_addresses_share_one_deadline() {
+        let cap = Duration::from_secs(5);
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        let mut attempts = Vec::new();
+        let result = resolve_and_connect(
+            "fixture",
+            443,
+            cap,
+            || elapsed.get(),
+            || {
+                elapsed.set(Duration::from_secs(2));
+                Ok([addr, SocketAddr::from(([127, 0, 0, 2], 443))].into_iter())
+            },
+            |addr, timeout| {
+                attempts.push((*addr, timeout));
+                elapsed.set(elapsed.get() + timeout);
+                Err(io::ErrorKind::TimedOut.into())
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(attempts, [(addr, Duration::from_secs(3))]);
+    }
+
+    #[test]
+    fn perf19_retries_only_spend_budget_left_after_dns_and_previous_dials() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        for dns_ms in 0..=6 {
+            let elapsed = std::cell::Cell::new(0);
+            let mut budgets = Vec::new();
+            let result = resolve_and_connect(
+                "fixture",
+                443,
+                Duration::from_millis(5),
+                || Duration::from_millis(elapsed.get()),
+                || {
+                    elapsed.set(dns_ms);
+                    Ok([addr; 6].into_iter())
+                },
+                |_, timeout| {
+                    budgets.push(timeout);
+                    elapsed.set(elapsed.get() + 1);
+                    Err(io::ErrorKind::ConnectionRefused.into())
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            let expected: Vec<_> = (dns_ms..5)
+                .map(|ms| Duration::from_millis(5 - ms))
+                .collect();
+            assert_eq!(budgets, expected);
+        }
+    }
 
     #[test]
     fn perf15_fragmented_response_scans_linear_bytes() {
@@ -803,6 +1045,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn security_sec80_fault_pause_preserves_remaining_fill_budget() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut origin = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut downstream, _) = listener.accept().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut deadline =
+            ResponseDeadline::start(stream.try_clone().unwrap(), Duration::from_secs(3)).unwrap();
+        deadline
+            .begin_fill(Duration::from_millis(500), &downstream)
+            .unwrap();
+        let remaining = deadline.expires.saturating_duration_since(Instant::now());
+        deadline.during_fault(|| thread::sleep(Duration::from_millis(600)));
+        deadline.check().unwrap();
+        assert!(deadline.expires.saturating_duration_since(Instant::now()) <= remaining);
+        origin.write_all(b"x").unwrap();
+        let mut data = [0];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(data, *b"x");
+        downstream.write_all(b"y").unwrap();
+        reader.read_exact(&mut data).unwrap();
+        assert_eq!(data, *b"y");
+        assert_eq!(stream.read(&mut data).unwrap(), 0, "watchdog must resume");
+        assert_eq!(reader.read(&mut data).unwrap(), 0, "egress must expire too");
+        assert!(deadline.check().is_err());
     }
 
     #[test]

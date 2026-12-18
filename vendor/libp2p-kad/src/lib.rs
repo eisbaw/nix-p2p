@@ -71,6 +71,9 @@ pub use kbucket::{
 };
 use libp2p_swarm::StreamProtocol;
 pub use protocol::{ConnectionType, KadPeer};
+#[cfg(feature = "test-injection")]
+#[doc(hidden)]
+pub use protocol::KadResponseMsg;
 pub use query::QueryId;
 pub use record::{Key as RecordKey, ProviderRecord, Record, store};
 

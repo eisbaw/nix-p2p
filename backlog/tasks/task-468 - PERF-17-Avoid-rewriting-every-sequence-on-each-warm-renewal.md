@@ -1,10 +1,10 @@
 ---
 id: TASK-468
 title: PERF-17 Avoid rewriting every sequence on each warm renewal
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-18T03:43:00Z'
-updated_date: '2026-12-18T04:26:00Z'
+updated_date: '2026-12-18T05:28:00Z'
 labels:
   - performance
   - review-followup
@@ -21,11 +21,13 @@ Static review at 2491e75. Re-confirm against current HEAD before fixing. LocalLa
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [x] #1 Re-confirm PERF-17 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #2 If confirmed, fix with a failing regression first. Count durable bytes for 16 versus 32 warm keys. Bound total traffic linearly, maintain atomic recovery, bounded compaction and save-before-publish.
+- [x] #2 If confirmed, fix with a failing regression first. Count durable bytes for 16 versus 32 warm keys. Bound total traffic linearly, maintain atomic recovery, bounded compaction and save-before-publish.
 <!-- AC:END -->
 
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at HEAD f530f15 before fixing. GitLab 1358 job 22963. 20608 bytes at 16 keys and 81152 at 32.
+
+GitLab pipeline 1359 passed all 114 scheduled jobs on e77163e, including cargo-test 23080. Confirmed 16/32 durable byte growth bound, checkpoint compaction and recovery controls.
 <!-- SECTION:NOTES:END -->

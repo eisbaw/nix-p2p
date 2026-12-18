@@ -61,6 +61,16 @@ impl ReplicaGuard {
     }
 }
 
+/// A capacity refusal can coexist with useful records from the same lookup.
+/// Keep that information until the directory rechecks expiry after persistence.
+#[derive(Default)]
+pub(crate) struct BatchAdmission {
+    pub(crate) records: Vec<ProviderRecord>,
+    pub(crate) capacity_refused: bool,
+    swept: bool,
+    dirty: bool,
+}
+
 /// The bounded, fail-closed anti-rollback floor. Wraps the frozen [`ProviderRecordSet`] and
 /// per-slot monotonic expiry guards, with optional on-disk durability: when a `path` is
 /// configured, the floor is loaded (with TTL sweep and cap enforcement) at construction and
@@ -85,6 +95,8 @@ pub struct FloorStore {
     persist_failures: u32,
     #[cfg(test)]
     pub(crate) save_attempts: usize,
+    #[cfg(test)]
+    pub(crate) expiry_sweeps: usize,
     #[cfg(test)]
     pub(crate) pause_save: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -116,6 +128,8 @@ impl FloorStore {
             #[cfg(test)]
             save_attempts: 0,
             #[cfg(test)]
+            expiry_sweeps: 0,
+            #[cfg(test)]
             pause_save: None,
         }
     }
@@ -142,6 +156,8 @@ impl FloorStore {
             persist_failures: 0,
             #[cfg(test)]
             save_attempts: 0,
+            #[cfg(test)]
+            expiry_sweeps: 0,
             #[cfg(test)]
             pause_save: None,
         };
@@ -215,19 +231,23 @@ impl FloorStore {
         &mut self,
         assertions: impl IntoIterator<Item = (PeerId, ProviderAssertion)>,
         now: u64,
-    ) -> Option<Vec<ProviderRecord>> {
+    ) -> Option<BatchAdmission> {
         if !self.floor_available {
             return None;
         }
-        let mut dirty = self.persist_failures != 0;
-        let records = assertions
-            .into_iter()
-            .filter_map(|(peer, assertion)| self.apply(peer, assertion, now, &mut dirty))
-            .collect();
-        if self.path.is_some() && dirty {
+        let mut batch = BatchAdmission {
+            dirty: self.persist_failures != 0,
+            ..Default::default()
+        };
+        for (peer, assertion) in assertions {
+            if let Some(record) = self.apply(peer, assertion, now, &mut batch) {
+                batch.records.push(record);
+            }
+        }
+        if self.path.is_some() && batch.dirty {
             self.persist();
         }
-        (self.persist_failures == 0).then_some(records)
+        (self.persist_failures == 0).then_some(batch)
     }
 
     #[cfg(test)]
@@ -237,7 +257,7 @@ impl FloorStore {
         assertion: ProviderAssertion,
         now: u64,
     ) -> Option<ProviderRecord> {
-        self.admit_batch([(peer, assertion)], now)?.pop()
+        self.admit_batch([(peer, assertion)], now)?.records.pop()
     }
 
     fn apply(
@@ -245,13 +265,12 @@ impl FloorStore {
         peer: PeerId,
         assertion: ProviderAssertion,
         now: u64,
-        dirty: &mut bool,
+        batch: &mut BatchAdmission,
     ) -> Option<ProviderRecord> {
         let key = *assertion.key();
         let provider = *assertion.provider();
         let expiry = assertion.expiry();
 
-        let mut swept = false;
         // A restarted producer may have reclaimed this sequence counter.
         // Expiry of the latest assertion alone is insufficient to reset it.
         if expiry > now
@@ -261,17 +280,26 @@ impl FloorStore {
                 .is_some_and(|until| *until <= now)
         {
             self.guard_until.remove(&(key, provider));
-            swept = self.inner.remove_slot(&key, &provider);
+            batch.dirty |= self.inner.remove_slot(&key, &provider);
         }
         let is_existing = self.inner.contains_slot(&key, &provider);
-        if !is_existing && self.inner.slot_count() >= self.cap {
-            swept |= self.sweep_expired(now);
-            if self.inner.slot_count() >= self.cap {
-                tracing::warn!(
-                    %peer,
-                    cap = self.cap,
-                    "provider floor at capacity with live anti-rollback guards; refusing new slot instead of evicting a live floor"
-                );
+        // Every retained slot has one guard. Counting them is constant time,
+        // whereas slot_count() sums every key's provider set. The batch shares
+        // a single timestamp so a second scan cannot reclaim any more slots.
+        if !is_existing && self.guard_until.len() >= self.cap {
+            if !batch.swept {
+                batch.dirty |= self.sweep_expired(now);
+                batch.swept = true;
+            }
+            if self.guard_until.len() >= self.cap {
+                if !batch.capacity_refused
+                    && expiry > now
+                    && matches!(assertion, ProviderAssertion::Provide(_))
+                    && crate::directory::valid_source_and_ttl(peer, &assertion, now)
+                {
+                    batch.capacity_refused = true;
+                    tracing::warn!(%peer, cap = self.cap, "provider floor full, refusing new slot to preserve live guards");
+                }
                 return None;
             }
         }
@@ -288,13 +316,17 @@ impl FloorStore {
             *guard = (*guard).max(expiry);
         }
 
-        *dirty |= floor_advanced || swept;
+        batch.dirty |= floor_advanced;
         record
     }
 
     /// Reclaim every slot whose monotonic expiry guard has elapsed (`guard_until <= now`).
     /// Never evicts a live active floor or live tombstone.
     fn sweep_expired(&mut self, now: u64) -> bool {
+        #[cfg(test)]
+        {
+            self.expiry_sweeps += 1;
+        }
         let expired: Vec<(ContentKey, NodeId)> = self
             .guard_until
             .iter()
@@ -432,6 +464,40 @@ mod tests {
             out[24..].copy_from_slice(&self.to_be_bytes());
             out
         }
+    }
+
+    #[test]
+    fn perf25_only_live_valid_positives_make_a_full_floor_incomplete() {
+        let sk = signer(1);
+        let peer = peer_of(&sk);
+        let mut store = FloorStore::with_cap(1);
+        assert!(
+            store
+                .admit(peer, signed_provide(&sk, 0, 1, 100), 0)
+                .is_some()
+        );
+        let ignored = [
+            (peer, signed_withdraw(&sk, 1, 1, 200)),
+            (peer, signed_provide(&sk, 2, 1, 10)),
+            (peer, signed_provide(&sk, 3, 1, u64::MAX)),
+            (peer_of(&signer(2)), signed_provide(&sk, 4, 1, 200)),
+        ];
+        let batch = store.admit_batch(ignored, 10).unwrap();
+        assert!(batch.records.is_empty());
+        assert!(!batch.capacity_refused);
+        assert_eq!(store.expiry_sweeps, 1);
+
+        // A later lookup may reclaim the expired slot and admit one caller.
+        let batch = store
+            .admit_batch(
+                (1..=4).map(|key| (peer, signed_provide(&sk, key, 1, 200))),
+                100,
+            )
+            .unwrap();
+        assert_eq!(batch.records.len(), 1);
+        assert!(batch.capacity_refused);
+        assert_eq!(store.expiry_sweeps, 2);
+        assert_eq!(store.guard_until.len(), store.inner.slot_count());
     }
 
     #[test]
