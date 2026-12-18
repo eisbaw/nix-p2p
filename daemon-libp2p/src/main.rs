@@ -1742,13 +1742,13 @@ fn build_provider_supply(
         // NullStore/NullAnnounce: the provided set is the CLI SSOT (re-registered + re-verified each
         // boot); claims announce through the libp2p announcer, not the index's iroh sink.
         let index_store: Arc<dyn daemon_core::IndexStore> = if cfg.lan_share_custom_builds {
-            Arc::new(daemon_libp2p::lan_metadata::BoundedLanStore::new(
+            Arc::new(daemon_libp2p::lan_metadata::BoundedLanStore::open_writer(
                 cfg.libp2p_state_dir
                     .as_ref()
                     .expect("validated state directory")
                     .join("lan-custom-supply.json"),
                 usize::try_from(cfg.libp2p_announce_budget).unwrap_or(usize::MAX),
-            ))
+            )?)
         } else {
             Arc::new(NullStore)
         };

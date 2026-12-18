@@ -2,7 +2,7 @@
 //! verified supply/announcement path. Pool keys never enter PublicNarAllowlist.
 
 use fabric_libp2p::holdings::LocalHoldings;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod journal;
 use daemon_core::availability::{PersistError, PersistedRegistration};
 use std::path::PathBuf;
@@ -166,43 +166,38 @@ struct AliasMap {
     paths: HashMap<String, VerifiedAlias>,
     /// Derived from the durable paths at open. Only update after save
     /// succeeds, under the same lock as the corresponding paths change.
-    by_nar: HashMap<NarHashKey, Vec<String>>,
+    by_nar: HashMap<NarHashKey, BTreeSet<String>>,
+    // Every insertion and touch receives a unique monotone sequence.
+    order: BTreeMap<u64, String>,
 }
 
 impl AliasMap {
     fn new(next_use: u64, paths: HashMap<String, VerifiedAlias>) -> Self {
-        let mut by_nar = HashMap::new();
+        let mut by_nar = HashMap::<_, BTreeSet<_>>::new();
+        let mut order = BTreeMap::new();
         for (hash, alias) in &paths {
-            by_nar
-                .entry(alias.key)
-                .or_insert_with(|| Vec::with_capacity(1))
-                .push(hash.clone());
+            by_nar.entry(alias.key).or_default().insert(hash.clone());
+            order.insert(alias.last_used, hash.clone());
         }
         Self {
             journal: journal::Journal::default(),
             next_use,
             paths,
             by_nar,
-        }
-    }
-
-    fn retain_group(&mut self, key: NarHashKey, keep: impl FnMut(&String) -> bool) {
-        let group = self.by_nar.get_mut(&key).expect("indexed LAN alias");
-        group.retain(keep);
-        if group.is_empty() {
-            self.by_nar.remove(&key);
-        } else if group.len() <= group.capacity() / 4 {
-            group.shrink_to_fit();
+            order,
         }
     }
 
     fn unlink(&mut self, hash: &str) {
-        if let Some(old) = self.paths.get(hash) {
-            self.retain_group(old.key, |h| {
-                #[cfg(test)]
-                ALIAS_VISITS.with(|n| n.set(n.get() + 1));
-                h != hash
-            });
+        if let Some(old) = self.paths.remove(hash) {
+            self.order.remove(&old.last_used);
+            let group = self.by_nar.get_mut(&old.key).expect("indexed LAN alias");
+            #[cfg(test)]
+            ALIAS_VISITS.with(|n| n.set(n.get() + 1));
+            group.remove(hash);
+            if group.is_empty() {
+                self.by_nar.remove(&old.key);
+            }
         }
     }
 }
@@ -375,7 +370,9 @@ impl LanAliases {
         let mut state = self.state.lock().expect("LAN aliases poisoned");
         let seq = state.next_use;
         if let Some(alias) = state.paths.get_mut(hash) {
-            alias.last_used = seq;
+            let previous = std::mem::replace(&mut alias.last_used, seq);
+            let name = state.order.remove(&previous).expect("indexed LAN recency");
+            state.order.insert(seq, name);
             state.next_use = seq + 1;
         }
     }
@@ -456,15 +453,11 @@ impl LanAliases {
             let victim = if let Some(old) = state.paths.get(&hash) {
                 (old.key != key).then(|| (hash.clone(), old.clone()))
             } else if state.paths.len() >= self.limit {
-                state
-                    .paths
-                    .iter()
-                    .min_by(|(h_a, a), (h_b, b)| {
-                        #[cfg(test)]
-                        ALIAS_VISITS.with(|n| n.set(n.get() + 1));
-                        (a.last_used, h_a.as_str()).cmp(&(b.last_used, h_b.as_str()))
-                    })
-                    .map(|(h, a)| (h.clone(), a.clone()))
+                state.order.first_key_value().map(|(_, h)| {
+                    #[cfg(test)]
+                    ALIAS_VISITS.with(|n| n.set(n.get() + 1));
+                    (h.clone(), state.paths[h].clone())
+                })
             } else {
                 None
             };
@@ -515,7 +508,6 @@ impl LanAliases {
                 && victim != &hash
             {
                 state.unlink(victim);
-                state.paths.remove(victim);
             }
             // Both refresh and replacement re-index this hash exactly once.
             state.unlink(&hash);
@@ -528,11 +520,8 @@ impl LanAliases {
                     last_used: seq,
                 },
             );
-            state
-                .by_nar
-                .entry(key)
-                .or_insert_with(|| Vec::with_capacity(1))
-                .push(hash);
+            state.order.insert(seq, hash.clone());
+            state.by_nar.entry(key).or_default().insert(hash);
             state.next_use = seq + 1;
             if let Some((hash, retired)) = evicted_info {
                 on_eviction(hash, retired);
@@ -623,14 +612,12 @@ impl LanAliases {
             .cloned()
             .collect();
         if !gone.is_empty() {
-            let removed: HashSet<_> = gone.into_iter().collect();
             self.commit(
                 &mut state,
-                removed.iter().map(|id| (id.clone(), None)).collect(),
+                gone.iter().map(|id| (id.clone(), None)).collect(),
             )?;
-            state.retain_group(key, |hash| !removed.contains(hash));
-            for hash in removed {
-                state.paths.remove(&hash);
+            for hash in gone {
+                state.unlink(&hash);
             }
         }
         Ok(Some(provisions))
@@ -644,7 +631,8 @@ impl LanAliases {
         let changes = group.iter().map(|id| (id.clone(), None)).collect();
         self.commit(&mut state, changes)?;
         for hash in state.by_nar.remove(&key).expect("committed alias group") {
-            state.paths.remove(&hash);
+            let old = state.paths.remove(&hash).expect("indexed LAN alias");
+            state.order.remove(&old.last_used);
         }
         Ok(())
     }
@@ -2023,7 +2011,9 @@ impl LocalLanMetadata {
                         // A retired alias must not be answered or advertised any more.
                         let aliases = self.aliases.clone();
                         let answers = self.answers.clone();
+                        let writer = self.index.clone();
                         let retired = tokio::task::spawn_blocking(move || {
+                            let _writer = writer;
                             // Keep publication serialized if the refresh task is cancelled.
                             let _guard = _publication;
                             let group = aliases
@@ -3060,6 +3050,20 @@ pub struct BoundedLanStore {
     path: PathBuf,
     limit: usize,
     state: Mutex<Option<RegistrationState>>,
+    // The availability index can outlive the fabric on a blocking worker.
+    // Keep ownership until the last index reference disappears.
+    writer: Option<std::fs::File>,
+}
+
+impl Drop for BoundedLanStore {
+    fn drop(&mut self) {
+        // A forked child can still have a duplicate until exec.
+        if let Some(file) = &self.writer
+            && let Err(error) = file.unlock()
+        {
+            tracing::warn!(%error, "could not release LAN supply lock before close");
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3069,11 +3073,39 @@ struct RegistrationState {
 }
 
 impl BoundedLanStore {
-    pub fn new(path: PathBuf, limit: usize) -> Self {
+    /// Reserve the supply files before loading or registering static paths.
+    /// The fabric takes its own directory lock later during network startup.
+    pub fn open_writer(path: PathBuf, limit: usize) -> Result<Self, String> {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating LAN supply directory: {e}"))?;
+        }
+        // Lock a stable sibling because compaction replaces the journal inode.
+        let lock = path.with_extension("lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock)
+            .map_err(|e| format!("opening LAN supply lock {}: {e}", lock.display()))?;
+        file.try_lock()
+            .map_err(|e| format!("acquiring LAN supply lock {}: {e}", lock.display()))?;
+        let mut store = Self::new(path, limit);
+        store.writer = Some(file);
+        Ok(store)
+    }
+
+    // The metadata owner re-reads the initial snapshot while its index
+    // already holds the writer lock. Only the index writes registrations.
+    fn new(path: PathBuf, limit: usize) -> Self {
         Self {
             path,
             limit: limit.min(MAX_LAN_SERVABLE_PATHS),
             state: Mutex::default(),
+            writer: None,
         }
     }
 
@@ -4146,6 +4178,11 @@ mod tests {
             );
             let state = aliases.state.lock().unwrap();
             assert_eq!(state.paths.len(), N);
+            assert_eq!(state.order.len(), N);
+            for (hash, alias) in &state.paths {
+                assert_eq!(state.order.get(&alias.last_used), Some(hash));
+                assert!(state.by_nar[&alias.key].contains(hash));
+            }
             for i in N..2 * N {
                 assert!(state.paths.contains_key(&format!("{i:032}")));
             }

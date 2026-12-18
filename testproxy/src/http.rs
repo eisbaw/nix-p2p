@@ -306,9 +306,8 @@ impl<T: Read + Write> ReadWrite for T {}
 
 /// Fetch `path` from the upstream cache at `base`.
 ///
-/// `http://` connects in plain TCP (the wave-1 path); `https://` wraps the same
-/// connection in a native-tls-validated TLS session (TASK-22) BEFORE the
-/// hand-rolled request/response, bounded by the FROZEN `tls-upstream-v1` budget.
+/// HTTP and HTTPS share a bounded resolver pool and DNS + TCP deadline.
+/// HTTPS also validates the TLS session under the `tls-upstream-v1` budget.
 /// The response body is returned as a lazy reader (leftover header-buffer bytes
 /// chained ahead of the live connection) so the caller streams it straight
 /// through to the client and the disk cache without ever holding a whole NAR in
@@ -325,7 +324,8 @@ fn upstream_get_with_budget(
     let (scheme, host, port) = parse_authority(base)?;
     match scheme {
         Scheme::Http => {
-            let stream = TcpStream::connect((host.as_str(), port))?;
+            let connect_cap = stage_budget(budget.total, Duration::ZERO, budget.connect);
+            let stream = connect_within(&host, port, connect_cap)?;
             // A dead-slow upstream must not hang the fixture forever; the
             // "unreachable" fault models a down upstream cleanly, this just
             // bounds pathological hangs.
@@ -768,17 +768,24 @@ mod tests {
         .unwrap();
         let base = format!("http://{}", origin.addr);
         assert_eq!(upstream_get(&base, "/").unwrap().status, 200);
-        let budget = TlsBudget {
-            connect: Duration::ZERO,
-            ..TlsBudget::default()
-        };
-        let result = upstream_get_with_budget(&base, "/", budget);
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "dialed after the connect deadline"
-        );
-        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        for budget in [
+            TlsBudget {
+                connect: Duration::ZERO,
+                ..TlsBudget::default()
+            },
+            TlsBudget {
+                total: Duration::ZERO,
+                ..TlsBudget::default()
+            },
+        ] {
+            let result = upstream_get_with_budget(&base, "/", budget);
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "dialed after the connect deadline"
+            );
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+        }
     }
 
     #[test]

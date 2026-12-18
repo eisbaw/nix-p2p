@@ -224,6 +224,31 @@ mod security_sec51 {
             panic!("wrong reply");
         };
         assert_usable(&expected, &provider_peers);
+        assert!(provider_peers.iter().all(|p| p.multiaddrs.len() == 8));
+    }
+
+    #[test]
+    fn small_replies_are_unchanged_and_record_survives_tight_limits() {
+        let small = KadResponseMsg::FindNode {
+            closer_peers: peers(1, 2),
+        };
+        assert_eq!(small.clone().roundtrip_for_test(), small);
+        let closer_peers = peers(1, 3);
+        for size in [120, 127, 128, 129, 256] {
+            let expected = Record::new(RecordKey::new(&[1; 32]), vec![7; size]);
+            for extra in [48, 96, 128, 256, 512, 1024] {
+                let response = KadResponseMsg::GetValue {
+                    closer_peers: closer_peers.clone(),
+                    record: Some(expected.clone()),
+                };
+                let KadResponseMsg::GetValue { record, .. } =
+                    response.roundtrip_with_limit_for_test(size + extra)
+                else {
+                    panic!("wrong reply");
+                };
+                assert_eq!(record.as_ref(), Some(&expected));
+            }
+        }
     }
 
     #[test]
