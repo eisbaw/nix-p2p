@@ -84,6 +84,11 @@ fn check_narinfo(body: &[u8]) -> Result<(), String> {
     }
 
     if let Ok(r) = raw1 {
+        if r.body.len() > body.len().saturating_add(368)
+            || r.body.len() > crate::source::MAX_NARINFO_BYTES
+        {
+            return Err("unbounded raw rewrite expansion".to_string());
+        }
         // No-floats rule, compile-enforced: NarSize is an integer.
         let _nar_size: u64 = r.nar_size;
         if r.nar_hash.is_empty() {

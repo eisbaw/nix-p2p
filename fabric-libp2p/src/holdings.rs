@@ -950,6 +950,30 @@ impl LocalHoldings {
 /// How many generations of deltas the publisher keeps; a peer further behind gets a full set.
 const HISTORY: usize = 64;
 
+/// Each Bloom filter has its own capacity. Custom holdings are always exact.
+#[derive(Debug, Default)]
+struct BloomChurn {
+    len_at_refresh: usize,
+    removed: usize,
+}
+
+impl BloomChurn {
+    fn needs_refresh(&mut self, len: usize, removed: usize) -> bool {
+        self.removed += removed;
+        // Even an empty receiver has one word. Use its actual item capacity
+        // for growth, keeping the small-removal tolerance independent.
+        let growth_base = self
+            .len_at_refresh
+            .max(u64::BITS as usize / BLOOM_BITS_PER_ITEM);
+        self.removed > (self.len_at_refresh / 4).max(4) || len > growth_base * 3 / 2
+    }
+
+    fn reset(&mut self, len: usize) {
+        self.len_at_refresh = len;
+        self.removed = 0;
+    }
+}
+
 /// Sender side: turns successive snapshots of [`LocalHoldings`] into generations and
 /// decides, per receiver ack, whether a delta or a full set goes out. Pure; the push
 /// loop owns the IO.
@@ -960,10 +984,8 @@ pub struct HoldingsPublisher {
     current: Arc<LocalHoldings>,
     /// (generation reached, delta that reached it), oldest first.
     history: VecDeque<(u64, HoldingsDelta)>,
-    /// Items removed since the last full snapshot a Bloom receiver could have built on.
-    removed_since_full: usize,
-    /// Set size at the last full snapshot (a Bloom filter sized for it saturates as it grows).
-    len_at_full: usize,
+    store_churn: BloomChurn,
+    nar_churn: BloomChurn,
 }
 
 fn diff(old: &BTreeSet<u64>, new: &BTreeSet<u64>) -> (Vec<u64>, Vec<u64>) {
@@ -980,8 +1002,8 @@ impl HoldingsPublisher {
             generation: 1,
             current: Arc::default(),
             history: VecDeque::new(),
-            removed_since_full: 0,
-            len_at_full: 0,
+            store_churn: BloomChurn::default(),
+            nar_churn: BloomChurn::default(),
         }
     }
 
@@ -1021,9 +1043,26 @@ impl HoldingsPublisher {
             self.current = next;
             return false;
         }
-        self.removed_since_full +=
-            delta.store_removed.len() + delta.nar_removed.len() + delta.custom_removed.len();
         self.generation += 1;
+        if self.encoding == HoldingsEncoding::Bloom {
+            let refresh_store = self
+                .store_churn
+                .needs_refresh(next.store.len(), delta.store_removed.len());
+            let refresh_nar = self
+                .nar_churn
+                .needs_refresh(next.nar.len(), delta.nar_removed.len());
+            if refresh_store || refresh_nar {
+                // A Bloom receiver cannot erase removals or resize its filter
+                // using deltas. Make this generation the oldest usable base
+                // for every receiver, including those scheduled on later ticks.
+                // Sending a full set to a newcomer never changes that floor.
+                self.history.clear();
+                self.store_churn.reset(next.store.len());
+                self.nar_churn.reset(next.nar.len());
+                self.current = next;
+                return true;
+            }
+        }
         self.history.push_back((self.generation, delta));
         while self.history.len() > HISTORY {
             self.history.pop_front();
@@ -1032,17 +1071,7 @@ impl HoldingsPublisher {
         true
     }
 
-    /// Bloom receivers keep removed items and a filter sized for the last full set, so
-    /// after enough churn everyone gets a fresh full filter.
-    fn bloom_stale(&self) -> bool {
-        self.encoding == HoldingsEncoding::Bloom
-            && (self.removed_since_full * 4 > self.len_at_full.max(16)
-                || self.current.len() > self.len_at_full.max(16) * 3 / 2)
-    }
-
-    pub fn full(&mut self) -> HoldingsMessage {
-        self.removed_since_full = 0;
-        self.len_at_full = self.current.len();
+    pub fn full(&self) -> HoldingsMessage {
         HoldingsMessage::Full {
             generation: self.generation,
             store_quiet: self.current.store_quiet,
@@ -1053,11 +1082,11 @@ impl HoldingsPublisher {
     }
 
     /// The message for a receiver that acked `acked` (0: nothing). `None`: it is current.
-    pub fn message_for(&mut self, acked: u64) -> Option<HoldingsMessage> {
+    pub fn message_for(&self, acked: u64) -> Option<HoldingsMessage> {
         if acked == self.generation {
             return None;
         }
-        if acked == 0 || acked > self.generation || self.bloom_stale() {
+        if acked == 0 || acked > self.generation {
             return Some(self.full());
         }
         let Some(oldest_base) = self.history.front().map(|(g, _)| g - 1) else {
@@ -1115,8 +1144,8 @@ impl HoldingsPublisher {
 
 // ---- IO: the push protocol over libp2p streams ----------------------------------------
 
-/// Implemented by the composition root: what this node can serve right now. Called once
-/// per [`PUSH_TICK`]; must be cheap (an in-memory snapshot). `None` while the node does
+/// Implemented by the composition root: what this node can serve right now. Called at
+/// most once per [`PUSH_TICK`] on a blocking worker. `None` while the node does
 /// not know its holdings yet (startup): nothing is pushed, so peers ask the directory
 /// instead of trusting an exact set that is still missing paths.
 pub trait HoldingsSource: Send + Sync {
@@ -1214,6 +1243,7 @@ struct PushTarget {
     startup_retry_used: bool,
     last_push: Option<Instant>,
     in_flight: bool,
+    full_refresh: bool,
 }
 
 // Reserve an identity before reading the fixed certificate, independently
@@ -1337,6 +1367,7 @@ async fn push_once(
             .await
             .map_err(|e| match e {
                 libp2p_stream::OpenStreamError::UnsupportedProtocol(_) => PushError::Unsupported,
+                other if crate::swarm::open_queue_full(&other) => PushError::LocalQueueFull,
                 other => PushError::Failed(other.to_string()),
             })?;
         let io = |e: std::io::Error| PushError::Failed(e.to_string());
@@ -1361,6 +1392,7 @@ async fn push_once(
 
 #[derive(Debug)]
 enum PushError {
+    LocalQueueFull,
     Unsupported,
     Failed(String),
 }
@@ -1418,6 +1450,16 @@ impl PushSchedule {
                     target.retry_after = now + KEEPALIVE;
                 }
             }
+            Err(PushError::LocalQueueFull) => {
+                // Preserve the last ACK. Avoid rebuilding a full set or a
+                // large delta every tick while the local queue is saturated.
+                let delay = if target.full_refresh || sent > 64 * 1024 {
+                    KEEPALIVE
+                } else {
+                    PUSH_TICK
+                };
+                target.retry_after = now + delay;
+            }
             Err(PushError::Unsupported) => {
                 tracing::info!(%peer, "LAN peer does not speak the holdings protocol");
                 // The remote can finish its bootstrap handshake before
@@ -1459,6 +1501,7 @@ impl PushSchedule {
                     startup_retry_used: false,
                     last_push: None,
                     in_flight: false,
+                    full_refresh: false,
                 }
             });
         }
@@ -1499,6 +1542,7 @@ impl PushSchedule {
                 self.next_turn += 1;
                 target.turn = self.next_turn;
                 target.in_flight = true;
+                target.full_refresh = matches!(message, HoldingsMessage::Full { .. });
                 target.last_push = Some(now);
                 Some((peer, connection, message))
             })
@@ -1518,6 +1562,18 @@ impl PushSchedule {
 }
 
 impl SwarmHandle {
+    fn accept_holdings(
+        &self,
+        protocol: StreamProtocol,
+    ) -> Result<libp2p_stream::IncomingStreams, String> {
+        // Allow one burst of publishers before the accept loop next polls.
+        // The channel sender already owns one slot. All streams still pass
+        // through the connection, identity and body limits in the loop.
+        self.metadata_control()
+            .accept_with_backlog(protocol, MAX_HOLDINGS_BODIES - 1)
+            .map_err(|e| e.to_string())
+    }
+
     /// Run the LAN holdings exchange: accept pushes from LAN peers into
     /// [`SwarmHandle::lan_holdings`] and, with a `source`, push this node's holdings to
     /// every LAN-connected peer. Refused without LAN confinement.
@@ -1545,18 +1601,9 @@ impl SwarmHandle {
         // old peer is never trusted for absence (the ask still runs).
         let legacy = self.lan_holdings_protocol_v2()?;
         let mut incoming = {
-            let current = self
-                .metadata_control()
-                .accept(protocol.clone())
-                .map_err(|e| e.to_string())?;
-            let old = self
-                .metadata_control()
-                .accept(legacy)
-                .map_err(|e| e.to_string())?;
-            let auth = self
-                .metadata_control()
-                .accept(signed.clone())
-                .map_err(|e| e.to_string())?;
+            let current = self.accept_holdings(protocol.clone())?;
+            let old = self.accept_holdings(legacy)?;
+            let auth = self.accept_holdings(signed.clone())?;
             futures::stream::select(
                 futures::stream::select(current, old).map(|s| (false, s)),
                 auth.map(|s| (true, s)),
@@ -1576,6 +1623,7 @@ impl SwarmHandle {
                 .as_ref()
                 .map(|(encoding, _)| HoldingsPublisher::new(*encoding));
             let mut schedule = PushSchedule::default();
+            let mut snapshots = tokio::task::JoinSet::new();
             let mut receives = tokio::task::JoinSet::new();
             let mut pushes = tokio::task::JoinSet::new();
             // The peer must be recoverable even when a push task panics.
@@ -1630,20 +1678,34 @@ impl SwarmHandle {
                         // pushes a full set again on its next connection.
                         handle.lan_holdings().retain(|peer| live.contains_key(peer));
                         schedule.retain(&live, Instant::now());
-                        let (Some(publisher), Some((_, source))) = (publisher.as_mut(), source.as_ref()) else {
-                            continue;
-                        };
                         if connected.is_empty() { continue; }
-                        let Some(snapshot) = source.snapshot() else {
+                        let (Some(mut state), Some((_, source))) = (publisher.take(), source.as_ref()) else {
                             continue;
                         };
-                        if publisher.update_snapshot(snapshot) {
-                            tracing::debug!(
-                                generation = publisher.generation(),
-                                encoding = ?publisher.encoding(),
-                                "LAN holdings changed"
-                            );
-                        }
+                        // Transfer the only publisher to the worker. A slow store
+                        // stat or set diff cannot queue more work on later ticks,
+                        // or cause a keepalive to repeat stale quiet information.
+                        let source = source.clone();
+                        snapshots.spawn_blocking(move || {
+                            let Some(snapshot) = source.snapshot() else {
+                                return (state, false);
+                            };
+                            if state.update_snapshot(snapshot) {
+                                tracing::debug!(
+                                    generation = state.generation(),
+                                    encoding = ?state.encoding(),
+                                    "LAN holdings changed"
+                                );
+                            }
+                            (state, true)
+                        });
+                    }
+                    Some(done) = snapshots.join_next(), if !snapshots.is_empty() => {
+                        let (state, ready) = done.expect("LAN holdings snapshot worker failed");
+                        let publisher = publisher.insert(state);
+                        if !ready { continue; }
+                        // Connections and acknowledgments can change during a refresh.
+                        let connected = handle.lan_connected_peers();
                         let now = Instant::now();
                         for (peer, connection, message) in schedule.pending(publisher,connected,pushes.len(),now) {
                             let bytes = message.encode();
@@ -1667,6 +1729,119 @@ impl SwarmHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf55_local_queue_refusal_respects_failed_full_push_cooldown() {
+        for local in [false, true] {
+            let mut schedule = PushSchedule::default();
+            let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+            publisher.update(holdings(0..128));
+            let peer = PeerId::random();
+            let connection = ConnectionId::new_unchecked(1);
+            let start = Instant::now();
+            let mut now = start;
+            let mut attempts = Vec::new();
+            while now <= start + KEEPALIVE {
+                let batch = schedule.batch(&mut publisher, vec![(peer, connection)], 0, now);
+                for (_, _, message) in batch {
+                    assert!(matches!(message, HoldingsMessage::Full { .. }));
+                    attempts.push(now.duration_since(start));
+                    let error = if local {
+                        PushError::LocalQueueFull
+                    } else {
+                        PushError::Failed("push timed out".into())
+                    };
+                    schedule.complete(
+                        peer,
+                        connection,
+                        message.encode().len(),
+                        message.generation(),
+                        Err(error),
+                        now,
+                    );
+                }
+                now += PUSH_TICK;
+            }
+            assert_eq!(
+                attempts,
+                [Duration::ZERO, KEEPALIVE],
+                "repeated refusals rebuilt an unacknowledged full set, local={local}"
+            );
+        }
+    }
+
+    #[test]
+    fn perf55_local_queue_refusal_paces_bloom_refresh_after_ack() {
+        let mut schedule = PushSchedule::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        let snapshot = |count: u64| LocalHoldings {
+            store: (0..count).collect(),
+            ..Default::default()
+        };
+        publisher.update(snapshot(20_000));
+        let peer = PeerId::random();
+        let connection = ConnectionId::new_unchecked(1);
+        let connected = vec![(peer, connection)];
+        let now = Instant::now();
+        let initial = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        let ack = initial[0].2.generation();
+        schedule.complete(peer, connection, 0, ack, Ok(ack), now);
+
+        // Bloom growth invalidates the acknowledged base. The replacement
+        // still fits in 64 KiB but rebuilding it takes 280,000 bit probes.
+        publisher.update(snapshot(40_000));
+        let refresh = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        let message = &refresh[0].2;
+        assert!(matches!(message, HoldingsMessage::Full { .. }));
+        let sent = message.encode().len();
+        assert!(sent < 64 * 1024);
+        schedule.complete(
+            peer,
+            connection,
+            sent,
+            message.generation(),
+            Err(PushError::LocalQueueFull),
+            now,
+        );
+        let early = schedule.batch(&mut publisher, connected.clone(), 0, now + PUSH_TICK);
+        assert!(
+            early.is_empty(),
+            "rebuilt a full Bloom refresh on the next tick"
+        );
+        let retry = schedule.batch(&mut publisher, connected, 0, now + KEEPALIVE);
+        assert!(matches!(
+            retry.as_slice(),
+            [(_, _, HoldingsMessage::Full { .. })]
+        ));
+    }
+
+    #[test]
+    fn perf55_local_queue_refusal_preserves_acknowledged_holdings() {
+        let mut schedule = PushSchedule::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..10));
+        let peer = PeerId::random();
+        let connection = ConnectionId::new_unchecked(1);
+        let now = Instant::now();
+        let connected = vec![(peer, connection)];
+        let initial = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        let ack = initial[0].2.generation();
+        schedule.complete(peer, connection, 0, ack, Ok(ack), now);
+        publisher.update(holdings(0..11));
+        let delta = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        schedule.complete(
+            peer,
+            connection,
+            0,
+            delta[0].2.generation(),
+            Err(PushError::LocalQueueFull),
+            now,
+        );
+        let retry = schedule.batch(&mut publisher, connected, 0, now + PUSH_TICK);
+        assert!(
+            matches!(retry.as_slice(), [(_, _, HoldingsMessage::Delta { base, .. })] if *base == ack)
+        );
+    }
 
     #[test]
     fn security_sec55_zero_ack_cooldown_survives_connection_replacement_and_disconnect() {
@@ -2109,6 +2284,185 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn perf33_bloom_removals_refresh_every_stale_receiver() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        publisher.update(holdings(0..100));
+        let old = publisher.full().generation();
+        publisher.update(holdings(50..100));
+        let first = publisher.message_for(old).unwrap();
+        assert!(matches!(first, HoldingsMessage::Full { .. }));
+        let fresh = first.generation();
+        assert!(publisher.message_for(fresh).is_none());
+        assert!(
+            matches!(
+                publisher.message_for(old),
+                Some(HoldingsMessage::Full { .. })
+            ),
+            "refreshing one receiver left the next receiver with removed items"
+        );
+        // A peer may miss a scheduling round while the refreshed peers advance.
+        publisher.update(holdings(50..101));
+        assert!(matches!(
+            publisher.message_for(fresh),
+            Some(HoldingsMessage::Delta { .. })
+        ));
+        assert!(matches!(
+            publisher.message_for(old),
+            Some(HoldingsMessage::Full { .. })
+        ));
+    }
+
+    #[test]
+    fn perf33_bloom_growth_survives_unrelated_full_requests() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        publisher.update(holdings(0..100));
+        let old = publisher.full().generation();
+        publisher.update(holdings(0..140));
+        assert!(matches!(
+            publisher.message_for(old),
+            Some(HoldingsMessage::Delta { .. })
+        ));
+        let intermediate = publisher.generation();
+        // A newcomer receives a full set before the cumulative growth threshold.
+        assert!(matches!(
+            publisher.message_for(0),
+            Some(HoldingsMessage::Full { .. })
+        ));
+        publisher.update(holdings(0..200));
+        let current = publisher.message_for(0).unwrap().generation();
+        for stale in [intermediate, old] {
+            assert!(
+                matches!(
+                    publisher.message_for(stale),
+                    Some(HoldingsMessage::Full { .. })
+                ),
+                "a new connection hid cumulative growth from an older receiver"
+            );
+        }
+        assert!(publisher.message_for(current).is_none());
+    }
+
+    #[test]
+    fn perf33_exact_receivers_still_use_deltas_after_churn() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..100));
+        let old = publisher.full().generation();
+        for range in [50..100, 50..300] {
+            publisher.update(holdings(range));
+            let _ = publisher.message_for(0);
+            assert!(matches!(
+                publisher.message_for(old),
+                Some(HoldingsMessage::Delta { .. })
+            ));
+        }
+    }
+
+    fn check_nar_refresh(before: u64, after: u64) {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        let mut inventory = holdings(0..1000);
+        inventory.custom.clear();
+        inventory.nar = holdings(0..before).nar;
+        publisher.update(inventory.clone());
+        let stale = publisher.full().generation();
+        inventory.nar = holdings(0..after).nar;
+        let expected = HoldingsSet::build(HoldingsEncoding::Bloom, &inventory.nar);
+        publisher.update(inventory);
+        for _ in 0..2 {
+            let Some(HoldingsMessage::Full { nar, .. }) = publisher.message_for(stale) else {
+                panic!("a fixed store hid NAR churn from {before} to {after}");
+            };
+            assert_eq!(nar, expected);
+        }
+        assert!(publisher.message_for(publisher.generation()).is_none());
+    }
+
+    #[test]
+    fn perf34_nar_growth_resizes_bloom_despite_unchanged_store() {
+        check_nar_refresh(0, 128);
+    }
+
+    #[test]
+    fn perf34_nar_removals_rebuild_bloom_despite_unchanged_store() {
+        check_nar_refresh(128, 64);
+    }
+
+    #[test]
+    fn perf34_exact_custom_changes_do_not_refresh_unchanged_bloom_filters() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        let mut inventory = holdings(0..1000);
+        inventory.custom.clear();
+        publisher.update(inventory.clone());
+        let mut ack = publisher.full().generation();
+        for count in [300, 0] {
+            inventory.custom = items(0..count);
+            publisher.update(inventory.clone());
+            let Some(HoldingsMessage::Delta {
+                generation, delta, ..
+            }) = publisher.message_for(ack)
+            else {
+                panic!("exact custom churn triggered an unnecessary full refresh");
+            };
+            assert_eq!(delta.custom_added.len() + delta.custom_removed.len(), 300);
+            ack = generation;
+        }
+    }
+
+    fn check_small_filter_growth(grow_nar: bool) {
+        let inventory = |count| {
+            let mut snapshot = holdings(0..1000);
+            if grow_nar {
+                snapshot.nar = holdings(0..count).nar;
+            } else {
+                snapshot.store = items(0..count);
+            }
+            snapshot
+        };
+        for encoding in [HoldingsEncoding::Exact, HoldingsEncoding::Bloom] {
+            let mut publisher = HoldingsPublisher::new(encoding);
+            publisher.update(inventory(0));
+            let empty = publisher.full().generation();
+            // Four additions fit even a minimum-size, one-word filter.
+            publisher.update(inventory(4));
+            assert!(matches!(
+                publisher.message_for(empty),
+                Some(HoldingsMessage::Delta { .. })
+            ));
+            let small = publisher.generation();
+            publisher.update(inventory(24));
+            for ack in [empty, small] {
+                let message = publisher.message_for(ack).unwrap();
+                match encoding {
+                    HoldingsEncoding::Exact => {
+                        assert!(matches!(message, HoldingsMessage::Delta { .. }))
+                    }
+                    HoldingsEncoding::Bloom => {
+                        let HoldingsMessage::Full { store, nar, .. } = message else {
+                            panic!("24 entries left in an initially empty one-word Bloom filter");
+                        };
+                        let filter = if grow_nar { nar } else { store };
+                        let expected = if grow_nar {
+                            inventory(24).nar
+                        } else {
+                            inventory(24).store
+                        };
+                        assert_eq!(filter, HoldingsSet::build(encoding, &expected));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn perf36_empty_store_filter_resizes_after_small_additions() {
+        check_small_filter_growth(false);
+    }
+
+    #[test]
+    fn perf36_empty_nar_filter_resizes_after_small_additions() {
+        check_small_filter_growth(true);
+    }
+
     struct FixedSource(Mutex<LocalHoldings>);
     impl HoldingsSource for FixedSource {
         fn holdings(&self) -> Option<LocalHoldings> {
@@ -2147,6 +2501,141 @@ mod tests {
         })
         .await
         .expect("condition within 10 s");
+    }
+
+    #[tokio::test]
+    async fn concurrent_holdings_pushes_survive_a_paused_accept_loop() {
+        let receiver = node(155, true);
+        let protocol = receiver.handle.lan_holdings_protocol().unwrap();
+        let mut incoming = receiver.handle.accept_holdings(protocol.clone()).unwrap();
+        receiver
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = receiver.handle.listen_addrs().await.remove(0);
+        let publishers = [node(156, true), node(157, true)];
+        for publisher in &publishers {
+            publisher.handle.dial(address.clone()).await.unwrap();
+            wait_until(|| !publisher.handle.lan_connected_peers().is_empty()).await;
+        }
+        wait_until(|| receiver.handle.lan_connected_peers().len() == publishers.len()).await;
+
+        let mut sends = Vec::new();
+        for (publisher, hash) in publishers.iter().zip([HELD, LATER]) {
+            let (peer, connection) = publisher.handle.lan_connected_peers()[0];
+            sends.push(tokio::spawn(push_once(
+                publisher.handle.metadata_control(),
+                peer,
+                connection,
+                protocol.clone(),
+                exact_store(vec![store_fingerprint(hash)]).encode(),
+                None,
+            )));
+        }
+        // Do not poll the receiver until both real streams have arrived. Neither
+        // sender can finish successfully until the receiver writes its ACK.
+        wait_until(|| {
+            futures::Stream::size_hint(&incoming).0 >= 2
+                || sends.iter().any(|send| send.is_finished())
+        })
+        .await;
+        assert_eq!(
+            futures::Stream::size_hint(&incoming).0,
+            2,
+            "a concurrent holdings push was dropped before the listener was polled"
+        );
+
+        let holdings = receiver.handle.lan_holdings();
+        tokio::time::timeout(PUSH_TIMEOUT, async {
+            for _ in &publishers {
+                let (peer, connection, mut stream) = incoming.next().await.unwrap();
+                assert!(
+                    receiver
+                        .handle
+                        .metadata_connection_permitted(peer, connection)
+                );
+                let message = read_message(&mut stream).await.unwrap();
+                let ack = holdings.apply(peer, message);
+                stream.write_all(&ack.to_be_bytes()).await.unwrap();
+                stream.close().await.unwrap();
+            }
+            for send in sends {
+                assert_eq!(send.await.unwrap().unwrap(), 1);
+            }
+        })
+        .await
+        .expect("both publishers receive the first ACK");
+        for (publisher, hash) in publishers.iter().zip([HELD, LATER]) {
+            assert_eq!(
+                holdings.may_hold_store(&publisher.peer_id, hash),
+                Some(true)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn perf57_inbound_push_is_acked_while_local_snapshot_is_stalled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        struct StalledSource {
+            calls: AtomicUsize,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl HoldingsSource for StalledSource {
+            fn holdings(&self) -> Option<LocalHoldings> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let first = self.release.lock().unwrap().take();
+                if let Some(release) = first {
+                    // Bound even the broken case where the sole runtime thread
+                    // cannot poll the test until this synchronous call returns.
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
+                None
+            }
+        }
+
+        let receiver = node(158, true);
+        let publisher = node(159, true);
+        let (release, stalled) = mpsc::channel();
+        let source = Arc::new(StalledSource {
+            calls: AtomicUsize::new(0),
+            release: Mutex::new(Some(stalled)),
+        });
+        let _task = receiver
+            .handle
+            .run_lan_holdings(Some((HoldingsEncoding::Exact, source.clone())))
+            .unwrap();
+        receiver
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = receiver.handle.listen_addrs().await.remove(0);
+        publisher.handle.dial(address).await.unwrap();
+        wait_until(|| {
+            source.calls.load(Ordering::SeqCst) != 0
+                && !publisher.handle.lan_connected_peers().is_empty()
+        })
+        .await;
+        let (peer, connection) = publisher.handle.lan_connected_peers()[0];
+        let ack = push_once(
+            publisher.handle.metadata_control(),
+            peer,
+            connection,
+            publisher.handle.lan_holdings_protocol().unwrap(),
+            exact_store(vec![store_fingerprint(HELD)]).encode(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, 1);
+        tokio::time::sleep(PUSH_TICK * 2).await;
+        release
+            .send(())
+            .expect("snapshot watchdog expired before inbound ACK and subsequent ticks");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
     }
 
     const HELD: &str = "0123456789abcdfghijklmnpqrsvwxyz";
