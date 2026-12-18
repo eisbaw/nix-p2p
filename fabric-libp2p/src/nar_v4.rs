@@ -398,9 +398,18 @@ pub(crate) fn encode_validated<D: ReadAt, O: Outboard, W: OwnedWireSink>(
 ) -> io::Result<(W, u64, u64)> {
     let tree = outboard.tree();
     let mut expected = vec![outboard.root()];
-    let mut raw = Vec::with_capacity(BAO_BLOCK_SIZE.bytes());
-    let mut framed = Vec::with_capacity(MAX_ENCODED_LEAF_BYTES + 4);
-    let mut proof = Vec::with_capacity(64);
+    // A preorder descent has at most one 64-byte parent per tree level.
+    // Reserve room for that prefix so a raw leaf can follow it in place.
+    let leaf_size = BAO_BLOCK_SIZE.bytes();
+    let leaves = tree.size().div_ceil(leaf_size as u64);
+    let depth = leaves.next_power_of_two().ilog2() as usize;
+    let mut raw = Vec::with_capacity(leaf_size + depth * 64);
+    let mut framed = Vec::new();
+    let mut proof = Vec::new();
+    if codec == WireCodec::Zstd {
+        framed.reserve_exact(MAX_ENCODED_LEAF_BYTES + 4);
+        proof.reserve_exact(64);
+    }
     let mut raw_bytes = 0u64;
     let mut wire_bytes = 0u64;
 
@@ -434,6 +443,13 @@ pub(crate) fn encode_validated<D: ReadAt, O: Outboard, W: OwnedWireSink>(
                 if left {
                     expected.push(left_hash);
                 }
+                if codec == WireCodec::Raw {
+                    // Send these authenticated parents with the next leaf.
+                    // Their bytes count once, at that single socket handoff.
+                    raw.extend_from_slice(left_hash.as_bytes());
+                    raw.extend_from_slice(right_hash.as_bytes());
+                    continue;
+                }
                 proof.clear();
                 proof.extend_from_slice(left_hash.as_bytes());
                 proof.extend_from_slice(right_hash.as_bytes());
@@ -448,20 +464,26 @@ pub(crate) fn encode_validated<D: ReadAt, O: Outboard, W: OwnedWireSink>(
                 is_root,
                 ..
             } => {
-                raw.resize(size, 0);
+                let prefix = if codec == WireCodec::Raw {
+                    raw.len()
+                } else {
+                    0
+                };
+                raw.resize(prefix + size, 0);
+                let payload = &mut raw[prefix..];
                 let start_byte = start_chunk.to_bytes();
-                data.read_exact_at(start_byte, &mut raw)?;
+                data.read_exact_at(start_byte, payload)?;
                 let wanted = expected.pop().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "Bao leaf stack underflow")
                 })?;
-                if hash_subtree(start_byte, &raw, is_root) != wanted {
+                if hash_subtree(start_byte, payload, is_root) != wanted {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("Bao leaf hash mismatch at byte {start_byte}"),
                     ));
                 }
                 let next_raw_bytes =
-                    checked_add_bytes(raw_bytes, raw.len(), "Bao authenticated raw byte count")?;
+                    checked_add_bytes(raw_bytes, size, "Bao authenticated raw byte count")?;
                 match codec {
                     WireCodec::Raw => {
                         let next_wire_bytes =
@@ -470,7 +492,7 @@ pub(crate) fn encode_validated<D: ReadAt, O: Outboard, W: OwnedWireSink>(
                         wire_bytes = next_wire_bytes;
                     }
                     WireCodec::Zstd => {
-                        framed = encoded_leaf(&raw, level, framed)?;
+                        framed = encoded_leaf(payload, level, framed)?;
                         let next_wire_bytes = checked_add_bytes(
                             wire_bytes,
                             framed.len(),

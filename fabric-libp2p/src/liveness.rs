@@ -8,7 +8,7 @@
 //! ping makes it UP again and its last known address goes back into kad.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use libp2p::{Multiaddr, PeerId};
@@ -43,6 +43,9 @@ struct State {
     /// A LAN metadata request to it went unanswered past its RTT timeout; cleared by the
     /// next answer of any kind (metadata or ping).
     suspect: bool,
+    /// Outstanding requests share this token until a metadata reply arrives.
+    /// A forgotten peer also gets a fresh token when it rejoins.
+    metadata_epoch: Arc<()>,
 }
 
 impl State {
@@ -90,18 +93,30 @@ pub struct PeerLiveness {
 pub(crate) struct MetadataWatch<'a> {
     live: &'a PeerLiveness,
     peer: PeerId,
+    epoch: Arc<()>,
 }
 
 impl MetadataWatch<'_> {
     pub(crate) fn timed_out(self) -> bool {
-        self.live.mark_suspect(self.peer);
+        let mut peers = self.live.peers.lock().expect("peer liveness poisoned");
+        let Some(state) = peers.get_mut(&self.peer) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&state.metadata_epoch, &self.epoch) {
+            return false;
+        }
+        state.suspect = true;
         true
     }
 }
 
 impl PeerLiveness {
     pub(crate) fn watch_metadata(&self, peer: PeerId) -> MetadataWatch<'_> {
-        MetadataWatch { live: self, peer }
+        MetadataWatch {
+            live: self,
+            peer,
+            epoch: self.with(peer, |state| Arc::clone(&state.metadata_epoch)),
+        }
     }
 
     fn with<R>(&self, peer: PeerId, f: impl FnOnce(&mut State) -> R) -> R {
@@ -200,6 +215,11 @@ impl PeerLiveness {
         let mut peers = self.peers.lock().expect("peer liveness poisoned");
         if let Some(s) = peers.get_mut(&peer) {
             s.suspect = false;
+            // Only metadata replies invalidate timers. A ping or unrelated
+            // body transfer cannot prove the metadata service is responding.
+            if Arc::get_mut(&mut s.metadata_epoch).is_none() {
+                s.metadata_epoch = Arc::new(());
+            }
         }
     }
 
@@ -439,6 +459,17 @@ mod tests {
             );
             assert!(!live.is_suspect(&peer));
         }
+    }
+
+    #[test]
+    fn perf52_old_timeout_cannot_mark_a_reinserted_peer_suspect() {
+        let live = PeerLiveness::default();
+        let peer = PeerId::random();
+        let old = live.watch_metadata(peer);
+        live.peers.lock().unwrap().clear();
+        live.ping_ok(peer, Duration::from_millis(1));
+        assert!(!old.timed_out());
+        assert!(!live.is_suspect(&peer));
     }
 
     #[test]

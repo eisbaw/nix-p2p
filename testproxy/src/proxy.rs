@@ -650,7 +650,7 @@ fn serve_nar(
                         let mut deadline =
                             resp.nar_deadline.take().expect("successful NAR watchdog");
                         if len.is_some_and(|n| n > state.nar_fill_bytes)
-                            || deadline.reset(state.nar_fill_timeout).is_err()
+                            || deadline.begin_fill(state.nar_fill_timeout, stream).is_err()
                         {
                             drop(guard);
                             let _ =

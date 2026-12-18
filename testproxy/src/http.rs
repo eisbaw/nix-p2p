@@ -542,58 +542,90 @@ fn resolve_and_connect<I: Iterator<Item = SocketAddr>>(
     Err(last_err)
 }
 
+enum DeadlineUpdate {
+    BeginFill {
+        expires: Instant,
+        downstream: TcpStream,
+    },
+    Pause,
+    Resume(Instant),
+}
+
 /// A slow drip can indefinitely reset a socket idle timeout, including
-/// inside native TLS. Interrupt the socket at one absolute deadline.
+/// inside native TLS or a downstream write_all. Interrupt both ends of a
+/// cold fill at the same deadline, accounting for deliberate fault pauses.
 /// Dropping the sender cancels the watchdog. A shutdown-induced EOF must
 /// never be interpreted as a complete close-delimited response.
 pub(crate) struct ResponseDeadline {
-    update: mpsc::SyncSender<Option<Instant>>,
+    update: mpsc::SyncSender<DeadlineUpdate>,
     expires: Instant,
 }
 impl ResponseDeadline {
     fn start(socket: TcpStream, budget: Duration) -> io::Result<Self> {
         let expires = Instant::now() + budget;
-        // A reset must be accepted by the live watchdog. A buffered send
+        // A new fill must be accepted by the live watchdog. A buffered send
         // could otherwise succeed after timeout but before socket shutdown.
         let (update, receiver) = mpsc::sync_channel(0);
         thread::Builder::new().spawn(move || {
             let mut end = Some(expires);
+            let mut client: Option<TcpStream> = None;
             loop {
-                let Some(at) = end else {
+                let update = if let Some(at) = end {
+                    match receiver.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(next) => next,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            let _ = socket.shutdown(std::net::Shutdown::Both);
+                            if let Some(stream) = client {
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                            }
+                            return;
+                        }
+                    }
+                } else {
                     // Only an explicit fixture fault can pause the watchdog.
                     let Ok(next) = receiver.recv() else { return };
-                    end = next;
-                    continue;
+                    next
                 };
-                match receiver.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                    Ok(next) => end = next,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let _ = socket.shutdown(std::net::Shutdown::Both);
-                        return;
+                end = match update {
+                    DeadlineUpdate::BeginFill {
+                        expires,
+                        downstream,
+                    } => {
+                        client = Some(downstream);
+                        Some(expires)
                     }
-                }
+                    DeadlineUpdate::Pause => None,
+                    DeadlineUpdate::Resume(at) => Some(at),
+                };
             }
         })?;
         Ok(Self { update, expires })
     }
 
-    pub(crate) fn reset(&mut self, budget: Duration) -> io::Result<()> {
+    pub(crate) fn begin_fill(&mut self, budget: Duration, stream: &TcpStream) -> io::Result<()> {
         self.check()?;
         self.expires = Instant::now() + budget;
         self.update
-            .send(Some(self.expires))
+            .send(DeadlineUpdate::BeginFill {
+                expires: self.expires,
+                downstream: stream.try_clone()?,
+            })
             .map_err(|_| io::ErrorKind::TimedOut.into())
     }
 
     pub(crate) fn during_fault(&mut self, fault: impl FnOnce()) {
         let remaining = self.expires.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || self.update.send(None).is_err() {
+        if remaining.is_zero() || self.update.send(DeadlineUpdate::Pause).is_err() {
             return;
         }
         fault();
         self.expires = Instant::now() + remaining;
-        if self.update.send(Some(self.expires)).is_err() {
+        if self
+            .update
+            .send(DeadlineUpdate::Resume(self.expires))
+            .is_err()
+        {
             self.expires = Instant::now();
         }
     }
@@ -1020,12 +1052,19 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut origin = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut downstream, _) = listener.accept().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let mut deadline =
-            ResponseDeadline::start(stream.try_clone().unwrap(), Duration::from_millis(500))
-                .unwrap();
+            ResponseDeadline::start(stream.try_clone().unwrap(), Duration::from_secs(3)).unwrap();
+        deadline
+            .begin_fill(Duration::from_millis(500), &downstream)
+            .unwrap();
         let remaining = deadline.expires.saturating_duration_since(Instant::now());
         deadline.during_fault(|| thread::sleep(Duration::from_millis(600)));
         deadline.check().unwrap();
@@ -1034,7 +1073,11 @@ mod tests {
         let mut data = [0];
         stream.read_exact(&mut data).unwrap();
         assert_eq!(data, *b"x");
+        downstream.write_all(b"y").unwrap();
+        reader.read_exact(&mut data).unwrap();
+        assert_eq!(data, *b"y");
         assert_eq!(stream.read(&mut data).unwrap(), 0, "watchdog must resume");
+        assert_eq!(reader.read(&mut data).unwrap(), 0, "egress must expire too");
         assert!(deadline.check().is_err());
     }
 

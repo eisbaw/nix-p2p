@@ -273,6 +273,8 @@ pkgs.testers.runNixOSTest {
             # The two serve paths log different completion lines.
             "nar_served_process": "two-pass bounded Bao regeneration completed",
             "nar_served_memory": "in-memory NAR served",
+            "nar_served_raw": "nar_codec=Raw",
+            "nar_served_zstd": "nar_codec=Zstd",
             # Which serve bound declined (serve_decline=debug names it).
             "declined_upload_rate": 'bound="upload_rate"',
             "declined_inflight_bytes": 'bound="inflight_bytes"',
@@ -480,7 +482,13 @@ pkgs.testers.runNixOSTest {
         log = m.succeed(
             f"journalctl -u nix-p2p-daemon -o cat --no-pager --after-cursor='{cursor}'"
         )
-        return {k: log.count(v) for k, v in MARKERS[m.name].items()}
+        counts = {k: log.count(v) for k, v in MARKERS[m.name].items()}
+        if m.name == "peer":
+            completed = counts["nar_served_memory"] + counts["nar_served_process"]
+            assert counts["nar_served_raw"] + counts["nar_served_zstd"] == completed, (
+                f"missing or duplicate codec observations: {counts}"
+            )
+        return counts
 
     def daemon_usage(m):
         """(CPU ms, current bytes, peak bytes) of the nix-p2p daemon unit, from systemd."""
