@@ -4,7 +4,7 @@ title: SEC-05 Enforce public allowlist on direct NAR requests
 status: In Progress
 assignee: []
 created_date: '2026-12-17T13:42:00Z'
-updated_date: '2026-12-17T14:35:00Z'
+updated_date: '2026-12-18T10:00:00Z'
 labels:
   - security
   - security-review
@@ -22,10 +22,14 @@ Static review of 6f34981. Re-confirm against current HEAD before fixing. daemon-
 <!-- AC:BEGIN -->
 - [x] #1 Before any fix, re-confirm this finding against current HEAD and record the commit and reproduction evidence. If stale or disproved, close with evidence without changing code.
 - [ ] #2 If confirmed, address the root cause. Test direct requests during and after refusal with announce-after-fetch enabled. Denied data must never be served, while authorized data remains available.
+- [ ] #3 Re-confirm SEC-67 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #4 If confirmed, fix with a failing regression first. Reject a same-size mismatch before constructing a live supplier. Cover correct bytes and a mixed batch.
 <!-- AC:END -->
 
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
 Reproduced against 6f34981 before remediation. A refused public fetch left a directly probeable supply plan. Authorization now precedes registration. Verify concurrent direct requests with an authorized control before closure.
+
+SEC-67 review at d82c9e4. Verify static seed digests before activating the supplier. Public preflight checks declared hash and length before serving but actual bytes are indexed by BLAKE3 before the announce-time SHA256 check. LAN has the same gap. Related to TASK-415 dynamic registrations and TASK-56.
 <!-- SECTION:NOTES:END -->

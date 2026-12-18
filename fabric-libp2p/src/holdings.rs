@@ -2258,6 +2258,61 @@ mod tests {
         }
     }
 
+    fn check_small_filter_growth(grow_nar: bool) {
+        let inventory = |count| {
+            let mut snapshot = holdings(0..1000);
+            if grow_nar {
+                snapshot.nar = holdings(0..count).nar;
+            } else {
+                snapshot.store = items(0..count);
+            }
+            snapshot
+        };
+        for encoding in [HoldingsEncoding::Exact, HoldingsEncoding::Bloom] {
+            let mut publisher = HoldingsPublisher::new(encoding);
+            publisher.update(inventory(0));
+            let empty = publisher.full().generation();
+            // Four additions fit even a minimum-size, one-word filter.
+            publisher.update(inventory(4));
+            assert!(matches!(
+                publisher.message_for(empty),
+                Some(HoldingsMessage::Delta { .. })
+            ));
+            let small = publisher.generation();
+            publisher.update(inventory(24));
+            for ack in [empty, small] {
+                let message = publisher.message_for(ack).unwrap();
+                match encoding {
+                    HoldingsEncoding::Exact => {
+                        assert!(matches!(message, HoldingsMessage::Delta { .. }))
+                    }
+                    HoldingsEncoding::Bloom => {
+                        let HoldingsMessage::Full { store, nar, .. } = message else {
+                            panic!("24 entries left in an initially empty one-word Bloom filter");
+                        };
+                        let filter = if grow_nar { nar } else { store };
+                        let expected = if grow_nar {
+                            inventory(24).nar
+                        } else {
+                            inventory(24).store
+                        };
+                        assert_eq!(filter, HoldingsSet::build(encoding, &expected));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn perf36_empty_store_filter_resizes_after_small_additions() {
+        check_small_filter_growth(false);
+    }
+
+    #[test]
+    fn perf36_empty_nar_filter_resizes_after_small_additions() {
+        check_small_filter_growth(true);
+    }
+
     struct FixedSource(Mutex<LocalHoldings>);
     impl HoldingsSource for FixedSource {
         fn holdings(&self) -> Option<LocalHoldings> {

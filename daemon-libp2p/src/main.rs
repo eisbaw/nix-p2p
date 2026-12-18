@@ -5696,6 +5696,50 @@ mod additive_supply_tests {
     }
 
     #[test]
+    fn sec67_mixed_seed_batch_rejects_same_length_substitution_before_serving() {
+        let first = unique_temp("honest.nar");
+        let second = unique_temp("substituted.nar");
+        let honest = b"nix-archive-1 first";
+        let declared = b"nix-archive-1 expected";
+        let substituted = b"nix-archive-1 replaced";
+        assert_eq!(declared.len(), substituted.len());
+        std::fs::write(&first, honest).unwrap();
+        std::fs::write(&second, substituted).unwrap();
+        let cfg = supply_cfg(
+            vec![
+                (
+                    NarHashKey::from_raw_nar(honest),
+                    first.to_string_lossy().into_owned(),
+                ),
+                (
+                    NarHashKey::from_raw_nar(declared),
+                    second.to_string_lossy().into_owned(),
+                ),
+            ],
+            vec![],
+            false,
+        );
+        let result = build_provider_supply(
+            &cfg,
+            &provider_serve_budget(),
+            Arc::new(RegularFileNarDumper),
+            NodeId::from_bytes([0; 32]),
+        );
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
+        match result {
+            Err(error) => assert!(error.contains("NarHash mismatch"), "{error}"),
+            Ok(supply) => panic!(
+                "accepted invalid seed batch before announcement, substituted bytes retrievable by actual BLAKE3 = {}",
+                supply
+                    .supplier
+                    .plan(&Blake3Digest::from_raw_nar(substituted))
+                    .is_some()
+            ),
+        }
+    }
+
+    #[test]
     fn perf35_serving_and_resigning_share_seed_storage() {
         let path = unique_temp("shared-seed.nar");
         let bytes = b"nix-archive-1 shared seed";

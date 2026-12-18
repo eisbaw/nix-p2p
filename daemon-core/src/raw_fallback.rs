@@ -1377,6 +1377,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn perf37_one_upstream_attempt_even_when_the_hedge_fails() {
+        #[derive(Default)]
+        struct Unavailable(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl NarinfoSource for Unavailable {
+            async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(SourceError::Upstream("metadata unavailable".into()))
+            }
+        }
+
+        let raw = b"raw nar bytes";
+        for live in [1, 0] {
+            let metadata = Arc::new(Unavailable::default());
+            let upstream = Arc::new(UpstreamRawNar::new(
+                metadata.clone(),
+                Arc::new(Peer::Fails),
+                catalog_for(raw),
+                Arc::new(Peer::Fails),
+            ));
+            // The live holder declines before the hedge. The down holder races
+            // an immediate upstream request. Both paths share the same fallback.
+            let peer = BoundedRawPeer::new(Arc::new(Peer::Fails), upstream.clone())
+                .with_usable_holders(Arc::new(move |_| Some(live)));
+            let chain = FallbackNarSource::new(Arc::new(peer), upstream);
+            let result = chain
+                .resolve(
+                    &raw_key_for(raw),
+                    Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+                )
+                .await;
+            assert_eq!(
+                metadata.0.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "live holders {live}"
+            );
+            assert!(matches!(result, Err(SourceError::Upstream(_))));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn perf38_hedged_file_grant_deducts_peer_grace_and_metadata_headers() {
+        const GRACE: Duration = Duration::from_millis(40);
+        const HEADERS: Duration = Duration::from_millis(60);
+        const GRANT: Duration = Duration::from_millis(250);
+        const RAW: &[u8] = b"raw nar bytes";
+        #[derive(Default)]
+        struct Grants(Mutex<Vec<Option<Duration>>>);
+        #[async_trait]
+        impl NarinfoSource for Grants {
+            async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.fetch_within(hash, None).await
+            }
+            async fn fetch_within(
+                &self,
+                _: &StoreHash,
+                budget: Option<Duration>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.0.lock().unwrap().push(budget);
+                tokio::time::sleep(HEADERS).await;
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: crate::body::full(Bytes::from(upstream_narinfo(
+                        RAW,
+                        "nar/f.nar",
+                        "none",
+                    ))),
+                    source: None,
+                })
+            }
+        }
+        #[async_trait]
+        impl NarSource for Grants {
+            async fn resolve(
+                &self,
+                key: &NarKey,
+                size: Option<SignedNarSize>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.resolve_within(key, size, None).await
+            }
+            async fn resolve_within(
+                &self,
+                key: &NarKey,
+                size: Option<SignedNarSize>,
+                budget: Option<Duration>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.0.lock().unwrap().push(budget);
+                Files {
+                    token: "f.nar".into(),
+                    file: RAW.to_vec(),
+                }
+                .resolve(key, size)
+                .await
+            }
+        }
+        for grant in [None, Some(GRANT)] {
+            let grants = Arc::new(Grants::default());
+            let upstream = Arc::new(UpstreamRawNar::new(
+                grants.clone(),
+                grants.clone(),
+                catalog_for(RAW),
+                Arc::new(Peer::Fails),
+            ));
+            let mut peer = BoundedRawPeer::new(Arc::new(Peer::Hangs), upstream.clone());
+            peer.headers_within = GRACE;
+            let chain = FallbackNarSource::new(Arc::new(peer), upstream);
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                chain.resolve_within(
+                    &raw_key_for(RAW),
+                    Some(SignedNarSize::from_verified_narinfo(RAW.len() as u64)),
+                    grant,
+                ),
+            )
+            .await
+            .expect("hedge should complete despite the frozen peer")
+            .unwrap();
+            assert_eq!(response.status, 200);
+            let seen = grants.0.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            if grant.is_some() {
+                let metadata = seen[0].unwrap();
+                let file = seen[1].unwrap();
+                assert!(
+                    metadata <= GRANT - GRACE
+                        && file <= metadata.saturating_sub(HEADERS)
+                        && !file.is_zero(),
+                    "grants {seen:?}"
+                );
+            } else {
+                assert_eq!(&*seen, &[None, None]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn security_sec19_eviction_cannot_unpin_a_private_request() {
         let raw = b"private";
         let mut key = raw_key_for(raw);
