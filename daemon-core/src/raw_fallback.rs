@@ -2278,6 +2278,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn security_sec40_disconnect_drops_pending_continuation_after_headers() {
+        let raw = nar();
+        let (feed_tx, feed_rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+        let upstream = Arc::new(UpstreamRawNar::new(
+            Arc::new(Narinfos {
+                body: Some(upstream_narinfo(&raw, "nar/f.nar", "none")),
+                asked: Mutex::new(Vec::new()),
+            }),
+            Arc::new(FeedingFile {
+                token: "f.nar".into(),
+                body: Mutex::new(Some(feed_rx)),
+            }),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let mut bounded = BoundedRawPeer::new(Arc::new(Peer::StallsAfter(Vec::new())), upstream);
+        bounded.body_idle = Duration::from_millis(10);
+        let response = bounded
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
+            .await
+            .unwrap();
+        let mut body = response.body;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for bytes in raw[..200].chunks(100) {
+                feed_tx
+                    .send(Ok(Bytes::copy_from_slice(bytes)))
+                    .await
+                    .unwrap();
+            }
+            let frame = body.frame().await.unwrap().unwrap();
+            assert!(frame.data_ref().is_some_and(|d| !d.is_empty()));
+        })
+        .await
+        .expect("continuation must be serving data");
+        drop(body);
+        tokio::time::timeout(Duration::from_secs(2), feed_tx.closed())
+            .await
+            .expect("client disconnect left the continuation reading upstream");
+    }
+
     /// A hang-up while the peer body stalls opens no upstream request: the continuation
     /// selects against the client's receiver closure and ends the driver at once. Old code:
     /// the stalled peer still hit its body-idle bound and the upstream was asked after the

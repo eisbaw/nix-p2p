@@ -1,0 +1,24 @@
+---
+id: TASK-460
+title: PERF-13 Retire orphaned registrations on LAN alias replacement
+status: To Do
+assignee: []
+created_date: '2026-12-18T00:49:00Z'
+labels:
+  - performance
+  - review-followup
+dependencies: []
+priority: medium
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Static review at 098afda. Re-confirm against current HEAD before fixing. LanAliases::admit skips eviction for a rebuilt store hash pointing to a new NAR. Old registrations consume bounded capacity after the old alias disappears.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Re-confirm PERF-13 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #2 If confirmed, fix with a failing regression first. Replace an alias at capacity one, check old key removal, equal NAR siblings, rollback and restart.
+<!-- AC:END -->

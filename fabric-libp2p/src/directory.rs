@@ -598,6 +598,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn security_sec09_signed_rollback_cannot_hide_a_newer_replica() {
+        use crate::swarm::{Node, NodeConfig};
+        use std::time::Duration;
+        let node = |seed| {
+            Node::start(
+                NodeConfig::new([seed; 32])
+                    .with_network_scope("signed-replica-test")
+                    .with_kad_server(true)
+                    .with_relay_server(false),
+            )
+            .unwrap()
+        };
+        let provider = node(74);
+        let reader = node(75);
+        let key = a_key();
+        let value_key = provider_value_key(&key, &provider.peer_id);
+        let sk = signer(74);
+        let now = crate::unix_now();
+        let signed = |sequence| {
+            let mut record = a_record();
+            record.key = key;
+            record.provider = provider_of(&sk);
+            record.offers = vec![TransportOffer::libp2p(record.provider)];
+            record.issued_at = now;
+            record.expiry = now + 600;
+            record.sequence = sequence;
+            sign_provider_record(&sk, &record)
+        };
+        let mut floor = FloorStore::new();
+        assert_eq!(
+            floor.admit(provider.peer_id, ProviderAssertion::Provide(signed(2)), now),
+            Some(signed(2))
+        );
+        let directory = Libp2pProviderDirectory::with_floor(
+            reader.handle.clone(),
+            Arc::new(ExposureLedger::new()),
+            floor,
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            provider
+                .handle
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            let addr = provider.handle.listen_addrs().await.remove(0);
+            let _ = provider
+                .handle
+                .start_providing(provider_index_key(&key))
+                .await;
+            // Before dialing, seed and verify the two isolated stores. Both
+            // signatures verify, but the cached value predates the floor.
+            for (host, seq) in [(&reader, 1), (&provider, 3)] {
+                let bytes = peer_fabric::encode_provider_record(&signed(seq)).unwrap();
+                let _ = host
+                    .handle
+                    .put_record(value_key.clone(), bytes.clone(), None)
+                    .await;
+                assert_eq!(
+                    host.handle.get_record(value_key.clone()).await.unwrap(),
+                    Some(bytes)
+                );
+            }
+            reader
+                .handle
+                .add_address(provider.peer_id, addr.clone())
+                .await;
+            reader.handle.dial(addr).await.unwrap();
+            reader.handle.bootstrap().await.unwrap();
+            let result = directory.resolve(&key, 8).await;
+            assert!(
+                matches!(&result, Lookup::Found(records) if records == &[signed(3)]),
+                "signed stale replica masked sequence 3 behind floor 2: {result:?}"
+            );
+        })
+        .await
+        .expect("bounded signed-replica lookup");
+    }
+
+    #[tokio::test]
     async fn security_sec09_corrupt_local_value_cannot_hide_a_valid_replica() {
         use crate::swarm::{Node, NodeConfig};
         use std::time::Duration;
@@ -647,6 +726,130 @@ mod tests {
                     "poisoned={poisoned}: expected the authentic replica, got {result:?}");
             }
         }).await.expect("bounded two-node lookup");
+    }
+
+    // Feed the real resolver through its command channel. Only the transport
+    // is scripted, so signature validation, fanout and durable admission run.
+    async fn scripted_fanout(expire_first: bool) -> (Vec<ProviderRecord>, usize, usize, usize) {
+        use crate::swarm::{Command, Node, NodeConfig};
+        use libp2p::kad;
+        use std::time::Duration;
+        let mut handle = Node::start(NodeConfig::new([90; 32])).unwrap().handle;
+        let mut commands = handle.test_command_channel();
+        let path = std::env::temp_dir().join(format!("fanout-{}", PeerId::random()));
+        let directory =
+            Libp2pProviderDirectory::durable(handle, Arc::new(ExposureLedger::new()), path.clone());
+        let key = a_key();
+        let peers: Vec<_> = (1..=8).map(|seed| peer_of(&signer(seed))).collect();
+        let worker = async {
+            let id = PeerId::random();
+            let mut kad = kad::Behaviour::new(id, kad::store::MemoryStore::new(id));
+            let mut epoch = None;
+            for _ in 0..if expire_first { 1 } else { 2 } {
+                let Some(Command::RoutingPeers { reply }) = commands.recv().await else {
+                    panic!("routing")
+                };
+                reply.send(1).unwrap();
+                let Some(Command::GetProviders {
+                    reply, id_reply, ..
+                }) = commands.recv().await
+                else {
+                    panic!("provider index")
+                };
+                id_reply
+                    .send(kad.get_providers(provider_index_key(&key)))
+                    .unwrap();
+                reply
+                    .send(Ok(ProviderFanOut {
+                        providers: peers.clone(),
+                        truncated: false,
+                        reach: QueryReach { answered: 1 },
+                    }))
+                    .unwrap();
+                for _ in &peers {
+                    let Some(Command::GetRecord {
+                        reply,
+                        id_reply,
+                        key: value_key,
+                        ..
+                    }) = commands.recv().await
+                    else {
+                        panic!("provider value")
+                    };
+                    let n = peers
+                        .iter()
+                        .position(|p| provider_value_key(&key, p) == value_key)
+                        .unwrap();
+                    id_reply.send(kad.get_record(value_key)).unwrap();
+                    let now = *epoch.get_or_insert_with(crate::unix_now);
+                    let expiry = now + if expire_first && n == 0 { 1 } else { 600 };
+                    let ProviderAssertion::Provide(record) =
+                        signed_provide(&signer(u8::try_from(n + 1).unwrap()), key, 2, expiry)
+                    else {
+                        unreachable!()
+                    };
+                    let bytes = peer_fabric::encode_provider_record(&record).unwrap();
+                    if expire_first && n == 7 {
+                        // Hold the final sibling until the first signature expires.
+                        while crate::unix_now() <= now {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
+                    reply.send(Ok(Some(bytes))).unwrap();
+                }
+            }
+        };
+        let resolve = async {
+            let Lookup::Found(records) = directory.resolve(&key, 8).await else {
+                panic!("lookup failed")
+            };
+            let writes = directory.store.lock().unwrap().save_attempts;
+            if !expire_first {
+                assert_eq!(
+                    directory.resolve(&key, 8).await,
+                    Lookup::Found(records.clone())
+                );
+            }
+            let replay_writes = directory.store.lock().unwrap().save_attempts - writes;
+            (records, writes, replay_writes)
+        };
+        let ((), (records, writes, replay_writes)) =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(worker, resolve)
+            })
+            .await
+            .expect("bounded lookup");
+        let persisted = crate::persist::load_floors(&path).unwrap().len();
+        let mut restored = FloorStore::durable(path.clone(), 8);
+        std::fs::remove_file(&path).unwrap();
+        let now = crate::unix_now();
+        for seed in 2..=8 {
+            let sk = signer(seed);
+            assert!(
+                restored
+                    .admit(peer_of(&sk), signed_provide(&sk, key, 1, now + 600), now)
+                    .is_none()
+            );
+        }
+        (records, writes, replay_writes, persisted)
+    }
+
+    #[tokio::test]
+    async fn security_sec39_expired_during_fanout_is_neither_returned_nor_saved() {
+        let (records, _, _, persisted) = scripted_fanout(true).await;
+        assert_eq!((records.len(), persisted), (7, 7));
+        assert!(
+            records
+                .iter()
+                .all(|r| r.provider != provider_of(&signer(1)))
+        );
+    }
+
+    #[tokio::test]
+    async fn perf12_one_snapshot_per_advancing_fanout_and_zero_on_replay() {
+        let (records, writes, replay_writes, persisted) = scripted_fanout(false).await;
+        assert_eq!((records.len(), persisted), (8, 8));
+        assert_eq!((writes, replay_writes), (1, 0));
     }
 
     #[test]

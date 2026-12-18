@@ -868,6 +868,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<'_, R> {
 }
 
 impl SwarmHandle {
+    #[cfg(test)]
+    pub(crate) fn test_command_channel(&mut self) -> mpsc::Receiver<Command> {
+        let (tx, rx) = mpsc::channel(16);
+        self.tx = tx;
+        rx
+    }
+
     pub(crate) fn metadata_control(&self) -> Control {
         self.control.clone()
     }
@@ -5574,6 +5581,70 @@ mod tests {
         }
         kad.start_providing(kad::RecordKey::new(&[0x75; 32]))
             .expect("one remote identity exhausted local publication");
+    }
+
+    #[test]
+    fn security_sec08_remote_value_flood_leaves_local_publish_and_withdraw_capacity() {
+        use libp2p::kad::store::{Error, RecordStore};
+        let local = PeerId::random();
+        let remote = PeerId::random();
+        let mut kad = build_kad_behaviour(
+            local,
+            StreamProtocol::new("/test/kad"),
+            Duration::from_secs(5),
+            true,
+        );
+        let incoming = |n: usize| {
+            let key = kad::RecordKey::new(blake3::hash(&n.to_le_bytes()).as_bytes());
+            let mut record = kad::Record::new(key, vec![0]);
+            record.publisher = Some(remote);
+            record
+        };
+        for n in 0..STORE_MAX_RECORDS {
+            kad.store_mut().put(incoming(n)).unwrap();
+        }
+        assert!(matches!(
+            kad.store_mut().put(incoming(STORE_MAX_RECORDS)),
+            Err(Error::MaxRecords)
+        ));
+        let key = kad::RecordKey::new(&[0x76; 32]);
+        // The announcer publishes a positive value, then replaces it with
+        // a tombstone under the same composite key on withdrawal.
+        for value in [b"provide".to_vec(), b"withdraw".to_vec()] {
+            kad.put_record(
+                kad::Record::new(key.clone(), value.clone()),
+                kad::Quorum::One,
+            )
+            .expect("remote values exhausted local publication");
+            let store = kad.store_mut();
+            let saved = store.get(&key).unwrap();
+            assert_eq!(saved.publisher, Some(local));
+            assert_eq!(saved.value, value);
+            assert_eq!(store.records().count(), STORE_MAX_RECORDS + 1);
+        }
+    }
+
+    #[test]
+    fn security_sec08_remote_put_cannot_replace_a_local_value() {
+        use libp2p::kad::store::RecordStore;
+        let local = PeerId::random();
+        let mut kad = build_kad_behaviour(
+            local,
+            StreamProtocol::new("/test/kad"),
+            Duration::from_secs(5),
+            true,
+        );
+        let key = kad::RecordKey::new(&[0x77; 32]);
+        kad.put_record(kad::Record::new(key.clone(), vec![1]), kad::Quorum::One)
+            .unwrap();
+        let mut incoming = kad::Record::new(key.clone(), vec![0]);
+        incoming.publisher = Some(PeerId::random());
+        let store = kad.store_mut();
+        let _ = store.put(incoming);
+        let saved = store.get(&key).unwrap();
+        assert_eq!(saved.publisher, Some(local));
+        assert_eq!(saved.value, vec![1]);
+        assert_eq!(store.records().filter(|r| r.key == key).count(), 1);
     }
 
     #[test]

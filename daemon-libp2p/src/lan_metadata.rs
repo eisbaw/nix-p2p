@@ -2223,6 +2223,13 @@ pub struct LanNarinfoSource {
     pub delegate_absent: bool,
 }
 
+fn spawn_lan_lookup(
+    limit: Duration,
+    lookup: impl std::future::Future<Output = Option<Vec<u8>>> + Send + 'static,
+) -> tokio::task::JoinHandle<Option<Vec<u8>>> {
+    tokio::spawn(async move { tokio::time::timeout(limit, lookup).await.ok().flatten() })
+}
+
 impl LanNarinfoSource {
     fn validate(&self, bytes: &[u8], hash: &StoreHash) -> Option<Vec<u8>> {
         validate_lan_metadata(bytes, hash, &self.keys)
@@ -2466,12 +2473,7 @@ impl NarinfoSource for LanNarinfoSource {
         let holders_asked = candidates.clone();
         let me = self.clone();
         let wanted = hash.clone();
-        let task = tokio::spawn(async move {
-            tokio::time::timeout(limit, me.lookup(&wanted, candidates))
-                .await
-                .ok()
-                .flatten()
-        });
+        let task = spawn_lan_lookup(limit, async move { me.lookup(&wanted, candidates).await });
         // Dropping this future drops the JoinHandle, which detaches (does not abort) the task.
         let lan = async move { task.await.ok().flatten() };
         // On a fast local LAN (srtt <= 5 ms) when Nix's own upstream substituter is
@@ -3821,6 +3823,68 @@ mod tests {
             visits <= 4 * COUNT && copies <= 2 * COUNT,
             "refreshing {COUNT} warm NARs took {visits} alias visits and {copies} alias copies"
         );
+    }
+
+    #[tokio::test]
+    async fn security_sec41_detached_lookups_have_a_shared_limit() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for id in 0..128 {
+            let gate = gate.clone();
+            let tx = tx.clone();
+            drop(spawn_lan_lookup(Duration::from_secs(20), async move {
+                tx.send(id).unwrap();
+                let _permit = gate.acquire().await.unwrap();
+                None
+            }));
+        }
+        drop(tx);
+        // The first wave must do work, but detached callers must not
+        // bypass admission. Release only after tasks have been scheduled.
+        assert!(rx.recv().await.is_some());
+        for _ in 0..128 {
+            tokio::task::yield_now().await;
+        }
+        let active = rx.len() + 1;
+        gate.add_permits(128);
+        while rx.recv().await.is_some() {}
+        assert!(active <= 64, "{active} lookups survived their callers");
+        assert_eq!(
+            spawn_lan_lookup(Duration::from_secs(1), async { Some(vec![1]) })
+                .await
+                .unwrap(),
+            Some(vec![1])
+        );
+    }
+
+    #[test]
+    fn perf13_replacing_a_store_hash_reuses_its_capacity() {
+        let fixture = AliasFixture::new();
+        let (index, aliases) = fixture.open(1);
+        let old = NarHashKey::from_raw_nar(&fixture.bytes);
+        aliases
+            .admit(
+                &index,
+                old,
+                fixture.first.clone(),
+                fixture.bytes.len() as u64,
+                &NeverCancelled,
+            )
+            .unwrap();
+        let bytes = b"replaced";
+        std::fs::write(fixture.first.as_path(), bytes).unwrap();
+        let new = NarHashKey::from_raw_nar(bytes);
+        let (_, evicted) = aliases
+            .admit(
+                &index,
+                new,
+                fixture.first.clone(),
+                bytes.len() as u64,
+                &NeverCancelled,
+            )
+            .expect("replacement should fit");
+        assert_eq!(evicted.and_then(|(_, key)| key), Some(old));
+        assert_eq!(fixture.open(1).1.keys(), HashSet::from([new]));
     }
 
     #[test]

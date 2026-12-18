@@ -735,6 +735,87 @@ mod tests {
         assert_eq!(floor.next_sequence(&k), u64::MAX);
     }
 
+    fn sequence_key(index: usize) -> ContentKey {
+        ContentKey::from_bytes(*blake3::hash(&index.to_le_bytes()).as_bytes())
+    }
+
+    #[test]
+    fn security_sec42_live_sequence_overflow_preserves_every_guard() {
+        use crate::floor_store::DEFAULT_STORE_CAP as CAP;
+        let floor = DurableSeqFloor::from_disk(None);
+        let until = crate::unix_now() + 600;
+        for i in 0..CAP {
+            floor.advance(&sequence_key(i), 7, until);
+        }
+        floor.advance(&sequence_key(0), 8, until + 1);
+        floor.advance(&sequence_key(CAP), 1, until + 2);
+        assert_eq!(floor.snapshot().len(), CAP);
+        assert!(!floor.contains(&sequence_key(CAP)));
+        assert_eq!(floor.next_sequence(&sequence_key(0)), 9);
+        for i in 1..CAP {
+            assert_eq!(floor.next_sequence(&sequence_key(i)), 8);
+        }
+    }
+
+    #[test]
+    fn security_sec42_sequence_churn_reclaims_only_expired_slots() {
+        use crate::floor_store::DEFAULT_STORE_CAP as CAP;
+        let floor = DurableSeqFloor::from_disk(None);
+        let now = crate::unix_now();
+        floor.advance(&sequence_key(0), 7, now + 600);
+        floor.advance(&sequence_key(0), 8, now - 1);
+        for i in 1..CAP {
+            floor.advance(&sequence_key(i), 1, now - 1);
+        }
+        floor.advance(&sequence_key(CAP), 1, now + 600);
+        assert_eq!(floor.next_sequence(&sequence_key(0)), 9);
+        assert!(floor.contains(&sequence_key(CAP)));
+        assert!(floor.snapshot().len() <= CAP);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf14_blocked_sequence_writer_allows_heartbeat_before_publish() {
+        use crate::swarm::{Node, NodeConfig};
+        let node = Node::start(NodeConfig::new([7; 32])).unwrap();
+        let parent = std::env::temp_dir().join(format!("perf14-{}", PeerId::random()));
+        let announcer = Arc::new(Libp2pAvailabilityAnnouncer::durable(
+            node.handle.clone(),
+            Arc::new(ExposureLedger::new()),
+            node.node_id,
+            node.peer_id,
+            signer(7),
+            Arc::new(peer_fabric::AdmitAllPublication),
+            parent.join("seq"),
+        ));
+        let k = key(3);
+        announcer.floor.advance(&k, 2, crate::unix_now() + 600);
+        // A regular file in place of the parent forces the eventual write to fail.
+        std::fs::File::create_new(&parent).unwrap();
+        let (ready, locked) = tokio::sync::oneshot::channel();
+        let (heartbeat, release) = std::sync::mpsc::channel();
+        let other = Arc::clone(&announcer);
+        let writer = std::thread::spawn(move || {
+            let _guard = other.floor.persist_lock.lock().unwrap();
+            ready.send(()).unwrap();
+            // Watchdog releases a synchronously blocked executor on the red path.
+            release.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        locked.await.unwrap();
+        // Poll the real withdrawal first. It must yield before taking the
+        // contended writer lock so the same runtime can release the writer.
+        let (result, _) = tokio::join!(biased; announcer.withdraw(&k), async {
+            let _ = heartbeat.send(());
+        });
+        let responsive = writer.join().unwrap();
+        std::fs::remove_file(parent).unwrap();
+        assert!(matches!(result, Err(AnnounceError::Persist(_))));
+        assert!(
+            announcer.ledger.is_empty(),
+            "failed save disclosed a withdrawal"
+        );
+        assert!(responsive, "sequence persistence blocked the Tokio worker");
+    }
+
     #[test]
     fn security_sec07_shorter_refresh_retains_the_provider_sequence_guard() {
         let floor = DurableSeqFloor::from_disk(None);

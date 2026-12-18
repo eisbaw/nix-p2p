@@ -730,6 +730,19 @@ mod tests {
     }
 
     #[test]
+    fn security_sec42_checked_reload_never_truncates_live_counters() {
+        let path = std::env::temp_dir().join(format!("sec42-{}", libp2p::PeerId::random()));
+        let first = ContentKey::from_bytes([1; 32]);
+        let second = ContentKey::from_bytes([2; 32]);
+        save_seqs_checked(&path, &[(first, 7, 101), (second, 3, 200)]).unwrap();
+        let full = load_seqs_checked(&path, 100, 1);
+        let reclaimed = load_seqs_checked(&path, 101, 1);
+        fs::remove_file(path).unwrap();
+        assert_eq!(reclaimed.unwrap(), vec![(second, 3, 200)]);
+        assert!(full.is_err(), "live sequence silently dropped: {full:?}");
+    }
+
+    #[test]
     fn load_seqs_bounded_sweeps_expired_deduplicates_and_enforces_cap() {
         let dir = std::env::temp_dir().join(format!(
             "nix-p2p-seq-bound-{}-{:?}",

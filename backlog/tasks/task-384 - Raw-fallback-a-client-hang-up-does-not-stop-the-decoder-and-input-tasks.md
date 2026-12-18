@@ -1,10 +1,10 @@
 ---
 id: TASK-384
 title: 'Raw fallback: a client hang-up does not stop the decoder and input tasks'
-status: Done
+status: To Do
 assignee: []
 created_date: '2026-12-15T00:26:00Z'
-updated_date: '2026-12-16T12:00:00Z'
+updated_date: '2026-12-18T00:48:00Z'
 labels:
   - lan-share
   - hardening
@@ -22,7 +22,15 @@ Found by the cross-model review (GPT 6.1 Sol) of branch task-353 at ea88aaa (#5)
 <!-- AC:BEGIN -->
 - [ ] #1 Response body owns cancellation: input read and upstream open select against receiver closure; decoder input closes on cancel
 - [ ] #2 Test: client drops mid-body -> decoder thread and input task end within a bound
+- [ ] #3 Re-confirm SEC-40 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #4 If confirmed, fix with a failing regression first. Drop downstream during pending continuation body and require prompt upstream release without new data.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+SEC-40 review at 098afda. Cancel continuation reads on downstream disconnect. daemon-core/src/raw_fallback.rs continued awaits rest.body.frame after a 200 without noticing cancellation. A stalled stream can retain decoder work.
+<!-- SECTION:NOTES:END -->
 
 ## Final Summary
 

@@ -63,6 +63,8 @@ pub struct FloorStore {
     /// (the in-memory floor still guards this session); [`PERSIST_FAILURES_TO_DISABLE`]
     /// in a row fail-close the store.
     persist_failures: u32,
+    #[cfg(test)]
+    pub(crate) save_attempts: usize,
 }
 
 /// How many CONSECUTIVE floor-persist failures disable admission in durable mode. The
@@ -89,6 +91,8 @@ impl FloorStore {
             path: None,
             floor_available: true,
             persist_failures: 0,
+            #[cfg(test)]
+            save_attempts: 0,
         }
     }
 
@@ -112,6 +116,8 @@ impl FloorStore {
             path: Some(path.clone()),
             floor_available: true,
             persist_failures: 0,
+            #[cfg(test)]
+            save_attempts: 0,
         };
         match persist::load_floors(&path) {
             Ok(floors) => {
@@ -280,6 +286,10 @@ impl FloorStore {
             })
             .collect();
         floors.extend(guards);
+        #[cfg(test)]
+        {
+            self.save_attempts += 1;
+        }
         match persist::save_floors(path, &floors) {
             Ok(()) => self.persist_failures = 0,
             Err(why) => {

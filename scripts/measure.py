@@ -973,6 +973,37 @@ def run_self_test() -> int:
     the provenance fail-closed fix. No containers, no nix - safe under the CI test gate.
     Each check prints PASS/FAIL; returns 0 iff all pass."""
     import tempfile
+    from unittest.mock import patch
+
+    # SEC-43. Exercise the actual harness entry point, replacing only the
+    # external container operations and keeping all paths in a disposable tree.
+    with tempfile.TemporaryDirectory() as root:
+        planted = Path(root) / f"nix-p2p-e2e-{os.getpid()}"
+        planted.mkdir()
+        sentinel = Path(root) / "private"
+        sentinel.mkdir(mode=0o700)
+        (planted / "probe-allowlist").symlink_to(sentinel)
+
+        def inspect_scratch(ctx, selected):
+            mount = e2e.libp2p_allowlist_volume(ctx.scratch, "probe")
+            assert sentinel.stat().st_mode & 0o777 == 0o700, "SEC-43 redirected chmod"
+            assert str(sentinel) not in mount[1]
+            assert ctx.scratch.parent == Path(root) and ctx.scratch != planted
+            assert ctx.scratch.stat().st_mode & 0o777 == 0o700
+            return 0
+
+        with (
+            patch.dict(os.environ, TMPDIR=root),
+            patch.object(sys, "argv", ["e2e_harness.py"]),
+            patch.object(e2e, "preflight_gate"),
+            patch.object(e2e, "resolve_fixtures"),
+            patch.object(e2e, "load_image"),
+            patch.object(e2e, "cleanup_pods"),
+            patch.object(e2e, "podman"),
+            patch.object(e2e, "run_scenarios", inspect_scratch),
+        ):
+            assert e2e.main() == 0
+        assert planted.exists(), "must not recursively remove an existing directory"
 
     A, B = "nar/aaaa.nar", "nar/bbbb.nar"
     sizes = {A: 100, B: 200}
