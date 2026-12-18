@@ -4,7 +4,7 @@ title: PERF-58 Avoid duplicate correlation writes after upstream revalidation
 status: In Progress
 assignee: []
 created_date: '2026-12-18T19:31:00Z'
-updated_date: '2026-12-18T19:31:00Z'
+updated_date: '2026-12-18T19:55:00Z'
 labels:
   - performance
 dependencies: []
@@ -27,4 +27,6 @@ SEC-84 now requires every daemon metadata request to check upstream. An identica
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at 48f54e0. Every validated response queues installation even when correlation bytes are unchanged.
+
+GitLab 31447 at 7c7393f reproduced unexpected second publication after an identical upstream decision.
 <!-- SECTION:NOTES:END -->

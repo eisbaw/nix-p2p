@@ -759,10 +759,16 @@ impl NarinfoDiskCache {
         pending.insert(key.clone(), Some(entry.clone()));
         drop(pending);
         let shared = std::sync::Arc::clone(&self.shared);
+        let correlation_only = self.requires_fresh_authority();
         tokio::task::spawn_blocking(move || {
             let started = std::time::Instant::now();
             loop {
-                shared.install_if_current(&key, &entry, true);
+                // Only a freshly authorized reply reaches this worker. In
+                // correlation-only mode timestamps never authorize a hit,
+                // so identical indexed bytes don't need a new TTL or rename.
+                if !correlation_only || !shared.same_correlation(&key, &entry) {
+                    shared.install_if_current(&key, &entry, true);
+                }
                 let mut pending = shared.pending.lock().expect("narinfo pending poisoned");
                 // Pick up only the newest replacement. Decide whether to retire
                 // under the same lock as admission, without holding it over I/O.
@@ -1119,6 +1125,46 @@ impl Shared {
     #[cfg(test)]
     fn install(&self, store_hash: &str, entry: &Entry) {
         self.install_if_current(store_hash, entry, false);
+    }
+
+    fn same_correlation(&self, key: &str, entry: &Entry) -> bool {
+        if entry.kind != EntryKind::Positive
+            || !self
+                .book
+                .read()
+                .expect("book poisoned")
+                .records
+                .contains_key(key)
+        {
+            return false;
+        }
+        let Some(path) = self.entry_path(key) else {
+            return false;
+        };
+        let Ok(Some(raw)) = read_bounded(&path, MAX_ENTRY_FILE_BYTES) else {
+            return false;
+        };
+        let Some(old) = Entry::decode(&raw) else {
+            return false;
+        };
+        if old.kind != EntryKind::Positive || old.body != entry.body {
+            return false;
+        }
+        // An eviction or another alias may have displaced a token while
+        // the file was read. Republish to repair missing correlations.
+        let (token, raw_token) = entry_tokens(&entry.body);
+        let book = self.book.read().expect("book poisoned");
+        let owns = |owner: Option<&String>| owner.is_some_and(|hash| hash == key);
+        book.records.get(key).is_some_and(|record| {
+            record.kind == EntryKind::Positive
+                && record.fetched_at == old.fetched_at
+                && record.token == token
+                && record.raw_token == raw_token
+                && token.as_ref().is_none_or(|t| owns(book.token_index.get(t)))
+                && raw_token
+                    .as_ref()
+                    .is_none_or(|t| owns(book.raw_token_index.get(t)))
+        })
     }
 
     fn install_if_current(&self, store_hash: &str, entry: &Entry, queued: bool) {
