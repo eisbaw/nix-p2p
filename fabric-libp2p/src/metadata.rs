@@ -103,8 +103,28 @@ impl SwarmHandle {
     /// advertised holdings exclude this store hash.
     pub async fn lan_metadata_candidates_for(&self, hash: &str) -> (Vec<PeerId>, Vec<PeerId>) {
         let holdings = self.lan_holdings();
-        self.lan_metadata_candidates()
-            .await
+        let page = self.lan_metadata_candidates().await;
+        // A rotating routing page can miss the only connected holder. Give
+        // live positives first choice, then fill unused slots from that page.
+        let mut selected = Vec::with_capacity(LAN_METADATA_FANOUT);
+        for peer in self.connected_store_routes(hash, &page) {
+            // The current page already passed the liveness and backoff checks.
+            if page.contains(&peer) || !self.metadata_peer_backed_off(peer) {
+                selected.push(peer);
+                if selected.len() == LAN_METADATA_FANOUT {
+                    break;
+                }
+            }
+        }
+        for peer in page {
+            if selected.len() == LAN_METADATA_FANOUT {
+                break;
+            }
+            if !selected.contains(&peer) {
+                selected.push(peer);
+            }
+        }
+        selected
             .into_iter()
             .partition(|peer| holdings.may_hold_store(peer, hash).unwrap_or(true))
     }

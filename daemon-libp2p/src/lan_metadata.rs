@@ -2603,13 +2603,18 @@ impl NarinfoSource for LanNarinfoSource {
         let (candidates, skipped) = self.candidates(hash).await;
         let candidates_ms = started.elapsed().as_millis() as u64;
         let holders = candidates.len();
+        // A certified holder may be temporarily backed off. A page of
+        // nonholders cannot establish absence in that case. Preserve the
+        // LAN-only path, including a lookup of any local copy.
+        let known_custom = self.handle.lan_holdings().known_custom_store(hash.as_str());
+        let can_delegate = self.delegate_absent && !known_custom;
         // Store-quiet proof: every skipped peer pushed a set that names its WHOLE
         // (unchanged) store and not this hash. The 404 is answered from RAM; `ask_peers`
         // is not even called, so a peer currently marked suspect (e.g. busy admitting
         // another path) or down/frozen cannot block delegation and force unrelated
         // absent paths into a cold upstream relay.
         if ram_delegation_applies(
-            self.delegate_absent,
+            can_delegate,
             candidates.is_empty(),
             &skipped,
             self.handle.lan_holdings(),
@@ -2628,12 +2633,9 @@ impl NarinfoSource for LanNarinfoSource {
         // answers HERE - and when none holds it, say so at once. Only while every
         // skipped peer is answering (a suspect or down peer's ask would wait out the
         // limit, so the race below keeps handling it).
-        if delegation_applies(
-            self.delegate_absent,
-            candidates.is_empty(),
-            &skipped,
-            |peer| !self.handle.peer_unusable(peer),
-        ) {
+        if delegation_applies(can_delegate, candidates.is_empty(), &skipped, |peer| {
+            !self.handle.peer_unusable(peer)
+        }) {
             let asked = skipped.clone();
             let validate = move |bytes: &[u8]| self.validate(bytes, hash);
             let verdict = move |bytes: &[u8]| self.verdict(&asked, bytes);
@@ -2655,10 +2657,8 @@ impl NarinfoSource for LanNarinfoSource {
         // [`fabric_libp2p::holdings::PeerHoldings::known_custom_store`]): the upstream
         // has no copy, so its request is pure cost that also discloses the hash. The
         // LAN lookup below is the only source; it asks every candidate all the same.
-        let known_custom = self.handle.lan_holdings().known_custom_store(hash.as_str());
-        let fast_local_lan = self.delegate_absent
+        let fast_local_lan = can_delegate
             && skip_head_start
-            && !known_custom
             && !candidates.is_empty()
             && candidates.iter().all(|peer| {
                 self.handle

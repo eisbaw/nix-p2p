@@ -118,6 +118,13 @@ const CHANNEL_DEPTH: usize = 4;
 /// accepts every preset-compressed NAR while capping a hostile file at this much memory;
 /// the decoded BYTES are capped at NarSize by the sink, so the window is the whole bound.
 const XZ_MEMLIMIT: u64 = 128 * 1024 * 1024;
+/// One fallback can hold a blocking worker and a complete decoder dictionary
+/// until either endpoint makes progress. Six concurrent files cap the xz
+/// dictionary budget at 768 MiB across direct, hedged and resumed downloads.
+const MAX_RAW_DECODERS: usize = 6;
+/// Allow short bursts to queue without letting a stalled batch hold every
+/// HTTP connection waiting for a decoder.
+const DECODER_WAIT: Duration = Duration::from_secs(1);
 
 type Chunk = Result<Bytes, io::Error>;
 
@@ -516,6 +523,7 @@ pub type HedgeRtt = Arc<dyn Fn(&[u8; 32]) -> Option<Duration> + Send + Sync>;
 /// fallback behind the p2p source: a raw key is served here, any other key by `other` (the
 /// upstream proxy or redirect, unchanged).
 pub struct UpstreamRawNar {
+    decoders: Arc<tokio::sync::Semaphore>,
     /// Upstream-only narinfos, optionally cached separately from LAN metadata.
     narinfo: Arc<dyn NarinfoSource>,
     /// The upstream's files, proxied (never redirected: the bytes are decoded here).
@@ -539,6 +547,7 @@ impl UpstreamRawNar {
         other: Arc<dyn NarSource>,
     ) -> Self {
         Self {
+            decoders: Arc::new(tokio::sync::Semaphore::new(MAX_RAW_DECODERS)),
             narinfo,
             files,
             catalog,
@@ -650,6 +659,16 @@ impl UpstreamRawNar {
             upstream_hint: file.token.clone(),
             transport: NarinfoTransport { compression },
         };
+        // Reserve before opening the file, after metadata and privacy checks.
+        // A busy hedge is a non-200, leaving a working peer free to win.
+        let queued = Instant::now();
+        let wait = budget.map_or(DECODER_WAIT, |b| b.min(DECODER_WAIT));
+        let Ok(Ok(permit)) =
+            tokio::time::timeout(wait, self.decoders.clone().acquire_owned()).await
+        else {
+            return Ok(status_only(503));
+        };
+        let budget = budget.map(|b| b.saturating_sub(queued.elapsed()));
         let file_started = Instant::now();
         let response = self
             .files
@@ -673,7 +692,7 @@ impl UpstreamRawNar {
             file_started,
             self.stats,
         );
-        Ok(self.decoded(metered.body, file.codec, nar_size.get(), skip))
+        Ok(self.decoded(metered.body, file.codec, nar_size.get(), skip, permit))
     }
 
     fn decoded(
@@ -682,6 +701,7 @@ impl UpstreamRawNar {
         codec: Codec,
         nar_size: u64,
         skip: u64,
+        permit: tokio::sync::OwnedSemaphorePermit,
     ) -> UpstreamResponse {
         let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Chunk>(CHANNEL_DEPTH);
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Chunk>(CHANNEL_DEPTH);
@@ -711,6 +731,9 @@ impl UpstreamRawNar {
             }
         });
         tokio::task::spawn_blocking(move || {
+            // A client hang-up signals cancellation but cannot interrupt a
+            // running codec. Free capacity only when the worker actually exits.
+            let _permit = permit;
             let sink = SkippingSink {
                 tx: out_tx.clone(),
                 written: 0,
@@ -2283,6 +2306,38 @@ mod tests {
             "the decoder thread did not end after the client hung up \
              (the blocking pool waited {decoder_ended:?})"
         );
+    }
+
+    #[tokio::test]
+    async fn security_sec57_saturation_limits_direct_and_resumed_downloads_but_not_peers() {
+        let raw = nar();
+        let key = raw_key_for(&raw);
+        let size = Some(SignedNarSize::from_verified_narinfo(raw.len() as u64));
+        let mut source = bounded(Peer::StallsAfter(vec![raw[..100].to_vec()]), &raw);
+        let held = source
+            .upstream
+            .decoders
+            .clone()
+            .try_acquire_many_owned(MAX_RAW_DECODERS as u32)
+            .unwrap();
+        let direct = source
+            .upstream
+            .resolve_within(&key, size, Some(Duration::ZERO))
+            .await
+            .unwrap();
+        assert_eq!(direct.status, 503);
+        let partial = source.resolve(&key, size).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), body_of(partial))
+            .await
+            .expect("continuation must fail promptly when saturated")
+            .unwrap_err();
+        assert!(error.to_string().contains("503"), "{error}");
+        source.peer = Arc::new(Peer::Sends(chunks_of(&raw)));
+        let complete = source.resolve(&key, size).await.unwrap();
+        assert_eq!(body_of(complete).await.unwrap(), raw);
+        drop(held);
+        let recovered = source.upstream.resolve(&key, size).await.unwrap();
+        assert_eq!(body_of(recovered).await.unwrap(), raw);
     }
 
     #[test]

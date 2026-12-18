@@ -1039,6 +1039,18 @@ impl SwarmHandle {
         }
     }
 
+    pub(crate) fn connected_store_routes(&self, hash: &str, page: &[PeerId]) -> Vec<PeerId> {
+        let Some(connections) = &self.metadata_lan_conns else {
+            return Vec::new();
+        };
+        let mut routes = self.lan_holdings().store_routes(hash, page);
+        if !routes.is_empty() {
+            let live = connections.lock().expect("LAN connections poisoned");
+            routes.retain(|peer| live.get(peer).is_some_and(|ids| !ids.is_empty()));
+        }
+        routes
+    }
+
     pub(crate) async fn metadata_peers(&self) -> Vec<PeerId> {
         {
             let cached = self
@@ -5079,6 +5091,11 @@ mod tests {
             [holder],
             "a partial page of quiet peers cannot prove absence"
         );
+        handle.back_off_metadata_peer(holder);
+        assert!(handle.lan_metadata_candidates_for(hash).await.0.is_empty());
+        assert!(handle.lan_holdings().known_custom_store(hash));
+        handle.clear_metadata_backoff(holder);
+        assert_eq!(handle.lan_metadata_candidates_for(hash).await.0, [holder]);
     }
 
     #[tokio::test]

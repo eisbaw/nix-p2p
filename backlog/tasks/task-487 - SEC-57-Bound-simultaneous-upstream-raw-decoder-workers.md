@@ -1,9 +1,10 @@
 ---
 id: TASK-487
 title: SEC-57 Bound simultaneous upstream raw decoder workers
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-18T09:20:00Z'
+updated_date: '2026-12-18T09:22:00Z'
 labels:
   - security
   - review-followup
@@ -19,6 +20,12 @@ Static review at 22e3bdb. Re-confirm against current HEAD before fixing. Upstrea
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-confirm SEC-57 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #1 Re-confirm SEC-57 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Exercise pending file bodies, constrained blocking capacity and cancellation, verify unrelated work runs and subsequent valid downloads recover. Preserve the existing fallback contract.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD 74ee89a before fixing. decoded spawns an independent blocking worker per request without aggregate admission. MR !23 holds eight decoders in a pool of eight and checks an unrelated sentinel.
+<!-- SECTION:NOTES:END -->

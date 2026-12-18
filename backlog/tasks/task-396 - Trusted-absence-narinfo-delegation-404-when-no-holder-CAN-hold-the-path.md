@@ -1,10 +1,10 @@
 ---
 id: TASK-396
 title: 'Trusted-absence narinfo delegation: 404 when no holder CAN hold the path'
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-16T01:41:00Z'
-updated_date: '2026-12-18T09:20:00Z'
+updated_date: '2026-12-18T09:22:00Z'
 labels:
   - performance
   - lan-share
@@ -23,7 +23,7 @@ The last cold no-peer residual (mpv 103-105% of direct, tight rounds): Nix waits
 - [x] #1 A path proven absent (trustworthy signal) is 404d at once; Nix's whole path then goes through the direct upstream substituter
 - [x] #2 The holdings-lag custom case still recovers (e2e libp2p-lan-custom-build 37/37)
 - [ ] #3 Paired cold mpv none at or below 100% of direct
-- [ ] #4 Re-confirm PERF-31 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #4 Re-confirm PERF-31 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #5 If confirmed, fix with a failing regression first. Simulate shuffled sets larger than the fanout, ensure healthy certified holders are tried before delegation, maintain request and backoff bounds.
 <!-- AC:END -->
 
@@ -33,4 +33,6 @@ The last cold no-peer residual (mpv 103-105% of direct, tight rounds): Nix waits
 Landed e875b6d (5e2cc4d). AC#3 partially: paired cold mpv none 104 -> 102% [102,102,103,102,103] (load 5-7); warm none 99% (Nix's negative cache takes the daemon out of warm entirely). The remaining ~2% cold is Nix's own two-substituter bookkeeping: 182 loopback 404s + its per-path second-substituter fetch and sqlite negative inserts - not reachable from the daemon. Gates: fmt-check, clippy, cargo-test 90 suites 1265 passed 0 failed. Custom-lag semantics preserved (ask the skipped peers once, then 404); frozen peers fall back to the race (never asked); the relay profile (Nix's only substituter) keeps the race - gate is nar_redirect_allowed.
 
 PERF-31 review at 22e3bdb. Check known LAN providers before limiting metadata fanout. The first eight peers can exclude the only certified holder. Using their quiet responses as evidence of absence can delegate a custom path or force a rebuild.
+
+Reconfirmed at HEAD 74ee89a before fixing. MetadataPeers rotates and truncates before holdings filtering. MR !23 installs eight quiet peers and a ninth certified holder in the production connection registry.
 <!-- SECTION:NOTES:END -->

@@ -854,6 +854,23 @@ impl PeerHoldings {
         peers.get(peer).map(|s| s.custom.contains(item))
     }
 
+    /// Gather only positive hints for this hash, bounded by MAX_HOLDINGS_PEERS.
+    /// The rotating routing sample breaks ties within each trust class. No
+    /// connection or liveness lock is taken while reading holdings.
+    pub(crate) fn store_routes(&self, store_hash: &str, page: &[PeerId]) -> Vec<PeerId> {
+        let item = store_fingerprint(store_hash);
+        let mut routes: Vec<_> = {
+            let peers = self.peers.lock().expect("peer holdings poisoned");
+            peers
+                .iter()
+                .filter(|(_, state)| state.store.contains(item))
+                .map(|(&peer, state)| (peer, state.authenticated && state.custom.contains(item)))
+                .collect()
+        };
+        routes.sort_unstable_by_key(|(peer, certified)| (!certified, !page.contains(peer)));
+        routes.into_iter().map(|(peer, _)| peer).collect()
+    }
+
     /// Unsigned positives are routing hints only. An absent custom bit on a
     /// second copy cannot declassify a trusted producer's private path.
     pub fn known_custom_store(&self, store_hash: &str) -> bool {
@@ -1605,6 +1622,51 @@ mod tests {
             }
         }
         panic!("healthy peer did not receive a slot in three rounds");
+    }
+
+    #[test]
+    fn prop_perf31_certified_holder_precedes_unsigned_positives_on_any_page() {
+        use crate::metadata::LAN_METADATA_FANOUT;
+        use proptest::prelude::*;
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let receiver = PeerHoldings::default();
+        let peers: Vec<_> = (0..MAX_HOLDINGS_PEERS).map(|_| PeerId::random()).collect();
+        for (i, &peer) in peers.iter().enumerate() {
+            let present = HoldingsSet::Exact(vec![store_fingerprint(hash)]);
+            assert_eq!(
+                receiver.apply_inner(
+                    peer,
+                    HoldingsMessage::Full {
+                        generation: 1,
+                        store_quiet: true,
+                        store: present.clone(),
+                        custom: present,
+                        nar: HoldingsSet::Exact(vec![]),
+                    },
+                    i == 0
+                ),
+                1
+            );
+        }
+        prop_runner()
+            .run(&(0..peers.len()), |start| {
+                let page: Vec<_> = peers
+                    .iter()
+                    .cycle()
+                    .skip(start)
+                    .take(LAN_METADATA_FANOUT)
+                    .copied()
+                    .collect();
+                let routes = receiver.store_routes(hash, &page);
+                prop_assert_eq!(routes.first(), Some(&peers[0]));
+                prop_assert!(
+                    routes[1..LAN_METADATA_FANOUT]
+                        .iter()
+                        .all(|peer| page.contains(peer))
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
