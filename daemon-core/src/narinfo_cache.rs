@@ -2670,6 +2670,81 @@ NarSize: 40";
     }
 
     #[test]
+    fn perf46_cancelled_lookups_do_not_drain_obsolete_reads_after_disk_recovery() {
+        use std::sync::Arc;
+        // A hit consults the clock after reading its entry. A correlation
+        // consults the classifier after reparsing that same entry.
+        #[derive(Default)]
+        struct Reads {
+            hits: AtomicU64,
+            correlations: AtomicU64,
+        }
+        impl Clock for Reads {
+            fn now_unix_secs(&self) -> u64 {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                1000
+            }
+        }
+        #[async_trait]
+        impl NarinfoSource for Reads {
+            fn lan_classifier(self: Arc<Self>) -> Option<crate::source::LanClassifier> {
+                Some(Arc::new(move |_| {
+                    self.correlations.fetch_add(1, Ordering::Relaxed);
+                    false
+                }))
+            }
+            async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                panic!("expected a disk hit")
+            }
+        }
+        let dir = TempCacheDir::new("perf46");
+        let reads = Arc::new(Reads::default());
+        let cache = NarinfoDiskCache::new(dir.path(), reads.clone(), reads.clone()).unwrap();
+        cache.shared.install(
+            VALID_KEY,
+            &Entry {
+                kind: EntryKind::Positive,
+                fetched_at: 1000,
+                body: GOOD.to_vec(),
+            },
+        );
+        reads.hits.store(0, Ordering::Relaxed);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let key = StoreHash::new(VALID_KEY);
+            let (release, blocked) = std::sync::mpsc::channel();
+            let owner = tokio::task::spawn_blocking(move || blocked.recv().unwrap());
+            for _ in 0..32 {
+                // Poll each lookup once and drop it while its read is queued,
+                // exactly as when the caller's deadline expires.
+                tokio::select! {
+                    biased;
+                    _ = cache.fetch(&key) => panic!("read skipped the busy pool"),
+                    _ = cache.meta_for_token("1abc.nar.xz") => panic!("correlation skipped the busy pool"),
+                    () = std::future::ready(()) => {}
+                }
+            }
+            release.send(()).unwrap();
+            owner.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(cache.fetch(&key).await.unwrap().status, 200);
+            assert!(cache.meta_for_token("1abc.nar.xz").await.is_some());
+        });
+        assert_eq!(
+            (
+                reads.hits.load(Ordering::Relaxed),
+                reads.correlations.load(Ordering::Relaxed)
+            ),
+            (1, 1),
+            "only live lookups should touch disk"
+        );
+    }
+
+    #[test]
     fn perf42_disk_miss_deducts_blocking_queue_time_before_forwarding() {
         #[derive(Default)]
         struct Recorder(Mutex<Vec<Option<Duration>>>);

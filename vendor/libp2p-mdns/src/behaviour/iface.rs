@@ -54,6 +54,108 @@ use crate::{
 const INITIAL_TIMEOUT_INTERVAL: Duration = Duration::from_millis(500);
 
 #[cfg(feature = "test-injection")]
+pub(super) fn query_burst_replies() -> [usize; 3] {
+    // Exercise the real interface poll loop without a multicast socket. Do
+    // not fire the periodic local discovery probe during these bursts.
+    struct Quiet;
+    thread_local! {
+        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+    }
+    NOW.set(Instant::now());
+    impl Builder for Quiet {
+        fn at(_: Instant) -> Self {
+            Self
+        }
+        fn interval(_: Duration) -> Self {
+            Self
+        }
+        fn interval_at(_: Instant, _: Duration) -> Self {
+            Self
+        }
+    }
+    impl futures::Stream for Quiet {
+        type Item = ();
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<()>> {
+            Poll::Pending
+        }
+    }
+    #[derive(Default)]
+    struct Mock {
+        packets: VecDeque<Vec<u8>>,
+        replies: usize,
+    }
+    impl AsyncSocket for Mock {
+        fn from_std(_: UdpSocket) -> io::Result<Self> {
+            unreachable!()
+        }
+        fn poll_read(
+            &mut self,
+            _: &mut Context<'_>,
+            buf: &mut [u8],
+        ) -> Poll<io::Result<(usize, SocketAddr)>> {
+            let Some(packet) = self.packets.pop_front() else {
+                return Poll::Pending;
+            };
+            buf[..packet.len()].copy_from_slice(&packet);
+            Poll::Ready(Ok((packet.len(), "192.168.1.2:5353".parse().unwrap())))
+        }
+        fn poll_write(
+            &mut self,
+            _: &mut Context<'_>,
+            packet: &[u8],
+            to: SocketAddr,
+        ) -> Poll<io::Result<()>> {
+            assert!(to.ip().is_multicast());
+            assert_eq!(packet[2] & 0x80, 0x80);
+            self.replies += 1;
+            Poll::Ready(Ok(()))
+        }
+    }
+    let (query_response_sender, _rx) = mpsc::channel(1);
+    let mut iface = InterfaceState {
+        addr: "192.168.1.1".parse().unwrap(),
+        recv_socket: Mock::default(),
+        send_socket: Mock::default(),
+        listen_addresses: Default::default(),
+        query_response_sender,
+        recv_buffer: [0; 4096],
+        send_buffer: Default::default(),
+        discovered: Default::default(),
+        query_interval: Duration::from_secs(60),
+        timeout: Quiet,
+        multicast_addr: IpAddr::V4(crate::IPV4_MDNS_MULTICAST_ADDRESS),
+        ttl: Duration::from_secs(60),
+        probe_state: Default::default(),
+        local_peer_id: PeerId::random(),
+    };
+    let ordinary = build_query();
+    let mut meta = ordinary[..12].to_vec();
+    meta.extend_from_slice(b"\x09_services\x07_dns-sd\x04_udp\x05local\0\0\x0c\0\x01");
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    [(4, 0), (512, 0), (4, 60)].map(|(count, seconds)| {
+        NOW.set(NOW.get() + Duration::from_secs(seconds));
+        let before = iface.send_socket.replies;
+        for id in 0..count {
+            let mut query = if id % 2 == 0 {
+                ordinary.clone()
+            } else {
+                meta.clone()
+            };
+            query[..2].copy_from_slice(&(id as u16).to_be_bytes());
+            iface.recv_socket.packets.push_back(query);
+        }
+        for _ in 0..=count {
+            assert!(Pin::new(&mut iface).poll(&mut cx).is_pending());
+            if iface.recv_socket.packets.is_empty() && iface.send_buffer.is_empty() {
+                break;
+            }
+        }
+        assert!(iface.recv_socket.packets.is_empty() && iface.send_buffer.is_empty());
+        iface.send_socket.replies - before
+    })
+}
+
+#[cfg(feature = "test-injection")]
 pub(super) fn mixed_ptr_response(peers: [(PeerId, Multiaddr); 2]) -> Vec<(Multiaddr, Duration)> {
     use hickory_proto::op::Message;
 

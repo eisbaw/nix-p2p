@@ -5146,6 +5146,17 @@ mod tests {
     }
 
     #[test]
+    fn sec70_mdns_multicast_replies_share_a_burst_limit() {
+        let [ordinary, flood, recovered] = mdns::tokio::Behaviour::query_burst_replies();
+        assert_eq!(ordinary, 4);
+        assert!(
+            ordinary + flood <= 32,
+            "{flood} multicast replies to 512 questions"
+        );
+        assert_eq!(recovered, 4);
+    }
+
+    #[test]
     fn perf44_distinct_mdns_targets_share_one_scan_of_additionals() {
         // DNS compression lets distinct PTR names share a long common suffix.
         // Each additional is a small TXT record naming the first target.
