@@ -13,6 +13,8 @@ fuzz_target!(|body: &[u8]| {
     let _ = is_well_formed_narinfo(body);
     assert_eq!(first, to_raw(body), "to_raw is non-deterministic");
     if let Ok(r) = first {
+        assert!(r.body.len() <= body.len().saturating_add(368));
+        assert!(r.body.len() <= daemon_core::source::MAX_NARINFO_BYTES);
         assert!(!r.nar_hash.is_empty(), "Ok with an empty NarHash");
         assert!(!r.url_token.is_empty(), "Ok with an empty url_token");
         assert!(

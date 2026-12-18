@@ -171,6 +171,20 @@ cargo-test:
     - nix develop -c cargo clean --target-dir "$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID"
     - CARGO_TARGET_DIR="$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID" nix develop -c just cargo-test
 
+security-listeners:
+  stage: test
+  needs: []
+  timeout: 60m
+  # Serialize with cargo-test, which cleans this target directory.
+  resource_group: workspace-cargo-test
+  variables:
+    CARGO_PROFILE_DEV_DEBUG: "0"
+    CARGO_PROFILE_DEV_STRIP: "debuginfo"
+    CARGO_INCREMENTAL: "0"
+  script:
+    - '[[ "$CI_PROJECT_ID" =~ ^[0-9]+$ ]]'
+    - CARGO_TARGET_DIR="$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID" nix develop -c just security-listeners
+
 kani-holdings:
   stage: test
   needs: []
@@ -178,6 +192,8 @@ kani-holdings:
   script:
     - nix develop .#kani -c just kani fabric-libp2p proof_security_sec23_duplicate_delta_respects_capacity
     - nix develop .#kani -c just kani fabric-libp2p proof_security_sec42_sequence_lifetime
+    - nix develop .#kani -c just kani daemon-libp2p proof_only_origin_404_allows_lan_metadata
+    - nix develop .#kani -c just kani daemon-libp2p proof_metadata_limit_preserves_shorter_caller_deadline
 
 rewrite-realnix:
   stage: test
