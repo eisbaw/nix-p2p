@@ -759,10 +759,16 @@ impl NarinfoDiskCache {
         pending.insert(key.clone(), Some(entry.clone()));
         drop(pending);
         let shared = std::sync::Arc::clone(&self.shared);
+        let correlation_only = self.requires_fresh_authority();
         tokio::task::spawn_blocking(move || {
             let started = std::time::Instant::now();
             loop {
-                shared.install_if_current(&key, &entry, true);
+                // Only a freshly authorized reply reaches this worker. In
+                // correlation-only mode timestamps never authorize a hit,
+                // so identical indexed bytes don't need a new TTL or rename.
+                if !correlation_only || !shared.same_correlation(&key, &entry) {
+                    shared.install_if_current(&key, &entry, true);
+                }
                 let mut pending = shared.pending.lock().expect("narinfo pending poisoned");
                 // Pick up only the newest replacement. Decide whether to retire
                 // under the same lock as admission, without holding it over I/O.
@@ -1121,6 +1127,46 @@ impl Shared {
         self.install_if_current(store_hash, entry, false);
     }
 
+    fn same_correlation(&self, key: &str, entry: &Entry) -> bool {
+        if entry.kind != EntryKind::Positive
+            || !self
+                .book
+                .read()
+                .expect("book poisoned")
+                .records
+                .contains_key(key)
+        {
+            return false;
+        }
+        let Some(path) = self.entry_path(key) else {
+            return false;
+        };
+        let Ok(Some(raw)) = read_bounded(&path, MAX_ENTRY_FILE_BYTES) else {
+            return false;
+        };
+        let Some(old) = Entry::decode(&raw) else {
+            return false;
+        };
+        if old.kind != EntryKind::Positive || old.body != entry.body {
+            return false;
+        }
+        // An eviction or another alias may have displaced a token while
+        // the file was read. Republish to repair missing correlations.
+        let (token, raw_token) = entry_tokens(&entry.body);
+        let book = self.book.read().expect("book poisoned");
+        let owns = |owner: Option<&String>| owner.is_some_and(|hash| hash == key);
+        book.records.get(key).is_some_and(|record| {
+            record.kind == EntryKind::Positive
+                && record.fetched_at == old.fetched_at
+                && record.token == token
+                && record.raw_token == raw_token
+                && token.as_ref().is_none_or(|t| owns(book.token_index.get(t)))
+                && raw_token
+                    .as_ref()
+                    .is_none_or(|t| owns(book.raw_token_index.get(t)))
+        })
+    }
+
     fn install_if_current(&self, store_hash: &str, entry: &Entry, queued: bool) {
         // Validate the key ONCE: a hostile hash never reaches the filesystem, and
         // the same validated key names both the tmp file and the final path (no
@@ -1458,6 +1504,10 @@ impl Shared {
 
 #[async_trait]
 impl NarinfoSource for NarinfoDiskCache {
+    fn requires_fresh_authority(&self) -> bool {
+        self.inner.requires_fresh_authority()
+    }
+
     fn lan_classifier(self: std::sync::Arc<Self>) -> Option<crate::source::LanClassifier> {
         self.inner.clone().lan_classifier()
     }
@@ -1496,27 +1546,31 @@ impl NarinfoDiskCache {
         // OFF the Tokio worker on a `spawn_blocking` thread (TASK-28) - the worker
         // stays free to poll other connections while a slow disk answers.
         let started = tokio::time::Instant::now();
-        let pending = self
-            .shared
-            .pending
-            .lock()
-            .expect("narinfo pending poisoned")
-            .get(store_hash.as_str())
-            .and_then(Option::as_ref)
-            .filter(|entry| self.shared.is_fresh(entry))
-            .map(|entry| entry.as_ref().clone());
-        let hit = match pending {
-            Some(entry) => Some(entry),
-            None => {
-                let key = store_hash.as_str().to_string();
-                self.disk_read(move |shared| shared.read_fresh(&key)).await
+        // A new upstream decision is required even if a signed custom
+        // response was cached. Keep writes for durable raw URL correlation.
+        if !self.requires_fresh_authority() {
+            let pending = self
+                .shared
+                .pending
+                .lock()
+                .expect("narinfo pending poisoned")
+                .get(store_hash.as_str())
+                .and_then(Option::as_ref)
+                .filter(|entry| self.shared.is_fresh(entry))
+                .map(|entry| entry.as_ref().clone());
+            let hit = match pending {
+                Some(entry) => Some(entry),
+                None => {
+                    let key = store_hash.as_str().to_string();
+                    self.disk_read(move |shared| shared.read_fresh(&key)).await
+                }
+            };
+            if let Some(entry) = hit {
+                return Ok(match entry.kind {
+                    EntryKind::Positive => positive_response(entry.body),
+                    EntryKind::Negative => negative_response(),
+                });
             }
-        };
-        if let Some(entry) = hit {
-            return Ok(match entry.kind {
-                EntryKind::Positive => positive_response(entry.body),
-                EntryKind::Negative => negative_response(),
-            });
         }
 
         // 2. Miss: go to the inner source, FORWARDING the composing chain budget
@@ -3796,6 +3850,43 @@ NarSize: 40";
                     source: None,
                 }),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn perf58_recheck_authority_without_republishing_unchanged_correlation() {
+        use std::sync::Arc;
+        struct Authority(ScriptedNarinfoSource);
+        #[async_trait]
+        impl NarinfoSource for Authority {
+            fn requires_fresh_authority(&self) -> bool {
+                true
+            }
+            async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.0.fetch(hash).await
+            }
+        }
+        let dir = TempCacheDir::new("perf58");
+        let origin = Arc::new(Authority(ScriptedNarinfoSource::new()));
+        let clock = Arc::new(StepClock::new(100));
+        let cache = NarinfoDiskCache::new(dir.path(), origin.clone(), clock.clone()).unwrap();
+        let hash = StoreHash::new(VALID_KEY);
+        let path = cache.shared.entry_path(VALID_KEY).unwrap();
+        let written = || cache.shared.index_bytes_written.load(Ordering::Relaxed);
+        for (i, rev) in [1, 1, 2, 2].into_iter().enumerate() {
+            if i == 3 {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let before = written();
+            let body = narinfo_body_for(VALID_KEY, rev);
+            origin.0.set(VALID_KEY, Some(body.clone()));
+            clock.tick();
+            let answer = cache.fetch(&hash).await.unwrap();
+            assert_eq!(answer.body.collect().await.unwrap().to_bytes(), body);
+            cache.settled().await;
+            assert_eq!(origin.0.asks(), i as u64 + 1);
+            assert_eq!(cache.shared.read_fresh(VALID_KEY).unwrap().body, body);
+            assert_eq!(written() > before, i != 1, "unexpected write at step {i}");
         }
     }
 

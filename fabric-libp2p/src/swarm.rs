@@ -752,12 +752,12 @@ impl NarFetchRequest {
 
 /// The ATTRIBUTED outcome of a streaming NAR fetch: whether a failure happened
 /// BEFORE the substream opened or AFTER. This distinction is load-bearing for the
-/// relay-reachability oracle - only a `NotOpened` failure means the provider was UNREACHABLE.
+/// relay-reachability oracle. The transport handles local overload separately.
 ///
 ///   * [`FetchOutcome::Ok`] - the NAR was fetched and Bao-authenticated.
 ///   * [`FetchOutcome::NotOpened`] - the substream was NEVER opened: `open_stream` returned an
-///     error or the dial timed out. Over a relay this is a dial / circuit-establishment failure
-///     (the provider was NOT reached at any resolved dial address).
+///     error or the dial timed out. The peer-wide measurement API also returns this for
+///     local admission failures, which do not establish remote unreachability.
 ///   * [`FetchOutcome::DroppedBeforeRequest`] - `open_stream` succeeded (a substream was opened
 ///     and `/nar/4` negotiated), but `write_request` failed because the stream was reset/closed
 ///     before the request could be delivered (for example, a non-serving peer dropping the inbound
@@ -787,9 +787,17 @@ pub enum FetchOutcome {
 /// happens BEFORE any body byte so no `200` is committed and the pre-head clean fallback holds.
 pub(crate) enum NarStreamOutcome {
     Ok(crate::nar::MeteredNarStream),
+    /// Local admission failed before negotiation. A fresh dial would add load.
+    LocalQueueFull(TransferError),
     NotOpened(TransferError),
     ProtocolIncompatible(TransferError),
     OpenedThenFailed(TransferError),
+}
+
+/// The vendored stream control returns WouldBlock on a full local open queue.
+/// Only inspect the open result, never a later read or write on the wire.
+pub(crate) fn open_queue_full(error: &libp2p_stream::OpenStreamError) -> bool {
+    matches!(error, libp2p_stream::OpenStreamError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 /// Reports data read from a provider's NAR stream to
@@ -969,7 +977,7 @@ impl SwarmHandle {
     }
 
     /// Skip `peer` as a LAN metadata candidate for [`crate::metadata::LAN_METADATA_BACKOFF`].
-    pub(crate) fn back_off_metadata_peer(&self, peer: PeerId) {
+    pub(crate) fn back_off_metadata_peer(&self, watch: crate::liveness::MetadataWatch<'_>) {
         // An identity need never return. Reclaim its expired entry on the
         // next insertion and cap even a burst of distinct failures.
         const MAX_BACKOFF_PEERS: usize = 1024;
@@ -977,6 +985,11 @@ impl SwarmHandle {
             .metadata_backoff
             .lock()
             .expect("metadata backoff poisoned");
+        // Check under the same lock as clear_metadata_backoff. A newer
+        // reply either invalidates this watch first or clears this entry.
+        let Some(peer) = watch.current_peer() else {
+            return;
+        };
         let now = std::time::Instant::now();
         backoff.retain(|_, until| *until > now);
         if backoff.len() >= MAX_BACKOFF_PEERS
@@ -989,13 +1002,17 @@ impl SwarmHandle {
             backoff.remove(&oldest);
         }
         backoff.insert(peer, now + crate::metadata::LAN_METADATA_BACKOFF);
+        drop(backoff);
+        tracing::debug!(%peer, "LAN metadata peer did not answer; backing off");
     }
 
     pub(crate) fn clear_metadata_backoff(&self, peer: PeerId) {
-        self.metadata_backoff
+        let mut backoff = self
+            .metadata_backoff
             .lock()
-            .expect("metadata backoff poisoned")
-            .remove(&peer);
+            .expect("metadata backoff poisoned");
+        self.liveness.answered(peer);
+        backoff.remove(&peer);
     }
 
     /// Is `peer` known DOWN (it stopped answering LAN pings, TASK-337)?
@@ -1746,9 +1763,8 @@ impl SwarmHandle {
     }
 
     /// Streaming NAR fetch that ATTRIBUTES the failure to BEFORE vs AFTER the substream opened
-    /// (TASK-218). The split point is `open_stream`: an error/timeout there is a dial /
-    /// circuit-establishment failure ([`FetchOutcome::NotOpened`] — the provider was UNREACHABLE
-    /// at every resolved dial address); once the stream is open the provider WAS reached and
+    /// (TASK-218). The split point is `open_stream`: a local or remote failure there
+    /// returns [`FetchOutcome::NotOpened`]. Once the stream is open the provider WAS reached and
     /// every subsequent failure (a `NotHeld`/`Declined` reply, declared-size rejection, Bao
     /// `AuthenticationFailed`, malformed/truncated framing, a body-idle timeout, or a post-open
     /// write error) is
@@ -1775,18 +1791,20 @@ impl SwarmHandle {
             ),
         )
         .await
+        .unwrap_or_else(FetchOutcome::NotOpened)
     }
 
     /// Production offer fetch: open the NAR protocol only on `connection`. The vendored stream
     /// control atomically verifies `(connection, peer)` and has no random peer-wide selection,
     /// auto-dial, or fallback. A route that closes between authorization and this call is an
-    /// honest pre-open `NotConnected` failure.
+    /// honest pre-open `NotConnected` failure. Local queue refusal returns
+    /// `Err` separately so the transport never reports the peer unreachable.
     pub(crate) async fn fetch_nar_streaming_attributed_on_connection(
         &self,
         peer: PeerId,
         connection: ConnectionId,
         request: NarFetchRequest,
-    ) -> FetchOutcome {
+    ) -> Result<FetchOutcome, TransferError> {
         self.fetch_nar_streaming_attributed_inner(peer, Some(connection), request)
             .await
     }
@@ -1796,14 +1814,8 @@ impl SwarmHandle {
         peer: PeerId,
         connection: Option<ConnectionId>,
         request: NarFetchRequest,
-    ) -> FetchOutcome {
-        let NarFetchRequest {
-            content,
-            expected_size,
-            dial_timeout,
-            body_idle_timeout,
-            offer_zstd,
-        } = request;
+    ) -> Result<FetchOutcome, TransferError> {
+        let dial_timeout = request.dial_timeout;
         // Clone the Control per fetch: `open_stream` takes `&mut self` and opens one stream
         // at a time, so a fresh clone is the natural unit of concurrency here.
         let mut control = self.control.clone();
@@ -1818,27 +1830,49 @@ impl SwarmHandle {
                 None => control.open_stream(peer, protocol).await,
             }
         };
-        // THE ATTRIBUTION BOUNDARY: a failure to open/dial the substream means the provider was
-        // never reached (unreachable). Everything past this point is a post-open transfer error.
-        let mut stream = match tokio::time::timeout(dial_timeout, open).await {
+        let stream = match tokio::time::timeout(dial_timeout, open).await {
             Ok(Ok(stream)) => stream,
+            Ok(Err(error)) if open_queue_full(&error) => {
+                return Err(TransferError::Unavailable(
+                    "local NAR stream open queue full".into(),
+                ));
+            }
             Ok(Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(protocol))) => {
-                return FetchOutcome::ProtocolIncompatible(TransferError::Unavailable(format!(
-                    "peer {peer} does not support required {protocol}; /nar/3 downgrade is forbidden"
-                )));
+                return Ok(FetchOutcome::ProtocolIncompatible(
+                    TransferError::Unavailable(format!(
+                        "peer {peer} does not support required {protocol}; /nar/3 downgrade is forbidden"
+                    )),
+                ));
             }
             Ok(Err(error)) => {
-                return FetchOutcome::NotOpened(TransferError::Unavailable(format!(
-                    "libp2p could not open a NAR stream to {peer}: {error}"
+                return Ok(FetchOutcome::NotOpened(TransferError::Unavailable(
+                    format!("libp2p could not open a NAR stream to {peer}: {error}"),
                 )));
             }
             Err(_elapsed) => {
-                return FetchOutcome::NotOpened(TransferError::Unavailable(format!(
-                    "libp2p dialing/opening a NAR stream to {peer} exceeded the dial timeout \
+                return Ok(FetchOutcome::NotOpened(TransferError::Unavailable(
+                    format!(
+                        "libp2p dialing/opening a NAR stream to {peer} exceeded the dial timeout \
                      {dial_timeout:?}"
+                    ),
                 )));
             }
         };
+        Ok(Self::collect_open_nar(stream, peer, request).await)
+    }
+
+    async fn collect_open_nar(
+        mut stream: libp2p::Stream,
+        peer: PeerId,
+        request: NarFetchRequest,
+    ) -> FetchOutcome {
+        let NarFetchRequest {
+            content,
+            expected_size,
+            body_idle_timeout,
+            offer_zstd,
+            ..
+        } = request;
         let accept = if offer_zstd {
             peer_fabric::ACCEPT_RAW_AND_ZSTD
         } else {
@@ -1947,6 +1981,11 @@ impl SwarmHandle {
                     format!(
                         "peer {peer} does not support required {protocol}; /nar/3 downgrade is forbidden"
                     ),
+                ));
+            }
+            Ok(Err(error)) if open_queue_full(&error) => {
+                return NarStreamOutcome::LocalQueueFull(TransferError::Unavailable(
+                    "local NAR stream open queue full".into(),
                 ));
             }
             Ok(Err(error)) => {
@@ -5097,7 +5136,7 @@ mod tests {
             [holder],
             "a partial page of quiet peers cannot prove absence"
         );
-        handle.back_off_metadata_peer(holder);
+        handle.back_off_metadata_peer(handle.liveness().watch_metadata(holder));
         assert!(handle.lan_metadata_candidates_for(hash).await.0.is_empty());
         assert!(handle.lan_holdings().known_custom_store(hash));
         handle.clear_metadata_backoff(holder);
@@ -5114,7 +5153,7 @@ mod tests {
         .unwrap();
         let handle = &node.handle;
         for _ in 0..1536 {
-            handle.back_off_metadata_peer(PeerId::random());
+            handle.back_off_metadata_peer(handle.liveness().watch_metadata(PeerId::random()));
         }
         assert_eq!(handle.metadata_backoff.lock().unwrap().len(), 1024);
         // Expire the whole previous generation without sleeping for 30 seconds.
@@ -5122,7 +5161,7 @@ mod tests {
             *deadline = std::time::Instant::now() - Duration::from_secs(1);
         }
         let recent = PeerId::random();
-        handle.back_off_metadata_peer(recent);
+        handle.back_off_metadata_peer(handle.liveness().watch_metadata(recent));
         assert!(!handle.metadata_peer_backed_off(PeerId::random()));
         assert!(handle.metadata_peer_backed_off(recent));
         assert_eq!(

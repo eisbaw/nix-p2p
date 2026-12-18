@@ -11,7 +11,7 @@
 //! cache entry, even under concurrency or an active fault) holds by
 //! construction.
 
-use crate::cache::DiskCache;
+use crate::cache::{DiskCache, METADATA_BODY_LIMIT};
 use crate::config::Config;
 use crate::fault::{self, FaultConfig, Scope};
 use crate::http::{self, Request};
@@ -442,11 +442,6 @@ fn serve(
     outcome
 }
 
-/// The bound on an upstream metadata body held in memory. A narinfo is a few
-/// hundred bytes; 1 MiB is generous and keeps a misbehaving upstream from
-/// ballooning the proxy's memory.
-const METADATA_BODY_LIMIT: usize = 1024 * 1024;
-
 /// Ingest an upstream metadata body, BOUNDED at [`METADATA_BODY_LIMIT`] and -
 /// where the upstream declared a Content-Length - required to match it
 /// EXACTLY. A short read is not a cacheable object: committing it would serve a
@@ -650,7 +645,7 @@ fn serve_nar(
                         let mut deadline =
                             resp.nar_deadline.take().expect("successful NAR watchdog");
                         if len.is_some_and(|n| n > state.nar_fill_bytes)
-                            || deadline.reset(state.nar_fill_timeout).is_err()
+                            || deadline.begin_fill(state.nar_fill_timeout, stream).is_err()
                         {
                             drop(guard);
                             let _ =
@@ -1186,6 +1181,90 @@ mod tests {
         assert!(
             overlap.starts_with(b"HTTP/1.1 503"),
             "second complete log serialized while first stalled"
+        );
+    }
+
+    #[test]
+    fn security_sec81_trickling_reader_cannot_pin_the_cold_fill_past_its_deadline() {
+        use std::time::Duration;
+
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let origin = crate::server::spawn(addr, |_, mut stream| {
+            // Larger than loopback socket buffers without allocating a large body.
+            let chunk = [7; STREAM_BUF];
+            let headers = [("Content-Length", (1024 * STREAM_BUF).to_string())];
+            http::write_head(&mut stream, 200, &headers).unwrap();
+            for _ in 0..1024 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "proxy-trickle-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir(&cache_dir).unwrap();
+        let mut state = State::new(Config {
+            cache_dir: cache_dir.clone(),
+            upstream: format!("http://{}", origin.addr),
+            downstream_write_idle: Duration::from_secs(10),
+            ..Config::default()
+        })
+        .unwrap();
+        Arc::get_mut(&mut state).unwrap().nar_fill_timeout = Duration::from_millis(500);
+        let listener = std::net::TcpListener::bind(addr).unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let request = Request {
+            method: "GET".into(),
+            target: "/nar/trickle.nar".into(),
+            headers: vec![],
+        };
+        let proxy = state.clone();
+        let (done, completion) = std::sync::mpsc::channel();
+        let leader = std::thread::spawn(move || {
+            handle(&proxy, request, stream);
+            done.send(()).unwrap();
+        });
+
+        // Synchronize on real body bytes, then consume too little to release
+        // a blocked bulk write. The ordinary write-idle timer is much longer.
+        let mut prefix = [0; 1024];
+        reader.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix.last(), Some(&7));
+        let end = Instant::now() + Duration::from_secs(2);
+        let finished = loop {
+            if completion.recv_timeout(Duration::from_millis(40)).is_ok() {
+                break true;
+            }
+            if Instant::now() >= end {
+                break false;
+            }
+            if reader.read_exact(&mut [0; 16]).is_err() {
+                break completion.recv_timeout(Duration::from_secs(1)).is_ok();
+            }
+        };
+        // Always release the red implementation before reporting failures.
+        drop(reader);
+        leader.join().unwrap();
+        assert!(state.single_flight.inflight.lock().unwrap().is_empty());
+        assert!(!cache_dir.join("nar/trickle.nar").exists());
+        assert!(
+            std::fs::read_dir(cache_dir.join(".tmp"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        std::fs::remove_dir_all(cache_dir).unwrap();
+        assert!(
+            finished,
+            "downstream retained the cold fill beyond the fill deadline"
         );
     }
 
