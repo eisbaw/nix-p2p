@@ -448,7 +448,7 @@ pub fn serialize_seqs(seqs: &[(ContentKey, u64, u64)]) -> String {
 }
 
 /// Parse the announcer's per-key `(sequence, expiry)` floor. Fails closed (`Err`) on an
-/// unknown or corrupt header line; skips individual malformed data lines with a warning.
+/// unknown header or malformed data line, since either may hide a live guard.
 pub fn deserialize_seqs(text: &str) -> std::io::Result<Vec<(ContentKey, u64, u64)>> {
     let mut out = Vec::new();
     let mut lines = text.lines();
@@ -467,7 +467,12 @@ pub fn deserialize_seqs(text: &str) -> std::io::Result<Vec<(ContentKey, u64, u64
         }
         match parse_seq_line(line) {
             Some(entry) => out.push(entry),
-            None => tracing::warn!(line, "skipping malformed announce-seq line"),
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "malformed announce-seq line",
+                ));
+            }
         }
     }
     Ok(out)
@@ -492,87 +497,44 @@ pub fn save_seqs_checked(path: &Path, seqs: &[(ContentKey, u64, u64)]) -> std::i
     write_atomic(path, &serialize_seqs(seqs))
 }
 
-/// Sweep expired sequence entries (`expiry <= now`), deduplicate by key keeping the highest
-/// monotonic `(sequence, expiry)`, and enforce `cap` so an oversized file on disk cannot
-/// bypass the in-session bound at startup.
+/// Combine each key's independent high-water marks before checking expiry.
+/// A shorter refresh must not cause a still-guarded sequence to regress.
 pub fn sweep_and_cap_seqs(
     entries: Vec<(ContentKey, u64, u64)>,
     now: u64,
     cap: usize,
-) -> Vec<(ContentKey, u64, u64)> {
-    let cap = cap.max(1);
+) -> std::io::Result<Vec<(ContentKey, u64, u64)>> {
     let mut dedup: HashMap<ContentKey, (u64, u64)> = HashMap::new();
     for (key, sequence, expiry) in entries {
-        if expiry <= now {
-            continue;
-        }
-        dedup
-            .entry(key)
-            .and_modify(|cur| {
-                if sequence > cur.0 || (sequence == cur.0 && expiry > cur.1) {
-                    *cur = (sequence, expiry);
-                }
-            })
-            .or_insert((sequence, expiry));
+        let cur = dedup.entry(key).or_default();
+        cur.0 = cur.0.max(sequence);
+        cur.1 = cur.1.max(expiry);
     }
-    let mut live: Vec<(ContentKey, u64, u64)> = dedup
+    dedup.retain(|_, (_, expiry)| *expiry > now);
+    if dedup.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} live announce-seq counters exceed capacity {cap}",
+                dedup.len()
+            ),
+        ));
+    }
+    Ok(dedup
         .into_iter()
         .map(|(k, (seq, exp))| (k, seq, exp))
-        .collect();
-    if live.len() > cap {
-        let dropped = live.len() - cap;
-        tracing::warn!(
-            total = live.len(),
-            cap,
-            dropped,
-            "durable announce-seq file exceeded entry cap on reload; retaining longest-lived entries"
-        );
-        live.sort_unstable_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
-        });
-        live.truncate(cap);
-    }
-    live
+        .collect())
 }
 
-/// Load the announcer's per-key sequence floor with explicit `now` and `cap` for TTL sweep
-/// and startup bound enforcement. Propagates read/header errors (fail-closed) while treating
-/// an absent file as an empty floor.
+/// First boot initializes the sidecars before calling this. Any subsequent
+/// read failure must stop startup to avoid restarting a live counter at one.
 pub fn load_seqs_checked(
     path: &Path,
     now: u64,
     cap: usize,
 ) -> std::io::Result<Vec<(ContentKey, u64, u64)>> {
-    let raw = match fs::read_to_string(path) {
-        Ok(text) => deserialize_seqs(&text)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(why) => return Err(why),
-    };
-    Ok(sweep_and_cap_seqs(raw, now, cap))
-}
-
-/// Load the announcer's per-key sequence floor with explicit `now` and `cap` for TTL sweep
-/// and startup bound enforcement.
-pub fn load_seqs_bounded(path: &Path, now: u64, cap: usize) -> Vec<(ContentKey, u64, u64)> {
-    match load_seqs_checked(path, now, cap) {
-        Ok(entries) => entries,
-        Err(why) => {
-            tracing::error!(%why, path = %path.display(), "could not read announce sequence");
-            Vec::new()
-        }
-    }
-}
-
-/// Load the announcer's per-key sequence floor, sweeping expired entries and enforcing
-/// [`crate::floor_store::DEFAULT_STORE_CAP`] at startup.
-pub fn load_seqs(path: &Path) -> Vec<(ContentKey, u64, u64)> {
-    load_seqs_bounded(
-        path,
-        crate::unix_now(),
-        crate::floor_store::DEFAULT_STORE_CAP,
-    )
+    let raw = deserialize_seqs(&fs::read_to_string(path)?)?;
+    sweep_and_cap_seqs(raw, now, cap)
 }
 
 #[cfg(test)]
@@ -648,6 +610,7 @@ mod tests {
         let text = serialize_seqs(&[(key, 12, 9_999)]);
         let back = deserialize_seqs(&text).expect("valid seq header");
         assert_eq!(back, vec![(key, 12, 9_999)]);
+        assert!(deserialize_seqs(&format!("{text}malformed\n")).is_err());
     }
 
     #[test]
@@ -771,12 +734,9 @@ mod tests {
         entries.push((ContentKey::from_bytes([17u8; 32]), 2, now + 9_999));
 
         save_seqs_checked(&path, &entries).unwrap();
-        let loaded = load_seqs_bounded(&path, now, 4);
-        assert_eq!(
-            loaded.len(),
-            4,
-            "oversized announce-seq file must be capped at startup"
-        );
+        assert!(load_seqs_checked(&path, now, 4).is_err());
+        let loaded = load_seqs_checked(&path, now, 8).unwrap();
+        assert_eq!(loaded.len(), 8);
         assert!(
             loaded.iter().all(|(_, _, exp)| *exp > now),
             "no expired sequence entry may survive reload"
@@ -785,6 +745,7 @@ mod tests {
             .iter()
             .find(|(k, _, _)| *k == ContentKey::from_bytes([17u8; 32]))
             .expect("longest-lived live key 17 retained");
+        assert_eq!(key17.2, now + 9_999);
         assert_eq!(
             key17.1, 17,
             "duplicate lower-sequence line must not regress the higher floor"

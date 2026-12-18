@@ -4,7 +4,7 @@ title: SEC-09 Continue DHT lookup past invalid provider records
 status: In Progress
 assignee: []
 created_date: '2026-12-17T13:42:00Z'
-updated_date: '2026-12-18T00:48:00Z'
+updated_date: '2026-12-18T02:39:00Z'
 labels:
   - security
   - security-review
@@ -22,7 +22,7 @@ Static review of 6f34981. Re-confirm against current HEAD before fixing. fabric-
 <!-- AC:BEGIN -->
 - [x] #1 Before any fix, re-confirm this finding against current HEAD and record the commit and reproduction evidence. If stale or disproved, close with evidence without changing code.
 - [ ] #2 If confirmed, address the root cause. Prove a valid later replica can resolve within budget after an invalid first result. Reject invalid-only responses and bound lookup work.
-- [ ] #3 Re-confirm SEC-09 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #3 Re-confirm SEC-09 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #4 If confirmed, fix with a failing regression first. Seed floor 2. A cached signed sequence 1 must not hide a later 3. Preserve lookup deadline and live floor checks.
 <!-- AC:END -->
 
@@ -32,4 +32,6 @@ Static review of 6f34981. Re-confirm against current HEAD before fixing. fabric-
 Reproduced against 6f34981 before remediation. Cached junk hid a valid replica. The lookup now continues after malformed or wrongly bound answers. Check superseded but otherwise valid signed replicas against the local replay floor separately.
 
 SEC-09 review at 098afda. Skip superseded signed replicas. swarm.rs accepts the first signed replica before directory.rs checks its sequence against the floor.
+
+Reconfirmed at HEAD 33e9f7a before fixing. GitLab 1349 job 22024. Signed cached 1 masked 3 behind floor 2. Got Miss.
 <!-- SECTION:NOTES:END -->

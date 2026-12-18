@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use libp2p::PeerId;
 use peer_fabric::{
@@ -41,6 +42,25 @@ fn floor_seq_and_expiry(floor: &SlotFloor) -> (u64, u64) {
     }
 }
 
+/// Snapshot used only to skip stale replicas. Admission checks the live floor again.
+#[derive(Clone, Debug)]
+pub struct ReplicaGuard {
+    until: u64,
+    floor: Arc<SlotFloor>,
+}
+
+impl ReplicaGuard {
+    pub(crate) fn accepts(&self, assertion: &ProviderAssertion, now: u64) -> bool {
+        if self.until <= now || assertion.sequence() > floor_seq_and_expiry(&self.floor).0 {
+            return true;
+        }
+        // Only byte-identical positive re-fetches may tie the stored sequence.
+        // A known withdrawal need not stop the search for a newer positive.
+        matches!((&*self.floor,assertion),
+            (SlotFloor::Active(record),ProviderAssertion::Provide(incoming)) if record == incoming)
+    }
+}
+
 /// The bounded, fail-closed anti-rollback floor. Wraps the frozen [`ProviderRecordSet`] and
 /// per-slot monotonic expiry guards, with optional on-disk durability: when a `path` is
 /// configured, the floor is loaded (with TTL sweep and cap enforcement) at construction and
@@ -56,22 +76,24 @@ pub struct FloorStore {
     path: Option<PathBuf>,
     /// Whether the durable floor can be established at all. `false` ONLY ever in DURABLE
     /// mode, when the required floor was unreadable at construction or a persist now
-    /// repeatedly fails; while `false` no record is surfaced (fail-closed - see [`Self::admit`]).
+    /// repeatedly fails; while `false` no record is surfaced (fail-closed - see [`Self::admit_batch`]).
     /// An in-memory floor is always available: session-fresh is its contract.
     floor_available: bool,
-    /// Consecutive failed floor persists. A single transient write failure is tolerated
+    /// Consecutive failed floor persists. A single transient write failure is retried
     /// (the in-memory floor still guards this session); [`PERSIST_FAILURES_TO_DISABLE`]
     /// in a row fail-close the store.
     persist_failures: u32,
     #[cfg(test)]
     pub(crate) save_attempts: usize,
+    #[cfg(test)]
+    pub(crate) pause_save: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
 }
 
 /// How many CONSECUTIVE floor-persist failures disable admission in durable mode. The
-/// first failure is treated as transient (the in-memory floor still holds this session,
-/// so the anti-rollback guarantee survives until restart); a second one right after means
-/// the floor is not being made durable and the durable claim must stop silently
-/// continuing.
+/// first failure withholds the batch but allows one retry of the full snapshot.
 const PERSIST_FAILURES_TO_DISABLE: u32 = 2;
 
 impl FloorStore {
@@ -93,6 +115,8 @@ impl FloorStore {
             persist_failures: 0,
             #[cfg(test)]
             save_attempts: 0,
+            #[cfg(test)]
+            pause_save: None,
         }
     }
 
@@ -118,6 +142,8 @@ impl FloorStore {
             persist_failures: 0,
             #[cfg(test)]
             save_attempts: 0,
+            #[cfg(test)]
+            pause_save: None,
         };
         match persist::load_floors(&path) {
             Ok(floors) => {
@@ -175,22 +201,52 @@ impl FloorStore {
         store
     }
 
-    /// Apply one fetched, decoded `assertion` (from DHT provider `peer`) against the
-    /// bounded floor, returning the live record IFF it is admitted (see [`admit`] for the
-    /// per-assertion decision). Enforces the entry cap fail-closed (never evicting a live
-    /// floor or tombstone), and re-flushes the durable floor when it changed.
-    pub fn admit(
+    pub(crate) fn replica_guard(&self, key: &ContentKey, peer: &PeerId) -> Option<ReplicaGuard> {
+        let provider = crate::keys::node_id_of_peer_id(peer)?;
+        Some(ReplicaGuard {
+            until: *self.guard_until.get(&(*key, provider))?,
+            floor: Arc::new(self.inner.slot_floor(key, &provider)?),
+        })
+    }
+
+    /// Apply one complete fanout under exclusive ownership. A failed save
+    /// withholds the batch. Retry a dirty snapshot even on an idempotent read.
+    pub(crate) fn admit_batch(
+        &mut self,
+        assertions: impl IntoIterator<Item = (PeerId, ProviderAssertion)>,
+        now: u64,
+    ) -> Option<Vec<ProviderRecord>> {
+        if !self.floor_available {
+            return None;
+        }
+        let mut dirty = self.persist_failures != 0;
+        let records = assertions
+            .into_iter()
+            .filter_map(|(peer, assertion)| self.apply(peer, assertion, now, &mut dirty))
+            .collect();
+        if self.path.is_some() && dirty {
+            self.persist();
+        }
+        (self.persist_failures == 0).then_some(records)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit(
         &mut self,
         peer: PeerId,
         assertion: ProviderAssertion,
         now: u64,
     ) -> Option<ProviderRecord> {
-        // FAIL-CLOSED (durable mode only): while the required floor cannot be established
-        // (unreadable at restart, or a persist now repeatedly failing), the anti-rollback
-        // guarantee for every slot is unavailable, so no record is surfaced.
-        if !self.floor_available {
-            return None;
-        }
+        self.admit_batch([(peer, assertion)], now)?.pop()
+    }
+
+    fn apply(
+        &mut self,
+        peer: PeerId,
+        assertion: ProviderAssertion,
+        now: u64,
+        dirty: &mut bool,
+    ) -> Option<ProviderRecord> {
         let key = *assertion.key();
         let provider = *assertion.provider();
         let expiry = assertion.expiry();
@@ -232,11 +288,7 @@ impl FloorStore {
             *guard = (*guard).max(expiry);
         }
 
-        // Persist only when the durable state actually changed: an advanced floor, or a
-        // TTL sweep that dropped persisted expired slots.
-        if self.path.is_some() && (floor_advanced || swept) {
-            self.persist();
-        }
+        *dirty |= floor_advanced || swept;
         record
     }
 
@@ -289,6 +341,12 @@ impl FloorStore {
         #[cfg(test)]
         {
             self.save_attempts += 1;
+            if let Some((started, release)) = self.pause_save.take() {
+                started.send(()).unwrap();
+                release
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .expect("Tokio must make progress during a blocked snapshot");
+            }
         }
         match persist::save_floors(path, &floors) {
             Ok(()) => self.persist_failures = 0,
@@ -772,14 +830,14 @@ mod tests {
         assert!(
             store
                 .admit(peer, signed_provide(&sk, 1, 1, 10_000), 0)
-                .is_some(),
-            "a single transient persist failure is tolerated"
+                .is_none(),
+            "an unsaved batch must not be surfaced"
         );
         assert!(
             store
                 .admit(peer, signed_provide(&sk, 2, 1, 10_000), 0)
-                .is_some(),
-            "the record is surfaced; the failure that trips the limit is itself logged"
+                .is_none(),
+            "the batch that disables durability must also be withheld"
         );
         assert!(
             store

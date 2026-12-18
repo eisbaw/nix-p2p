@@ -4,7 +4,7 @@ title: SEC-08 Reserve local Kademlia publication capacity under remote provider 
 status: In Progress
 assignee: []
 created_date: '2026-12-17T13:42:00Z'
-updated_date: '2026-12-18T00:48:00Z'
+updated_date: '2026-12-18T02:39:00Z'
 labels:
   - security
   - security-review
@@ -22,7 +22,7 @@ Static review of 6f34981. Re-confirm against current HEAD before fixing. Check f
 <!-- AC:BEGIN -->
 - [x] #1 Before any fix, re-confirm this finding against current HEAD and record the commit and reproduction evidence. If stale or disproved, close with evidence without changing code.
 - [ ] #2 If confirmed, address the root cause. Exercise a scoped peer filling distinct keys. Verify new local publication succeeds and remote storage stays bounded.
-- [ ] #3 Re-confirm SEC-08 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #3 Re-confirm SEC-08 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #4 If confirmed, fix with a failing regression first. Fill remote values to capacity, then publish and withdraw locally. Verify same-key remote writes cannot mask the local value and both budgets remain bounded.
 <!-- AC:END -->
 
@@ -32,4 +32,6 @@ Static review of 6f34981. Re-confirm against current HEAD before fixing. Check f
 Reproduced against 6f34981 before remediation. Remote provider keys prevented local publication. Separate stores now reserve local capacity. The aggregate permits 1024 remote keys and 1024 local keys.
 
 SEC-08 review at 098afda. Reserve local Kademlia value slots too. ReservedStore isolates provider advertisements but stores local and remote values together. Remote PUT_VALUE can block local publishing or overwrite the local value.
+
+Reconfirmed at HEAD 33e9f7a before fixing. GitLab 1349 job 22024. Remote PUT replaced a local value and the remote value flood blocked local publication with MaxRecords.
 <!-- SECTION:NOTES:END -->

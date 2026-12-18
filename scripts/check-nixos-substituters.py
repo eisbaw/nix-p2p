@@ -100,6 +100,9 @@ def self_loop_scan() -> None:
     nix_eval(True, "http://127.0.0.1:8083", relay=True, reject_loop=True)
     nix_eval(True, "http://localhost:8082", relay=True, reject_loop=True)
     nix_eval(True, "http://127.0.0.1:8082", reject_loop=True)
+    nix_eval(True, "http://10.1.2.3:8082")
+    for alias in ("2130706433", "0x7f000001", "0177.0.0.1", "127.1"):
+        nix_eval(True, f"http://{alias}:8082", reject_loop=True)
     for host in ("127.0.0.1", "http://0.0.0.0"):
         nix_eval(True, f"{host}:8082", reject_loop=True)
         nix_eval(True, f"{host}:8083", relay=True, reject_loop=True)

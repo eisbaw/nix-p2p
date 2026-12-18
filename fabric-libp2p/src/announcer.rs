@@ -144,7 +144,7 @@ pub struct Libp2pAvailabilityAnnouncer {
     /// The durable per-key sequence floor + its SERIALIZED persistence (TASK-285 HIGH-1). Concurrent
     /// announce paths (initial announce, announce-after-fetch, seed re-sign) all persist through this
     /// one serialized writer, so none can race the atomic rename and drop another key's advance.
-    floor: DurableSeqFloor,
+    floor: Arc<DurableSeqFloor>,
 }
 
 /// Independent high-water marks for minting a strictly-newer, long-enough withdrawal.
@@ -152,6 +152,36 @@ pub struct Libp2pAvailabilityAnnouncer {
 struct LastPublished {
     sequence: u64,
     expiry: u64,
+}
+
+impl LastPublished {
+    fn advance(&mut self, sequence: u64, expiry: u64) {
+        self.sequence = self.sequence.max(sequence);
+        self.expiry = self.expiry.max(expiry);
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn proof_security_sec42_sequence_lifetime() {
+    let a = LastPublished {
+        sequence: kani::any(),
+        expiry: kani::any(),
+    };
+    let b = LastPublished {
+        sequence: kani::any(),
+        expiry: kani::any(),
+    };
+    let now: u64 = kani::any();
+    let mut forward = a;
+    forward.advance(b.sequence, b.expiry);
+    let mut reverse = b;
+    reverse.advance(a.sequence, a.expiry);
+    assert!(forward.sequence == reverse.sequence);
+    assert!(forward.expiry == reverse.expiry);
+    assert!(forward.sequence >= a.sequence && forward.sequence >= b.sequence);
+    assert!(forward.sequence == a.sequence || forward.sequence == b.sequence);
+    assert!((forward.expiry > now) == (a.expiry > now || b.expiry > now));
 }
 
 /// The durable per-key SEQUENCE FLOOR + its serialized persistence (TASK-185 / TASK-285 HIGH-1).
@@ -171,6 +201,11 @@ struct LastPublished {
 /// map lock to snapshot, then the persist lock spans snapshot+write): the `advance`/`next`/`last`
 /// map operations never block on the slower file write.
 struct DurableSeqFloor {
+    // At most one blocking job per floor, including when a caller is cancelled.
+    writer: Arc<tokio::sync::Mutex<()>>,
+    pending: Arc<tokio::sync::Semaphore>,
+    // A non-cancellable write must not race a new node using the same files.
+    _state_lock: Option<Arc<crate::persist::StateDirLock>>,
     /// The per-key floor (allocation basis for the next positive sequence, and the
     /// withdrawal-sequencing floor). Guarded by a std Mutex; only ever held for a synchronous
     /// map update or snapshot.
@@ -183,19 +218,65 @@ struct DurableSeqFloor {
 }
 
 impl DurableSeqFloor {
-    /// Build the floor, re-seeding the in-memory map from `seq_path` (empty if `None`/unreadable).
-    fn from_disk(seq_path: Option<PathBuf>) -> Self {
-        let mut announced = HashMap::new();
-        if let Some(path) = &seq_path {
-            for (key, sequence, expiry) in crate::persist::load_seqs(path) {
-                announced.insert(key, LastPublished { sequence, expiry });
-            }
-        }
-        DurableSeqFloor {
-            announced: Mutex::new(announced),
+    fn empty() -> Self {
+        Self {
+            writer: Arc::default(),
+            pending: Arc::new(tokio::sync::Semaphore::new(
+                crate::floor_store::DEFAULT_STORE_CAP,
+            )),
+            _state_lock: None,
+            announced: Mutex::default(),
             persist_lock: Mutex::new(()),
-            seq_path,
+            seq_path: None,
         }
+    }
+
+    fn from_disk(path: PathBuf, lock: Arc<crate::persist::StateDirLock>) -> std::io::Result<Self> {
+        let entries = crate::persist::load_seqs_checked(
+            &path,
+            crate::unix_now(),
+            crate::floor_store::DEFAULT_STORE_CAP,
+        )?;
+        let announced = entries
+            .into_iter()
+            .map(|(key, sequence, expiry)| (key, LastPublished { sequence, expiry }))
+            .collect();
+        Ok(Self {
+            _state_lock: Some(lock),
+            announced: Mutex::new(announced),
+            seq_path: Some(path),
+            ..Self::empty()
+        })
+    }
+
+    /// Bound both waiters and submitted blocking jobs. Keep the writer guard
+    /// inside the job so dropping its JoinHandle cannot start a second writer.
+    async fn save_before_publish(
+        self: &Arc<Self>,
+        key: ContentKey,
+        sequence: u64,
+        expiry: u64,
+    ) -> Result<(), AnnounceError> {
+        if self.seq_path.is_none() {
+            return self.advance(&key, sequence, expiry);
+        }
+        let pending = self
+            .pending
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AnnounceError::Persist("sequence writer queue full".into()))?;
+        // Reserve before yielding so other minting paths see the new sequence.
+        self.advance(&key, sequence, expiry)?;
+        let writer = self.writer.clone().lock_owned().await;
+        let floor = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _guards = (pending, writer);
+            floor
+                .persist_checked()
+                .map_err(|e| AnnounceError::Persist(e.to_string()))
+        })
+        .await
+        .map_err(|e| AnnounceError::Persist(e.to_string()))?
     }
 
     /// The next durably-allocated POSITIVE sequence for `key`: `last + 1`, or 1 if never published.
@@ -236,18 +317,28 @@ impl DurableSeqFloor {
 
     /// MONOTONICALLY advance `key`'s floor to `(sequence, expiry)` — only forward (`>=`), so a
     /// concurrent re-announce never regresses it. In-memory only; call `persist_*` to make durable.
-    fn advance(&self, key: &ContentKey, sequence: u64, expiry: u64) {
+    fn advance(&self, key: &ContentKey, sequence: u64, expiry: u64) -> Result<(), AnnounceError> {
         let mut announced = self
             .announced
             .lock()
             .expect("announced-sequence mutex poisoned");
+        let cap = crate::floor_store::DEFAULT_STORE_CAP;
+        if announced.len() >= cap && !announced.contains_key(key) {
+            let now = crate::unix_now();
+            announced.retain(|_, slot| slot.expiry > now);
+            if announced.len() >= cap {
+                return Err(AnnounceError::Rejected(
+                    "all provider sequence guards are live at capacity".into(),
+                ));
+            }
+        }
         let slot = announced
             .entry(*key)
             .or_insert(LastPublished { sequence, expiry });
         // Concurrent advances may arrive out of order. Neither a shorter
         // refresh nor a late completion can shorten the restart guard.
-        slot.sequence = slot.sequence.max(sequence);
-        slot.expiry = slot.expiry.max(expiry);
+        slot.advance(sequence, expiry);
+        Ok(())
     }
 
     /// Snapshot the per-key floor for serialization (taken under the map lock, written outside it).
@@ -308,7 +399,7 @@ impl Libp2pAvailabilityAnnouncer {
             peer_id,
             signing_key,
             eligibility,
-            None,
+            DurableSeqFloor::empty(),
         )
     }
 
@@ -323,17 +414,17 @@ impl Libp2pAvailabilityAnnouncer {
         peer_id: PeerId,
         signing_key: SigningKey,
         eligibility: Arc<dyn PublicationEligibility>,
-        seq_path: PathBuf,
-    ) -> Self {
-        Self::build(
+        state: (PathBuf, Arc<crate::persist::StateDirLock>),
+    ) -> std::io::Result<Self> {
+        Ok(Self::build(
             handle,
             ledger,
             node_id,
             peer_id,
             signing_key,
             eligibility,
-            Some(seq_path),
-        )
+            DurableSeqFloor::from_disk(state.0, state.1)?,
+        ))
     }
 
     fn build(
@@ -343,7 +434,7 @@ impl Libp2pAvailabilityAnnouncer {
         peer_id: PeerId,
         signing_key: SigningKey,
         eligibility: Arc<dyn PublicationEligibility>,
-        seq_path: Option<PathBuf>,
+        floor: DurableSeqFloor,
     ) -> Self {
         // HARD assert (not debug_assert): this is a signing surface on a data-integrity
         // path. A mismatched key would sign tombstones whose `provider` does not derive to
@@ -362,9 +453,7 @@ impl Libp2pAvailabilityAnnouncer {
             node_id,
             peer_id,
             signing_key,
-            // Re-seed the per-key sequence floor from disk (empty if none / unreadable) and own its
-            // serialized persistence (TASK-285 HIGH-1).
-            floor: DurableSeqFloor::from_disk(seq_path),
+            floor: Arc::new(floor),
         }
     }
 
@@ -521,13 +610,9 @@ impl AvailabilityAnnouncer for Libp2pAvailabilityAnnouncer {
         // monotonic allocator's safe direction. (Previously this map was updated only AFTER a
         // successful publish, which is exactly the publish-before-save ordering TASK-185
         // closes.)
-        self.floor.advance(&key, record.sequence, record.expiry);
-        if let Err(why) = self.floor.persist_checked() {
-            // Fail-closed: the record and network may be fine, but publishing a record whose
-            // sequence is not on disk is the F3 rollback hazard, so we refuse rather than
-            // announce non-durably in silence.
-            return Err(AnnounceError::Persist(why.to_string()));
-        }
+        self.floor
+            .save_before_publish(key, record.sequence, record.expiry)
+            .await?;
 
         let publish = async {
             // The multi-provider index (so a resolver's get_providers finds us).
@@ -625,10 +710,8 @@ impl AvailabilityAnnouncer for Libp2pAvailabilityAnnouncer {
         // and re-allocate N+1 for a new positive announce, splitting consumers that observed
         // the N+1 tombstone from fresh consumers.
         self.floor
-            .advance(key, withdrawal.sequence, withdrawal.expiry);
-        if let Err(why) = self.floor.persist_checked() {
-            return Err(AnnounceError::Persist(why.to_string()));
-        }
+            .save_before_publish(*key, withdrawal.sequence, withdrawal.expiry)
+            .await?;
 
         self.ledger.record_all([
             Exposure::new(Recipient::DhtNode, Disclosed::ContentKey),
@@ -729,8 +812,8 @@ mod tests {
             mint_withdrawal(&sk, &k, exhausted, 1_000).is_none(),
             "mint_withdrawal at u64::MAX must return None rather than wrap"
         );
-        let floor = DurableSeqFloor::from_disk(None);
-        floor.advance(&k, u64::MAX, 10_000);
+        let floor = DurableSeqFloor::empty();
+        floor.advance(&k, u64::MAX, 10_000).unwrap();
         assert_eq!(floor.checked_next_sequence(&k), None);
         assert_eq!(floor.next_sequence(&k), u64::MAX);
     }
@@ -740,15 +823,37 @@ mod tests {
     }
 
     #[test]
+    fn security_sec42_startup_refuses_overfull_sidecar_and_restores_all_guards() {
+        use crate::floor_store::DEFAULT_STORE_CAP as CAP;
+        use crate::persist::{StateDirLock, save_seqs_checked};
+        let dir = std::env::temp_dir().join(format!("sequence-startup-{}", PeerId::random()));
+        let lock = Arc::new(StateDirLock::acquire(&dir).unwrap());
+        let path = dir.join(crate::ANNOUNCE_SEQ_FILENAME);
+        let until = crate::unix_now() + 600;
+        let mut entries: Vec<_> = (0..=CAP).map(|i| (sequence_key(i), 7, until)).collect();
+        save_seqs_checked(&path, &entries).unwrap();
+        assert!(DurableSeqFloor::from_disk(path.clone(), lock.clone()).is_err());
+        entries[CAP].2 = 0;
+        save_seqs_checked(&path, &entries).unwrap();
+        let floor = DurableSeqFloor::from_disk(path, lock).unwrap();
+        assert_eq!(floor.snapshot().len(), CAP);
+        for i in 0..CAP {
+            assert_eq!(floor.next_sequence(&sequence_key(i)), 8);
+        }
+        drop(floor);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn security_sec42_live_sequence_overflow_preserves_every_guard() {
         use crate::floor_store::DEFAULT_STORE_CAP as CAP;
-        let floor = DurableSeqFloor::from_disk(None);
+        let floor = DurableSeqFloor::empty();
         let until = crate::unix_now() + 600;
         for i in 0..CAP {
-            floor.advance(&sequence_key(i), 7, until);
+            floor.advance(&sequence_key(i), 7, until).unwrap();
         }
-        floor.advance(&sequence_key(0), 8, until + 1);
-        floor.advance(&sequence_key(CAP), 1, until + 2);
+        floor.advance(&sequence_key(0), 8, until + 1).unwrap();
+        assert!(floor.advance(&sequence_key(CAP), 1, until + 2).is_err());
         assert_eq!(floor.snapshot().len(), CAP);
         assert!(!floor.contains(&sequence_key(CAP)));
         assert_eq!(floor.next_sequence(&sequence_key(0)), 9);
@@ -760,14 +865,14 @@ mod tests {
     #[test]
     fn security_sec42_sequence_churn_reclaims_only_expired_slots() {
         use crate::floor_store::DEFAULT_STORE_CAP as CAP;
-        let floor = DurableSeqFloor::from_disk(None);
+        let floor = DurableSeqFloor::empty();
         let now = crate::unix_now();
-        floor.advance(&sequence_key(0), 7, now + 600);
-        floor.advance(&sequence_key(0), 8, now - 1);
+        floor.advance(&sequence_key(0), 7, now + 600).unwrap();
+        floor.advance(&sequence_key(0), 8, now - 1).unwrap();
         for i in 1..CAP {
-            floor.advance(&sequence_key(i), 1, now - 1);
+            floor.advance(&sequence_key(i), 1, now - 1).unwrap();
         }
-        floor.advance(&sequence_key(CAP), 1, now + 600);
+        floor.advance(&sequence_key(CAP), 1, now + 600).unwrap();
         assert_eq!(floor.next_sequence(&sequence_key(0)), 9);
         assert!(floor.contains(&sequence_key(CAP)));
         assert!(floor.snapshot().len() <= CAP);
@@ -778,17 +883,23 @@ mod tests {
         use crate::swarm::{Node, NodeConfig};
         let node = Node::start(NodeConfig::new([7; 32])).unwrap();
         let parent = std::env::temp_dir().join(format!("perf14-{}", PeerId::random()));
-        let announcer = Arc::new(Libp2pAvailabilityAnnouncer::durable(
+        let announcer = Arc::new(Libp2pAvailabilityAnnouncer::build(
             node.handle.clone(),
             Arc::new(ExposureLedger::new()),
             node.node_id,
             node.peer_id,
             signer(7),
             Arc::new(peer_fabric::AdmitAllPublication),
-            parent.join("seq"),
+            DurableSeqFloor {
+                seq_path: Some(parent.join("seq")),
+                ..DurableSeqFloor::empty()
+            },
         ));
         let k = key(3);
-        announcer.floor.advance(&k, 2, crate::unix_now() + 600);
+        announcer
+            .floor
+            .advance(&k, 2, crate::unix_now() + 600)
+            .unwrap();
         // A regular file in place of the parent forces the eventual write to fail.
         std::fs::File::create_new(&parent).unwrap();
         let (ready, locked) = tokio::sync::oneshot::channel();
@@ -818,11 +929,11 @@ mod tests {
 
     #[test]
     fn security_sec07_shorter_refresh_retains_the_provider_sequence_guard() {
-        let floor = DurableSeqFloor::from_disk(None);
+        let floor = DurableSeqFloor::empty();
         let k = key(3);
-        floor.advance(&k, 40, 600);
-        floor.advance(&k, 41, 60);
-        let live = crate::persist::sweep_and_cap_seqs(floor.snapshot(), 90, 4);
+        floor.advance(&k, 40, 600).unwrap();
+        floor.advance(&k, 41, 60).unwrap();
+        let live = crate::persist::sweep_and_cap_seqs(floor.snapshot(), 90, 4).unwrap();
         assert_eq!(live, vec![(k, 41, 600)]);
     }
 
@@ -831,10 +942,10 @@ mod tests {
         fn prop_sequence_and_expiry_guards_are_order_independent(
             events in proptest::collection::vec((1u64..=u64::MAX, 1u64..=MAX_RECORD_TTL_SECS), 1..32)
         ) {
-            let floor = DurableSeqFloor::from_disk(None);
+            let floor = DurableSeqFloor::empty();
             let k = key(3);
             for &(seq, expiry) in &events {
-                floor.advance(&k, seq, expiry);
+                floor.advance(&k, seq, expiry).unwrap();
             }
             let highest = events.iter().map(|e| e.0).max().unwrap();
             let longest = events.iter().map(|e| e.1).max().unwrap();
@@ -892,11 +1003,14 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
 
-        let floor = Arc::new(DurableSeqFloor::from_disk(Some(path.clone())));
+        let floor = Arc::new(DurableSeqFloor {
+            seq_path: Some(path.clone()),
+            ..DurableSeqFloor::empty()
+        });
         let k1 = key(1);
         let k2 = key(2);
         let now = crate::unix_now();
-        floor.advance(&k1, 7, now + 1_000);
+        floor.advance(&k1, 7, now + 1_000).unwrap();
 
         // Saver A: persist k1; its hook signals after snapshot, then PAUSES (holding persist_lock in
         // the fixed build) to open the concurrent-write window for B.
@@ -913,12 +1027,12 @@ mod tests {
 
         // Saver B: once A has snapshotted, advance a DIFFERENT key and persist it.
         snapped_rx.recv().expect("saver A signalled its snapshot");
-        floor.advance(&k2, 3, now + 2_000);
+        floor.advance(&k2, 3, now + 2_000).unwrap();
         floor.persist_checked().expect("saver B persist ok");
 
         a.join().expect("saver A joined");
 
-        let on_disk = crate::persist::load_seqs(&path);
+        let on_disk = crate::persist::load_seqs_checked(&path, now, 2).unwrap();
         let has_k1 = on_disk.iter().any(|(k, s, _)| *k == k1 && *s == 7);
         let has_k2 = on_disk.iter().any(|(k, s, _)| *k == k2 && *s == 3);
         let _ = std::fs::remove_file(&path);

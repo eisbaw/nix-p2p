@@ -963,7 +963,14 @@ impl BoundedRawPeer {
             };
             match opened {
                 Some(Ok(mut rest)) if rest.status == 200 => {
-                    while let Some(frame) = rest.body.frame().await {
+                    loop {
+                        let frame = tokio::select! {
+                            _ = tx.closed() => return,
+                            next = rest.body.frame() => match next {
+                                Some(frame) => frame,
+                                None => break,
+                            },
+                        };
                         match frame {
                             Ok(frame) => match frame.into_data() {
                                 Ok(data) => {

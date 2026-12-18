@@ -177,6 +177,7 @@ kani-holdings:
   timeout: 60m
   script:
     - nix develop .#kani -c just kani fabric-libp2p proof_security_sec23_duplicate_delta_respects_capacity
+    - nix develop .#kani -c just kani fabric-libp2p proof_security_sec42_sequence_lifetime
 
 rewrite-realnix:
   stage: test

@@ -179,6 +179,7 @@ pub(crate) fn unix_now() -> u64 {
 pub mod fuzz_support {
     use std::io;
 
+    pub use crate::persist::sweep_and_cap_seqs;
     use peer_fabric::{SignedNarSize, TransferError, WireCodec};
 
     pub fn parse_nar_v4_header(

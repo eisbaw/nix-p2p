@@ -387,6 +387,12 @@ pub enum ConnPath {
     None,
 }
 
+type ExpectedReplica = (
+    peer_fabric::ContentKey,
+    PeerId,
+    Option<crate::floor_store::ReplicaGuard>,
+);
+
 /// A command sent to the swarm worker. Each carries a oneshot the worker replies on
 /// once the corresponding swarm event arrives (or immediately, for synchronous ops).
 pub enum Command {
@@ -506,7 +512,7 @@ pub enum Command {
         reply: oneshot::Sender<Result<ProviderFanOut, QueryFail>>,
     },
     GetRecord {
-        expected: Option<(peer_fabric::ContentKey, PeerId)>,
+        expected: Option<ExpectedReplica>,
         key: kad::RecordKey,
         /// See [`Command::GetProviders::id_reply`] (TASK-154).
         id_reply: oneshot::Sender<kad::QueryId>,
@@ -1596,7 +1602,7 @@ impl SwarmHandle {
     pub(crate) async fn get_record_for(
         &self,
         key: kad::RecordKey,
-        expected: Option<(peer_fabric::ContentKey, PeerId)>,
+        expected: Option<ExpectedReplica>,
     ) -> Result<Option<Vec<u8>>, QueryFail> {
         let (reply, rx) = oneshot::channel();
         let (id_reply, id_rx) = oneshot::channel();
@@ -2054,7 +2060,7 @@ enum Pending {
         reply: oneshot::Sender<Result<ProviderFanOut, QueryFail>>,
     },
     GetRecord {
-        expected: Option<(peer_fabric::ContentKey, PeerId)>,
+        expected: Option<ExpectedReplica>,
         reply: oneshot::Sender<Result<Option<Vec<u8>>, QueryFail>>,
     },
     /// A kad peer-routing lookup awaiting its terminal `GetClosestPeers` event. `target`
@@ -3398,18 +3404,27 @@ impl Worker {
                     // Keep the original bounded query running past poisoned
                     // replicas, including a locally cached incorrect value.
                     if let Some(Pending::GetRecord {
-                        expected: Some((key, peer)),
+                        expected: Some((key, peer, guard)),
                         ..
                     }) = self.pending.get(&id)
                     {
+                        let now = crate::unix_now();
                         let Ok(assertion) = peer_fabric::decode_provider_assertion(
                             &peer_record.record.value,
                             key,
-                            crate::unix_now(),
+                            now,
                         ) else {
                             return;
                         };
-                        if crate::keys::peer_id_of_provider(assertion.provider()) != Some(*peer) {
+                        // This snapshot only filters known bad replicas. The
+                        // directory rechecks the live floor after fan-out.
+                        if crate::keys::peer_id_of_provider(assertion.provider()) != Some(*peer)
+                            || assertion.expiry()
+                                > now.saturating_add(crate::announcer::MAX_RECORD_TTL_SECS)
+                            || guard
+                                .as_ref()
+                                .is_some_and(|floor| !floor.accepts(&assertion, now))
+                        {
                             return;
                         }
                     }
@@ -3925,8 +3940,8 @@ pub const MDNS_ADMISSION_CAP: usize = 64;
 pub const MDNS_ADMISSION_WINDOW_SECS: u64 = 30;
 
 // ---------------------------------------------------------------------------------------
-/// Independent provider budgets prevent remote advertisements consuming
-/// local publication slots. Values always reside in the shared remote store.
+/// Independent budgets for provider advertisements and values keep remote
+/// traffic from consuming either half of a local publication.
 pub struct ReservedStore {
     local: PeerId,
     own: MemoryStore,
@@ -3959,19 +3974,43 @@ impl ReservedStore {
     }
 }
 impl kad::store::RecordStore for ReservedStore {
-    type RecordsIter<'a> = <MemoryStore as kad::store::RecordStore>::RecordsIter<'a>;
+    type RecordsIter<'a> = std::iter::Chain<
+        <MemoryStore as kad::store::RecordStore>::RecordsIter<'a>,
+        <MemoryStore as kad::store::RecordStore>::RecordsIter<'a>,
+    >;
     type ProvidedIter<'a> = <MemoryStore as kad::store::RecordStore>::ProvidedIter<'a>;
     fn get(&self, key: &kad::RecordKey) -> Option<std::borrow::Cow<'_, kad::Record>> {
-        self.remote.get(key)
+        self.own.get(key).or_else(|| self.remote.get(key))
     }
     fn put(&mut self, r: kad::Record) -> kad::store::Result<()> {
+        // libp2p-kad 0.49 put_record sets the local publisher before
+        // storage. record_received discards network claims of that identity.
+        if r.publisher == Some(self.local) {
+            let key = r.key.clone();
+            if self.own.records().len() >= STORE_MAX_RECORDS && self.own.get(&key).is_none() {
+                let now = Instant::now();
+                self.own.retain(|_, record| !record.is_expired(now));
+            }
+            self.own.put(r)?;
+            self.remote.remove(&key);
+            return Ok(());
+        }
+        // Never allow an older remote copy to shadow our publication or
+        // to resurface on local removal. A lapsed record releases the key.
+        if let Some(local) = self.own.get(&r.key) {
+            if !local.is_expired(Instant::now()) {
+                return Ok(());
+            }
+            self.own.remove(&r.key);
+        }
         self.remote.put(r)
     }
     fn remove(&mut self, key: &kad::RecordKey) {
-        self.remote.remove(key)
+        self.own.remove(key);
+        self.remote.remove(key);
     }
     fn records(&self) -> Self::RecordsIter<'_> {
-        self.remote.records()
+        self.own.records().chain(self.remote.records())
     }
     fn add_provider(&mut self, r: kad::ProviderRecord) -> kad::store::Result<()> {
         self.provider_store(&r.provider).add_provider(r)
@@ -4011,17 +4050,9 @@ impl kad::store::RecordStore for ReservedStore {
 //     always accepted - the store's check is `len >= max`, so the ceiling must exceed the
 //     largest legal record) yet ~32x BELOW the library's 65 KiB, so a peer cannot park 64 KiB
 //     of junk per key on us. This is the value that stops per-record amplification.
-//   * RECORD COUNT bounds total distinct value-store keys we hold. 4096 (vs the 1024 default,
-//     raised for real-network headroom) * the 2 KiB value ceiling bounds the worst-case
-//     VALUE-PAYLOAD bytes at ~8 MiB (4096 * 2 KiB). This is a bound on the record VALUES only:
-//     it EXCLUDES the record keys, the store's index maps, the separate provider+address
-//     records (see PROVIDERS-PER-KEY / PROVIDED KEYS below), and per-entry allocator overhead,
-//     so TOTAL store memory is larger than 8 MiB by those addends. Every one of those addends
-//     is ALSO independently bounded (see below), so total store memory stays hard-bounded -
-//     just not AT 8 MiB. Do not read ~8 MiB as the whole-store figure; it is the value-payload
-//     component, the most DIRECTLY attacker-controllable one (a peer sets the value bytes
-//     directly), NOT necessarily the largest component - the provider/address store's byte size
-//     is not quantified here (see the AMPLIFICATION note), so no ordering between them is claimed.
+//   * RECORD COUNT bounds each of the two value stores at 4096 records.
+//     At 2 KiB per value, payloads occupy at most 8 MiB per store, 16 MiB
+//     combined. Keys, maps, provider records and allocator overhead are extra.
 //   * PROVIDERS-PER-KEY is the DIRECT sybil-flood cap libp2p itself documents ("if the
 //     providers list is full, we ignore the new provider ... can mitigate Sybil attacks"). We
 //     pin it EXPLICITLY at the kad replication factor 20 (k) so the anti-sybil intent is a
@@ -4045,7 +4076,7 @@ impl kad::store::RecordStore for ReservedStore {
 //     answer, and Nix re-verifies every fetched byte regardless. The cap's job is only to
 //     stop a poisoning FLOOD from costing unbounded memory.
 //   * AMPLIFICATION (junk parked to inflate our memory/serve cost). `STORE_MAX_VALUE_BYTES`
-//     (per record) and `STORE_MAX_RECORDS` (count) hard-bound the value-PAYLOAD memory (~8 MiB
+//     (per record) and `STORE_MAX_RECORDS` (count) hard-bound the value-PAYLOAD memory (~16 MiB
 //     worst case - values ONLY). The provider/address store is a SEPARATE structure bounded by
 //     its OWN caps: at most `STORE_MAX_PROVIDERS_PER_KEY` * `STORE_MAX_PROVIDED_KEYS`
 //     (20 * 1024 = 20480) provider records, each itself size-limited by libp2p's internal
@@ -4075,13 +4106,13 @@ impl kad::store::RecordStore for ReservedStore {
 // "sybil/eclipse solved"; read it as "the resource cost of attempting them is bounded, and
 // integrity never depends on these bounds".
 
-/// Max distinct value-store records this node holds for OTHER peers' keys (it is k-closest
-/// to). 4096, vs the library default 1024: real-network headroom, still hard-bounded. With
-/// [`STORE_MAX_VALUE_BYTES`] this caps the worst-case VALUE-PAYLOAD memory at ~8 MiB (4096 * 2
+/// Max distinct records per store (local and remote each receive a separate budget).
+/// 4096, vs the library default 1024: real-network headroom, still hard-bounded. With
+/// [`STORE_MAX_VALUE_BYTES`] this caps each store’s VALUE-PAYLOAD memory at ~8 MiB (4096 * 2
 /// KiB) - the record values ONLY. Keys, index maps and the provider/address store are separate
 /// structures, each independently bounded by its own cap (the provider store by
 /// [`STORE_MAX_PROVIDERS_PER_KEY`] * [`STORE_MAX_PROVIDED_KEYS`] records); total store memory is
-/// larger than 8 MiB but still hard-bounded, and no per-structure byte figure is claimed here.
+/// larger than 16 MiB at capacity but still hard-bounded, and no per-structure byte figure is claimed here.
 pub const STORE_MAX_RECORDS: usize = 4096;
 
 /// Hard per-value byte ceiling for the kad value store. 2 KiB (`2 * 1024`): strictly ABOVE
@@ -5645,6 +5676,28 @@ mod tests {
         assert_eq!(saved.publisher, Some(local));
         assert_eq!(saved.value, vec![1]);
         assert_eq!(store.records().filter(|r| r.key == key).count(), 1);
+    }
+
+    #[test]
+    fn security_sec08_local_replacement_and_expiry_keep_one_visible_value() {
+        use libp2p::kad::store::RecordStore;
+        let local = PeerId::random();
+        let mut store = ReservedStore::new(local);
+        let key = kad::RecordKey::new(&[0x78; 32]);
+        let remote = kad::Record::new(key.clone(), vec![1]);
+        store.put(remote.clone()).unwrap();
+        let mut own = kad::Record::new(key.clone(), vec![2]);
+        own.publisher = Some(local);
+        store.put(own.clone()).unwrap();
+        assert_eq!(store.records().count(), 1);
+        assert_eq!(store.get(&key).unwrap().value, vec![2]);
+        store.remove(&key);
+        assert!(store.get(&key).is_none());
+        own.expires = Some(Instant::now());
+        store.put(own).unwrap();
+        store.put(remote.clone()).unwrap();
+        assert_eq!(store.records().count(), 1);
+        assert_eq!(*store.get(&key).unwrap(), remote);
     }
 
     #[test]

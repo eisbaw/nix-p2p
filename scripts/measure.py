@@ -1187,8 +1187,7 @@ def main() -> int:
     image = e2e.load_image()
     e2e.cleanup_pods()
 
-    scratch = Path(os.environ.get("TMPDIR", "/tmp")) / f"nix-p2p-measure-{os.getpid()}"
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = e2e.private_scratch("measure")
     ctx = e2e.Ctx(podman=e2e.podman(), image=image, fixtures=fixtures, scratch=scratch)
 
     if args.runs < 10:

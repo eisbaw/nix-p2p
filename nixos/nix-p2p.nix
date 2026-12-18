@@ -103,13 +103,21 @@ let
   listenerPorts = [ cfg.port ] ++ lib.optional cfg.upstreamRelay.enable cfg.upstreamRelay.port;
   upstreamLoops = lib.any (port:
     let
-      host = "(localhost[.]?|127[.][0-9.]+|[[]::1[]])";
-      matches = scheme: suffix: builtins.match
-        "${scheme}://${host}${suffix}([/?.#].*)?" (lib.toLower cfg.upstream) != null;
+      # parse_authority accepts bare local authorities. Linux also routes
+      # connects to the unspecified IPv4 address back to the local host.
+      # getaddrinfo accepts decimal integers and octal/hex IPv4 components.
+      # Require dotted notation at a listener port so a single number cannot
+      # encode any of 127/8. Preserve ordinary remote IPv4 addresses.
+      number = "([0-9]+|0x[0-9a-f]+)";
+      loopback = "(127|0+177|0x0*7f)([.]${number}){1,3}";
+      unspecified = "(0x?0*)([.]0x?0*){1,3}";
+      host = "(localhost[.]?|${number}|${loopback}|${unspecified}|[[]::1[]])";
+      matches = prefix: suffix: builtins.match
+        "${prefix}${host}${suffix}([/?.#].*)?" (lib.toLower cfg.upstream) != null;
     in
-      matches "https?" ":0*${toString port}"
-      || (port == 80 && matches "http" "")
-      || (port == 443 && matches "https" "")
+      matches "(https?://)?" ":[+]?0*${toString port}"
+      || (port == 80 && matches "(http://)?" "")
+      || (port == 443 && matches "https://" "")
   ) listenerPorts;
 in
 {

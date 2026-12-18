@@ -427,7 +427,11 @@ impl LanAliases {
             // requester leaves now, refresh still owns this verified binding.
             let mut state = self.state.lock().expect("LAN aliases poisoned");
             let mut next = state.paths.clone();
-            let victim = if !next.contains_key(&hash) && next.len() >= self.limit {
+            // Rebuilding a path can orphan its old NAR even below capacity.
+            // Retire that registration before reserving space for the new one.
+            let victim = if let Some(old) = next.get(&hash) {
+                (old.key != key).then(|| (hash.clone(), old.clone()))
+            } else if next.len() >= self.limit {
                 next.iter()
                     .min_by(|(h_a, a), (h_b, b)| {
                         (a.last_used, h_a.as_str()).cmp(&(b.last_used, h_b.as_str()))
@@ -2223,11 +2227,21 @@ pub struct LanNarinfoSource {
     pub delegate_absent: bool,
 }
 
+// A public answer can finish the HTTP request while admission is still
+// running. Bound that work independently of the HTTP connection limit.
+const MAX_BACKGROUND_LOOKUPS: usize = 64;
+
 fn spawn_lan_lookup(
     limit: Duration,
     lookup: impl std::future::Future<Output = Option<Vec<u8>>> + Send + 'static,
-) -> tokio::task::JoinHandle<Option<Vec<u8>>> {
-    tokio::spawn(async move { tokio::time::timeout(limit, lookup).await.ok().flatten() })
+) -> Option<tokio::task::JoinHandle<Option<Vec<u8>>>> {
+    static SLOTS: tokio::sync::Semaphore =
+        tokio::sync::Semaphore::const_new(MAX_BACKGROUND_LOOKUPS);
+    let permit = SLOTS.try_acquire().ok()?;
+    Some(tokio::spawn(async move {
+        let _permit = permit;
+        tokio::time::timeout(limit, lookup).await.ok().flatten()
+    }))
 }
 
 impl LanNarinfoSource {
@@ -2475,7 +2489,9 @@ impl NarinfoSource for LanNarinfoSource {
         let wanted = hash.clone();
         let task = spawn_lan_lookup(limit, async move { me.lookup(&wanted, candidates).await });
         // Dropping this future drops the JoinHandle, which detaches (does not abort) the task.
-        let lan = async move { task.await.ok().flatten() };
+        // Saturation is a LAN miss. The ordinary known-custom branch still
+        // suppresses the upstream request, including when no task was started.
+        let lan = async move { task?.await.ok().flatten() };
         // On a fast local LAN (srtt <= 5 ms) when Nix's own upstream substituter is
         // configured beside this daemon (`delegate_absent`), a public path whose peer
         // already admitted it answers in 1-5 ms. If the peer has not admitted it yet
@@ -3829,28 +3845,29 @@ mod tests {
     async fn security_sec41_detached_lookups_have_a_shared_limit() {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut admitted = 0;
         for id in 0..128 {
             let gate = gate.clone();
             let tx = tx.clone();
-            drop(spawn_lan_lookup(Duration::from_secs(20), async move {
+            let task = spawn_lan_lookup(Duration::from_secs(20), async move {
                 tx.send(id).unwrap();
                 let _permit = gate.acquire().await.unwrap();
                 None
-            }));
+            });
+            admitted += usize::from(task.is_some());
+            drop(task);
         }
         drop(tx);
-        // The first wave must do work, but detached callers must not
-        // bypass admission. Release only after tasks have been scheduled.
-        assert!(rx.recv().await.is_some());
-        for _ in 0..128 {
-            tokio::task::yield_now().await;
+        assert_eq!(admitted, MAX_BACKGROUND_LOOKUPS);
+        for _ in 0..admitted {
+            assert!(rx.recv().await.is_some());
         }
-        let active = rx.len() + 1;
+        assert!(spawn_lan_lookup(Duration::from_secs(1), async { None }).is_none());
         gate.add_permits(128);
         while rx.recv().await.is_some() {}
-        assert!(active <= 64, "{active} lookups survived their callers");
         assert_eq!(
             spawn_lan_lookup(Duration::from_secs(1), async { Some(vec![1]) })
+                .expect("slot released on completion")
                 .await
                 .unwrap(),
             Some(vec![1])

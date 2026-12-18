@@ -1,9 +1,10 @@
 ---
 id: TASK-462
 title: SEC-43 Use private scratch roots for the container harness
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-18T00:49:00Z'
+updated_date: '2026-12-18T02:38:00Z'
 labels:
   - security
   - review-followup
@@ -19,6 +20,12 @@ Static review at 77d9387. Re-confirm against current HEAD before fixing. scripts
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-confirm SEC-43 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #1 Re-confirm SEC-43 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Use a disposable TMPDIR with a precreated directory and sentinel symlink. Verify fresh private roots and unchanged sentinel without running containers.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD 33e9f7a before fixing. GitLab 1349 job 22032 observed redirected chmod of the disposable 0700 sentinel via the planted allowlist symlink. Confirmed five PID roots are reused with exist_ok.
+<!-- SECTION:NOTES:END -->
