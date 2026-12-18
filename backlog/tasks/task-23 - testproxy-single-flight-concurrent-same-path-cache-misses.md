@@ -1,11 +1,11 @@
 ---
 id: TASK-23
 title: 'testproxy: single-flight concurrent same-path cache misses'
-status: In Progress
+status: Done
 assignee:
   - '@claude'
 created_date: 2026-08-08 07:31
-updated_date: '2026-12-18T10:08:00Z'
+updated_date: '2026-12-18T11:24:00Z'
 labels:
   - testproxy
   - follow-up
@@ -24,7 +24,7 @@ task-2's cache is integrity-safe under concurrency (atomic tmp+rename; every rea
 <!-- AC:BEGIN -->
 - [x] #1 concurrent misses for one cold path cause exactly one upstream fetch
 - [x] #2 Re-confirm PERF-43 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #3 If confirmed, fix with a failing regression first. Gate a successful metadata origin, count one upstream request, verify failure cleanup, per-client faults and independent paths.
+- [x] #3 If confirmed, fix with a failing regression first. Gate a successful metadata origin, count one upstream request, verify failure cleanup, per-client faults and independent paths.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -41,4 +41,6 @@ DONE (LIGHT scoped gate). Commit bbd5083. Per-path single-flight coalescer: exac
 PERF-43 review at 886d6b8. Coalesce identical cold metadata misses in testproxy. Only cold NAR requests currently share work. Concurrent identical metadata requests each fetch and write a separate copy.
 
 Reconfirmed at HEAD 8f07c18 before fixing. The metadata miss path calls upstream_get without a single-flight lease. The gated test overlaps eight cold requests each for two distinct metadata paths.
+
+GitLab pipeline 1402 at c801f07 passed all 115 scheduled jobs including cargo-test 28130, listeners 28131 and routing VM 28214. Regression reproduced in 27359. Concurrent metadata for two paths uses one upstream fetch per path and keeps independent faults and retries.
 <!-- SECTION:NOTES:END -->
