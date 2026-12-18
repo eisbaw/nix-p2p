@@ -2841,6 +2841,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn security_sec60_only_a_valid_fitting_certificate_can_replace_an_unsigned_peer() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let total = 8 * MAX_HOLDINGS_PEERS;
+        let receiver = PeerHoldings::with_ceilings(16, total);
+        let signed: Vec<_> = (1..MAX_HOLDINGS_PEERS).map(|_| PeerId::random()).collect();
+        for &peer in &signed {
+            assert_eq!(receiver.apply_inner(peer, full_with(vec![1]), true), 1);
+        }
+        let keyless = PeerId::random();
+        assert_eq!(receiver.apply(keyless, full_with(vec![2])), 1);
+        let producer = PeerId::random();
+        let signer = SigningKey::from_bytes(&[54; 32]);
+        let trusted = [signer.verifying_key().to_bytes()];
+        let mut proof = [0; 96];
+        proof[..32].copy_from_slice(&trusted[0]);
+        proof[32..].copy_from_slice(
+            &signer
+                .sign(&holdings_certificate_message(producer))
+                .to_bytes(),
+        );
+        let mut forged = proof;
+        forged[95] ^= 1;
+        // Even the wire path, which treats bad certificates as ordinary
+        // unsigned hints, cannot dislodge a peer with a bogus proof.
+        assert_eq!(
+            receiver.apply_inner(
+                producer,
+                full_with(vec![3]),
+                certified(producer, &forged, &trusted)
+            ),
+            0
+        );
+        assert_eq!(
+            receiver.apply_certified(producer, full_with(vec![3]), &proof, &[]),
+            0
+        );
+        // Fits per peer, but even replacing the unsigned peer cannot make
+        // enough aggregate room. Rejection must preserve the whole table.
+        assert_eq!(
+            receiver.apply_certified(producer, full_with(vec![3, 4]), &proof, &trusted),
+            0
+        );
+        assert_eq!(receiver.generation(&keyless), Some(1));
+        assert_eq!(receiver.generation(&producer), None);
+        assert_eq!(receiver.footprint(), (MAX_HOLDINGS_PEERS, total));
+
+        assert_eq!(
+            receiver.apply_certified(producer, full_with(vec![3]), &proof, &trusted),
+            1
+        );
+        assert_eq!(receiver.generation(&keyless), None);
+        assert_eq!(
+            receiver.apply_inner(PeerId::random(), full_with(vec![5]), true),
+            0
+        );
+        assert_eq!(receiver.generation(&producer), Some(1));
+        for peer in signed {
+            assert_eq!(receiver.generation(&peer), Some(1));
+        }
+        assert_eq!(receiver.footprint(), (MAX_HOLDINGS_PEERS, total));
+    }
+
     /// Count of exact 8-byte fingerprints guaranteed to exceed
     /// [`MAX_HOLDINGS_BYTES_PER_PEER`] while staying well under [`MAX_HOLDINGS_MESSAGE`].
     const OVER_PEER_CEILING_ITEMS: u64 = (MAX_HOLDINGS_BYTES_PER_PEER / 8 + 10_000) as u64;

@@ -5182,6 +5182,15 @@ mod tests {
 
     #[tokio::test]
     async fn security_sec11_keyless_copy_must_not_disclose_a_custom_hash() {
+        check_keyless_privacy(0).await;
+    }
+
+    #[tokio::test]
+    async fn security_sec60_unsigned_peers_cannot_crowd_out_private_classification() {
+        check_keyless_privacy(fabric_libp2p::holdings::MAX_HOLDINGS_PEERS).await;
+    }
+
+    async fn check_keyless_privacy(unsigned_first: usize) {
         use fabric_libp2p::holdings::{
             HoldingsEncoding, HoldingsPublisher, HoldingsSource, PeerHoldings, store_fingerprint,
         };
@@ -5206,17 +5215,20 @@ mod tests {
         let proof = signer.holdings_certificate(producer);
         let keys = [signer.key.verifying_key().to_bytes()];
         let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(copy.clone());
+        for _ in 0..unsigned_first {
+            assert_ne!(consumer.apply(PeerId::random(), publisher.full()), 0);
+        }
         publisher.update(original);
         assert_eq!(
             consumer.apply_certified(PeerId::random(), publisher.full(), &proof, &keys),
             0
         );
-        assert_ne!(
-            consumer.apply_certified(producer, publisher.full(), &proof, &keys),
-            0
-        );
-        publisher.update(copy);
-        assert_ne!(consumer.apply(PeerId::random(), publisher.full()), 0);
+        let ack = consumer.apply_certified(producer, publisher.full(), &proof, &keys);
+        if unsigned_first == 0 {
+            publisher.update(copy);
+            assert_ne!(consumer.apply(PeerId::random(), publisher.full()), 0);
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream =
             daemon_core::UpstreamHttp::new(&format!("http://{}", listener.local_addr().unwrap()))
@@ -5249,6 +5261,10 @@ mod tests {
         assert!(
             !asked.get(),
             "origin polled for private hash after keyless copy"
+        );
+        assert_ne!(
+            ack, 0,
+            "producer must be admitted even after unsigned pushes"
         );
     }
 

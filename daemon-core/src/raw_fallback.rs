@@ -2426,6 +2426,106 @@ mod tests {
         );
     }
 
+    fn zstd_feed(raw: &[u8]) -> (UpstreamRawNar, Arc<FeedingFile>) {
+        let files = Arc::new(FeedingFile {
+            token: "f.nar.zst".into(),
+            body: Mutex::new(None),
+        });
+        let upstream = UpstreamRawNar::new(
+            Arc::new(Narinfos {
+                body: Some(upstream_narinfo(raw, "nar/f.nar.zst", "zstd")),
+                asked: Mutex::new(Vec::new()),
+            }),
+            files.clone(),
+            catalog_for(raw),
+            Arc::new(Peer::Fails),
+        );
+        (upstream, files)
+    }
+
+    #[tokio::test]
+    async fn security_sec58_empty_zstd_frames_cannot_pin_decoders() {
+        let raw = nar();
+        let (upstream, files) = zstd_feed(&raw);
+        let key = raw_key_for(&raw);
+        let size = Some(SignedNarSize::from_verified_narinfo(raw.len() as u64));
+        let empty = Bytes::from(zstd_of(&[]));
+        assert!(!empty.is_empty());
+        let mut streams = Vec::new();
+        for _ in 0..MAX_RAW_DECODERS {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+            *files.body.lock().unwrap() = Some(rx);
+            let response = upstream.resolve(&key, size).await.unwrap();
+            assert_eq!(response.status, 200);
+            let frame = empty.clone();
+            let producer = tokio::spawn(async move {
+                let mut sent = 0;
+                while tx.send(Ok(frame.clone())).await.is_ok() {
+                    sent += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                sent
+            });
+            streams.push((response, producer));
+        }
+        assert_eq!(upstream.decoders.available_permits(), 0);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (response, producer) in streams {
+                body_of(response).await.expect_err("decoded no NAR");
+                assert!(producer.await.unwrap() > CHANNEL_DEPTH);
+            }
+            let available = upstream
+                .decoders
+                .clone()
+                .acquire_many_owned(MAX_RAW_DECODERS as u32)
+                .await
+                .unwrap();
+            drop(available);
+        })
+        .await
+        .expect("empty zstd frames kept raw decoders busy without output");
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Ok(Bytes::from(zstd_of(&raw)))).await.unwrap();
+        drop(tx);
+        *files.body.lock().unwrap() = Some(rx);
+        let response = upstream.resolve(&key, size).await.unwrap();
+        assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn security_sec58_continuation_skipped_bytes_are_progress() {
+        let raw = nar();
+        let (upstream, files) = zstd_feed(&raw);
+        let skip = 160_000;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        *files.body.lock().unwrap() = Some(rx);
+        let response = upstream
+            .open(
+                &raw_key_for(&raw),
+                nar_hash(&raw),
+                SignedNarSize::from_verified_narinfo(raw.len() as u64),
+                skip as u64,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let feed = async {
+            for frame in raw.chunks(16_000) {
+                tx.send(Ok(Bytes::from(zstd_of(frame)))).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            drop(tx);
+        };
+        let (body, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(body_of(response), feed)
+        })
+        .await
+        .expect("continuation hung");
+        assert_eq!(body.unwrap(), raw[skip..]);
+    }
+
     #[tokio::test]
     async fn security_sec40_disconnect_drops_pending_continuation_after_headers() {
         let raw = nar();

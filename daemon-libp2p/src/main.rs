@@ -3339,6 +3339,87 @@ async fn wait_for_shutdown() -> Result<&'static str, String> {
 }
 
 #[cfg(test)]
+mod admin_query_tests {
+    use super::{METRICS_PATH, STATUS_PATH, admin_get};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{sleep, timeout};
+
+    async fn exchange(path: &str, reply: impl AsyncFnOnce(TcpStream)) -> Result<String, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let serve = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line, format!("GET {path} HTTP/1.0\r\n"));
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut socket = reader.into_inner();
+            socket.write_all(b"HTTP/1.0 200 OK\r\n\r\n").await.unwrap();
+            reply(socket).await;
+            std::future::pending::<()>().await;
+        };
+        // Drop the fixture together with the query, even on the failing path.
+        tokio::select! {
+            response = admin_get(&addr, path) => response,
+            () = serve => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn security_sec59_status_and_metrics_accept_complete_responses() {
+        for path in [STATUS_PATH, METRICS_PATH] {
+            let answer = exchange(path, async |mut socket| {
+                socket.write_all(b"ready 1\n").await.unwrap();
+                socket.shutdown().await.unwrap();
+            });
+            assert_eq!(
+                timeout(Duration::from_secs(8), answer)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "ready 1\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn security_sec59_oversized_response_is_rejected_before_eof() {
+        let answer = exchange(METRICS_PATH, async |mut socket| {
+            let _ = socket.write_all(&vec![b'x'; 1024 * 1024 + 1]).await;
+            std::future::pending::<()>().await;
+        });
+        let error = timeout(Duration::from_secs(8), answer)
+            .await
+            .expect("oversized admin reply waited for EOF")
+            .unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn security_sec59_dripping_response_cannot_extend_query_deadline() {
+        let answer = exchange(STATUS_PATH, async |mut socket| {
+            while socket.write_all(b".").await.is_ok() {
+                sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let error = timeout(Duration::from_secs(8), answer)
+            .await
+            .expect("ongoing input extended the query deadline")
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+    }
+}
+
+#[cfg(test)]
 mod bootstrap_guard_tests {
     //! TASK-102 LAN-isolation guard bite (fix cycle #2): the shipped provider modes must REFUSE
     //! announcing whenever the node can reach ANY public substrate without a configured allowlist -
