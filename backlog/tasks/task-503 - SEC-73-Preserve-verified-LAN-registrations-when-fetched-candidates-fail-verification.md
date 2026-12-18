@@ -6,7 +6,7 @@ title: >-
 status: In Progress
 assignee: []
 created_date: '2026-12-18T12:37:00Z'
-updated_date: '2026-12-18T12:38:00Z'
+updated_date: '2026-12-18T12:50:00Z'
 labels:
   - security
 dependencies: []
@@ -29,4 +29,6 @@ LAN eligible_provisions registers an unverified path before verifying bytes. Fai
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at 44c8f7d in eligible_provisions registering LAN supply before verification.
+
+Red at e504a1e in GitLab cargo-test job 28782. All 64 invalid keys were retained, mismatched backing displaced the verified path, and oversized supply became visible.
 <!-- SECTION:NOTES:END -->

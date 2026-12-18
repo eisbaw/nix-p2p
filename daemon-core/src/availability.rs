@@ -1503,9 +1503,31 @@ impl AvailabilityIndex {
         expected_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<DerivedNar, AvailabilityError> {
+        let derived = self.verify_candidate_up_to(key, store_path, expected_size, cancellation)?;
+        if derived.nar_size_uncompressed_nar != expected_size {
+            return Err(
+                DumpError("candidate registration NAR size differs from metadata".into()).into(),
+            );
+        }
+        Ok(derived)
+    }
+
+    /// Verify a local candidate when only a serve ceiling is known. The size
+    /// and digest come from the same dump. No index or supply entry changes
+    /// until the caller accepts the result via [`Self::register_verified`].
+    pub fn verify_candidate_up_to(
+        &self,
+        key: NarHashKey,
+        store_path: &StorePath,
+        max_size: u64,
+        cancellation: &dyn CancellationCheck,
+    ) -> Result<DerivedNar, AvailabilityError> {
         let raw = self.dumper.dump(store_path, cancellation)?;
         if cancellation.is_cancelled() {
             return Err(DumpError("candidate registration cancelled".into()).into());
+        }
+        if raw.len() as u64 > max_size {
+            return Err(DumpError("candidate registration NAR exceeds size limit".into()).into());
         }
         let computed = NarHashKey::from_raw_nar(&raw);
         if computed != key {
@@ -1515,11 +1537,6 @@ impl AvailabilityIndex {
                 store_path: store_path.clone(),
             }
             .into());
-        }
-        if raw.len() as u64 != expected_size {
-            return Err(
-                DumpError("candidate registration NAR size differs from metadata".into()).into(),
-            );
         }
         Ok(DerivedNar {
             blake3: Blake3Digest::from_raw_nar(&raw),
@@ -2613,6 +2630,62 @@ mod tests {
             bytes
         );
         assert_eq!(store.load().unwrap()[0].store_path.as_path(), original.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_verification_stops_oversized_dump_at_the_producer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The size query always reports a fitting NAR. Only a successful write
+        // of the entire dump marks the fixture complete. Four MiB exceeds pipe
+        // capacity but keeps even a broken, unbounded implementation cheap.
+        let script = TempFile::new("candidate-dump");
+        std::fs::write(
+            &script.0,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = --query ]; then echo 4096; exit 0; fi
+[ "$1" = --dump ]
+count=$(cat "$2")
+echo started > "$2"
+head -c "$count" /dev/zero
+echo complete > "$2"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let index = AvailabilityIndex::open(
+            node(),
+            Arc::new(CommandNarDumper::with_program(script.0.clone())),
+            Arc::new(NullStore),
+            Arc::new(NullAnnounce),
+        )
+        .unwrap();
+        let bytes = [0; 4096];
+        let key = NarHashKey::from_raw_nar(&bytes);
+        let verify = |file: &TempFile, count: usize| {
+            std::fs::write(&file.0, count.to_string()).unwrap();
+            index.verify_candidate_up_to(
+                key,
+                &StorePath::new(file.0.clone()),
+                bytes.len() as u64,
+                &NeverCancelled,
+            )
+        };
+        let exact = TempFile::new("candidate-exact");
+        let derived = verify(&exact, bytes.len()).unwrap();
+        assert_eq!(derived.nar_size_uncompressed_nar, bytes.len() as u64);
+        assert_eq!(derived.blake3, Blake3Digest::from_raw_nar(&bytes));
+        assert_eq!(std::fs::read_to_string(&exact.0).unwrap(), "complete\n");
+
+        let oversized = TempFile::new("candidate-oversized");
+        assert!(verify(&oversized, 4 * 1024 * 1024).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&oversized.0).unwrap(),
+            "started\n",
+            "verification let the producer finish writing the oversized NAR"
+        );
     }
 
     #[test]

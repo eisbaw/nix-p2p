@@ -647,7 +647,7 @@ async fn verified_nar_stream_with_pools(
 /// the 1-byte `accept` codec bitmask (which codecs the fetcher can DECODE - raw is mandatory,
 /// TASK-99), flushed. Deliberately does NOT close the write half - the open write half is the
 /// requester's "still interested" signal the server watches, so closing it early would look
-/// like an abandoned request (see [`serve_stream`]).
+/// like an abandoned request (see [`serve_stream_with_permit`]).
 pub(crate) async fn write_request<W>(
     writer: &mut W,
     content: &Blake3Digest,
@@ -1813,11 +1813,23 @@ fn dump_store_path_nar(path: &std::path::Path, declared_size: u64) -> io::Result
     peer_fabric::nar_dump::dump(path, declared_size)
 }
 
+pub(crate) async fn serve_stream_with_permit<S>(
+    stream: S,
+    gate: Arc<ServeGate>,
+    peer: PeerId,
+    permit: Option<Arc<ServeCountPermit>>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    serve_stream_with_process_pools(stream, gate, peer, &BAO_WORKER_POOLS, permit).await;
+}
+
+#[cfg(test)]
 pub(crate) async fn serve_stream<S>(stream: S, gate: Arc<ServeGate>, peer: PeerId)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    serve_stream_with_process_pools(stream, gate, peer, &BAO_WORKER_POOLS).await;
+    serve_stream_with_permit(stream, gate, peer, None).await;
 }
 
 /// Test seam for overriding the Bao pools consulted by process-backed pass 1/pass 2 serving.
@@ -1829,6 +1841,7 @@ async fn serve_stream_with_process_pools<S>(
     gate: Arc<ServeGate>,
     peer: PeerId,
     pools: &BaoWorkerPools,
+    permit: Option<Arc<ServeCountPermit>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1881,7 +1894,10 @@ async fn serve_stream_with_process_pools<S>(
     // synchronously at admit, so dropping this task at ANY point after admit - including a
     // drop before the first poll - releases the reserve exactly once (`None` for a non-admit,
     // which reserved nothing).
-    let admitted = match gate.admit(&content) {
+    let Some(admission) = gate.admit_before(content, deadline_at, permit).await else {
+        return;
+    };
+    let admitted = match admission {
         Serve::Now {
             response,
             reservation,
@@ -2594,6 +2610,11 @@ impl NarSupplyPlan {
 /// `iter` / `len`. Implemented by a real node over its availability catalog (TASK-158);
 /// [`MemoryNarSupplier`] is the in-memory test double.
 pub trait Libp2pNarSupplier: Send + Sync {
+    /// Only in-memory suppliers can guarantee a nonblocking plan lookup.
+    fn plan_may_block(&self) -> bool {
+        true
+    }
+
     /// Plan the supply of `content`; `None` iff this node cannot produce it.
     fn plan(&self, content: &Blake3Digest) -> Option<NarSupplyPlan>;
 }
@@ -2639,6 +2660,10 @@ impl MemoryNarSupplier {
 }
 
 impl Libp2pNarSupplier for MemoryNarSupplier {
+    fn plan_may_block(&self) -> bool {
+        false
+    }
+
     fn plan(&self, content: &Blake3Digest) -> Option<NarSupplyPlan> {
         let bytes = self.nars.get(content)?;
         let declared_size = self
@@ -2813,6 +2838,10 @@ impl UnionNarSupplier {
 }
 
 impl Libp2pNarSupplier for UnionNarSupplier {
+    fn plan_may_block(&self) -> bool {
+        self.0.iter().any(|leg| leg.plan_may_block())
+    }
+
     fn plan(&self, content: &Blake3Digest) -> Option<NarSupplyPlan> {
         self.0.iter().find_map(|supplier| supplier.plan(content))
     }
@@ -3136,7 +3165,7 @@ impl ServeGate {
     }
 
     /// The node-wide upload shaper this gate was wired with, if any. Threaded into the response
-    /// writer ([`serve_stream`]) so the ACTUAL compressed-wire octets are charged as they are
+    /// writer ([`serve_stream_with_permit`]) so the ACTUAL compressed-wire octets are charged as they are
     /// written, independent of the admission decline check.
     pub(crate) fn upload_shaper(&self) -> Option<Arc<dyn ServeUploadShaper>> {
         self.upload_shaper.clone()
@@ -3161,7 +3190,7 @@ impl ServeGate {
         self
     }
 
-    /// The serve-side link-compression policy, read by [`serve_stream`] to negotiate the
+    /// The serve-side link-compression policy, read by [`serve_stream_with_permit`] to negotiate the
     /// per-request codec against the fetcher's `accept` bitmask.
     pub(crate) fn codec_policy(&self) -> ServeCodecPolicy {
         self.codec_policy
@@ -3400,7 +3429,42 @@ impl ServeGate {
         response
     }
 
-    /// Admit one inbound request on the swarm poll loop, deciding WHERE its bytes are
+    /// Catalog probes can stat a slow store mount. A timed-out or cancelled
+    /// request aborts queued work, but an already-running syscall still owns
+    /// its slot until it exits, even across a gate replacement.
+    async fn admit_before(
+        self: &Arc<Self>,
+        content: Blake3Digest,
+        deadline: tokio::time::Instant,
+        permit: Option<Arc<ServeCountPermit>>,
+    ) -> Option<Serve> {
+        if !self.supplier.plan_may_block() {
+            return Some(self.admit(&content));
+        }
+        // Embedders without a profile ceiling still need bounded blocking work.
+        static UNPROFILED: Semaphore = Semaphore::const_new(BAO_SERVE_WORKER_MAX_CONCURRENT);
+        let fallback = if permit.is_none() {
+            Some(UNPROFILED.try_acquire().ok()?)
+        } else {
+            None
+        };
+        let gate = Arc::clone(self);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let _worker =
+            crate::swarm::abort::AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+                let _slot = (permit, fallback);
+                if !send.is_closed() && tokio::time::Instant::now() < deadline {
+                    let _ = send.send(gate.admit(&content));
+                }
+            }));
+        let result = tokio::time::timeout_at(deadline, receive)
+            .await
+            .ok()?
+            .ok()?;
+        (tokio::time::Instant::now() < deadline).then_some(result)
+    }
+
+    /// Admit one inbound request, deciding WHERE its bytes are
     /// produced (TASK-193). A [`NarSource::Memory`] is produced inline on the spot
     /// ([`Serve::Now`]); a [`NarSource::Process`] (store-dump / raw-NAR helper) is admitted
     /// and its reservation HELD for OFF-loop supervised production ([`Serve::OffLoop`]); a
@@ -3505,7 +3569,7 @@ impl ServeGate {
 
     /// The serve exchange deadline (`ServeBudget::max_serve_duration`): bounds both process
     /// passes AND the serve-side request read / response
-    /// write ([`serve_stream`]), so no phase of an inbound serve can hang unbounded.
+    /// write ([`serve_stream_with_permit`]), so no phase of an inbound serve can hang unbounded.
     pub(crate) fn max_serve_duration(&self) -> Duration {
         self.budget.max_serve_duration
     }
@@ -3516,7 +3580,7 @@ impl ServeGate {
 pub(crate) enum Serve {
     /// Answer NOW (on the per-stream serve task): either a non-admit (NotHeld / Declined,
     /// `reservation: None` - nothing was reserved) or an inline Memory NAR produced on the
-    /// spot (`reservation: Some`, the in-flight reserve that [`serve_stream`] must hold
+    /// spot (`reservation: Some`, the in-flight reserve that [`serve_stream_with_permit`] must hold
     /// THROUGH the response write so the ceiling bounds concurrent Memory serve writes exactly
     /// as it bounds Process ones - a never-reading consumer must not park a reservation-free
     /// blocked write).
@@ -4228,6 +4292,27 @@ mod tests {
     }
 
     #[test]
+    fn perf48_memory_only_admission_stays_inline_without_a_runtime() {
+        use futures::FutureExt;
+
+        let body = b"resident".to_vec();
+        let content = Blake3Digest::from_raw_nar(&body);
+        let supplier = Arc::new(MemoryNarSupplier::new([body]));
+        let union = Arc::new(UnionNarSupplier::new(vec![supplier.clone()]));
+        for gate in [memory_gate(supplier), memory_gate(union)] {
+            let gate = Arc::new(gate);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            assert!(matches!(
+                gate.admit_before(content, deadline, None).now_or_never(),
+                Some(Some(Serve::Now {
+                    response: NarResponse::Nar(_),
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[test]
     fn stopped_gate_refuses_admission() {
         let nar = b"held after stop".to_vec();
         let content = Blake3Digest::from_raw_nar(&nar);
@@ -4603,8 +4688,14 @@ mod tests {
         let task_gate = Arc::clone(&gate);
         let task_pools = Arc::clone(&pools);
         let serve = tokio::spawn(async move {
-            serve_stream_with_process_pools(mock, task_gate, test_peer(), task_pools.as_ref())
-                .await;
+            serve_stream_with_process_pools(
+                mock,
+                task_gate,
+                test_peer(),
+                task_pools.as_ref(),
+                None,
+            )
+            .await;
         });
 
         tokio::time::timeout(Duration::from_secs(1), async {

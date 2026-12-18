@@ -2703,10 +2703,9 @@ fn validate_store_path(store_path: &str, store_dir: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// The pure AC#3 core: STRUCTURALLY validate `store_path` (FIX 3a), register `key -> store_path`
-/// in `index` and VERIFY it is servable (TASK-56 `sha256(--dump)==NarHash`, quarantine on
-/// mismatch), enforce the per-NAR serve-size guard, and - for a PUBLIC door - approve it against
-/// the allowlist before registration (a hold publishes to the live supplier). Returns the verified
+/// The pure AC#3 core: structurally validate `store_path`, verify the dump's NarHash and
+/// serve-size bound, and require allowlist approval for a public door before registration.
+/// A refused candidate must leave the existing holdings and supplier intact. Returns the verified
 /// provisions ready to announce, or a typed refusal. This is where "never announce what you cannot
 /// serve" is enforced independently of the announcer's own TASK-231 re-check; removing the allowlist
 /// approval (the mutation the eligibility bite catches) lets an unallowlisted fetched path become a
@@ -2735,12 +2734,24 @@ fn eligible_provisions(
                 .verify_and_register(*key, path, claim.nar_size(), &NoVerificationCancellation)
                 .map_err(|e| format!("verifying public supply: {e}"))?;
         }
-        AnnounceAfterFetchDoor::Lan(_) => index.register(*key, path).map_err(|e| {
-            format!("registering fetched store path {store_path:?} under {key}: {e}")
-        })?,
+        AnnounceAfterFetchDoor::Lan(_) => {
+            // A plain registration would advertise the key to LAN holdings
+            // and retire any previous backing even if the dump later failed.
+            let derived = index
+                .verify_candidate_up_to(
+                    *key,
+                    &path,
+                    serve_budget.max_nar_bytes_uncompressed_nar,
+                    &NoVerificationCancellation,
+                )
+                .map_err(|e| format!("verifying LAN supply: {e}"))?;
+            index
+                .register_verified(*key, path, derived)
+                .map_err(|e| format!("registering verified LAN supply: {e}"))?;
+        }
     }
-    // verify_store_provisions runs the index's TASK-56 dump+sha256==NarHash gate and refuses (Err)
-    // an Absent/quarantined/undumpable path - so index-coverage == provider-coverage.
+    // Both arms cached the verified derivation. The hold rechecks materialisation
+    // and publishes the reverse-map entry without a second dump.
     let provisions = verify_store_provisions(index, std::slice::from_ref(key))?;
     // Size guard: never announce a NAR the serve gate would then decline (TooLarge).
     for provision in &provisions {
@@ -6475,6 +6486,32 @@ mod announce_after_fetch_tests {
         assert!(result.is_err());
         assert_eq!(backing, Some(original));
         assert_eq!(index.registration_revision(), before);
+    }
+
+    #[test]
+    fn security_sec73_lan_registration_at_size_limit_dumps_once() {
+        let (_, key, dir, path) = verified_index();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut budget = big_serve_budget();
+        budget.max_nar_bytes_uncompressed_nar = bytes.len() as u64;
+        let dumper = Arc::new(daemon_core::MemoryNarDumper::new(bytes));
+        let index = AvailabilityIndex::open(
+            NodeId::from_bytes([0; 32]),
+            dumper.clone(),
+            Arc::new(NullStore),
+            Arc::new(NullAnnounce),
+        )
+        .unwrap();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let provisions = eligible_provisions(&index, &budget, &door, &dir, &key, &path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert_eq!(
+            provisions[0].declared_size(),
+            budget.max_nar_bytes_uncompressed_nar
+        );
+        assert_eq!(dumper.calls(), 1);
     }
 
     #[test]

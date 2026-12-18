@@ -432,6 +432,7 @@ impl FailureLatch {
 struct OwnedProcessGroup {
     child: Child,
     pgid: Pid,
+    kill_sent: bool,
     direct_status: Option<ExitStatus>,
     descendants_reaped: bool,
 }
@@ -442,6 +443,7 @@ impl OwnedProcessGroup {
         Self {
             child,
             pgid,
+            kill_sent: false,
             direct_status: None,
             descendants_reaped: false,
         }
@@ -451,56 +453,54 @@ impl OwnedProcessGroup {
         self.direct_status.is_some() && self.descendants_reaped
     }
 
-    /// Kill the exact process group, reap the direct child through its `Child`
-    /// handle, then reap adopted same-PGID descendants to `ECHILD`.
-    ///
+    /// The leader pins the PGID even as a zombie. Observe its exit without
+    /// consuming the status, signal the group while the leader still pins it,
+    /// then reap. Cancellation and overflow may start this sequence earlier.
+    /// A buffered stdout tail can outlive the entire group, so even a forced
+    /// poll must never signal after the leader has been reaped.
+    fn poll_retirement(&mut self, force: bool) -> Result<(), ProcessJobError> {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+
+        if self.direct_status.is_none() {
+            if !self.kill_sent {
+                let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+                let exited = loop {
+                    match waitid(WaitId::Pid(self.pgid), flags) {
+                        Ok(status) => break status.is_some(),
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(error) => {
+                            return Err(ProcessJobError::operational(format!(
+                                "observing supervised group leader: {error}"
+                            )));
+                        }
+                    }
+                };
+                if !exited && !force {
+                    return Ok(());
+                }
+                kill_group(self.pgid)?;
+                self.kill_sent = true;
+            }
+            self.direct_status = self.child.try_wait().map_err(|error| {
+                ProcessJobError::operational(format!("waiting direct child: {error}"))
+            })?;
+        }
+        if self.direct_status.is_some() && !self.descendants_reaped {
+            self.descendants_reaped = reap_descendants_once(self.pgid)?;
+        }
+        Ok(())
+    }
+
     /// Errors are latched and returned only after child-free completion. A
     /// persistent kernel failure (including an unkillable D-state task) keeps
     /// this sole owner blocked here instead of falsely publishing completion.
     fn kill_and_reap(&mut self, label: &str) -> Result<(), ProcessJobError> {
         let mut failures = FailureLatch::default();
-        let mut kill_error_recorded = false;
-        let mut direct_wait_error_recorded = false;
-        let mut descendant_wait_error_recorded = false;
-
-        while self.direct_status.is_none() {
-            if let Err(error) = kill_group(self.pgid)
-                && !kill_error_recorded
-            {
+        while !self.is_child_free() {
+            if let Err(error) = self.poll_retirement(true) {
                 failures.record(error.to_string());
-                kill_error_recorded = true;
             }
-            match self.child.try_wait() {
-                Ok(Some(status)) => self.direct_status = Some(status),
-                Ok(None) => {}
-                Err(error) if !direct_wait_error_recorded => {
-                    failures.record(format!("waiting direct child during cleanup: {error}"));
-                    direct_wait_error_recorded = true;
-                }
-                Err(_) => {}
-            }
-            if self.direct_status.is_none() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-
-        while !self.descendants_reaped {
-            if let Err(error) = kill_group(self.pgid)
-                && !kill_error_recorded
-            {
-                failures.record(error.to_string());
-                kill_error_recorded = true;
-            }
-            match reap_descendants_once(self.pgid) {
-                Ok(true) => self.descendants_reaped = true,
-                Ok(false) => {}
-                Err(error) if !descendant_wait_error_recorded => {
-                    failures.record(error.to_string());
-                    descendant_wait_error_recorded = true;
-                }
-                Err(_) => {}
-            }
-            if !self.descendants_reaped {
+            if !self.is_child_free() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -853,7 +853,6 @@ fn supervise_owned_process_group(
     stdout_mode: StdoutMode,
     owned: &mut OwnedProcessGroup,
 ) -> Result<ProcessJobOutput, ProcessJobError> {
-    let pgid = owned.pgid;
     #[cfg(test)]
     maybe_park_after_spawn(&control.label);
     let mut failures = FailureLatch::default();
@@ -894,7 +893,6 @@ fn supervise_owned_process_group(
     // Reused across every WouldBlock poll. A fresh allocation is needed only
     // when an actual chunk transfers ownership into the bounded channel.
     let mut stdout_scratch = stdout_sender.as_ref().map(|_| vec![0u8; 64 * 1024]);
-    let mut kill_sent = false;
 
     loop {
         // Cancellation must not depend on a streaming consumer making room.
@@ -961,9 +959,8 @@ fn supervise_owned_process_group(
                             // Kill now, before the stderr drain below can keep this
                             // iteration busy; not via `control.cancel()`, which would
                             // drop the allowed prefix pending above.
-                            match kill_group(pgid) {
-                                Ok(()) => kill_sent = true,
-                                Err(error) => failures.record(error.to_string()),
+                            if let Err(error) = owned.poll_retirement(true) {
+                                failures.record(error.to_string());
                             }
                         }
                     }
@@ -1005,45 +1002,13 @@ fn supervise_owned_process_group(
             }
         }
 
-        // Also retries an overrun kill that failed where it was detected.
-        if (control.is_cancelled() || stdout_exceeded_limit) && !kill_sent {
-            if let Err(error) = kill_group(pgid) {
-                failures.record(error.to_string());
-            } else {
-                kill_sent = true;
-            }
+        // A failed signal is retried before reaping. Once retired, the
+        // worker only drains the remaining pipe data and pending chunk.
+        if let Err(error) = owned.poll_retirement(control.is_cancelled() || stdout_exceeded_limit) {
+            failures.record(error.to_string());
+            control.cancel();
         }
-        if owned.direct_status.is_none() {
-            match owned.child.try_wait() {
-                Ok(Some(status)) => {
-                    owned.direct_status = Some(status);
-                    if !kill_sent {
-                        if let Err(error) = kill_group(pgid) {
-                            failures.record(error.to_string());
-                        } else {
-                            kill_sent = true;
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    failures.record(format!("waiting direct child: {error}"));
-                    control.cancel();
-                }
-            }
-        }
-        if owned.direct_status.is_some() && !owned.descendants_reaped {
-            match reap_descendants_once(pgid) {
-                Ok(true) => owned.descendants_reaped = true,
-                Ok(false) => {}
-                Err(error) => failures.record(error.to_string()),
-            }
-        }
-        if owned.direct_status.is_some()
-            && owned.descendants_reaped
-            && stdout.is_none()
-            && pending_stdout.is_none()
-            && stderr.is_none()
+        if owned.is_child_free() && stdout.is_none() && pending_stdout.is_none() && stderr.is_none()
         {
             break;
         }

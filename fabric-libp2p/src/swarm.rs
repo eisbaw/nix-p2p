@@ -3505,7 +3505,7 @@ impl Worker {
 /// between requests takes effect without racing the poll loop. The loop ends when the swarm
 /// shuts down (the behaviour drops, closing `incoming`).
 ///
-/// Task-count backpressure: each spawned [`nar::serve_stream`] is itself DEADLINE-BOUND in
+/// Task-count backpressure: each spawned [`nar::serve_stream_with_permit`] is itself DEADLINE-BOUND in
 /// every phase (it self-terminates within the serve deadline), and inbound substreams are
 /// capped per connection by yamux. On TOP of those transport-level bounds, TASK-303 acquires a
 /// per-profile concurrent-serve COUNT permit ([`ServeGate::admit_accepted_stream`]) BEFORE spawning
@@ -3684,7 +3684,7 @@ async fn accept_loop_core<St, T, G, F, Fut>(
 ) where
     St: futures::Stream<Item = (PeerId, ConnectionId, T)> + Unpin,
     G: FnMut() -> Option<Arc<ServeGate>>,
-    F: FnMut(PeerId, ConnectionId, T, Arc<ServeGate>) -> Fut,
+    F: FnMut(PeerId, ConnectionId, T, Arc<ServeGate>, Option<Arc<nar::ServeCountPermit>>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let peer_counts = nar::PeerServeCounts::default();
@@ -3711,8 +3711,9 @@ async fn accept_loop_core<St, T, G, F, Fut>(
             nar::StreamAdmission::Spawn { gate, permit } => {
                 // Bound to a name (not `let _`) so it is not a bare discarded future
                 // (`clippy::let_underscore_future`); dropping a `JoinHandle` detaches the task.
-                let _detached =
-                    spawn_serve_holding_permit(permit, serve(peer, connection, item, gate));
+                let _detached = spawn_serve_holding_permit(permit, |slot| {
+                    serve(peer, connection, item, gate, slot)
+                });
             }
             nar::StreamAdmission::Decline {
                 cause: nar::DeclineCause::CeilingFull,
@@ -3755,12 +3756,12 @@ async fn run_accept_loop(
         // clone or `None`), never held across the serve `.await`. An install/uninstall between
         // streams then takes effect without racing the poll loop.
         move || serve_slot.lock().expect("serve slot poisoned").clone(),
-        |peer, _connection, stream, gate| {
+        |peer, _connection, stream, gate, slot| {
             tracing::trace!(%peer, "fabric-libp2p: inbound NAR stream accepted");
             // `peer` is the post-Noise AUTHENTICATED remote id (the same identity the
             // LAN-provenance gate above trusts); thread it to the serve gate so the per-peer
             // regenerate amplification budget is keyed by the real requester, not a placeholder.
-            nar::serve_stream(stream, gate, peer)
+            nar::serve_stream_with_permit(stream, gate, peer, slot)
         },
     )
     .await;
@@ -3777,11 +3778,15 @@ async fn run_accept_loop(
 /// tests can substitute a controllable future for `nar::serve_stream`.
 fn spawn_serve_holding_permit<Fut>(
     permit: Option<nar::ServeCountPermit>,
-    serve: Fut,
+    serve: impl FnOnce(Option<Arc<nar::ServeCountPermit>>) -> Fut,
 ) -> tokio::task::JoinHandle<()>
 where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    // A catalog lookup may outlive its stream. Share the same global and
+    // per-peer reservation until both the lookup and the stream are gone.
+    let permit = permit.map(Arc::new);
+    let serve = serve(permit.clone());
     tokio::spawn(async move {
         // HOLD the permit for the whole serve, incl. a pre-first-poll drop (the async block owns it,
         // so aborting the task before its first poll still releases the slot).
@@ -6580,7 +6585,7 @@ mod tests {
             incoming,
             Some(map),
             move || unbounded.clone(),
-            move |_peer, connection, tag, _gate| {
+            move |_peer, connection, tag, _gate, _slot| {
                 sink.lock().unwrap().push((connection, tag));
                 std::future::ready(())
             },
@@ -6646,7 +6651,7 @@ mod tests {
             items(),
             None,
             || None,
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 sink.lock().unwrap().push(());
                 std::future::ready(())
             },
@@ -6668,7 +6673,7 @@ mod tests {
             items(),
             None,
             move || unbounded.clone(),
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 sink2.lock().unwrap().push(());
                 std::future::ready(())
             },
@@ -6734,8 +6739,9 @@ mod tests {
             panic!("first stream must be admitted");
         };
         let (stream, wire) = nar::captured_request(b"known digest", false);
-        let task =
-            spawn_serve_holding_permit(permit, nar::serve_stream(stream, gate.clone(), peer));
+        let task = spawn_serve_holding_permit(permit, |slot| {
+            nar::serve_stream_with_permit(stream, gate.clone(), peer, slot)
+        });
         let watchdog = Duration::from_secs(5);
         let thread = tokio::time::timeout(watchdog, observed.recv())
             .await
@@ -6804,14 +6810,14 @@ mod tests {
             futures::stream::iter(requests),
             None,
             || Some(gate.clone()),
-            |peer, _, stream, gate| {
+            |peer, _, stream, gate, slot| {
                 admitted += usize::from(peer == attacker);
                 let mut cancel = release.subscribe();
                 let done = (peer == healthy).then(|| done.clone());
                 async move {
                     tokio::select! {
                         _ = cancel.changed() => {}
-                        _ = nar::serve_stream(stream, gate, peer) => {
+                        _ = nar::serve_stream_with_permit(stream, gate, peer, slot) => {
                             if let Some(done) = done {
                                 let _ = done.send(()).await;
                             }
@@ -6908,7 +6914,7 @@ mod tests {
             items(),
             None,
             move || gate_for_snapshot.clone(),
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 *sink.lock().unwrap() += 1;
                 let release = Arc::clone(&release_for_tasks);
                 async move {
@@ -6949,7 +6955,7 @@ mod tests {
             items(),
             None,
             move || unbounded.clone(),
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 sink2.lock().unwrap().push(());
                 std::future::ready(())
             },
@@ -7048,7 +7054,7 @@ mod tests {
                 incoming,
                 None,
                 move || Some(Arc::clone(&gate_for_loop)),
-                |_peer, _conn, signal, _gate| async move {
+                |_peer, _conn, signal, _gate, _slot| async move {
                     let _ = signal.entered.send(());
                     let _ = signal.release.await;
                 },
@@ -7147,7 +7153,7 @@ mod tests {
         };
         assert_eq!(shared.load(Ordering::Acquire), 1);
         let (_never_tx, never_rx) = tokio::sync::oneshot::channel::<()>();
-        let handle2 = spawn_serve_holding_permit(Some(permit2), async move {
+        let handle2 = spawn_serve_holding_permit(Some(permit2), |_| async move {
             let _ = never_rx.await;
         });
         handle2.abort();

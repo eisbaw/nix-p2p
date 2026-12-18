@@ -4,7 +4,7 @@ title: 'proc-supervisor: cancel can signal a retired process-group id'
 status: In Progress
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
-updated_date: '2026-12-18T12:37:00Z'
+updated_date: '2026-12-18T12:50:00Z'
 labels:
   - hardening
   - review-2026-12
@@ -28,6 +28,8 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #18). proc-supe
 
 <!-- SECTION:NOTES:BEGIN -->
 SEC-72 at 44c8f7d. Worker can signal a recycled group on delayed overrun after child-free, or between try_wait and cleanup. Prior fix covered cancellation from another thread.
+
+Red at e504a1e in GitLab cargo-test job 28782. All three SEC-72 probes observed stale signals, including cleanup and a delayed overrun. The test intercepted signals without sending them.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
