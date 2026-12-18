@@ -1768,6 +1768,51 @@ mod tests {
     }
 
     #[test]
+    fn perf55_local_queue_refusal_paces_bloom_refresh_after_ack() {
+        let mut schedule = PushSchedule::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        let snapshot = |count: u64| LocalHoldings {
+            store: (0..count).collect(),
+            ..Default::default()
+        };
+        publisher.update(snapshot(20_000));
+        let peer = PeerId::random();
+        let connection = ConnectionId::new_unchecked(1);
+        let connected = vec![(peer, connection)];
+        let now = Instant::now();
+        let initial = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        let ack = initial[0].2.generation();
+        schedule.complete(peer, connection, 0, ack, Ok(ack), now);
+
+        // Bloom growth invalidates the acknowledged base. The replacement
+        // still fits in 64 KiB but rebuilding it takes 280,000 bit probes.
+        publisher.update(snapshot(40_000));
+        let refresh = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        let message = &refresh[0].2;
+        assert!(matches!(message, HoldingsMessage::Full { .. }));
+        let sent = message.encode().len();
+        assert!(sent < 64 * 1024);
+        schedule.complete(
+            peer,
+            connection,
+            sent,
+            message.generation(),
+            Err(PushError::LocalQueueFull),
+            now,
+        );
+        let early = schedule.batch(&mut publisher, connected.clone(), 0, now + PUSH_TICK);
+        assert!(
+            early.is_empty(),
+            "rebuilt a full Bloom refresh on the next tick"
+        );
+        let retry = schedule.batch(&mut publisher, connected, 0, now + KEEPALIVE);
+        assert!(matches!(
+            retry.as_slice(),
+            [(_, _, HoldingsMessage::Full { .. })]
+        ));
+    }
+
+    #[test]
     fn perf55_local_queue_refusal_preserves_acknowledged_holdings() {
         let mut schedule = PushSchedule::default();
         let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);

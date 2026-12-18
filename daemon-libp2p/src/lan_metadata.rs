@@ -4815,6 +4815,47 @@ mod tests {
     }
 
     #[test]
+    fn transient_alias_probe_error_preserves_registration_and_siblings() {
+        for with_sibling in [false, true] {
+            let fixture = AliasFixture::new();
+            let (index, aliases) = fixture.open(2);
+            let key = NarHashKey::from_raw_nar(&fixture.bytes);
+            let size = fixture.bytes.len() as u64;
+            let parent = fixture.dir.join("store");
+            std::fs::create_dir(&parent).unwrap();
+            let path = StorePath::new(parent.join("00000000000000000000000000000000-output"));
+            std::fs::write(path.as_path(), &fixture.bytes).unwrap();
+            aliases
+                .admit(&index, key, path.clone(), size, &NeverCancelled)
+                .unwrap();
+            if with_sibling {
+                aliases
+                    .admit(&index, key, fixture.second.clone(), size, &NeverCancelled)
+                    .unwrap();
+            }
+            let before = aliases.len();
+            let ledger = PeerDeriveLedger::new(peer_fabric::DeriveBudget::default());
+            let peer = NodeId::from_bytes([4; 32]);
+            let reconcile = || aliases.reconcile(&index, key, &ledger, &peer, &NeverCancelled);
+            let saved = fixture.dir.join("saved");
+            std::fs::rename(&parent, &saved).unwrap();
+            std::os::unix::fs::symlink("store", &parent).unwrap();
+            assert!(path.try_exists().is_err());
+            let result = reconcile();
+            std::fs::remove_file(&parent).unwrap();
+            std::fs::rename(saved, parent).unwrap();
+            assert!(
+                !matches!(result, Ok(None)),
+                "probe error requested withdrawal"
+            );
+            assert!(index.registered_nar_hashes().contains(&key));
+            assert_eq!(aliases.len(), before, "probe error pruned a live alias");
+            assert!(reconcile().unwrap().is_some());
+            assert_eq!(ledger.global_bytes_used(), 0, "warm registration lost");
+        }
+    }
+
+    #[test]
     fn equal_nar_alias_survives_restart_and_gc_of_either_path() {
         // Test both GC orders. Losing the currently selected backing requires a
         // metered replacement dump; losing its sibling requires no dump.
@@ -6100,6 +6141,54 @@ mod tests {
     #[tokio::test]
     async fn security_sec45_postcommit_error_cannot_strand_committed_eviction() {
         committed_eviction_retires_old_answer(false).await;
+    }
+
+    #[tokio::test]
+    async fn transient_cached_answer_probe_error_preserves_private_classification() {
+        use fabric_libp2p::holdings::store_fingerprint;
+        let name = "00000000000000000000000000000000-private";
+        let hash = &name[..32];
+        let fixture = StartupAdmissionFixture::start(
+            153,
+            "alias-probe",
+            1,
+            StartupAdmissionPace::DEFAULT,
+            &[(name, b"private", Duration::ZERO, true)],
+        )
+        .await;
+        let source = &fixture.metadata;
+        source.rescan_if_changed().await.unwrap();
+        let path = source.store_dir.join(name);
+        let info = &fixture.path_info.entries[path.to_str().unwrap()];
+        let original = source.admit(hash, path.clone(), info, None).await.unwrap();
+        let private = || {
+            source.names.with_names(|names| {
+                local_holdings(&source.answers.lock().unwrap(), names, false)
+                    .custom
+                    .contains(&store_fingerprint(hash))
+            })
+        };
+        assert!(private());
+        // Loop an intermediate component so even lstat fails, regardless of UID.
+        let backup = TempDir::new("alias-backup");
+        let saved = backup.0.join("saved");
+        std::fs::rename(&source.store_dir, &saved).unwrap();
+        std::os::unix::fs::symlink(source.store_dir.file_name().unwrap(), &source.store_dir)
+            .unwrap();
+        assert!(StorePath::try_exists_at(&path).is_err());
+        let answer = source.cached_answer(hash).await;
+        std::fs::remove_file(&source.store_dir).unwrap();
+        std::fs::rename(saved, &source.store_dir).unwrap();
+        assert!(answer.is_none(), "unreadable backing must not be served");
+        assert!(private(), "probe error declassified a private path");
+        assert_eq!(source.cached_answer(hash).await, Some(original));
+        std::fs::remove_file(path).unwrap();
+        assert!(source.cached_answer(hash).await.is_none());
+        assert_eq!(
+            source.servable_len(),
+            0,
+            "confirmed deletion must still prune"
+        );
     }
 
     #[tokio::test]
