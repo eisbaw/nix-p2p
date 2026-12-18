@@ -127,13 +127,34 @@ const MAX_LAN_STATE_BYTES: usize = 64 * 1024 * 1024;
 /// Upstream signatures carried per LAN narinfo; one per trusted cache is the normal case.
 const MAX_UPSTREAM_SIGS: usize = 4;
 
-#[derive(Clone)]
+#[cfg_attr(not(test), derive(Clone))]
 struct VerifiedAlias {
     key: NarHashKey,
     path: StorePath,
     derived: daemon_core::DerivedNar,
     /// Monotonic recency counter for deterministic LRU eviction (in-memory only).
     last_used: u64,
+}
+
+// Reconcile is synchronous. Thread-local counters isolate its work from
+// concurrent tests and capture clones performed inside HashMap::clone.
+#[cfg(test)]
+std::thread_local! {
+    static ALIAS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ALIAS_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl Clone for VerifiedAlias {
+    fn clone(&self) -> Self {
+        ALIAS_COPIES.with(|n| n.set(n.get() + 1));
+        Self {
+            key: self.key,
+            path: self.path.clone(),
+            derived: self.derived,
+            last_used: self.last_used,
+        }
+    }
 }
 
 struct AliasMap {
@@ -325,7 +346,11 @@ impl LanAliases {
             .expect("LAN aliases poisoned")
             .paths
             .values()
-            .map(|alias| alias.key)
+            .map(|alias| {
+                #[cfg(test)]
+                ALIAS_VISITS.with(|n| n.set(n.get() + 1));
+                alias.key
+            })
             .collect()
     }
 
@@ -453,7 +478,11 @@ impl LanAliases {
             .expect("LAN aliases poisoned")
             .paths
             .values()
-            .filter(|alias| alias.key == key && alias.path.exists())
+            .filter(|alias| {
+                #[cfg(test)]
+                ALIAS_VISITS.with(|n| n.set(n.get() + 1));
+                alias.key == key && alias.path.exists()
+            })
             .cloned()
             .collect();
         live.sort_by(|a, b| a.path.as_path().cmp(b.path.as_path()));
@@ -489,7 +518,11 @@ impl LanAliases {
         let provisions = verify_store_provisions_cancellable(index, &[key], cancellation)?;
         let mut state = self.state.lock().expect("LAN aliases poisoned");
         let mut next = state.paths.clone();
-        next.retain(|_, alias| alias.key != key || alias.path.exists());
+        next.retain(|_, alias| {
+            #[cfg(test)]
+            ALIAS_VISITS.with(|n| n.set(n.get() + 1));
+            alias.key != key || alias.path.exists()
+        });
         if next.len() != state.paths.len() {
             self.save(&next)?;
             state.paths = next;
@@ -3667,6 +3700,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn perf11_unchanged_alias_refresh_visits_and_copies_linear_entries() {
+        const COUNT: usize = 16;
+        let fixture = AliasFixture::new();
+        let (index, aliases) = fixture.open(COUNT);
+        for i in 0..COUNT {
+            let bytes = format!("warm NAR {i}");
+            let path = StorePath::new(fixture.dir.join(format!("{i:032}-warm")));
+            std::fs::write(path.as_path(), bytes.as_bytes()).unwrap();
+            let key = NarHashKey::from_raw_nar(bytes.as_bytes());
+            aliases
+                .admit(&index, key, path, bytes.len() as u64, &NeverCancelled)
+                .unwrap();
+            assert!(
+                index
+                    .supply_catalog()
+                    .probe_record(&Blake3Digest::from_raw_nar(bytes.as_bytes()))
+                    .is_some()
+            );
+        }
+
+        // Measure the registry work in one complete refresh, excluding
+        // admission, persistence, network publication and executor scheduling.
+        let ledger = PeerDeriveLedger::new(peer_fabric::DeriveBudget::default());
+        let peer = NodeId::from_bytes([4; 32]);
+        ALIAS_VISITS.with(|n| n.set(0));
+        ALIAS_COPIES.with(|n| n.set(0));
+        let keys = aliases.keys();
+        assert_eq!(keys.len(), COUNT);
+        for key in keys {
+            let provisions = aliases
+                .reconcile(&index, key, &ledger, &peer, &NeverCancelled)
+                .unwrap()
+                .expect("warm backing must remain available");
+            assert_eq!(provisions.len(), 1);
+            assert_eq!(provisions[0].nar_hash, key);
+        }
+        let visits = ALIAS_VISITS.with(|n| n.get());
+        let copies = ALIAS_COPIES.with(|n| n.get());
+        assert!(
+            visits <= 4 * COUNT && copies <= 2 * COUNT,
+            "refreshing {COUNT} warm NARs took {visits} alias visits and {copies} alias copies"
+        );
     }
 
     #[test]
