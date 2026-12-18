@@ -219,12 +219,16 @@ referral-canaries: _toolchain _headroom
     #!/usr/bin/env bash
     set -euo pipefail
     cargo test --locked -p daemon-libp2p --lib --no-run
+    cargo test --locked -p fabric-libp2p --test lan_inbound --no-run
     unshare -Urn bash -eu -c '
       ip link set lo up
-      for ip in 10.77.0.2 169.254.77.2 1.1.1.1; do
+      for ip in 10.77.0.2 10.77.0.3 10.77.0.4 169.254.77.2 1.1.1.1; do
         ip addr add "$ip/32" dev lo
       done
-      ISOLATED_CANARIES=1 cargo test --offline --locked -p daemon-libp2p --lib security_sec22_ -- --include-ignored
+      ISOLATED_CANARIES=1 cargo test --offline --locked -p daemon-libp2p --lib mainline_bootstrap::tests::security_sec -- --include-ignored
+      ip route replace local 10.77.0.2/32 dev lo src 1.1.1.1 table local
+      ip route replace local 10.77.0.4/32 dev lo src 10.77.0.3 table local
+      ISOLATED_CANARIES=1 cargo test --offline --locked -p fabric-libp2p --test lan_inbound -- --ignored
     '
 
 # Real nix accepts the daemon's rewritten narinfo + raw nar (none/xz/zstd) and

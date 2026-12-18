@@ -343,6 +343,54 @@ mod tests {
         verify_referral(Ipv4Addr::new(1, 1, 1, 1), true).await;
     }
 
+    #[tokio::test]
+    #[ignore = "requires isolated addresses from just referral-canaries"]
+    async fn security_sec17_public_discovery_tcp_canaries() {
+        use fabric_libp2p::{Node, NodeConfig};
+        assert_eq!(std::env::var("ISOLATED_CANARIES").as_deref(), Ok("1"));
+        let public = Ipv4Addr::new(1, 1, 1, 1);
+        let mut blocked = Vec::new();
+        let mut members = Vec::new();
+        for ip in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(10, 77, 0, 2),
+            Ipv4Addr::new(169, 254, 77, 2),
+        ] {
+            let listener = TcpListener::bind((ip, 0)).await.unwrap();
+            members.push(SocketAddrV4::new(ip, listener.local_addr().unwrap().port()));
+            blocked.push(listener);
+        }
+        let permitted = TcpListener::bind((public, 0)).await.unwrap();
+        members.push(SocketAddrV4::new(
+            public,
+            permitted.local_addr().unwrap().port(),
+        ));
+        let bootstrap = bootstrap_fixture(None, move || members.clone()).await;
+        let client = Node::start(NodeConfig::new([223; 32])).unwrap();
+        let _guard = spawn_mainline_rendezvous(
+            client.handle.clone(),
+            MainlineRendezvousConfig {
+                loopback_only: false,
+                bootstrap: vec![bootstrap],
+                announce_libp2p_port: None,
+            },
+        )
+        .unwrap();
+        let _control = tokio::time::timeout(Duration::from_secs(25), permitted.accept())
+            .await
+            .expect("public control never received a dial")
+            .unwrap();
+        for listener in blocked {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "public discovery dialed {}",
+                listener.local_addr().unwrap()
+            );
+        }
+    }
+
     async fn verify_referral(ip: Ipv4Addr, permitted: bool) {
         let canary = UdpSocket::bind((ip, 0)).await.unwrap();
         let referral = SocketAddrV4::new(ip, canary.local_addr().unwrap().port());

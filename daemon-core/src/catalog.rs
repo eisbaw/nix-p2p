@@ -203,6 +203,13 @@ impl NarCatalog {
     }
 
     pub(crate) fn record_meta(&self, token: NarPathToken, meta: NarMeta) {
+        if !fits_correlation(
+            token.as_str(),
+            meta.nar_hash.as_str(),
+            meta.store_path.as_deref(),
+        ) {
+            return;
+        }
         let key = token.as_str().to_string();
         let mut inner = self.inner.write().expect("catalog lock poisoned");
         inner.touch(&key, meta);
@@ -271,6 +278,18 @@ pub fn file_size(body: &[u8]) -> Option<u64> {
     values.next().is_none().then_some(first)
 }
 
+// Bound every retained string before copying. The sidecar stores both the
+// upstream token and a synthetic digest plus ".nar" on the same line.
+pub(crate) const MAX_TOKEN_BYTES: usize = 320;
+pub(crate) const MAX_NAR_HASH_BYTES: usize = 120;
+const MAX_STORE_PATH_BYTES: usize = 1024;
+
+fn fits_correlation(token: &str, hash: &str, path: Option<&str>) -> bool {
+    token.len() <= MAX_TOKEN_BYTES
+        && hash.len() <= MAX_NAR_HASH_BYTES
+        && path.is_none_or(|s| s.len() <= MAX_STORE_PATH_BYTES)
+}
+
 pub fn parse_correlation(body: &[u8]) -> Option<Correlation> {
     let text = String::from_utf8_lossy(body);
     // FIRST-occurrence, DUPLICATE-REJECTING for the SIGNED trio - the SAME canonical field
@@ -323,6 +342,9 @@ pub fn parse_correlation(body: &[u8]) -> Option<Correlation> {
     let nar_hash = nar_hash?;
     let nar_size = nar_size_str?.parse::<u64>().ok()?;
     let token = url.strip_prefix("nar/").unwrap_or(url);
+    if !fits_correlation(token, nar_hash, store_path) {
+        return None;
+    }
 
     // AUTHORITATIVE raw-vs-compressed (TASK-25): `Compression: none` is raw; any other
     // value is compressed; absent or DUPLICATED (ambiguous) is Unknown -> NOT raw, so the

@@ -242,7 +242,7 @@ impl NarTransfer for Libp2pTransport {
                         offer_zstd(self.handle.lan_min_rtt(&peer)),
                     ),
                 )
-                .await
+                .await?
             {
                 FetchOutcome::Ok(fetch) => Ok(fetch.bytes),
                 FetchOutcome::NotOpened(err) | FetchOutcome::DroppedBeforeRequest(err) => {
@@ -369,29 +369,24 @@ impl NarTransfer for Libp2pTransport {
                 };
                 match self.attempt_stream_fetch(&retry, false).await {
                     AttemptOutcome::Ok(metered) => metered,
-                    AttemptOutcome::NotReached(retry_err) | AttemptOutcome::Verdict(retry_err) => {
+                    AttemptOutcome::NotReached(retry_err) | AttemptOutcome::NoRetry(retry_err) => {
                         return Err(retry_err);
                     }
                 }
             }
-            // The provider ANSWERED (a mid-header drop, a decline frame, NotHeld, TooLarge,
-            // a size disagreement). A retry would only re-earn the same verdict; the
-            // caller's per-offer known-holder failover decides what happens next.
-            AttemptOutcome::Verdict(err) => return Err(err),
+            // Dialing again cannot remedy local saturation or a provider verdict.
+            AttemptOutcome::NoRetry(err) => return Err(err),
         };
         let declared_size = metered.declared_size;
         Ok(NarStream::new(declared_size, Box::new(metered)))
     }
 }
 
-/// The outcome of ONE streamed fetch attempt, classified by whether the provider ever saw
-/// the request. [`AttemptOutcome::NotReached`] (no route, no substream, or a request that
-/// could not be delivered) is recoverable against the SAME holder over a fresh dial;
-/// [`AttemptOutcome::Verdict`] is the provider answering — retrying would only re-earn it.
+/// Only a route, negotiation or delivery failure warrants a fresh dial to the same holder.
 enum AttemptOutcome {
     Ok(MeteredNarStream),
     NotReached(TransferError),
-    Verdict(TransferError),
+    NoRetry(TransferError),
 }
 
 /// The inputs of one streamed fetch attempt over a KNOWN holder. Built once per
@@ -469,6 +464,7 @@ impl Libp2pTransport {
                     );
                     AttemptOutcome::Ok(metered)
                 }
+                NarStreamOutcome::LocalQueueFull(err) => AttemptOutcome::NoRetry(err),
                 NarStreamOutcome::NotOpened(err) => {
                     tracing::warn!(
                         provider = %fetch.node, peer = %fetch.peer, error = %err,
@@ -481,14 +477,14 @@ impl Libp2pTransport {
                         provider = %fetch.node, peer = %fetch.peer, error = %err,
                         "fabric-libp2p: provider reached but required /nar/4 is unsupported; no /nar/3 downgrade"
                     );
-                    AttemptOutcome::Verdict(err)
+                    AttemptOutcome::NoRetry(err)
                 }
                 NarStreamOutcome::OpenedThenFailed(err) => {
                     tracing::info!(
                         provider = %fetch.node, peer = %fetch.peer, error = %err,
                         "fabric-libp2p: NAR stream reached the provider but the header phase failed - NOT an unreachability"
                     );
-                    AttemptOutcome::Verdict(err)
+                    AttemptOutcome::NoRetry(err)
                 }
             }
         };
