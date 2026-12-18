@@ -907,7 +907,7 @@ fn supervise_owned_process_group(
             pending_stdout = None;
             stdout = None;
         }
-        let mut read_chunk = false;
+        let mut retry_immediately = false;
         if let Some(sender) = stdout_sender.as_ref() {
             if let Some(chunk) = pending_stdout.take() {
                 match sender.try_send(chunk) {
@@ -951,7 +951,7 @@ fn supervise_owned_process_group(
                             let mut chunk = std::mem::replace(scratch, vec![0u8; 64 * 1024]);
                             chunk.truncate(allowed);
                             pending_stdout = Some(chunk);
-                            read_chunk = true;
+                            retry_immediately = true;
                         }
                         if allowed != read {
                             stdout_exceeded_limit = true;
@@ -976,6 +976,7 @@ fn supervise_owned_process_group(
         } else if let Some(pipe) = stdout.as_mut() {
             match drain_pipe(pipe, &mut stdout_bytes, spec.stdout_limit, true) {
                 Ok(DrainState::Open) => {}
+                Ok(DrainState::BatchFull) => retry_immediately = true,
                 Ok(DrainState::Eof) => stdout = None,
                 Ok(DrainState::Exceeded) => {
                     stdout_exceeded_limit = true;
@@ -993,6 +994,7 @@ fn supervise_owned_process_group(
         if let Some(pipe) = stderr.as_mut() {
             match drain_pipe(pipe, &mut stderr_bytes, Some(spec.stderr_limit), false) {
                 Ok(DrainState::Open | DrainState::Exceeded) => {}
+                Ok(DrainState::BatchFull) => retry_immediately = true,
                 Ok(DrainState::Eof) => stderr = None,
                 Err(error) => {
                     failures.record(format!("reading subprocess stderr: {error}"));
@@ -1012,9 +1014,9 @@ fn supervise_owned_process_group(
         {
             break;
         }
-        // Try each new chunk immediately. A Full retry reads nothing and
-        // therefore still backs off. Every pass services stderr and reaping.
-        if read_chunk {
+        // Send a new chunk or resume a busy pipe without an extra sleep.
+        // A full channel alone still backs off.
+        if retry_immediately {
             continue;
         }
         #[cfg(test)]
@@ -1045,6 +1047,7 @@ fn supervise_owned_process_group(
 
 enum DrainState {
     Open,
+    BatchFull,
     Eof,
     Exceeded,
 }
@@ -1061,7 +1064,11 @@ fn drain_pipe(
     stop_on_exceeded: bool,
 ) -> std::io::Result<DrainState> {
     let mut chunk = [0u8; 64 * 1024];
-    loop {
+    // A nonblocking pipe can stay readable even after the retention limit.
+    // Count attempts (including EINTR) so the worker always gets back to
+    // cancellation, the other pipe and process-group retirement.
+    const READS_PER_TURN: usize = 64;
+    for _ in 0..READS_PER_TURN {
         match pipe.read(&mut chunk) {
             Ok(0) => return Ok(DrainState::Eof),
             Ok(read) => {
@@ -1084,6 +1091,7 @@ fn drain_pipe(
             Err(error) => return Err(error),
         }
     }
+    Ok(DrainState::BatchFull)
 }
 
 fn kill_group(pgid: Pid) -> Result<(), ProcessJobError> {
@@ -1125,6 +1133,42 @@ fn reap_descendants_once(pgid: Pid) -> Result<bool, ProcessJobError> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn security_sec75_continuously_readable_pipes_yield_for_cancellation_and_reaping() {
+        // Model a writer that always has another byte ready. A finite sentinel
+        // makes an unbounded drain fail deterministically instead of hanging CI.
+        struct BusyPipe(usize);
+        impl Read for BusyPipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 1024 {
+                    return Ok(0);
+                }
+                buf[0] = self.0 as u8;
+                self.0 += 1;
+                Ok(1)
+            }
+        }
+
+        for (name, limit, stop) in [("stderr", Some(3), false), ("stdout", None, true)] {
+            let mut pipe = BusyPipe(0);
+            let mut retained = Vec::new();
+            loop {
+                let before = pipe.0;
+                let state = drain_pipe(&mut pipe, &mut retained, limit, stop).unwrap();
+                let reads = pipe.0 - before;
+                assert!(reads <= 64, "{name} monopolized one turn for {reads} reads");
+                if matches!(state, DrainState::Eof) {
+                    break;
+                }
+                assert!(!matches!(state, DrainState::Exceeded));
+                assert!(reads > 0, "{name} made no progress");
+            }
+            assert_eq!(pipe.0, 1024);
+            let expected: Vec<_> = (0..limit.unwrap_or(1024)).map(|n| n as u8).collect();
+            assert_eq!(retained, expected, "{name} lost or duplicated bytes");
+        }
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum GroupEvent {

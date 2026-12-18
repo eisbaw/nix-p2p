@@ -2835,6 +2835,42 @@ impl MaterialiseWait {
     }
 }
 
+/// Share verification capacity across all candidates of this announce hook.
+/// At the default 256 MiB per NAR, two concurrent dumps retain at most
+/// 512 MiB of payload, apart from allocator overhead and the proof byte.
+#[derive(Clone)]
+struct VerificationWorkers {
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl VerificationWorkers {
+    fn new() -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        verify: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        // Wait before dispatch so pending candidates occupy no blocking
+        // threads. Cancelling the waiter cannot stop a running dump, so the
+        // blocking closure owns the slot through verification and cleanup.
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("verification semaphore is never closed");
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            verify()
+        })
+        .await
+    }
+}
+
 /// The clonable WORKER that does the actual grow (verify + announce) for one fetched path. It
 /// holds only cheap-to-clone handles (Arcs + Copy budgets), so [`PostFetchAnnounce::on_fetched`]
 /// can clone it into a detached task without needing `Arc<Self>`. The stateful ledger stays on
@@ -2862,6 +2898,7 @@ struct GrowWorker {
     /// be DIRECTLY under it or it is refused before any dump (FIX C).
     store_dir: String,
     materialise: MaterialiseWait,
+    verification: VerificationWorkers,
 }
 
 impl GrowWorker {
@@ -3063,8 +3100,10 @@ impl Grower for GrowWorker {
         let worker = self.clone();
         let k = *key;
         let sp = store_path.to_string();
-        let verified =
-            tokio::task::spawn_blocking(move || worker.eligible_provisions(&k, &sp)).await;
+        let verified = self
+            .verification
+            .run(move || worker.eligible_provisions(&k, &sp))
+            .await;
         let provisions = match verified {
             Ok(Ok(p)) => p,
             Ok(Err(why)) => {
@@ -3234,6 +3273,7 @@ impl Libp2pAnnounceAfterFetch {
             ttl_secs,
             store_dir,
             materialise: MaterialiseWait::default(),
+            verification: VerificationWorkers::new(),
         };
         let grower: Arc<dyn Grower> = Arc::new(worker);
         let withdrawer: Arc<dyn Withdrawer> = Arc::new(FabricWithdrawer { fabric });
@@ -6435,6 +6475,62 @@ mod announce_after_fetch_tests {
         )
         .expect("a LAN door admits a verified-servable fetched path");
         assert_eq!(*lan[0].nar_hash(), true_key2);
+    }
+
+    #[test]
+    fn security_sec79_cancelled_verifications_hold_capacity_until_the_dump_exits() {
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(3)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let workers = super::VerificationWorkers::new();
+            let mut releases = Vec::new();
+            let watchdog = Duration::from_secs(5);
+            for _ in 0..2 {
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, stalled) = std::sync::mpsc::channel::<()>();
+                releases.push(release);
+                let clone = workers.clone();
+                let task = tokio::spawn(async move {
+                    clone
+                        .run(move || {
+                            started.send(()).unwrap();
+                            let _ = stalled.recv();
+                        })
+                        .await
+                });
+                tokio::time::timeout(watchdog, ready)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+
+            // Both blocking calls are still alive. Poll the next request once,
+            // then run a sentinel on the sole free blocking thread. Any third
+            // dump dispatched before the sentinel would already have run.
+            let (started, mut observed) = tokio::sync::oneshot::channel();
+            let mut next = Box::pin(workers.run(move || started.send(()).unwrap()));
+            let _ = next.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            tokio::time::timeout(watchdog, tokio::task::spawn_blocking(|| ()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                observed.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+                "third candidate started while two cancelled dumps still held their buffers"
+            );
+            drop(releases);
+            tokio::time::timeout(watchdog, next).await.unwrap().unwrap();
+            observed.await.unwrap();
+        });
     }
 
     #[test]

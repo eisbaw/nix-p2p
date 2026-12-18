@@ -397,6 +397,17 @@ pub trait NarDumper: nar_dumper_sealed::Sealed + Send + Sync {
         &self,
         path: &StorePath,
         cancellation: &dyn CancellationCheck,
+    ) -> Result<Vec<u8>, DumpError> {
+        self.dump_up_to(path, u64::MAX, cancellation)
+    }
+
+    /// Reject output above the byte ceiling during production. A prefix is
+    /// never a successful dump, even when it hashes to the requested key.
+    fn dump_up_to(
+        &self,
+        path: &StorePath,
+        max_size: u64,
+        cancellation: &dyn CancellationCheck,
     ) -> Result<Vec<u8>, DumpError>;
 
     /// The UNCOMPRESSED NAR byte size (NarSize) this path WOULD dump to, answered
@@ -457,9 +468,10 @@ impl CommandNarDumper {
 }
 
 impl NarDumper for CommandNarDumper {
-    fn dump(
+    fn dump_up_to(
         &self,
         path: &StorePath,
+        max_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<Vec<u8>, DumpError> {
         if cancellation.is_cancelled() {
@@ -474,8 +486,10 @@ impl NarDumper for CommandNarDumper {
         // Only for the stock `nix-store`; an explicit program (tests, a pinned nix) keeps
         // the process path.
         if self.program.as_os_str() == "nix-store"
-            && let Ok(raw) =
-                crate::nar_dump::dump(path.as_path(), crate::nar_dump::IN_PROCESS_MAX_BYTES)
+            && let Ok(raw) = crate::nar_dump::dump(
+                path.as_path(),
+                crate::nar_dump::IN_PROCESS_MAX_BYTES.min(max_size),
+            )
         {
             return Ok(raw);
         }
@@ -485,7 +499,7 @@ impl NarDumper for CommandNarDumper {
                 program: self.program.clone(),
                 args: vec![OsString::from("--dump"), path.as_path().as_os_str().into()],
                 environment: Vec::new(),
-                stdout_limit: None,
+                stdout_limit: Some(usize::try_from(max_size).unwrap_or(usize::MAX)),
                 stderr_limit: 64 * 1024,
             },
         )
@@ -512,6 +526,9 @@ impl NarDumper for CommandNarDumper {
             }
             std::thread::sleep(Duration::from_millis(1));
         };
+        if output.stdout_exceeded_limit {
+            return Err(DumpError("NAR exceeds size limit".into()));
+        }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(DumpError(format!(
@@ -647,9 +664,10 @@ impl nar_dumper_sealed::Sealed for MemoryNarDumper {
 }
 
 impl NarDumper for MemoryNarDumper {
-    fn dump(
+    fn dump_up_to(
         &self,
         _path: &StorePath,
+        max_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<Vec<u8>, DumpError> {
         self.calls.fetch_add(1, Ordering::AcqRel);
@@ -662,6 +680,9 @@ impl NarDumper for MemoryNarDumper {
         }
         if cancellation.is_cancelled() {
             return Err(DumpError("in-memory NAR dump cancelled".into()));
+        }
+        if self.bytes.len() as u64 > max_size {
+            return Err(DumpError("NAR exceeds size limit".into()));
         }
         Ok(self.bytes.as_ref().clone())
     }
@@ -696,9 +717,10 @@ impl nar_dumper_sealed::Sealed for RegularFileNarDumper {
 }
 
 impl NarDumper for RegularFileNarDumper {
-    fn dump(
+    fn dump_up_to(
         &self,
         path: &StorePath,
+        max_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<Vec<u8>, DumpError> {
         use rustix::fs::{FileType, Mode, OFlags};
@@ -729,6 +751,9 @@ impl NarDumper for RegularFileNarDumper {
                 .map_err(|error| DumpError(format!("reading raw NAR {path}: {error}")))?;
             if read == 0 {
                 break;
+            }
+            if read as u64 > max_size.saturating_sub(bytes.len() as u64) {
+                return Err(DumpError("NAR exceeds size limit".into()));
             }
             bytes.extend_from_slice(&chunk[..read]);
         }
@@ -1357,6 +1382,8 @@ pub struct AvailabilityIndex {
     /// until its first probe, exactly as before.
     supply_catalog: SupplyCatalog,
     dumper: Arc<dyn NarDumper>,
+    /// Byte ceiling for each dump this index buffers, including cold local holds.
+    dump_limit: u64,
     store: Arc<dyn IndexStore>,
     announce: Arc<dyn AnnounceSink>,
 }
@@ -1458,9 +1485,19 @@ impl AvailabilityIndex {
             needs_snapshot: AtomicBool::new(false),
             supply_catalog,
             dumper,
+            dump_limit: u64::MAX,
             store,
             announce,
         })
+    }
+
+    /// Limit buffered output at the producer. A provider sets this to its
+    /// per-NAR serve limit before verifying any registrations. Warm persisted
+    /// bindings do not dump and still need the caller's declared-size check.
+    #[must_use]
+    pub fn with_dump_limit(mut self, bytes: u64) -> Self {
+        self.dump_limit = bytes;
+        self
     }
 
     /// Register that this node holds `key` at `store_path`, persisting it so it
@@ -1522,7 +1559,8 @@ impl AvailabilityIndex {
         max_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<DerivedNar, AvailabilityError> {
-        let raw = self.dumper.dump(store_path, cancellation)?;
+        let max_size = max_size.min(self.dump_limit);
+        let raw = self.dumper.dump_up_to(store_path, max_size, cancellation)?;
         if cancellation.is_cancelled() {
             return Err(DumpError("candidate registration cancelled".into()).into());
         }
@@ -1855,7 +1893,9 @@ impl AvailabilityIndex {
                 )))
             })?;
         let store_path = StorePath::new(record.store_path);
-        let raw_nar = self.dumper.dump(&store_path, cancellation)?;
+        let raw_nar = self
+            .dumper
+            .dump_up_to(&store_path, self.dump_limit, cancellation)?;
         if cancellation.is_cancelled() {
             return Err(AvailabilityError::Dump(DumpError(
                 "NAR supply cancelled".into(),
@@ -2340,7 +2380,9 @@ impl AvailabilityIndex {
                 return Ok(DeriveStep::Deferred);
             }
         }
-        let raw_nar = self.dumper.dump(&entry.store_path, gate.cancellation)?;
+        let raw_nar =
+            self.dumper
+                .dump_up_to(&entry.store_path, self.dump_limit, gate.cancellation)?;
         // Verify the caller's binding BEFORE trusting the dump. sha256 of the same
         // buffer that BLAKE3 will hash: honest registration => this equals `key`.
         let computed = NarHashKey::from_raw_nar(&raw_nar);
