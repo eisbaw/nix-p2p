@@ -73,7 +73,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             detail = "\n".join(f"{role}: {logs(role)}" for role in sorted(pending))
             raise RuntimeError(f"mDNS discovery did not become ready: {detail}")
 
-    def start(role, key, share=True, record_ttl=12):
+    def start(role, key, share=True, record_ttl=12, trace_publication=False):
         argv = [
             "/bin/daemon-libp2p",
             "--diagnostics",  # Match the exact NAR and source in this isolated fixture.
@@ -111,7 +111,11 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             role,
             "bash",
             "-c",
-            "RUST_LOG=info "
+            (
+                "RUST_LOG=info,lan_publication=debug "
+                if trace_publication
+                else "RUST_LOG=info "
+            )
             + shlex.join(argv)
             + " >/tmp/daemon.log 2>&1 & echo $! >/tmp/daemon.pid",
         )
@@ -722,8 +726,31 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         )
         execute("consumer", "test", "!", "-e", output)
         stop_daemon("producer")
-        start("producer", key)
+        start("producer", key, trace_publication=True)
+        publication_start = time.monotonic()
         await_mdns("producer")
+        # Discovery can finish before the producer re-publishes this NAR.
+        # Require the actual signed provider record within one record lifetime.
+        # Keep Nix's cached URL and make a single realization attempt.
+        target_hash = next(
+            line[9:]
+            for line in warm.stdout.splitlines()
+            if line.startswith("NarHash: ")
+        )
+        while not any(
+            "LAN provider published" in line and target_hash in line
+            for line in logs("producer").splitlines()
+        ):
+            if time.monotonic() - publication_start > 12:
+                raise RuntimeError(
+                    f"producer did not republish {target_hash} within one TTL: {logs('producer')[-3000:]}"
+                )
+            time.sleep(0.1)
+        print(
+            f"LAN publication ready after {time.monotonic() - publication_start:.2f}s",
+            flush=True,
+        )
+        consumer_offset = len(logs("consumer"))
         recovered = realize("consumer", drv, key)
         expect(
             recovered.returncode == 0,
@@ -732,7 +759,8 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         )
         if recovered.returncode != 0:
             raise RuntimeError(
-                f"producer did not recover before corruption arm: {logs('producer')}"
+                f"producer did not recover before corruption arm: {logs('producer')[-3000:]}"
+                f" consumer: {logs('consumer')[consumer_offset:][-4000:]}"
             )
         expect(
             execute("consumer", "cat", output).stdout == expected_content,
