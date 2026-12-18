@@ -960,10 +960,9 @@ pub struct HoldingsPublisher {
     current: Arc<LocalHoldings>,
     /// (generation reached, delta that reached it), oldest first.
     history: VecDeque<(u64, HoldingsDelta)>,
-    /// Items removed since the last full snapshot a Bloom receiver could have built on.
-    removed_since_full: usize,
-    /// Set size at the last full snapshot (a Bloom filter sized for it saturates as it grows).
-    len_at_full: usize,
+    /// Churn and baseline size since the last required Bloom refresh.
+    removed_since_refresh: usize,
+    len_at_refresh: usize,
 }
 
 fn diff(old: &BTreeSet<u64>, new: &BTreeSet<u64>) -> (Vec<u64>, Vec<u64>) {
@@ -980,8 +979,8 @@ impl HoldingsPublisher {
             generation: 1,
             current: Arc::default(),
             history: VecDeque::new(),
-            removed_since_full: 0,
-            len_at_full: 0,
+            removed_since_refresh: 0,
+            len_at_refresh: 0,
         }
     }
 
@@ -1021,9 +1020,23 @@ impl HoldingsPublisher {
             self.current = next;
             return false;
         }
-        self.removed_since_full +=
-            delta.store_removed.len() + delta.nar_removed.len() + delta.custom_removed.len();
         self.generation += 1;
+        if self.encoding == HoldingsEncoding::Bloom {
+            self.removed_since_refresh +=
+                delta.store_removed.len() + delta.nar_removed.len() + delta.custom_removed.len();
+            let baseline = self.len_at_refresh.max(16);
+            if self.removed_since_refresh * 4 > baseline || next.len() > baseline * 3 / 2 {
+                // A Bloom receiver cannot erase removals or resize its filter
+                // using deltas. Make this generation the oldest usable base
+                // for every receiver, including those scheduled on later ticks.
+                // Sending a full set to a newcomer never changes that floor.
+                self.history.clear();
+                self.removed_since_refresh = 0;
+                self.len_at_refresh = next.len();
+                self.current = next;
+                return true;
+            }
+        }
         self.history.push_back((self.generation, delta));
         while self.history.len() > HISTORY {
             self.history.pop_front();
@@ -1032,17 +1045,7 @@ impl HoldingsPublisher {
         true
     }
 
-    /// Bloom receivers keep removed items and a filter sized for the last full set, so
-    /// after enough churn everyone gets a fresh full filter.
-    fn bloom_stale(&self) -> bool {
-        self.encoding == HoldingsEncoding::Bloom
-            && (self.removed_since_full * 4 > self.len_at_full.max(16)
-                || self.current.len() > self.len_at_full.max(16) * 3 / 2)
-    }
-
-    pub fn full(&mut self) -> HoldingsMessage {
-        self.removed_since_full = 0;
-        self.len_at_full = self.current.len();
+    pub fn full(&self) -> HoldingsMessage {
         HoldingsMessage::Full {
             generation: self.generation,
             store_quiet: self.current.store_quiet,
@@ -1053,11 +1056,11 @@ impl HoldingsPublisher {
     }
 
     /// The message for a receiver that acked `acked` (0: nothing). `None`: it is current.
-    pub fn message_for(&mut self, acked: u64) -> Option<HoldingsMessage> {
+    pub fn message_for(&self, acked: u64) -> Option<HoldingsMessage> {
         if acked == self.generation {
             return None;
         }
-        if acked == 0 || acked > self.generation || self.bloom_stale() {
+        if acked == 0 || acked > self.generation {
             return Some(self.full());
         }
         let Some(oldest_base) = self.history.front().map(|(g, _)| g - 1) else {
