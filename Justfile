@@ -209,6 +209,28 @@ check-commit-msg range="HEAD~1..HEAD":
 cargo-test: _headroom _toolchain
     cargo test --locked --workspace --no-fail-fast
 
+# Exercise real loopback listeners and lower only the disposable child's limits.
+security-listeners: _headroom _toolchain _python
+    cargo build --locked --bin daemon-libp2p --bin testproxy
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/test_security_listeners.py -v
+
+# Test Mainline referrals in a private namespace with no external network.
+referral-canaries: _toolchain _headroom
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo test --locked -p daemon-libp2p --lib --no-run
+    cargo test --locked -p fabric-libp2p --test lan_inbound --no-run
+    unshare -Urn bash -eu -c '
+      ip link set lo up
+      for ip in 10.77.0.2 10.77.0.3 10.77.0.4 169.254.77.2 1.1.1.1; do
+        ip addr add "$ip/32" dev lo
+      done
+      ISOLATED_CANARIES=1 cargo test --offline --locked -p daemon-libp2p --lib mainline_bootstrap::tests::security_sec -- --include-ignored
+      ip route replace local 10.77.0.2/32 dev lo src 1.1.1.1 table local
+      ip route replace local 10.77.0.4/32 dev lo src 10.77.0.3 table local
+      ISOLATED_CANARIES=1 cargo test --offline --locked -p fabric-libp2p --test lan_inbound -- --ignored
+    '
+
 # Real nix accepts the daemon's rewritten narinfo + raw nar (none/xz/zstd) and
 # rejects a signed-field mutation. Depends on `build` for the daemon-libp2p
 # binary the check drives, built exactly as the workspace build builds it.
@@ -615,6 +637,10 @@ discovery-evidence-verify out="artifacts/decentralized-content-discovery": _pyth
 # sample_size=20 / 2s measure / 0.5s warmup (the harness's bounded() config);
 # hyperfine --warmup 2 --runs 10, each invocation --iters 20000. JSON goes under
 # artifacts/profiling/ for a later report layer.
+# Compare stream throughput and idle CPU on HEAD and STREAM_BASE in temporary trees.
+bench-stream: _toolchain _headroom _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/bench_stream.py
+
 # Criterion in-process microbench of the libp2p claim-wire codec (per-op estimate).
 bench-criterion: _toolchain
     cargo bench --locked -p daemon-core --bench claim_wire

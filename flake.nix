@@ -657,6 +657,8 @@
             pkgs.ruff
             pkgs.cargo-deny
             pkgs.hyperfine
+            pkgs.iproute2
+            pkgs.util-linux
             pkgs.cargo-flamegraph
             pkgs.perf
             pkgs.valgrind

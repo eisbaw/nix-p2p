@@ -6,9 +6,11 @@ edition.workspace = true
 
 # The fixture must stay an independent witness of wire behavior (PRD round 5),
 # so it must not adopt the daemon's HTTP stack. The HTTP surface stays
-# hand-rolled and std-only (see src/http.rs); the ONLY third-party dependency is
-# the TLS transport below, deliberately DISJOINT from the daemon's rustls.
+# hand-rolled and std-only (see src/http.rs); the TLS transport stays
+# deliberately DISJOINT from the daemon's rustls.
 [dependencies]
+# Descriptor-relative filesystem access for staging and publishing cache entries.
+rustix = { version = "1", features = ["fs"] }
 # TLS upstream transport (TASK-22): front cache.nixos.org over https. native-tls
 # is openssl-backed on Linux, giving a BLOCKING `TlsStream<TcpStream>` that
 # implements Read/Write - it slots straight into the hand-rolled blocking client
