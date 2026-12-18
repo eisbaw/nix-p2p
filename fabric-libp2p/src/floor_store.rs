@@ -523,6 +523,50 @@ mod tests {
     }
 
     #[test]
+    fn security_sec07_a_running_consumer_reclaims_only_fully_expired_guards() {
+        let sk = signer(6);
+        let peer = peer_of(&sk);
+        for withdrawn in [false, true] {
+            let mut store = FloorStore::with_cap(4);
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, 0, 40, 600), 0)
+                    .is_some()
+            );
+            let next = if withdrawn {
+                signed_withdraw(&sk, 0, 41, 60)
+            } else {
+                signed_provide(&sk, 0, 41, 60)
+            };
+            assert_eq!(store.admit(peer, next, 1).is_none(), withdrawn);
+            // Expiry of the newest assertion alone cannot release a guard.
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, 0, 40, 600), 599)
+                    .is_none()
+            );
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, 0, 40, 600), 600)
+                    .is_none()
+            );
+            // The producer sweeps expired sequence counters on startup. A
+            // still-running consumer must agree with one restarted at t=600.
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, 0, 1, 612), 600)
+                    .is_some(),
+                "a fresh provider record lost to a fully expired guard"
+            );
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, 0, 40, 600), 601)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn security_sec07_restart_preserves_longest_replay_guard() {
         let path = std::env::temp_dir().join(format!("floor-{}", PeerId::random()));
         let sk = signer(6);

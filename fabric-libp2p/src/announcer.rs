@@ -736,6 +736,16 @@ mod tests {
     }
 
     #[test]
+    fn security_sec07_shorter_refresh_retains_the_provider_sequence_guard() {
+        let floor = DurableSeqFloor::from_disk(None);
+        let k = key(3);
+        floor.advance(&k, 40, 600);
+        floor.advance(&k, 41, 60);
+        let live = crate::persist::sweep_and_cap_seqs(floor.snapshot(), 90, 4);
+        assert_eq!(live, vec![(k, 41, 600)]);
+    }
+
+    #[test]
     fn a_post_restart_tombstone_outlives_any_capped_record() {
         // TASK-176 #2 BITE: the WORST case for resurrection is a post-restart withdrawal
         // (`last` unknown -> the tombstone gets only the floor TTL) racing a record
