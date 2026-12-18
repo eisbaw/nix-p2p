@@ -3807,6 +3807,43 @@ NarSize: 40";
         }
     }
 
+    #[tokio::test]
+    async fn perf58_recheck_authority_without_republishing_unchanged_correlation() {
+        use std::sync::Arc;
+        struct Authority(ScriptedNarinfoSource);
+        #[async_trait]
+        impl NarinfoSource for Authority {
+            fn requires_fresh_authority(&self) -> bool {
+                true
+            }
+            async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.0.fetch(hash).await
+            }
+        }
+        let dir = TempCacheDir::new("perf58");
+        let origin = Arc::new(Authority(ScriptedNarinfoSource::new()));
+        let clock = Arc::new(StepClock::new(100));
+        let cache = NarinfoDiskCache::new(dir.path(), origin.clone(), clock.clone()).unwrap();
+        let hash = StoreHash::new(VALID_KEY);
+        let path = cache.shared.entry_path(VALID_KEY).unwrap();
+        let written = || cache.shared.index_bytes_written.load(Ordering::Relaxed);
+        for (i, rev) in [1, 1, 2, 2].into_iter().enumerate() {
+            if i == 3 {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let before = written();
+            let body = narinfo_body_for(VALID_KEY, rev);
+            origin.0.set(VALID_KEY, Some(body.clone()));
+            clock.tick();
+            let answer = cache.fetch(&hash).await.unwrap();
+            assert_eq!(answer.body.collect().await.unwrap().to_bytes(), body);
+            cache.settled().await;
+            assert_eq!(origin.0.asks(), i as u64 + 1);
+            assert_eq!(cache.shared.read_fresh(VALID_KEY).unwrap().body, body);
+            assert_eq!(written() > before, i != 1, "unexpected write at step {i}");
+        }
+    }
+
     fn narinfo_body_for(hash: &str, rev: u64) -> Vec<u8> {
         format!(
             "StorePath: /nix/store/{hash}-pkg-{rev}\n\
