@@ -56,13 +56,14 @@
 //! unobservable. That is the axis-6 lookup-leakage story (see
 //! `peer-fabric::exposure`), a separate gate.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
+use peer_fabric::ContentKey;
 
 use crate::claim::NarHashKey;
 use crate::source::StoreHash;
@@ -1271,6 +1272,33 @@ impl fmt::Display for PublicationRejected {
 
 impl std::error::Error for PublicationRejected {}
 
+/// Keep the signed identity and all its granting authorities together. A publisher
+/// has only the derived key, while callers with the original hash must match it exactly.
+struct Grant {
+    hash: NarHashKey,
+    size: u64,
+    signers: BTreeSet<String>,
+}
+
+impl Grant {
+    fn new(hash: NarHashKey, size: u64) -> Self {
+        Self {
+            hash,
+            size,
+            signers: BTreeSet::new(),
+        }
+    }
+
+    fn check_identity(&self, hash: NarHashKey, size: u64) -> Result<(), AllowlistPersistError> {
+        if self.hash != hash || self.size != size {
+            return Err(AllowlistPersistError(
+                "conflicting NarHash or NarSize for public content key".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// The ONE public-NAR allowlist: the single writer (`learn`) and the single authority
 /// a publisher consults (`approve`/`contains`). See the module docs.
 pub struct PublicNarAllowlist {
@@ -1281,8 +1309,8 @@ pub struct PublicNarAllowlist {
     writer: Mutex<()>,
     /// Bound HTTP submissions to the shared blocking pool, even on cancellation.
     admission: std::sync::Arc<tokio::sync::Semaphore>,
-    /// `NarHash -> NarSize` and the identities of the granting authorities.
-    entries: Mutex<BTreeMap<NarHashKey, (u64, std::collections::BTreeSet<String>)>>,
+    /// The same table serves both publication and exact NarHash probes.
+    entries: Mutex<HashMap<ContentKey, Grant>>,
     /// The durable backing.
     store: Box<dyn AllowlistStore>,
 }
@@ -1297,13 +1325,12 @@ impl PublicNarAllowlist {
         store: Box<dyn AllowlistStore>,
     ) -> Result<Self, AllowlistPersistError> {
         let loaded = store.load()?;
-        let mut entries = BTreeMap::new();
+        let mut entries = HashMap::new();
         for (hash, size, signer) in loaded {
-            entries
-                .entry(hash)
-                .or_insert_with(|| (size, std::collections::BTreeSet::new()))
-                .1
-                .insert(signer);
+            let key = ContentKey::derive_from_signed_nar_hash(hash.as_bytes());
+            let grant = entries.entry(key).or_insert_with(|| Grant::new(hash, size));
+            grant.check_identity(hash, size)?;
+            grant.signers.insert(signer);
         }
         Ok(PublicNarAllowlist {
             trusted,
@@ -1351,7 +1378,7 @@ impl PublicNarAllowlist {
             trusted: TrustedNarKeys::empty(),
             writer: Mutex::new(()),
             admission: std::sync::Arc::new(tokio::sync::Semaphore::new(4)),
-            entries: Mutex::new(BTreeMap::new()),
+            entries: Mutex::new(HashMap::new()),
             store: Box::new(NullAllowlistStore),
         }
     }
@@ -1404,17 +1431,20 @@ impl PublicNarAllowlist {
                 signed: verified.store_hash,
             };
         }
+        let key = ContentKey::derive_from_signed_nar_hash(verified.nar_hash.as_bytes());
         let _writer = self.writer.lock().expect("allowlist writer poisoned");
         let mut appended = false;
         for signer in verified.signers {
-            if self
-                .entries
-                .lock()
-                .expect("allowlist mutex poisoned")
-                .get(&verified.nar_hash)
-                .is_some_and(|(_, keys)| keys.contains(&signer))
             {
-                continue;
+                let entries = self.entries.lock().expect("allowlist mutex poisoned");
+                if let Some(grant) = entries.get(&key) {
+                    if let Err(error) = grant.check_identity(verified.nar_hash, verified.nar_size) {
+                        return LearnOutcome::PersistFailed(error);
+                    }
+                    if grant.signers.contains(&signer) {
+                        continue;
+                    }
+                }
             }
             // Deduplicate per authority so removing A leaves B's proof intact.
             if let Err(e) = self
@@ -1426,9 +1456,9 @@ impl PublicNarAllowlist {
             self.entries
                 .lock()
                 .expect("allowlist mutex poisoned")
-                .entry(verified.nar_hash)
-                .or_insert_with(|| (verified.nar_size, Default::default()))
-                .1
+                .entry(key)
+                .or_insert_with(|| Grant::new(verified.nar_hash, verified.nar_size))
+                .signers
                 .insert(signer);
             appended = true;
         }
@@ -1446,52 +1476,28 @@ impl PublicNarAllowlist {
     /// Whether `nar_hash` is allowlisted (proven public). A caller-NAMED probe - there
     /// is no method that lists the allowlist, so this is not an enumeration surface (AC#5).
     pub fn contains(&self, nar_hash: &NarHashKey) -> bool {
-        self.entries
-            .lock()
-            .expect("allowlist mutex poisoned")
-            .contains_key(nar_hash)
+        self.approved_size(nar_hash).is_some()
     }
 
-    /// Whether the NAR named by a derived [`ContentKey`] is allowlisted (TASK-231, AC#2).
-    ///
-    /// The frozen `ProviderRecord` an announcer publishes carries the derived
-    /// [`ContentKey`](peer_fabric::ContentKey), NOT the sha256 `NarHash` this allowlist is
-    /// keyed by (the derivation is one-way: `ContentKey =
-    /// blake3::derive_key(CONTENT_KEY_CONTEXT, NarHash)`, frozen by TASK-126). So at the
-    /// `admit(&record)` boundary the `NarHash` preimage is gone and the only way to answer
-    /// "is this record's key allowlisted?" is to derive each allowlisted entry's `ContentKey`
-    /// forward and match. `n` is the allowlisted set (small) and this runs at ANNOUNCE time
-    /// (startup/refresh), not per request; the reverse scan is FORCED by the frozen wire, so
-    /// do not "optimize" it into a stored `ContentKey`-index (that would duplicate `entries`,
-    /// the single source of truth, and add a coherence obligation on every `learn`).
-    ///
-    /// A caller-NAMED probe returning a single bool - NOT an enumeration surface (like
-    /// `contains`/`approved_size`, it leaks no inventory). IN-PROCESS `admit` USE ONLY: it must
-    /// never be wired to any status/CLI/RPC surface, or it becomes a preimage-free membership
-    /// oracle for a `ContentKey` a remote party holds. The derivation runs OUTSIDE the
-    /// `entries` lock (snapshot the keys, release, then derive), so a startup announce burst
-    /// does not contend the KDF loop against a concurrent `learn`.
-    pub fn contains_content_key(&self, key: &peer_fabric::ContentKey) -> bool {
-        let nar_hashes: Vec<NarHashKey> = {
-            let entries = self.entries.lock().expect("allowlist mutex poisoned");
-            #[cfg(test)]
-            tests::CONTENT_KEY_WORK.set(tests::CONTENT_KEY_WORK.get() + entries.len());
-            entries.keys().copied().collect()
-        };
-        nar_hashes.iter().any(|nar_hash| {
-            #[cfg(test)]
-            tests::CONTENT_KEY_WORK.set(tests::CONTENT_KEY_WORK.get() + 1);
-            &peer_fabric::ContentKey::derive_from_signed_nar_hash(nar_hash.as_bytes()) == key
-        })
+    /// The announcer can probe the provider record's derived key directly (TASK-231).
+    /// Keep this in-process only. Exposing it over status, CLI or RPC would allow
+    /// membership probes without knowledge of the original NarHash.
+    pub fn contains_content_key(&self, key: &ContentKey) -> bool {
+        let entries = self.entries.lock().expect("allowlist mutex poisoned");
+        #[cfg(test)]
+        tests::CONTENT_KEY_WORK.set(tests::CONTENT_KEY_WORK.get() + 1);
+        entries.contains_key(key)
     }
 
     /// The approved NarSize for `nar_hash`, if allowlisted. Caller-named, like `contains`.
     pub fn approved_size(&self, nar_hash: &NarHashKey) -> Option<u64> {
+        let key = ContentKey::derive_from_signed_nar_hash(nar_hash.as_bytes());
         self.entries
             .lock()
             .expect("allowlist mutex poisoned")
-            .get(nar_hash)
-            .map(|(size, _)| *size)
+            .get(&key)
+            .filter(|grant| grant.hash == *nar_hash)
+            .map(|grant| grant.size)
     }
 
     /// CONSULT the allowlist for a NAR a publisher intends to announce, minting an
@@ -1530,7 +1536,7 @@ impl PublicNarAllowlist {
         let entries = self.entries.lock().expect("allowlist mutex poisoned");
         AllowlistStatus {
             count: entries.len(),
-            total_nar_size_bytes: entries.values().map(|(size, _)| *size).sum(),
+            total_nar_size_bytes: entries.values().map(|grant| grant.size).sum(),
         }
     }
 }
@@ -1964,7 +1970,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
 
     #[test]
     fn perf28_content_key_probes_do_not_rescan_public_grants() {
-        // Count copied hashes and derivations during lookup, excluding startup.
+        // Count index probes, copied hashes and derivations during lookup, excluding startup.
         // Probe every hit and as many misses, independently of map iteration order.
         let work = [16_u8, 128].map(|n| {
             let list = PublicNarAllowlist::open(trusted(), Box::new(ReadOnlyGrants(n))).unwrap();
@@ -1981,6 +1987,28 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
             work[0] > 0 && work[1] <= 8 * work[0],
             "lookup work for 16 and 128 grants: {work:?}"
         );
+    }
+
+    #[test]
+    fn perf28_conflicting_sizes_cannot_merge_grants() {
+        let dir = temp_dir("conflicting-grants");
+        let path = dir.join("allowlist");
+        let original = mac_line(APP_NAR_HASH, 409);
+        std::fs::write(&path, &original).unwrap();
+        set_0600(&path);
+        let list = PublicNarAllowlist::open_file(trusted(), &path, TEST_MAC_KEY).unwrap();
+        assert!(matches!(
+            list.learn(&app_hash(), APP_NARINFO),
+            LearnOutcome::PersistFailed(_)
+        ));
+        assert_eq!(list.approved_size(&app_nar_hash()), Some(409));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        drop(list);
+
+        // Both records have valid MACs. Replay must reject the conflicting identity.
+        std::fs::write(&path, original + &mac_line(APP_NAR_HASH, 408)).unwrap();
+        assert!(PublicNarAllowlist::open_file(trusted(), &path, TEST_MAC_KEY).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2007,7 +2035,7 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
     fn contains_content_key_matches_the_derived_key_of_an_allowlisted_nar() {
         // TASK-231 AC#2 bite: after the APP NAR is proven public, its DERIVED ContentKey
         // (what the frozen ProviderRecord carries - the NarHash preimage is gone) is
-        // recognised, and a foreign NAR's derived key is NOT. This is the reverse-derive the
+        // recognised, and a foreign NAR's derived key is NOT. This is the lookup the
         // announcer's allowlist authority consults at admit(&record). If contains_content_key
         // derived the WRONG recipe (or matched nothing), the announcer would refuse every
         // allowlisted record; if it matched anything, it would admit an unallowlisted one.

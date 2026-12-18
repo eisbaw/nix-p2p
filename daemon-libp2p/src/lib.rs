@@ -1778,7 +1778,7 @@ impl PublicationEligibility for AllowlistWitnessAuthority<'_> {
 
 /// The ONE admit rule both allowlist authorities share: a record is admitted iff its derived
 /// [`ContentKey`] matches an allowlisted NAR. The frozen `ProviderRecord` carries no `NarHash`
-/// preimage, so the allowlist reverse-derives each entry's key (see
+/// preimage, so the allowlist indexes grants by their derived keys (see
 /// [`PublicNarAllowlist::contains_content_key`]). Fail-closed: no match -> refuse.
 fn allowlist_admits(
     allowlist: &PublicNarAllowlist,
