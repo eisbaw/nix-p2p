@@ -398,10 +398,16 @@ impl LanAliases {
         self: &Arc<Self>,
         mut exists: impl FnMut(&std::path::Path) -> bool + Send + 'static,
     ) -> Vec<PathBuf> {
-        self.paths_snapshot()
-            .into_iter()
-            .filter(|path| exists(path))
-            .collect()
+        let aliases = self.clone();
+        tokio::task::spawn_blocking(move || {
+            aliases
+                .paths_snapshot()
+                .into_iter()
+                .filter(|path| exists(path))
+                .collect()
+        })
+        .await
+        .expect("LAN startup path check worker failed")
     }
 
     #[cfg(test)]
@@ -689,7 +695,7 @@ pub struct LocalLanMetadata {
     /// `None` until the first scan finished.
     names: StoreNames,
     /// New store paths found by a rescan, admitted by the index task's next poll.
-    pending_admission: Mutex<Vec<PendingAdmission>>,
+    pending_admission: Mutex<AdmissionQueue>,
     /// Local store metadata query provider (`nix path-info --json` in production).
     path_info: Arc<dyn PathInfoLookup>,
     /// Rate-limiting policy for background admission of pre-existing store paths at startup.
@@ -1043,7 +1049,50 @@ impl PendingAdmission {
     }
 }
 
-/// Maximum queued names at which a failed lookup may still add a retry.
+/// Fresh arrivals and retries share one bounded batch. Even when the batch
+/// is full, new store activity postpones admission until the next quiet period.
+/// Overflow paths remain eligible for ordinary on-demand admission.
+#[derive(Default)]
+struct AdmissionQueue {
+    names: BTreeMap<String, u32>,
+    last_change: Option<tokio::time::Instant>,
+}
+
+impl AdmissionQueue {
+    fn enqueue(&mut self, entry: PendingAdmission) {
+        self.last_change = Some(tokio::time::Instant::now());
+        if entry.name.ends_with(".drv") {
+            return;
+        }
+        if let Some(remaining) = self.names.get_mut(&entry.name) {
+            // A rescan during an outstanding retry must not refill its budget.
+            *remaining = (*remaining).min(entry.remaining);
+        } else if self.names.len() < MAX_ADMISSION_ATTEMPT_ENTRIES {
+            self.names.insert(entry.name, entry.remaining);
+        }
+    }
+
+    fn drain(&mut self) -> Vec<PendingAdmission> {
+        self.last_change = None;
+        std::mem::take(&mut self.names)
+            .into_iter()
+            .map(|(name, remaining)| PendingAdmission { name, remaining })
+            .collect()
+    }
+
+    fn take_if_quiet(&mut self) -> Vec<PendingAdmission> {
+        if self
+            .last_change
+            .is_some_and(|at| at.elapsed() >= STORE_QUIET_BEFORE_ADMISSION)
+        {
+            self.drain()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Maximum distinct queued names between background admission batches.
 const MAX_ADMISSION_ATTEMPT_ENTRIES: usize = 16_384;
 /// How often the store directory's mtime is checked for added or removed paths. A rescan
 /// that took t waits at least 20 t before the next one (a 130k-entry store lists in about
@@ -1287,7 +1336,7 @@ impl LocalLanMetadata {
             retirement_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             holdings_ready: std::sync::atomic::AtomicBool::new(false),
             names: StoreNames::new(store_dir.clone()),
-            pending_admission: Mutex::new(Vec::new()),
+            pending_admission: Mutex::new(AdmissionQueue::default()),
             path_info: Arc::new(NixPathInfo),
             startup_pace: StartupAdmissionPace::DEFAULT,
         })
@@ -1571,8 +1620,9 @@ impl LocalLanMetadata {
             // Held for the lifetime of this task: dropping the returned server handle
             // aborts this task, which drops `_startup_admission` and stops the backfill.
             let _startup_admission = source.spawn_admit_preexisting();
-            let mut queued = 0;
-            let mut last_change = std::time::Instant::now();
+            // Keep rescanning while a batch runs. Dropping this task aborts
+            // the active batch and its child tasks instead of detaching them.
+            let mut batches = tokio::task::JoinSet::new();
             loop {
                 tokio::time::sleep(STORE_INDEX_POLL).await;
                 if let Err(error) = source.rescan_if_changed().await {
@@ -1580,23 +1630,20 @@ impl LocalLanMetadata {
                 }
                 // Admit only once the store is quiet, so verification never competes with a
                 // running realise or build (and its dumps do not pin paths a GC is deleting).
-                let added = {
-                    let mut pending = source
+                if let Some(Err(error)) = batches.try_join_next() {
+                    tracing::warn!(%error, "LAN admission batch failed");
+                }
+                if batches.is_empty() {
+                    let added = source
                         .pending_admission
                         .lock()
-                        .expect("pending admission poisoned");
-                    if pending.len() != queued {
-                        queued = pending.len();
-                        last_change = std::time::Instant::now();
-                        Vec::new()
-                    } else if last_change.elapsed() >= STORE_QUIET_BEFORE_ADMISSION {
-                        queued = 0;
-                        std::mem::take(&mut *pending)
-                    } else {
-                        Vec::new()
+                        .expect("pending admission poisoned")
+                        .take_if_quiet();
+                    if !added.is_empty() {
+                        let source = source.clone();
+                        batches.spawn(async move { source.admit_new(added).await });
                     }
-                };
-                source.spawn_admit_new(added);
+                }
             }
         }))
     }
@@ -1708,6 +1755,7 @@ impl LocalLanMetadata {
                     .pending_admission
                     .lock()
                     .expect("pending admission poisoned")
+                    .names
                     .is_empty()
                 {
                     tokio::time::sleep(STORE_INDEX_POLL).await;
@@ -1766,18 +1814,13 @@ impl LocalLanMetadata {
     }
 
     fn queue_new(&self, added: Vec<String>) {
-        self.pending_admission
+        let mut pending = self
+            .pending_admission
             .lock()
-            .expect("pending admission poisoned")
-            .extend(added.into_iter().map(PendingAdmission::new));
-    }
-
-    fn spawn_admit_new(self: &Arc<Self>, added: Vec<PendingAdmission>) {
-        if added.is_empty() {
-            return;
+            .expect("pending admission poisoned");
+        for name in added {
+            pending.enqueue(PendingAdmission::new(name));
         }
-        let source = self.clone();
-        tokio::spawn(async move { source.admit_new(added).await });
     }
 
     fn store_len(&self) -> usize {
@@ -1935,13 +1978,9 @@ impl LocalLanMetadata {
             .lock()
             .expect("pending admission poisoned");
         for mut entry in names {
-            if pending.len() >= MAX_ADMISSION_ATTEMPT_ENTRIES {
-                tracing::debug!("LAN retry queue full; further paths remain available on demand");
-                break;
-            }
             if entry.remaining > 0 {
                 entry.remaining -= 1;
-                pending.push(entry);
+                pending.enqueue(entry);
             }
         }
     }
@@ -5440,6 +5479,25 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn perf22_replacement_defers_admission_without_resetting_retries() {
+        let mut queue = AdmissionQueue::default();
+        let name = "00000000000000000000000000000000-output".to_string();
+        queue.enqueue(PendingAdmission {
+            name: name.clone(),
+            remaining: 1,
+        });
+        tokio::time::advance(STORE_QUIET_BEFORE_ADMISSION).await;
+        queue.enqueue(PendingAdmission::new(name.clone()));
+        assert!(queue.take_if_quiet().is_empty());
+        tokio::time::advance(STORE_QUIET_BEFORE_ADMISSION).await;
+        let batch = queue.take_if_quiet();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].name, name);
+        assert_eq!(batch[0].remaining, 1);
+        assert!(queue.take_if_quiet().is_empty());
+    }
+
     #[tokio::test]
     async fn perf22_fresh_arrivals_are_bounded_before_the_store_goes_quiet() {
         let fixture = StartupAdmissionFixture::start(
@@ -5457,9 +5515,9 @@ mod tests {
         for _ in 0..17 {
             source.queue_new(names(1024));
         }
-        let repeated = source.pending_admission.lock().unwrap().len();
+        let repeated = source.pending_admission.lock().unwrap().names.len();
         source.queue_new(names(MAX_ADMISSION_ATTEMPT_ENTRIES + PATH_INFO_BATCH));
-        let unique = source.pending_admission.lock().unwrap().len();
+        let unique = source.pending_admission.lock().unwrap().names.len();
         assert!(
             repeated == 1024 && unique <= MAX_ADMISSION_ATTEMPT_ENTRIES,
             "1024 paths left {repeated} pending, then an oversized rescan left {unique}"
@@ -5519,7 +5577,7 @@ mod tests {
             .collect();
         for round in 0..=ADMISSION_ATTEMPTS {
             source.admit_new(batch).await;
-            batch = std::mem::take(&mut *source.pending_admission.lock().unwrap());
+            batch = source.pending_admission.lock().unwrap().drain();
             assert!(batch.len() <= MAX_ADMISSION_ATTEMPT_ENTRIES);
             if round == 0 {
                 assert!(!batch.is_empty(), "transient failures must get a retry");

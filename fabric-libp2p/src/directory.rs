@@ -65,18 +65,7 @@ pub(crate) struct Admitted {
     pub floor_advanced: bool,
 }
 
-/// Apply one fetched, decoded `assertion` (from the DHT provider `peer`) against the
-/// durable floor and the PeerId<->provider binding, returning the live record IFF it is
-/// admitted (see [`Admitted`]). `record` is `None` when the assertion is a
-/// foreign-provider spoof (AC#4), a withdrawal tombstone, or LOSES to the monotonic floor
-/// (replay / rollback / stale / already-expired, AC#3). PURE over `store`, so the whole
-/// lifecycle decision is unit-testable without a live DHT.
-pub(crate) fn admit(
-    store: &mut ProviderRecordSet,
-    peer: PeerId,
-    assertion: ProviderAssertion,
-    now: u64,
-) -> Admitted {
+pub(crate) fn valid_source_and_ttl(peer: PeerId, assertion: &ProviderAssertion, now: u64) -> bool {
     // Bind the signed record's provider to the index entry it was fetched under:
     // reject a peer that re-stored a third party's record at its own composite key.
     // Checked before apply so a spoof never reaches the durable floor.
@@ -86,10 +75,7 @@ pub(crate) fn admit(
             "record provider does not derive to the index PeerId; \
              rejecting (possible index spoof)"
         );
-        return Admitted {
-            record: None,
-            floor_advanced: false,
-        };
+        return false;
     }
     // Consumer-side TTL cap: reject any assertion (positive record or withdrawal tombstone)
     // whose remaining TTL exceeds MAX_RECORD_TTL_SECS. Expiry is inside the signed preimage,
@@ -105,6 +91,24 @@ pub(crate) fn admit(
             cap_secs = crate::announcer::MAX_RECORD_TTL_SECS,
             "rejecting provider assertion whose TTL exceeds the consumer cap"
         );
+        return false;
+    }
+    true
+}
+
+/// Apply one fetched, decoded `assertion` (from the DHT provider `peer`) against the
+/// durable floor and the PeerId<->provider binding, returning the live record IFF it is
+/// admitted (see [`Admitted`]). `record` is `None` when the assertion is a
+/// foreign-provider spoof (AC#4), a withdrawal tombstone, or LOSES to the monotonic floor
+/// (replay / rollback / stale / already-expired, AC#3). PURE over `store`, so the whole
+/// lifecycle decision is unit-testable without a live DHT.
+pub(crate) fn admit(
+    store: &mut ProviderRecordSet,
+    peer: PeerId,
+    assertion: ProviderAssertion,
+    now: u64,
+) -> Admitted {
+    if !valid_source_and_ttl(peer, &assertion, now) {
         return Admitted {
             record: None,
             floor_advanced: false,
@@ -404,19 +408,24 @@ impl Libp2pProviderDirectory {
                     }
                 }
             }
-            let records = store.admit_batch(assertions, crate::unix_now())?;
-            Some((records, consult_failed))
+            let admission = store.admit_batch(assertions, crate::unix_now())?;
+            Some((admission, consult_failed))
         })
         .await;
-        let Ok(Some((mut records, consult_failed))) = batch else {
+        let Ok(Some((mut admission, consult_failed))) = batch else {
             return Lookup::Unavailable(Unavailable::Backend(
                 "provider replay floor unavailable".into(),
             ));
         };
         // Persistence itself may have crossed a signed expiry boundary.
         let now = crate::unix_now();
-        records.retain(|record| record.expiry > now);
-        classify(records, consult_failed, truncated)
+        admission.records.retain(|record| record.expiry > now);
+        if admission.records.is_empty() && admission.capacity_refused {
+            return Lookup::Unavailable(Unavailable::Backend(
+                "provider replay floor full, valid providers could not be admitted".into(),
+            ));
+        }
+        classify(admission.records, consult_failed, truncated)
     }
 }
 

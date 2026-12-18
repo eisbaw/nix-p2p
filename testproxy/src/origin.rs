@@ -25,6 +25,21 @@ pub fn spawn(root: PathBuf, port: u16) -> io::Result<Server> {
 }
 
 fn handle(root: &Path, request: Request, mut stream: TcpStream) {
+    let not_found = |stream: &mut TcpStream| {
+        let body = b"not found\n";
+        if request.is_head() {
+            http::write_head(
+                stream,
+                404,
+                &[
+                    ("Content-Type", "text/plain".into()),
+                    ("Content-Length", body.len().to_string()),
+                ],
+            )
+        } else {
+            http::write_response(stream, 404, "text/plain", body)
+        }
+    };
     let relative = request.path().strip_prefix('/').unwrap_or("");
     // Same traversal guard as the cache: refuse anything that could escape.
     if relative.is_empty()
@@ -32,28 +47,30 @@ fn handle(root: &Path, request: Request, mut stream: TcpStream) {
             .split('/')
             .any(|c| c.is_empty() || c == "." || c == "..")
     {
-        let _ = http::write_response(&mut stream, 404, "text/plain", b"not found\n");
+        let _ = not_found(&mut stream);
         return;
     }
 
     let path = root.join(relative);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            let _ = http::write_response(&mut stream, 404, "text/plain", b"not found\n");
-            return;
-        }
-    };
-
     let content_type = content_type_for(relative);
     if request.is_head() {
+        // Check readability and type just as GET does, without loading the file.
+        let length = match std::fs::File::open(&path).and_then(|file| file.metadata()) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => {
+                let _ = not_found(&mut stream);
+                return;
+            }
+        };
         let headers = [
             ("Content-Type", content_type.to_string()),
-            ("Content-Length", bytes.len().to_string()),
+            ("Content-Length", length.to_string()),
         ];
         let _ = http::write_head(&mut stream, 200, &headers);
-    } else {
+    } else if let Ok(bytes) = std::fs::read(&path) {
         let _ = http::write_response(&mut stream, 200, content_type, &bytes);
+    } else {
+        let _ = not_found(&mut stream);
     }
 }
 

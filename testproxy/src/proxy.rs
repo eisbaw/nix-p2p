@@ -683,7 +683,9 @@ fn serve_nar(
     let mut source_error = false;
     let mut buf = [0u8; STREAM_BUF];
 
-    loop {
+    // HEAD, a truncated response or a lost client leaves no consumer on
+    // cache hits. On misses the writer still needs every upstream byte.
+    while client_open || writer.is_some() {
         let n = match source.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -721,7 +723,7 @@ fn serve_nar(
             };
             if let Err(error) = stream.write_all(&out_bytes) {
                 eprintln!(
-                    "testproxy: downstream write failed for {}: {error}; finishing cache fill",
+                    "testproxy: downstream write failed for {}: {error}",
                     request.path()
                 );
                 let _ = stream.shutdown(Shutdown::Both);
@@ -767,8 +769,8 @@ fn serve_nar(
     // NAR would be cached and served as a self-consistent "complete" 200 on the
     // next hit (codex re-gate #2b). No declared length -> a clean EOF is complete
     // (close-delimited; the Nix client is still the NarHash arbiter).
-    let incomplete = total_len.is_some_and(|len| received != len);
     if let Some(writer) = writer.take() {
+        let incomplete = total_len.is_some_and(|len| received != len);
         if cache_failed || source_error || incomplete {
             if incomplete {
                 eprintln!(

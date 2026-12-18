@@ -1,9 +1,10 @@
 ---
 id: TASK-478
 title: PERF-25 Bound saturated replay floor scans and report incomplete lookup
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-18T07:06:00Z'
+updated_date: '2026-12-18T07:33:00Z'
 labels:
   - performance
   - review-followup
@@ -19,6 +20,12 @@ Static review at 87c64c1. Re-confirm against current HEAD before fixing. An over
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-confirm PERF-25 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #1 Re-confirm PERF-25 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Sweep at most once per batch, keep live guards and return unavailable for incomplete empty lookups. Preserve valid positive answers.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD f93ae52 before fixing. Matching sources unchanged from ca15947, GitLab 1366 job 23860 failed. One fanout swept seven times and empty refused lookup returned Miss.
+<!-- SECTION:NOTES:END -->
