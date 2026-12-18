@@ -1,10 +1,10 @@
 ---
 id: TASK-33
 title: Daemon upstream header_timeout does not compose across chain hops
-status: To Do
+status: Done
 assignee: []
 created_date: 2026-08-08 14:29
-updated_date: '2026-12-18T10:00:00Z'
+updated_date: '2026-12-18T11:23:00Z'
 labels:
   - finding
   - wave-2
@@ -27,10 +27,18 @@ Consider (wave-2 / task-13 fault x depth matrix, task-25 daemon timeouts): make 
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 The header-timeout-at-depth behavior is either made depth/budget-aware or explicitly documented as a known ceiling with the upstream-latency vs chain-depth relationship stated
-- [ ] #2 A fault x depth scenario pins the depth at which a given upstream latency flips 200 -> 502 (bite: the boundary moves when the timeout or depth changes)
-- [ ] #3 Re-confirm PERF-38 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #4 If confirmed, fix with a failing regression first. Measure remaining time with controlled delays and recording sources. Preserve unbudgeted entry and skip expired work.
+- [x] #1 The header-timeout-at-depth behavior is either made depth/budget-aware or explicitly documented as a known ceiling with the upstream-latency vs chain-depth relationship stated
+- [x] #2 A fault x depth scenario pins the depth at which a given upstream latency flips 200 -> 502 (bite: the boundary moves when the timeout or depth changes)
+- [x] #3 Re-confirm PERF-38 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #4 If confirmed, fix with a failing regression first. Measure remaining time with controlled delays and recording sources. Preserve unbudgeted entry and skip expired work.
+- [x] #5 Re-confirm PERF-39 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #6 If confirmed, fix with a failing regression first. Use a stalled metadata body with an immediate peer miss. Stop on the shared deadline without opening a file, and retain healthy entry behavior.
+- [x] #7 Re-confirm PERF-41 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #8 If confirmed, fix with a failing regression first. Exercise partial and expired grants, preserve unbudgeted behavior and known-custom privacy.
+- [x] #9 Re-confirm PERF-42 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #10 If confirmed, fix with a failing regression first. Control cache read time, verify reduced or expired grants and preserve hit behavior.
+- [x] #11 Re-confirm PERF-45 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #12 If confirmed, fix with a failing regression first. Use controlled stalled correlation and metadata, propagate only the remaining grant, fail closed without losing LAN isolation and preserve unbudgeted entry and body streaming.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -78,6 +86,26 @@ BOUNDED GATE (this session, green): cargo build -p daemon -p daemon-core OK; dae
 HONEST RESIDUAL: F3's live 2-hop chain records only at the leaf and asserts end-to-end non-increasing (final <= entry) since a live chain has one recording point; per-hop shrink is proven by the single-hop case (in=150 -> out<=150). Entry-hop own connection setup is still not pre-charged to the seeded budget (documented in F4), and request-tx/admission/body-streaming remain outside the budget (unchanged scope).
 
 PERF-38 review at d82c9e4. Charge elapsed time to each raw fallback header grant. Raw peer grace, narinfo lookup and decoder admission can each spend the original inbound grant before file resolution.
+
+Reconfirmed at HEAD f2bbb36 before fixing. Elapsed time in peer grace and narinfo lookup is omitted from file grants in raw_fallback.rs. MR !30 uses paused time to check both deductions.
+
+PERF-39 review at 33342c6. Enforce raw metadata deadlines after immediate peer misses. An immediate miss bypasses the hedge timeout. The secondary metadata body can stall beyond the inbound grant before file resolution.
+
+Reconfirmed at HEAD cc67478 before fixing. Immediate peer misses exit race_headers. The secondary awaits the limited metadata body without a time bound. Test sends a 500ms delayed body on a 50ms grant.
+
+PERF-41 review at 886d6b8. Share a narinfo deadline across LAN head start and retry. LAN metadata selection, upstream race and lagged holdings retry reuse the original downstream time allowance.
+
+PERF-42 review at 886d6b8. Charge disk cache lookup time to narinfo misses. The cache forwards the full incoming grant even after waiting on blocking IO.
+
+Reconfirmed at HEAD 8f07c18 before fixing. PERF-41 narinfo_race ignores its limit on the public branch. LAN selection and lagged retry do not debit the head start. The paused test sends a late upstream response.
+
+Reconfirmed at HEAD 8f07c18 before fixing. PERF-42 NarinfoDiskCache forwards the original grant after waiting for spawn_blocking. Test queues a read behind a paused worker for 40ms.
+
+PERF-45 review at 457c0af. Apply the downstream deadline to whole HTTP response preparation. Persisted correlation lookup precedes NAR resolution and forwards an unreduced budget. Uncached metadata buffering and response preparation also run outside the lower-level deadline.
+
+Reconfirmed at HEAD fd58a9b before fixing. server.rs awaits persisted correlation before handing the original grant to NAR resolution. Buffered narinfo preparation is also outside the grant. New duplex HTTP tests include an expired private token.
+
+GitLab pipeline 1402 at c801f07 passed all 115 scheduled jobs including cargo-test 28130, listeners 28131 and routing VM 28214. Regression reproduced in 27609, 27232, 27359 and 27486. Controlled-clock tests cover peer grace, metadata and file headers, LAN races, queued disk lookup and HTTP correlation including expired private requests. Chain timeout invariant and boundary scenarios passed. The loopback boundary demonstrates the timeout shift, not real WAN latency.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

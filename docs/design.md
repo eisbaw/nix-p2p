@@ -47,16 +47,18 @@ store, no retention policy, and nothing at rest. *Which* paths a node offers dep
 the profile. Outside a LAN pool it is per-path: named explicitly with
 `--libp2p-provide-store`, or picked up for paths fetched through the daemon
 (`--libp2p-announce-after-fetch`). A `lan-share` node with
-[custom-build sharing](lan-custom-builds.md) on signs and admits every path that
-appears in its store, answers older paths on demand, and pushes its LAN peers the list of
+[custom-build sharing](lan-custom-builds.md) enabled admits local paths,
+preserves existing signatures, signs unsigned builds and pushes its LAN peers the list of
 what it can serve ([LAN holdings](lan-holdings.md)). Offering a whole store to the
 public DHT is not wired up.
 
 **Peer or upstream, per NAR.** In a `lan-share` pool the consumer measures each peer
 (ping RTT, a 1 MB bandwidth probe per peer per minute, real transfers) and the upstream.
-A public path goes to the upstream only when every holder is known slower for that NAR; a
-custom path is never asked of the upstream first. A peer that stops answering pings is
-not a candidate, and dials to it are refused for a while. Details: `docs/lan-holdings.md`.
+These measurements guide the public NAR transfer. With LAN trust enabled every
+daemon narinfo request discloses the store hash to the configured upstream.
+Only a 404 permits a trusted LAN signer to supply custom metadata. A peer
+that stops answering pings becomes temporarily ineligible for transfers.
+See [LAN holdings](lan-holdings.md).
 
 Crates: `peer-fabric/` (the seam, zero p2p deps) · `fabric-libp2p/` (the backend) ·
 `daemon-core/` (stack-neutral frontend) · `daemon-libp2p/` (the binary) ·

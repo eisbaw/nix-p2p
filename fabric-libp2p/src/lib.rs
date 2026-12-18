@@ -141,7 +141,7 @@ pub use nar::{
 };
 pub use nar_v4::NarV4WireAccounting;
 pub use persist::{
-    StateDirInit, check_state_dir_trichotomy, init_empty_floor_sidecars,
+    StateDirInit, StateDirLock, check_state_dir_trichotomy, init_empty_floor_sidecars,
     validate_floor_sidecar_headers, validate_state_initialized_marker,
     write_state_initialized_marker,
 };
