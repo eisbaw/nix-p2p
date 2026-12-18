@@ -511,7 +511,7 @@ pub(crate) fn connection_header_is_malformed(headers: &HeaderMap) -> bool {
 /// narinfo disk cache: reject unsupported transfer codings, malformed `Connection`
 /// tokens, dual `Transfer-Encoding` + `Content-Length` framing, and malformed or
 /// conflicting `Content-Length` headers.
-pub(crate) fn headers_must_fail_closed(headers: &HeaderMap) -> bool {
+pub fn headers_must_fail_closed(headers: &HeaderMap) -> bool {
     has_unsupported_transfer_coding(headers)
         || connection_header_is_malformed(headers)
         || has_ambiguous_framing(headers)
@@ -582,6 +582,12 @@ pub type LanClassifier = std::sync::Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 /// cache in front; v2 adds a p2p relay - all behind this one method.
 #[async_trait]
 pub trait NarinfoSource: Send + Sync {
+    /// A previous upstream miss must never authorize a custom answer on a
+    /// subsequent request. Disk correlation for NAR URLs remains available.
+    fn requires_fresh_authority(&self) -> bool {
+        false
+    }
+
     /// Whether a raw fallback would reveal a pool-only store path. Classify
     /// signed bytes, including cache hits, independently of live peers.
     fn lan_classifier(self: std::sync::Arc<Self>) -> Option<LanClassifier> {

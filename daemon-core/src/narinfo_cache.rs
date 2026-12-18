@@ -1458,6 +1458,10 @@ impl Shared {
 
 #[async_trait]
 impl NarinfoSource for NarinfoDiskCache {
+    fn requires_fresh_authority(&self) -> bool {
+        self.inner.requires_fresh_authority()
+    }
+
     fn lan_classifier(self: std::sync::Arc<Self>) -> Option<crate::source::LanClassifier> {
         self.inner.clone().lan_classifier()
     }
@@ -1496,27 +1500,31 @@ impl NarinfoDiskCache {
         // OFF the Tokio worker on a `spawn_blocking` thread (TASK-28) - the worker
         // stays free to poll other connections while a slow disk answers.
         let started = tokio::time::Instant::now();
-        let pending = self
-            .shared
-            .pending
-            .lock()
-            .expect("narinfo pending poisoned")
-            .get(store_hash.as_str())
-            .and_then(Option::as_ref)
-            .filter(|entry| self.shared.is_fresh(entry))
-            .map(|entry| entry.as_ref().clone());
-        let hit = match pending {
-            Some(entry) => Some(entry),
-            None => {
-                let key = store_hash.as_str().to_string();
-                self.disk_read(move |shared| shared.read_fresh(&key)).await
+        // A new upstream decision is required even if a signed custom
+        // response was cached. Keep writes for durable raw URL correlation.
+        if !self.requires_fresh_authority() {
+            let pending = self
+                .shared
+                .pending
+                .lock()
+                .expect("narinfo pending poisoned")
+                .get(store_hash.as_str())
+                .and_then(Option::as_ref)
+                .filter(|entry| self.shared.is_fresh(entry))
+                .map(|entry| entry.as_ref().clone());
+            let hit = match pending {
+                Some(entry) => Some(entry),
+                None => {
+                    let key = store_hash.as_str().to_string();
+                    self.disk_read(move |shared| shared.read_fresh(&key)).await
+                }
+            };
+            if let Some(entry) = hit {
+                return Ok(match entry.kind {
+                    EntryKind::Positive => positive_response(entry.body),
+                    EntryKind::Negative => negative_response(),
+                });
             }
-        };
-        if let Some(entry) = hit {
-            return Ok(match entry.kind {
-                EntryKind::Positive => positive_response(entry.body),
-                EntryKind::Negative => negative_response(),
-            });
         }
 
         // 2. Miss: go to the inner source, FORWARDING the composing chain budget

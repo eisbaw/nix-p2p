@@ -253,7 +253,6 @@ pkgs.testers.runNixOSTest {
     # Journal substrings counted per run, to say where the time and the bytes went.
     MARKERS = {
         "consumer": {
-            "narinfo_lan_holder_known": "holders=1",
             "narinfo_from_lan": "from_lan=true",
             "narinfo_from_upstream": "from_lan=false",
             "provider_discovered": "daemon: discovered",
@@ -617,6 +616,16 @@ pkgs.testers.runNixOSTest {
             consumer.succeed("test -n \"$(find /root/.cache/nix -name 'binary-cache-v*.sqlite')\"")
             for _ in range(RUNS):
                 warm.append(realise_once(arm))
+            if arm == "full":
+                # Outside timed runs. Even when the LAN has every path,
+                # the origin's signatures must survive transport rewriting.
+                name = C["root"][11:43] + ".narinfo"
+                original = consumer.succeed(f"curl -sf {UPSTREAM}/{name}")
+                served = consumer.succeed(f"curl -sf http://127.0.0.1:8082/{name}")
+                def signatures(text):
+                    return sorted(line for line in text.splitlines() if line.startswith("Sig: "))
+                expected = signatures(original)
+                assert expected and signatures(served) == expected, "peer replaced upstream signature"
             results[arm] = {
                 "cold_runs": cold,
                 "warm_runs": warm,
