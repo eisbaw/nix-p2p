@@ -795,8 +795,30 @@ impl std::error::Error for SeedNarHashMismatch {}
 /// mismatch (fail-fast), so a mis-specified seed fails the provider loudly at startup
 /// rather than announcing a false claim.
 pub fn verify_provider_seeds(seeds: &[(NarHashKey, Vec<u8>)]) -> Result<(), SeedNarHashMismatch> {
+    verify_seed_batch(seeds)
+}
+
+// Verification and signing must see the same immutable bytes, even after a
+// deferred retry clones the handle. Restrict storage to these representations.
+mod seed_storage {
+    pub trait Sealed {}
+    impl Sealed for Vec<u8> {}
+    impl Sealed for std::sync::Arc<Vec<u8>> {}
+    impl Sealed for &Vec<u8> {}
+}
+
+/// Seed storage accepted by the provider's verification and announcement paths.
+pub trait SeedBytes:
+    seed_storage::Sealed + std::borrow::Borrow<Vec<u8>> + Send + Sync + Clone
+{
+}
+impl SeedBytes for Vec<u8> {}
+impl SeedBytes for Arc<Vec<u8>> {}
+impl SeedBytes for &Vec<u8> {}
+
+fn verify_seed_batch<B: SeedBytes>(seeds: &[(NarHashKey, B)]) -> Result<(), SeedNarHashMismatch> {
     for (declared, bytes) in seeds {
-        let actual = NarHashKey::from_raw_nar(bytes);
+        let actual = NarHashKey::from_raw_nar(bytes.borrow());
         if actual != *declared {
             return Err(SeedNarHashMismatch {
                 declared: *declared,
@@ -1108,11 +1130,11 @@ async fn announce_with_quorum_retry(
     }
 }
 
-async fn announce_seed_records(
+async fn announce_seed_records<B: SeedBytes>(
     fabric: &Libp2pFabric,
     readiness: &ProviderRelayReadiness,
     config: InitialAnnounceConfig<'_>,
-    seeds: &[(NarHashKey, Vec<u8>)],
+    seeds: &[(NarHashKey, B)],
     witness_authority: &dyn PublicationEligibility,
 ) -> Result<Vec<ProviderRecord>, String> {
     // TASK-56: verify every seed's bytes hash to its declared NarHash BEFORE signing or
@@ -1121,7 +1143,7 @@ async fn announce_seed_records(
     // mis-specified `--libp2p-seed-nar <X>=/path/to/Y.nar` is refused here instead of
     // advertising a false claim. Refusing the whole batch up front means no partial
     // announce leaves a false record behind a later mismatch.
-    verify_provider_seeds(seeds).map_err(|e| e.to_string())?;
+    verify_seed_batch(seeds).map_err(|e| e.to_string())?;
     let announcer = fabric
         .announcer()
         .ok_or_else(|| "internal: libp2p provider fabric exposes no announcer".to_string())?;
@@ -1141,7 +1163,7 @@ async fn announce_seed_records(
                 relay_hints,
                 &config,
                 nar_hash,
-                bytes,
+                bytes.borrow(),
                 witness_authority,
             )
             .await?,
@@ -1939,11 +1961,11 @@ pub struct InitialLanAnnounce {
 /// only with `AnnounceError::Unreachable` (for example, a lone LAN provider whose only peers are
 /// consume-only kad clients), the remaining records are deferred to a background retry task so the
 /// provider stays up and continues serving HTTP, `/nar`, and LAN holdings until a kad server joins.
-pub async fn announce_lan_initial_supply<F>(
+pub async fn announce_lan_initial_supply<F, B: SeedBytes + 'static>(
     fabric: Arc<Libp2pFabric>,
     readiness: ProviderRelayReadiness,
     config: LanInitialAnnounceConfig,
-    seeds: &[(NarHashKey, Vec<u8>)],
+    seeds: &[(NarHashKey, B)],
     provisions: &[StoreProvision],
     _lan: LanShare,
     on_announced: F,
@@ -1951,7 +1973,7 @@ pub async fn announce_lan_initial_supply<F>(
 where
     F: Fn(LanAnnounced) + Send + Sync + 'static,
 {
-    verify_provider_seeds(seeds).map_err(|e| e.to_string())?;
+    verify_seed_batch(seeds).map_err(|e| e.to_string())?;
     let announcer = fabric
         .announcer()
         .ok_or_else(|| "internal: libp2p provider fabric exposes no announcer".to_string())?;
@@ -1967,7 +1989,7 @@ where
     let handle = fabric.handle();
     let mut seed_records = Vec::with_capacity(seeds.len());
     let mut provision_records = Vec::with_capacity(provisions.len());
-    let mut pending_seeds: Vec<(NarHashKey, Vec<u8>)> = Vec::new();
+    let mut pending_seeds: Vec<(NarHashKey, B)> = Vec::new();
     let mut pending_provisions: Vec<StoreProvision> = Vec::new();
     let mut unreachable_reason: Option<String> = None;
 
@@ -1983,7 +2005,7 @@ where
             relay_hints,
             &initial_cfg,
             nar_hash,
-            bytes,
+            bytes.borrow(),
             &AdmitAllPublication,
         )?;
         match retry_announce_on_unreachable(
@@ -1999,7 +2021,7 @@ where
             Ok(()) => {
                 on_announced(LanAnnounced::Seed {
                     nar_hash: *nar_hash,
-                    bytes: bytes.len(),
+                    bytes: bytes.borrow().len(),
                     record: record.clone(),
                 });
                 seed_records.push(record);
@@ -2098,11 +2120,11 @@ where
     })
 }
 
-async fn run_deferred_lan_announce<F>(
+async fn run_deferred_lan_announce<F, B: SeedBytes>(
     fabric: Arc<Libp2pFabric>,
     readiness: ProviderRelayReadiness,
     config: LanInitialAnnounceConfig,
-    mut pending_seeds: Vec<(NarHashKey, Vec<u8>)>,
+    mut pending_seeds: Vec<(NarHashKey, B)>,
     mut pending_provisions: Vec<StoreProvision>,
     on_announced: F,
 ) where
@@ -2137,7 +2159,7 @@ async fn run_deferred_lan_announce<F>(
                 relay_hints,
                 &initial_cfg,
                 nar_hash,
-                bytes,
+                bytes.borrow(),
                 &AdmitAllPublication,
             ) {
                 Ok(pair) => pair,
@@ -2152,7 +2174,7 @@ async fn run_deferred_lan_announce<F>(
                     let (nar_hash, bytes) = pending_seeds.remove(0);
                     on_announced(LanAnnounced::Seed {
                         nar_hash,
-                        bytes: bytes.len(),
+                        bytes: bytes.borrow().len(),
                         record,
                     });
                 }
@@ -3243,20 +3265,20 @@ impl PostFetchAnnounce for Libp2pAnnounceAfterFetch {
 // `StoreProvision` from a byte string.
 // -------------------------------------------------------------------------
 
-/// A TASK-56-verified raw seed PAIRED with the allowlist [`PublicNarClaim`] that authorises
-/// announcing it PUBLICLY. Private fields, minted ONLY by [`approve_seeds_for_public`], so a
+/// An allowlist claim paired with the seed for public announcement. The standalone
+/// approval API returns only claim metadata. Private fields ensure that a
 /// public seed announce CANNOT be represented without an allowlist-minted claim - the claim is
 /// LOAD-BEARING (held through the announce), the seed analogue of [`ApprovedPublicProvision`].
 #[derive(Debug, Clone)]
-pub struct ApprovedPublicSeed {
+pub struct ApprovedPublicSeed<B = ()> {
     nar_hash: NarHashKey,
-    bytes: Vec<u8>,
+    bytes: B,
     /// The unforgeable proof the allowlist approved this NAR for public announce. Held (never
     /// discarded) so this capability cannot exist without it.
     claim: PublicNarClaim,
 }
 
-impl ApprovedPublicSeed {
+impl<B> ApprovedPublicSeed<B> {
     /// The NAR identity this seed will announce.
     pub fn nar_hash(&self) -> &NarHashKey {
         &self.nar_hash
@@ -3283,15 +3305,32 @@ pub fn approve_seeds_for_public(
     seeds: &[(NarHashKey, Vec<u8>)],
     allowlist: &PublicNarAllowlist,
 ) -> Result<Vec<ApprovedPublicSeed>, PublicationRejected> {
+    // Standalone callers can keep the proof after dropping their seed buffers.
+    approve_seed_refs(seeds, allowlist).map(|refs| {
+        refs.into_iter()
+            .map(|seed| ApprovedPublicSeed {
+                nar_hash: seed.nar_hash,
+                claim: seed.claim,
+                bytes: (),
+            })
+            .collect()
+    })
+}
+
+fn approve_seed_refs<'a, B: SeedBytes>(
+    seeds: &'a [(NarHashKey, B)],
+    allowlist: &PublicNarAllowlist,
+) -> Result<Vec<ApprovedPublicSeed<&'a Vec<u8>>>, PublicationRejected> {
     let mut approved = Vec::with_capacity(seeds.len());
     for (nar_hash, bytes) in seeds {
+        let bytes = bytes.borrow();
         // `approve` mints an UNFORGEABLE PublicNarClaim iff the NarHash is allowlisted AND its
         // approved size equals this seed's byte length. Absence -> fail-closed. The claim is
         // PAIRED with the seed and HELD through the announce.
         let claim = allowlist.approve(nar_hash, Some(bytes.len() as u64))?;
         approved.push(ApprovedPublicSeed {
             nar_hash: *nar_hash,
-            bytes: bytes.clone(),
+            bytes,
             claim,
         });
     }
@@ -3315,7 +3354,7 @@ pub async fn announce_public_seeds(
 ) -> Result<Vec<ProviderRecord>, String> {
     // THE GATE (fail-closed, before any record is signed or announced): every seed must be
     // allowlisted, minting a claim-bearing capability, or the whole public announce is refused.
-    let approved = approve_seeds_for_public(seeds, allowlist)
+    let approved = approve_seed_refs(seeds, allowlist)
         .map_err(|rejected| format!("public announce refused by the allowlist gate: {rejected}"))?;
     announce_approved_seeds(fabric, readiness, config, &approved, allowlist).await
 }
@@ -3330,15 +3369,15 @@ async fn announce_approved_seeds(
     fabric: &Libp2pFabric,
     readiness: &ProviderRelayReadiness,
     config: InitialAnnounceConfig<'_>,
-    approved: &[ApprovedPublicSeed],
+    approved: &[ApprovedPublicSeed<&Vec<u8>>],
     allowlist: &PublicNarAllowlist,
 ) -> Result<Vec<ProviderRecord>, String> {
     // Reconstruct the (already-verified) seeds for the shared loop.
-    let approved_seeds: Vec<(NarHashKey, Vec<u8>)> = approved
+    let approved_seeds: Vec<(NarHashKey, &Vec<u8>)> = approved
         .iter()
         .map(|a| {
             debug_assert_eq!(a.claim().nar_hash(), &a.nar_hash);
-            (a.nar_hash, a.bytes.clone())
+            (a.nar_hash, a.bytes)
         })
         .collect();
     announce_seed_records(
@@ -3351,6 +3390,12 @@ async fn announce_approved_seeds(
     .await
 }
 
+/// Approved seed references and store claims for one atomic authorization.
+pub type ApprovedPublicSupply<'a> = (
+    Vec<ApprovedPublicSeed<&'a Vec<u8>>>,
+    Vec<ApprovedPublicProvision>,
+);
+
 /// TASK-279 AC#2 (TRANSACTION — authorize-all-first): authorize EVERY public leg (seeds AND
 /// provisions) against the allowlist BEFORE any record is announced. ALL-OR-NOTHING: `?` short-
 /// circuits on the FIRST refusal from EITHER leg, so a refusal returns `Err` with NO partial
@@ -3361,12 +3406,12 @@ async fn announce_approved_seeds(
 /// `announce_public_provisions` (which authorizes the provision leg). An un-allowlisted provision
 /// would `Err` the whole startup AFTER the seed records were already on the wire, leaving them to
 /// linger to their TTL. Authorizing both legs up front means one refused leg publishes zero records.
-pub fn authorize_public_supply(
-    seeds: &[(NarHashKey, Vec<u8>)],
+pub fn authorize_public_supply<'a, B: SeedBytes>(
+    seeds: &'a [(NarHashKey, B)],
     provisions: &[StoreProvision],
     allowlist: &PublicNarAllowlist,
-) -> Result<(Vec<ApprovedPublicSeed>, Vec<ApprovedPublicProvision>), PublicationRejected> {
-    let approved_seeds = approve_seeds_for_public(seeds, allowlist)?;
+) -> Result<ApprovedPublicSupply<'a>, PublicationRejected> {
+    let approved_seeds = approve_seed_refs(seeds, allowlist)?;
     let approved_provisions = approve_provisions_for_public(provisions, allowlist)?;
     Ok((approved_seeds, approved_provisions))
 }
@@ -3393,6 +3438,18 @@ pub async fn announce_public_supply(
     readiness: &ProviderRelayReadiness,
     config: InitialAnnounceConfig<'_>,
     seeds: &[(NarHashKey, Vec<u8>)],
+    provisions: &[StoreProvision],
+    allowlist: &PublicNarAllowlist,
+) -> Result<(Vec<ProviderRecord>, Vec<ProviderRecord>), String> {
+    announce_shared_public_supply(fabric, readiness, config, seeds, provisions, allowlist).await
+}
+
+/// Public supply announcement with borrowed or shared seed storage.
+pub async fn announce_shared_public_supply<B: SeedBytes>(
+    fabric: &Libp2pFabric,
+    readiness: &ProviderRelayReadiness,
+    config: InitialAnnounceConfig<'_>,
+    seeds: &[(NarHashKey, B)],
     provisions: &[StoreProvision],
     allowlist: &PublicNarAllowlist,
 ) -> Result<(Vec<ProviderRecord>, Vec<ProviderRecord>), String> {
@@ -3542,11 +3599,11 @@ pub struct SeedResignOutcome {
 /// healthy siblings; node-level faults (missing announcer or relay-readiness capture) return `Err`
 /// so the whole cycle retries on the next interval.
 #[allow(clippy::too_many_arguments)]
-pub async fn resign_supply_records_once(
+pub async fn resign_supply_records_once<B: SeedBytes>(
     fabric: &Libp2pFabric,
     readiness: &ProviderRelayReadiness,
     identity_seed: [u8; 32],
-    seeds: &[(NarHashKey, Vec<u8>)],
+    seeds: &[(NarHashKey, B)],
     provisions: &[StoreProvision],
     ttl_secs: u64,
     budget: &AnnounceBudget,
@@ -3574,8 +3631,9 @@ pub async fn resign_supply_records_once(
     let mut outcome = SeedResignOutcome::default();
     for seed in seeds {
         let (nar_hash, bytes) = seed;
+        let bytes = bytes.borrow();
         // Per-seed re-verify (isolated): a corrupted seed is refused without blocking siblings.
-        if let Err(e) = verify_provider_seeds(std::slice::from_ref(seed)) {
+        if let Err(e) = verify_seed_batch(std::slice::from_ref(seed)) {
             outcome.failed.push((*nar_hash, e.to_string()));
             continue;
         }
@@ -3750,6 +3808,34 @@ pub fn spawn_supply_resign(
     readiness: ProviderRelayReadiness,
     identity_seed: [u8; 32],
     seeds: Vec<(NarHashKey, Vec<u8>)>,
+    provisions: Vec<StoreProvision>,
+    ttl_secs: u64,
+    budget: AnnounceBudget,
+    authority: SeedResignAuthority,
+) -> Option<SeedResignTask> {
+    let seeds = seeds
+        .into_iter()
+        .map(|(key, bytes)| (key, Arc::new(bytes)))
+        .collect();
+    spawn_shared_supply_resign(
+        fabric,
+        readiness,
+        identity_seed,
+        seeds,
+        provisions,
+        ttl_secs,
+        budget,
+        authority,
+    )
+}
+
+/// Renew records using the same immutable seed allocations as the serving path.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_shared_supply_resign(
+    fabric: Arc<Libp2pFabric>,
+    readiness: ProviderRelayReadiness,
+    identity_seed: [u8; 32],
+    seeds: Vec<(NarHashKey, Arc<Vec<u8>>)>,
     provisions: Vec<StoreProvision>,
     ttl_secs: u64,
     budget: AnnounceBudget,
@@ -4912,12 +4998,10 @@ Sig: nix-p2p-test-1:Xqf1bjNJ1ReFahm86zY+hv80+7QeJer5V/HjlEAvP39yJEK8w8jHG9WH5lM7
 
         // NON-VACUOUS: a fully-allowlisted supply authorizes BOTH legs (both use the APP proof here),
         // so the refusal above is the allowlist decision, not an always-Err primitive.
-        let (approved_seeds, approved_provisions) = authorize_public_supply(
-            &[seed(APP_NAR_HASH, 408)],
-            &[provision(APP_NAR_HASH, 408)],
-            &list,
-        )
-        .expect("a fully-allowlisted supply authorizes both legs");
+        let seeds = [seed(APP_NAR_HASH, 408)];
+        let (approved_seeds, approved_provisions) =
+            authorize_public_supply(&seeds, &[provision(APP_NAR_HASH, 408)], &list)
+                .expect("a fully-allowlisted supply authorizes both legs");
         assert_eq!(approved_seeds.len(), 1, "the seed leg is approved");
         assert_eq!(
             approved_provisions.len(),

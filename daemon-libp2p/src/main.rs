@@ -33,11 +33,11 @@ use daemon_libp2p::{
     LAN_INITIAL_ANNOUNCE_GRACE_WINDOW, LAN_SHARE_SCOPE_HINT, LanAnnounceRetryTask, LanAnnounced,
     LanInitialAnnounceConfig, LanReachability, LanShare, Libp2pAnnounceAfterFetch,
     Libp2pCatalogProbe, Libp2pSourceConfig, PublicationPlan, SeedResignAuthority, SeedResignTask,
-    StoreProvision, SwarmStatusFacts, announce_lan_initial_supply, announce_public_supply,
+    StoreProvision, SwarmStatusFacts, announce_lan_initial_supply, announce_shared_public_supply,
     build_libp2p_nar_source, build_libp2p_provider_source_with_lan_budget, effective_network_scope,
     lan_isolation_or_refuse, lan_serving_disclosures, libp2p_leg_consume_capable,
     open_public_allowlist, resolve_durable_identity_seed, should_hint_lan_share_scope,
-    spawn_supply_resign, verify_store_provisions, wire_disclose_serve_provider,
+    spawn_shared_supply_resign, verify_store_provisions, wire_disclose_serve_provider,
 };
 use ed25519_dalek::SigningKey;
 use fabric_libp2p::{
@@ -1713,7 +1713,7 @@ struct ProviderSupply {
     supplier: Arc<dyn Libp2pNarSupplier>,
     /// The in-memory `--libp2p-seed-nar` set (empty iff the seed leg was not built), announced by
     /// the seed door and reported as `S`.
-    seeds: Vec<(daemon_core::NarHashKey, Vec<u8>)>,
+    seeds: Vec<(daemon_core::NarHashKey, Arc<Vec<u8>>)>,
     /// The store-supply availability index; `Some` iff the store leg was built
     /// (`--libp2p-provide-store` non-empty OR `--libp2p-announce-after-fetch`). The
     /// announce-after-fetch hook grows THIS index, so it must exist for the hook.
@@ -1742,26 +1742,37 @@ fn build_provider_supply(
     let mut legs: Vec<Arc<dyn Libp2pNarSupplier>> = Vec::new();
 
     // SEED leg: read every `--libp2p-seed-nar`, size-guard it, and hold it in memory.
-    let mut seeds: Vec<(daemon_core::NarHashKey, Vec<u8>)> =
+    let mut seeds: Vec<(daemon_core::NarHashKey, Arc<Vec<u8>>)> =
         Vec::with_capacity(cfg.libp2p_seed_nar.len());
     for (nar_hash, path) in &cfg.libp2p_seed_nar {
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("reading --libp2p-seed-nar {path:?}: {e}"))?;
-        seeds.push((*nar_hash, bytes));
-    }
-    for (nar_hash, bytes) in &seeds {
-        if bytes.len() as u64 > serve_budget.max_nar_bytes_uncompressed_nar {
-            return Err(format!(
-                "seeded NAR {nar_hash} is {} B but the per-NAR serve bound is {}: announcing it \
-                 would publish a claim this node would then decline to serve",
-                bytes.len(),
-                serve_budget.max_nar_bytes_uncompressed_nar
-            ));
+        use std::io::Read;
+        let bound = serve_budget.max_nar_bytes_uncompressed_nar;
+        let read_error = |e| format!("reading --libp2p-seed-nar {path:?}: {e}");
+        let file = std::fs::File::open(path).map_err(read_error)?;
+        let size = file.metadata().map_err(read_error)?.len();
+        let too_large = || {
+            format!(
+                "seeded NAR {nar_hash} exceeds the per-NAR serve bound of {bound} B: announcing it \
+             would publish a claim this node would then decline to serve"
+            )
+        };
+        if size > bound {
+            return Err(too_large());
         }
+        // Metadata is only a hint. Cap the read too, including a sentinel byte for
+        // growing files and streams. A stable file needs just one allocation.
+        let mut bytes = Vec::with_capacity(usize::try_from(size).map_err(|_| too_large())?);
+        file.take(bound.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(read_error)?;
+        if bytes.len() as u64 > bound {
+            return Err(too_large());
+        }
+        seeds.push((*nar_hash, Arc::new(bytes)));
     }
     if !seeds.is_empty() {
-        legs.push(Arc::new(MemoryNarSupplier::new(
-            seeds.iter().map(|(_, b)| b.clone()),
+        legs.push(Arc::new(MemoryNarSupplier::from_shared(
+            seeds.iter().map(|(_, bytes)| Arc::clone(bytes)),
         )));
     }
 
@@ -2008,7 +2019,7 @@ async fn install_provider(
     // mode keeps the TASK-102 `lan_share_or_refuse` stopgap.
     //
     // TASK-279 AC#2 (TRANSACTION — atomic public publish): for a PUBLIC (allowlist) plan, authorize
-    // EVERY leg (seeds AND provisions) BEFORE announcing ANY record via `announce_public_supply`
+    // EVERY leg (seeds AND provisions) BEFORE announcing ANY record via `announce_shared_public_supply`
     // (authorize-all-then-announce-all). An un-allowlisted provision therefore publishes ZERO seed
     // records, instead of the old ordering that announced the seed leg to the DHT and only then
     // authorized the provision leg (leaving seed records to linger to TTL on a provision refusal).
@@ -2047,7 +2058,7 @@ async fn install_provider(
 
     let lan_announce_retry = match &plan {
         PublicationPlan::Allowlist => {
-            let (seed_records, provision_records) = announce_public_supply(
+            let (seed_records, provision_records) = announce_shared_public_supply(
                 &fabric,
                 &readiness,
                 announce_config,
@@ -2159,7 +2170,7 @@ async fn install_provider(
             PublicationPlan::Allowlist => SeedResignAuthority::Public(allowlist.clone()),
             PublicationPlan::Lan(_) => SeedResignAuthority::Lan,
         };
-        spawn_supply_resign(
+        spawn_shared_supply_resign(
             Arc::clone(&fabric),
             readiness.clone(),
             identity_seed,

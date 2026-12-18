@@ -950,6 +950,26 @@ impl LocalHoldings {
 /// How many generations of deltas the publisher keeps; a peer further behind gets a full set.
 const HISTORY: usize = 64;
 
+/// Each Bloom filter has its own capacity. Custom holdings are always exact.
+#[derive(Debug, Default)]
+struct BloomChurn {
+    len_at_refresh: usize,
+    removed: usize,
+}
+
+impl BloomChurn {
+    fn needs_refresh(&mut self, len: usize, removed: usize) -> bool {
+        self.removed += removed;
+        let baseline = self.len_at_refresh.max(16);
+        self.removed > baseline / 4 || len > baseline * 3 / 2
+    }
+
+    fn reset(&mut self, len: usize) {
+        self.len_at_refresh = len;
+        self.removed = 0;
+    }
+}
+
 /// Sender side: turns successive snapshots of [`LocalHoldings`] into generations and
 /// decides, per receiver ack, whether a delta or a full set goes out. Pure; the push
 /// loop owns the IO.
@@ -960,9 +980,8 @@ pub struct HoldingsPublisher {
     current: Arc<LocalHoldings>,
     /// (generation reached, delta that reached it), oldest first.
     history: VecDeque<(u64, HoldingsDelta)>,
-    /// Churn and baseline size since the last required Bloom refresh.
-    removed_since_refresh: usize,
-    len_at_refresh: usize,
+    store_churn: BloomChurn,
+    nar_churn: BloomChurn,
 }
 
 fn diff(old: &BTreeSet<u64>, new: &BTreeSet<u64>) -> (Vec<u64>, Vec<u64>) {
@@ -979,8 +998,8 @@ impl HoldingsPublisher {
             generation: 1,
             current: Arc::default(),
             history: VecDeque::new(),
-            removed_since_refresh: 0,
-            len_at_refresh: 0,
+            store_churn: BloomChurn::default(),
+            nar_churn: BloomChurn::default(),
         }
     }
 
@@ -1022,17 +1041,20 @@ impl HoldingsPublisher {
         }
         self.generation += 1;
         if self.encoding == HoldingsEncoding::Bloom {
-            self.removed_since_refresh +=
-                delta.store_removed.len() + delta.nar_removed.len() + delta.custom_removed.len();
-            let baseline = self.len_at_refresh.max(16);
-            if self.removed_since_refresh * 4 > baseline || next.len() > baseline * 3 / 2 {
+            let refresh_store = self
+                .store_churn
+                .needs_refresh(next.store.len(), delta.store_removed.len());
+            let refresh_nar = self
+                .nar_churn
+                .needs_refresh(next.nar.len(), delta.nar_removed.len());
+            if refresh_store || refresh_nar {
                 // A Bloom receiver cannot erase removals or resize its filter
                 // using deltas. Make this generation the oldest usable base
                 // for every receiver, including those scheduled on later ticks.
                 // Sending a full set to a newcomer never changes that floor.
                 self.history.clear();
-                self.removed_since_refresh = 0;
-                self.len_at_refresh = next.len();
+                self.store_churn.reset(next.store.len());
+                self.nar_churn.reset(next.nar.len());
                 self.current = next;
                 return true;
             }

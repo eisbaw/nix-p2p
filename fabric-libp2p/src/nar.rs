@@ -2610,10 +2610,15 @@ impl MemoryNarSupplier {
     /// A supplier holding each NAR under its OWN honest content digest
     /// (`BLAKE3(RawNarV1)`), the normal case.
     pub fn new(nars: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        Self::from_shared(nars.into_iter().map(Arc::new))
+    }
+
+    /// Retain the same immutable allocations used by the provider's announcement tasks.
+    pub fn from_shared(nars: impl IntoIterator<Item = Arc<Vec<u8>>>) -> Self {
         MemoryNarSupplier {
             nars: nars
                 .into_iter()
-                .map(|nar| (Blake3Digest::from_raw_nar(&nar), Arc::new(nar)))
+                .map(|nar| (Blake3Digest::from_raw_nar(&nar), nar))
                 .collect(),
             declared_size_overrides: std::collections::HashMap::new(),
         }
