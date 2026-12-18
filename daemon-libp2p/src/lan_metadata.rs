@@ -142,6 +142,8 @@ struct VerifiedAlias {
 std::thread_local! {
     static ALIAS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ALIAS_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ALIAS_RECORDS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAN_INDEX_RECORDS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -363,6 +365,8 @@ impl LanAliases {
             let _ = std::fs::remove_file(temp);
             return Err(format!("persisting LAN aliases: {error}"));
         }
+        #[cfg(test)]
+        ALIAS_RECORDS_WRITTEN.with(|n| n.set(n.get() + paths.len()));
         Ok(())
     }
 
@@ -3065,6 +3069,8 @@ impl daemon_core::IndexStore for BoundedLanStore {
                 "LAN supply path budget exhausted".into(),
             ));
         }
+        #[cfg(test)]
+        LAN_INDEX_RECORDS_WRITTEN.with(|n| n.set(n.get() + entries.len()));
         daemon_core::JsonFileStore::new(&self.path).save(entries)
     }
 }
@@ -3880,6 +3886,82 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn perf18_alias_admission_and_retirement_bound_durable_writes_across_reopen() {
+        const COUNT: usize = 32;
+        let fixture = AliasFixture::new();
+        let (index, aliases) = fixture.open(COUNT);
+        let mut paths = Vec::new();
+        let mut keys = HashSet::new();
+        // Count records written, since replacing a snapshot leaves the final
+        // file size unchanged even when every mutation rewrites all entries.
+        LAN_INDEX_RECORDS_WRITTEN.with(|n| n.set(0));
+        ALIAS_RECORDS_WRITTEN.with(|n| n.set(0));
+        ALIAS_COPIES.with(|n| n.set(0));
+        for i in 0..COUNT {
+            let bytes = format!("alias churn {i}");
+            let path = fixture.dir.join(format!("{i:032}-churn"));
+            std::fs::write(&path, bytes.as_bytes()).unwrap();
+            let key = NarHashKey::from_raw_nar(bytes.as_bytes());
+            aliases
+                .admit(
+                    &index,
+                    key,
+                    StorePath::new(path.clone()),
+                    bytes.len() as u64,
+                    &NeverCancelled,
+                )
+                .unwrap();
+            keys.insert(key);
+            paths.push((key, path));
+        }
+        let admissions = ALIAS_RECORDS_WRITTEN.with(|n| n.get());
+        let index_admissions = LAN_INDEX_RECORDS_WRITTEN.with(|n| n.get());
+        let admission_copies = ALIAS_COPIES.with(|n| n.get());
+        drop((index, aliases));
+        let (index, aliases) = fixture.open(COUNT);
+        assert_eq!(aliases.keys(), keys);
+        assert_eq!(
+            index
+                .registered_nar_hashes()
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            keys
+        );
+        let ledger = PeerDeriveLedger::new(peer_fabric::DeriveBudget::default());
+        let peer = NodeId::from_bytes([4; 32]);
+        LAN_INDEX_RECORDS_WRITTEN.with(|n| n.set(0));
+        ALIAS_RECORDS_WRITTEN.with(|n| n.set(0));
+        ALIAS_COPIES.with(|n| n.set(0));
+        for (key, path) in paths {
+            std::fs::remove_file(path).unwrap();
+            assert!(
+                aliases
+                    .reconcile(&index, key, &ledger, &peer, &NeverCancelled)
+                    .unwrap()
+                    .is_none()
+            );
+            aliases.remove_key(key).unwrap();
+        }
+        let retirements = ALIAS_RECORDS_WRITTEN.with(|n| n.get());
+        let index_retirements = LAN_INDEX_RECORDS_WRITTEN.with(|n| n.get());
+        let retirement_copies = ALIAS_COPIES.with(|n| n.get());
+        drop((index, aliases));
+        let (index, aliases) = fixture.open(COUNT);
+        assert!(aliases.keys().is_empty());
+        assert!(index.registered_nar_hashes().is_empty());
+        // Allow compaction and per-key bookkeeping in both phases.
+        assert!(
+            (COUNT..=4 * COUNT).contains(&admissions)
+                && (COUNT..=4 * COUNT).contains(&retirements)
+                && (COUNT..=4 * COUNT).contains(&index_admissions)
+                && (COUNT..=4 * COUNT).contains(&index_retirements)
+                && admission_copies <= 4 * COUNT
+                && retirement_copies <= 4 * COUNT,
+            "{COUNT} paths: admissions wrote {admissions} aliases and {index_admissions} registrations, copied {admission_copies} aliases. Retirements wrote {retirements} aliases and {index_retirements} registrations, copied {retirement_copies} aliases."
+        );
     }
 
     #[test]

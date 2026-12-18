@@ -104,3 +104,35 @@ fn security_sec44_admitted_replication_hints_are_bounded_and_reset() {
     assert_eq!(record.key, RecordKey::new(&4096u32.to_le_bytes()));
     assert_eq!(kad.replication_skip_usage(), (0, 0));
 }
+
+fn referral_work(method: &str, closer: usize, providers: usize) -> (usize, usize) {
+    let local = PeerId::random();
+    let mut kad = Behaviour::new(local, MemoryStore::new(local));
+    let peers: Vec<_> = (0..closer + providers).map(|_| PeerId::random()).collect();
+    kad.referral_work_for_test(method, &peers[..closer], &peers[closer..])
+}
+
+#[test]
+fn security_sec49_one_reply_cannot_schedule_200_failed_dials() {
+    let k = libp2p_kad::K_VALUE.get();
+    for method in ["find_node", "get_value", "get_providers"] {
+        assert_eq!(referral_work(method, 200, 0), (k, k), "{method}");
+    }
+}
+
+#[test]
+fn security_sec49_referral_work_is_bounded_per_list() {
+    let k = libp2p_kad::K_VALUE.get();
+    // Exhaust both sides of each limit independently. A full valid provider
+    // list must remain usable even when the closer-peer list is oversized.
+    for closer in 0..=k + 2 {
+        for providers in 0..=k + 2 {
+            let expected = closer.min(k) + providers.min(k);
+            assert_eq!(
+                referral_work("get_providers", closer, providers),
+                (expected, expected),
+                "{closer} closer peers, {providers} providers"
+            );
+        }
+    }
+}

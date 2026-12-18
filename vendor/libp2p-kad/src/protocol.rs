@@ -121,6 +121,12 @@ impl KadPeer {
 }
 
 #[cfg(feature = "test-injection")]
+pub(crate) fn decode_reply_for_test(reply: proto::Message) -> KadResponseMsg {
+    assert!(prost::Message::encoded_len(&reply) < DEFAULT_MAX_PACKET_SIZE);
+    proto_to_resp_msg(reply).unwrap()
+}
+
+#[cfg(feature = "test-injection")]
 impl KadPeer {
     #[doc(hidden)]
     pub fn from_wire_addresses(node_id: PeerId, addrs: Vec<Vec<u8>>) -> io::Result<Self> {

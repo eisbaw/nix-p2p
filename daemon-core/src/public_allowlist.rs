@@ -2129,24 +2129,26 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
                 .parse()
                 .unwrap()
         }
-        let dir = temp_dir("append-io");
-        let path = dir.join("allowlist");
-        let records = mac_line(APP_NAR_HASH, 408).repeat(4096);
-        std::fs::write(&path, &records).unwrap();
-        set_0600(&path);
-        let list = PublicNarAllowlist::open_file(trusted(), &path, TEST_MAC_KEY).unwrap();
-        assert!(list.contains(&app_nar_hash()));
-        let before = read_bytes();
-        let result = list.learn(&lib_hash(), LIB_NARINFO);
-        let bytes = read_bytes() - before;
-        assert!(matches!(result, LearnOutcome::Appended { .. }));
-        assert!(std::fs::metadata(&path).unwrap().len() > records.len() as u64);
-        std::fs::remove_dir_all(dir).unwrap();
-        assert!(
-            bytes < 64 * 1024,
-            "appending one grant read {bytes} bytes with {} bytes committed",
-            records.len()
-        );
+        for count in [2048, 4096] {
+            let dir = temp_dir("append-io");
+            let path = dir.join("allowlist");
+            let records = mac_line(APP_NAR_HASH, 408).repeat(count);
+            std::fs::write(&path, &records).unwrap();
+            set_0600(&path);
+            let list = PublicNarAllowlist::open_file(trusted(), &path, TEST_MAC_KEY).unwrap();
+            assert!(list.contains(&app_nar_hash()));
+            let before = read_bytes();
+            let result = list.learn(&lib_hash(), LIB_NARINFO);
+            let bytes = read_bytes() - before;
+            assert!(matches!(result, LearnOutcome::Appended { .. }));
+            assert!(std::fs::metadata(&path).unwrap().len() > records.len() as u64);
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(
+                bytes < 64 * 1024,
+                "appending one grant read {bytes} bytes with {} bytes committed",
+                records.len()
+            );
+        }
     }
 
     #[test]

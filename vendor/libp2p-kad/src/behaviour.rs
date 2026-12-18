@@ -1829,6 +1829,62 @@ where
 
     #[cfg(feature = "test-injection")]
     #[doc(hidden)]
+    pub fn referral_work_for_test(
+        &mut self,
+        method: &str,
+        closer: &[PeerId],
+        providers: &[PeerId],
+    ) -> (usize, usize) {
+        use crate::proto::{Message, MessageType, Peer};
+        let addr: Multiaddr = "/ip4/192.0.2.1/tcp/9000".parse().unwrap();
+        let seed = PeerId::random();
+        self.add_address(&seed, addr.clone());
+        let key = record::Key::new(&[1]);
+        let (kind, id) = match method {
+            "find_node" => (MessageType::FindNode, self.get_closest_peers(vec![1u8])),
+            "get_value" => (MessageType::GetValue, self.get_record(key)),
+            "get_providers" => (MessageType::GetProviders, self.get_providers(key)),
+            _ => panic!("unexpected query method"),
+        };
+        let now = Instant::now();
+        let QueryPoolState::Waiting(Some((_, first))) = self.queries.poll(now) else {
+            panic!("expected seed lookup");
+        };
+        assert_eq!(first, seed);
+        let wire_peer = |peer: &PeerId| Peer {
+            id: peer.to_bytes(),
+            addrs: vec![addr.to_vec()],
+            connection: 0,
+        };
+        let reply = Message {
+            r#type: kind as i32,
+            closer_peers: closer.iter().map(wire_peer).collect(),
+            provider_peers: providers.iter().map(wire_peer).collect(),
+            ..Default::default()
+        };
+        self.on_connection_handler_event(
+            seed,
+            ConnectionId::new_unchecked(1),
+            crate::handler::reply_for_test(reply, id),
+        );
+        let retained = self.queries.get_mut(&id).unwrap().peers.addresses.len();
+        // Every referral is disconnected. Model immediate dial failures so neither
+        // the parallelism cap nor successful answers terminate the walk early.
+        let mut dials = 0;
+        loop {
+            match self.queries.poll(now) {
+                QueryPoolState::Waiting(Some((query, peer))) => {
+                    dials += 1;
+                    query.on_failure(&peer);
+                }
+                QueryPoolState::Finished(_) => return (retained, dials),
+                _ => panic!("expected another dial or a completed walk"),
+            }
+        }
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
     pub fn inject_remote_value(&mut self, peer: PeerId, record: Record) {
         self.record_received(peer, ConnectionId::new_unchecked(1), RequestId::for_test(), record);
         self.queued_events.clear();

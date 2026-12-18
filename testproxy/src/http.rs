@@ -28,9 +28,9 @@
 //!     `tls-upstream-v1` connect budget that stops a stalled peer hanging.
 
 use std::io::{self, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -449,6 +449,27 @@ fn fetch_https(
 /// budget instead of hanging. The inner `connect_timeout` bounds the worker
 /// itself so a stalled connect cannot leak the thread indefinitely.
 fn connect_within(host: &str, port: u16, cap: Duration) -> io::Result<TcpStream> {
+    static SLOTS: std::sync::LazyLock<Arc<AtomicUsize>> =
+        std::sync::LazyLock::new(|| Arc::new(AtomicUsize::new(126)));
+    let host = host.to_string();
+    let start = Instant::now();
+    connect_worker(&SLOTS, cap, move || {
+        resolve_and_connect(
+            &host,
+            port,
+            cap,
+            || start.elapsed(),
+            || (host.as_str(), port).to_socket_addrs(),
+            TcpStream::connect_timeout,
+        )
+    })
+}
+
+fn connect_worker(
+    _slots: &Arc<AtomicUsize>,
+    cap: Duration,
+    work: impl FnOnce() -> io::Result<TcpStream> + Send + 'static,
+) -> io::Result<TcpStream> {
     if cap.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -456,9 +477,8 @@ fn connect_within(host: &str, port: u16, cap: Duration) -> io::Result<TcpStream>
         ));
     }
     let (tx, rx) = mpsc::sync_channel(1);
-    let host = host.to_string();
     thread::spawn(move || {
-        let _ = tx.send(resolve_and_connect(&host, port, cap));
+        let _ = tx.send(work());
     });
     match rx.recv_timeout(cap) {
         Ok(result) => result,
@@ -472,13 +492,20 @@ fn connect_within(host: &str, port: u16, cap: Duration) -> io::Result<TcpStream>
     }
 }
 
-fn resolve_and_connect(host: &str, port: u16, cap: Duration) -> io::Result<TcpStream> {
+fn resolve_and_connect<I: Iterator<Item = SocketAddr>>(
+    host: &str,
+    port: u16,
+    cap: Duration,
+    _elapsed: impl Fn() -> Duration,
+    resolve: impl FnOnce() -> io::Result<I>,
+    mut dial: impl FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
+) -> io::Result<TcpStream> {
     let mut last_err = io::Error::new(
         io::ErrorKind::NotFound,
         format!("no address for {host}:{port}"),
     );
-    for addr in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, cap) {
+    for addr in resolve()? {
+        match dial(&addr, cap) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_err = err,
         }
@@ -701,6 +728,53 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf19_timed_out_resolver_still_occupies_its_slot() {
+        let slots = Arc::new(AtomicUsize::new(1));
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let err = connect_worker(&slots, Duration::from_millis(20), move || {
+            let _ = entered.send(());
+            let _ = blocked.recv();
+            Err(io::ErrorKind::NotFound.into())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The first caller has returned, but its resolver cannot be cancelled.
+        let retry = connect_worker(&slots, Duration::from_secs(5), || {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        });
+        drop(release);
+        assert_eq!(retry.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn perf19_resolution_and_all_addresses_share_one_deadline() {
+        let cap = Duration::from_secs(5);
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        let mut attempts = Vec::new();
+        let result = resolve_and_connect(
+            "fixture",
+            443,
+            cap,
+            || elapsed.get(),
+            || {
+                elapsed.set(Duration::from_secs(2));
+                Ok([addr, SocketAddr::from(([127, 0, 0, 2], 443))].into_iter())
+            },
+            |addr, timeout| {
+                attempts.push((*addr, timeout));
+                elapsed.set(elapsed.get() + timeout);
+                Err(io::ErrorKind::TimedOut.into())
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(attempts, [(addr, Duration::from_secs(3))]);
+    }
 
     #[test]
     fn perf15_fragmented_response_scans_linear_bytes() {

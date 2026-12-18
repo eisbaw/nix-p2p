@@ -1019,6 +1019,11 @@ impl futures::Stream for InboundSubstreamState {
     }
 }
 
+#[cfg(feature = "test-injection")]
+pub(crate) fn reply_for_test(reply: crate::proto::Message, query_id: QueryId) -> HandlerEvent {
+    process_kad_response(crate::protocol::decode_reply_for_test(reply), query_id)
+}
+
 /// Process a Kademlia message that's supposed to be a response to one of our requests.
 fn process_kad_response(event: KadResponseMsg, query_id: QueryId) -> HandlerEvent {
     // TODO: must check that the response corresponds to the request

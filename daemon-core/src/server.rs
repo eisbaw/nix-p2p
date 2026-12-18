@@ -1301,45 +1301,44 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn security_sec21_stalled_response_releases_http_slot() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // One duplex buffer cannot hold even the response headers. A client
-        // that drains the response is the control for the stalled reader.
-        for drain in [true, false] {
-            let upstream =
-                Arc::new(crate::upstream::UpstreamHttp::new("http://127.0.0.1:1").unwrap());
-            let app = Arc::new(App {
-                narinfo: upstream.clone(),
-                nar: upstream.clone(),
-                passthrough: upstream,
-                cache_info: CacheInfo::default(),
-                catalog: Arc::new(NarCatalog::new()),
-                upstream_label: "unused".into(),
-                nar_url_base: None,
-                correlation: Arc::new(crate::NullCorrelation),
-                raw_serve: Arc::new(rewrite::NoRawServe),
-                public_allowlist: Arc::new(crate::public_allowlist::PublicNarAllowlist::disabled()),
-                post_fetch_announce: None,
-            });
-            let supervisor = crate::TaskSupervisor::new();
-            let handle = supervisor.handle();
-            let (mut client, stream) = tokio::io::duplex(16);
-            let one = std::sync::Mutex::new(Some(stream));
-            let server = tokio::spawn(async move {
-                serve_connections(
-                    || {
-                        let socket = one.lock().unwrap().take();
-                        async move {
-                            match socket {
-                                Some(stream) => Ok(stream),
-                                None => std::future::pending().await,
-                            }
+        let upstream = Arc::new(crate::upstream::UpstreamHttp::new("http://127.0.0.1:1").unwrap());
+        let app = Arc::new(App {
+            narinfo: upstream.clone(),
+            nar: upstream.clone(),
+            passthrough: upstream,
+            cache_info: CacheInfo::default(),
+            catalog: Arc::new(NarCatalog::new()),
+            upstream_label: "unused".into(),
+            nar_url_base: None,
+            correlation: Arc::new(crate::NullCorrelation),
+            raw_serve: Arc::new(rewrite::NoRawServe),
+            public_allowlist: Arc::new(crate::public_allowlist::PublicNarAllowlist::disabled()),
+            post_fetch_announce: None,
+        });
+        let supervisor = crate::TaskSupervisor::new();
+        let handle = supervisor.handle();
+        // Four nonreaders plus a progressing reader and a fast control.
+        let (mut clients, streams): (Vec<_>, Vec<_>) =
+            (0..6).map(|_| tokio::io::duplex(16)).unzip();
+        let pending = std::sync::Mutex::new(streams);
+        let server = tokio::spawn(async move {
+            serve_connections(
+                || {
+                    let socket = pending.lock().unwrap().pop();
+                    async move {
+                        match socket {
+                            Some(stream) => Ok(stream),
+                            None => std::future::pending().await,
                         }
-                    },
-                    app,
-                    handle,
-                    false,
-                )
-                .await
-            });
+                    }
+                },
+                app,
+                handle,
+                false,
+            )
+            .await
+        });
+        for client in &mut clients {
             client
                 .write_all(
                     b"GET /nix-cache-info HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
@@ -1349,23 +1348,39 @@ mod tests {
             let mut prefix = [0; 12];
             client.read_exact(&mut prefix).await.unwrap();
             assert_eq!(&prefix, b"HTTP/1.1 200");
-            assert_eq!(supervisor.active_task_count(), 1);
-            if drain {
-                let mut rest = Vec::new();
-                client.read_to_end(&mut rest).await.unwrap();
-                assert!(String::from_utf8(rest).unwrap().contains("StoreDir:"));
-            }
-            // Keep the socket open. Yield via timers so virtual time advances
-            // while the actual supervised connection waits on a blocked write.
-            let released = tokio::time::timeout(Duration::from_secs(120), async {
-                while supervisor.active_task_count() != 0 {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            })
-            .await;
-            server.abort();
-            assert!(released.is_ok(), "HTTP slot pinned for 120s, drain={drain}");
         }
+        assert_eq!(supervisor.active_task_count(), clients.len());
+        let mut fast = clients.pop().unwrap();
+        let mut slow = clients.pop().unwrap();
+        let mut rest = Vec::new();
+        fast.read_to_end(&mut rest).await.unwrap();
+        assert!(String::from_utf8(rest).unwrap().contains("StoreDir:"));
+
+        // Read less than a buffer each tick. Total duration exceeds the
+        // stall deadline, but the writer can make progress each tick.
+        let mut rest = Vec::new();
+        let mut chunk = [0; 8];
+        let start = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(WRITE_STALL_TIMEOUT / 4).await;
+            let n = slow.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            rest.extend_from_slice(&chunk[..n]);
+        }
+        assert!(start.elapsed() > WRITE_STALL_TIMEOUT);
+        assert!(String::from_utf8(rest).unwrap().contains("StoreDir:"));
+        // Do not drop the four stalled sockets until all slots have returned.
+        tokio::time::timeout(WRITE_STALL_TIMEOUT, async {
+            while supervisor.active_task_count() != 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("nonreaders pinned HTTP slots");
+        drop(clients);
+        server.abort();
     }
 
     #[tokio::test(flavor = "current_thread")]
