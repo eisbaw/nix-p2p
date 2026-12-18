@@ -13,6 +13,7 @@
 //!
 //! Each slot retains `guard_until = max(observed expiry)` so a newer sequence with a shorter
 //! refresh TTL cannot be swept while an older lower-sequence record is still unexpired.
+//! A fresh assertion can reuse its slot after that guard expires, just as on reload.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -188,10 +189,21 @@ impl FloorStore {
         let provider = *assertion.provider();
         let expiry = assertion.expiry();
 
-        let is_existing = self.inner.contains_slot(&key, &provider);
         let mut swept = false;
+        // A restarted producer may have reclaimed this sequence counter.
+        // Expiry of the latest assertion alone is insufficient to reset it.
+        if expiry > now
+            && self
+                .guard_until
+                .get(&(key, provider))
+                .is_some_and(|until| *until <= now)
+        {
+            self.guard_until.remove(&(key, provider));
+            swept = self.inner.remove_slot(&key, &provider);
+        }
+        let is_existing = self.inner.contains_slot(&key, &provider);
         if !is_existing && self.inner.slot_count() >= self.cap {
-            swept = self.sweep_expired(now);
+            swept |= self.sweep_expired(now);
             if self.inner.slot_count() >= self.cap {
                 tracing::warn!(
                     %peer,

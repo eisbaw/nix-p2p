@@ -133,7 +133,7 @@ pub struct Libp2pAvailabilityAnnouncer {
     /// The ed25519 secret that IS this node's identity, used to SIGN withdrawal
     /// tombstones (AC#1). Same key whose verifying key equals `node_id`.
     signing_key: SigningKey,
-    /// The last `(sequence, expiry)` this announcer published per key, so a withdrawal
+    /// The highest sequence and longest expiry published per key, so a withdrawal
     /// can be minted at a STRICTLY NEWER sequence than the record it retracts (the frozen
     /// monotonic rule) and given a tombstone lifetime that covers the record's remaining
     /// TTL. DURABLY backed by `seq_path` when set (TASK-176 #1): a restarted provider
@@ -147,8 +147,7 @@ pub struct Libp2pAvailabilityAnnouncer {
     floor: DurableSeqFloor,
 }
 
-/// The `(sequence, expiry)` of the last positive record this announcer published for a
-/// key - the basis for minting a strictly-newer, long-enough withdrawal.
+/// Independent high-water marks for minting a strictly-newer, long-enough withdrawal.
 #[derive(Debug, Clone, Copy)]
 struct LastPublished {
     sequence: u64,
@@ -226,7 +225,7 @@ impl DurableSeqFloor {
             .contains_key(key)
     }
 
-    /// The last recorded `(sequence, expiry)` for `key`, for minting a strictly-newer withdrawal.
+    /// The sequence and expiry guards for minting a strictly-newer withdrawal.
     fn last_published(&self, key: &ContentKey) -> Option<LastPublished> {
         self.announced
             .lock()
@@ -245,9 +244,10 @@ impl DurableSeqFloor {
         let slot = announced
             .entry(*key)
             .or_insert(LastPublished { sequence, expiry });
-        if sequence >= slot.sequence {
-            *slot = LastPublished { sequence, expiry };
-        }
+        // Concurrent advances may arrive out of order. Neither a shorter
+        // refresh nor a late completion can shorten the restart guard.
+        slot.sequence = slot.sequence.max(sequence);
+        slot.expiry = slot.expiry.max(expiry);
     }
 
     /// Snapshot the per-key floor for serialization (taken under the map lock, written outside it).
@@ -743,6 +743,22 @@ mod tests {
         floor.advance(&k, 41, 60);
         let live = crate::persist::sweep_and_cap_seqs(floor.snapshot(), 90, 4);
         assert_eq!(live, vec![(k, 41, 600)]);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_sequence_and_expiry_guards_are_order_independent(
+            events in proptest::collection::vec((1u64..=u64::MAX, 1u64..=MAX_RECORD_TTL_SECS), 1..32)
+        ) {
+            let floor = DurableSeqFloor::from_disk(None);
+            let k = key(3);
+            for &(seq, expiry) in &events {
+                floor.advance(&k, seq, expiry);
+            }
+            let highest = events.iter().map(|e| e.0).max().unwrap();
+            let longest = events.iter().map(|e| e.1).max().unwrap();
+            proptest::prop_assert_eq!(floor.snapshot(), vec![(k, highest, longest)]);
+        }
     }
 
     #[test]
