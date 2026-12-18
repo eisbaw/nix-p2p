@@ -6,8 +6,8 @@
 //! rolled-back record until it re-observes the newer sequence; a provider that restarts
 //! and loses its counter mints a withdrawal at sequence 1 that silently loses. This
 //! module is that durability, kept the project's "git-not-db" way: a small, GREPPABLE,
-//! line-oriented TEXT file (one slot per line, lowercase hex), atomically replaced
-//! (write-temp + rename) so a crash mid-write never leaves a torn file.
+//! line-oriented TEXT file. Sequence checkpoints use atomic replacement followed
+//! by synced per-key updates. An incomplete final row fails startup closed.
 //!
 //! The floor is an OPTIMISATION/SECURITY cache, not authoritative state: a corrupt or
 //! unreadable LINE costs the anti-rollback guarantee for THAT slot (it degrades to
@@ -33,9 +33,17 @@ use peer_fabric::{
 pub const STATE_LOCK_FILENAME: &str = ".state.lock";
 
 /// Exclusive advisory lock on `<state_dir>/.state.lock` held for the lifetime of a durable node.
-/// Dropping the guard closes the file descriptor and releases the OS lock.
+/// Explicit unlock ensures an inherited duplicate cannot extend ownership.
 pub struct StateDirLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for StateDirLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(%error, "could not release state directory lock before close");
+        }
+    }
 }
 
 impl StateDirLock {
@@ -53,7 +61,7 @@ impl StateDirLock {
             .open(&lock_path)
             .map_err(|e| format!("opening state_dir lock {}: {e}", lock_path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(StateDirLock { _file: file }),
+            Ok(()) => Ok(StateDirLock { file }),
             Err(fs::TryLockError::WouldBlock) => Err(format!(
                 "durable state_dir {} is already locked by another running node ({}); \
                  two nodes must not share one state_dir",
@@ -179,6 +187,7 @@ pub fn validate_state_initialized_marker(dir: &Path) -> Result<(), String> {
 /// Verify that both durable floor/sequence sidecars are readable and carry valid headers.
 pub fn validate_floor_sidecar_headers(dir: &Path) -> Result<(), String> {
     let seq_path = dir.join(crate::ANNOUNCE_SEQ_FILENAME);
+    sequence_metadata(&seq_path).map_err(|e| format!("invalid {}: {e}", seq_path.display()))?;
     let seq_text = fs::read_to_string(&seq_path).map_err(|e| {
         format!(
             "reading durable announce-seq file {}: {e}",
@@ -263,12 +272,39 @@ fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     fs::File::open(target)?.sync_all()
 }
 
+// Measure only explicitly registered files, including writes from blocking
+// workers. Parallel tests use independent paths and never share counts.
+#[cfg(test)]
+static WRITE_BYTES: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn start_counting_writes(path: &Path) {
+    WRITE_BYTES.lock().unwrap().insert(path.to_owned(), 0);
+}
+
+#[cfg(test)]
+pub(crate) fn finish_counting_writes(path: &Path) -> usize {
+    WRITE_BYTES.lock().unwrap().remove(path).unwrap()
+}
+
+#[cfg(test)]
+fn count_write(path: &Path, bytes: usize) {
+    if let Some(total) = WRITE_BYTES.lock().unwrap().get_mut(path) {
+        *total += bytes;
+    }
+}
+
 /// Atomically replace `path`'s contents with `text` (write a unique sibling temp, fsync it,
 /// rename into place, then fsync the containing directory). A rename within a directory is
 /// atomic on POSIX, so a reader/crash sees either the whole old file or the whole new file,
 /// never a torn write, and distinct per-write temp names prevent concurrent writers from
 /// clobbering each other's temp file.
 fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    replace_file(path, text).map(drop)
+}
+
+fn replace_file(path: &Path, text: &str) -> std::io::Result<fs::File> {
     let parent = path.parent();
     if let Some(parent) = parent
         && !parent.as_os_str().is_empty()
@@ -276,19 +312,17 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let tmp = unique_temp_path(path);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
+    // Never open a pre-existing path for writes, even when resuming a journal.
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(&tmp)?;
+    if let Err(err) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
+    #[cfg(test)]
+    count_write(path, text.len());
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
@@ -297,7 +331,7 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = parent {
         fsync_dir(parent)?;
     }
-    Ok(())
+    Ok(f)
 }
 
 // -------------------------------------------------------------------------
@@ -432,6 +466,83 @@ pub fn load_floors(path: &Path) -> std::io::Result<Vec<(ContentKey, NodeId, Slot
 // Announcer per-key sequence: `<key-hex> <seq> <expiry>` lines.
 // -------------------------------------------------------------------------
 
+/// Only the handle returned by our own atomic checkpoint can receive appends.
+/// The first save after loading always checkpoints to discard expired epochs.
+#[derive(Default)]
+pub(crate) struct SequenceJournal {
+    expected: Option<fs::Metadata>,
+    file: Option<fs::File>,
+    appended: usize,
+}
+
+impl SequenceJournal {
+    pub(crate) fn existing(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            expected: Some(sequence_metadata(path)?),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn validate(&self, path: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(expected) = &self.expected {
+            let actual = sequence_metadata(path)?;
+            let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+            if stamp(&actual) != stamp(expected) {
+                return Err(std::io::Error::other(
+                    "sequence file changed outside the writer",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn needs_checkpoint(&self, cap: usize) -> bool {
+        self.file.is_none() || self.appended >= cap
+    }
+
+    pub(crate) fn checkpoint(
+        &mut self,
+        path: &Path,
+        rows: &[(ContentKey, u64, u64)],
+    ) -> std::io::Result<()> {
+        let file = replace_file(path, &serialize_seqs(rows))?;
+        self.expected = Some(file.metadata()?);
+        self.file = Some(file);
+        self.appended = 0;
+        self.validate(path)
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        path: &Path,
+        key: ContentKey,
+        seq: u64,
+        expiry: u64,
+    ) -> std::io::Result<()> {
+        let file = self.file.as_mut().expect("checkpoint before append");
+        let row = format!("{} {seq} {expiry}\n", to_hex(key.as_bytes()));
+        file.write_all(row.as_bytes())?;
+        #[cfg(test)]
+        count_write(path, row.len());
+        file.sync_all()?;
+        self.expected = Some(file.metadata()?);
+        self.appended += 1;
+        self.validate(path)
+    }
+}
+
+fn sequence_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::Error::other(
+            "expected a regular sequence sidecar with exactly one link",
+        ));
+    }
+    Ok(metadata)
+}
+
 /// Serialize the announcer's per-key `(sequence, expiry)` floor.
 pub fn serialize_seqs(seqs: &[(ContentKey, u64, u64)]) -> String {
     let mut out = String::from(SEQ_HEADER);
@@ -448,8 +559,15 @@ pub fn serialize_seqs(seqs: &[(ContentKey, u64, u64)]) -> String {
 }
 
 /// Parse the announcer's per-key `(sequence, expiry)` floor. Fails closed (`Err`) on an
-/// unknown or corrupt header line; skips individual malformed data lines with a warning.
+/// unknown header or malformed data line, since either may hide a live guard.
 pub fn deserialize_seqs(text: &str) -> std::io::Result<Vec<(ContentKey, u64, u64)>> {
+    // A torn decimal expiry can still parse as a smaller number.
+    if !text.ends_with('\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "incomplete sequence row",
+        ));
+    }
     let mut out = Vec::new();
     let mut lines = text.lines();
     match lines.next() {
@@ -462,12 +580,14 @@ pub fn deserialize_seqs(text: &str) -> std::io::Result<Vec<(ContentKey, u64, u64
         }
     }
     for line in lines {
-        if line.trim().is_empty() {
-            continue;
-        }
         match parse_seq_line(line) {
             Some(entry) => out.push(entry),
-            None => tracing::warn!(line, "skipping malformed announce-seq line"),
+            None => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "malformed announce-seq line",
+                ));
+            }
         }
     }
     Ok(out)
@@ -492,87 +612,44 @@ pub fn save_seqs_checked(path: &Path, seqs: &[(ContentKey, u64, u64)]) -> std::i
     write_atomic(path, &serialize_seqs(seqs))
 }
 
-/// Sweep expired sequence entries (`expiry <= now`), deduplicate by key keeping the highest
-/// monotonic `(sequence, expiry)`, and enforce `cap` so an oversized file on disk cannot
-/// bypass the in-session bound at startup.
+/// Combine each key's independent high-water marks before checking expiry.
+/// A shorter refresh must not cause a still-guarded sequence to regress.
 pub fn sweep_and_cap_seqs(
     entries: Vec<(ContentKey, u64, u64)>,
     now: u64,
     cap: usize,
-) -> Vec<(ContentKey, u64, u64)> {
-    let cap = cap.max(1);
+) -> std::io::Result<Vec<(ContentKey, u64, u64)>> {
     let mut dedup: HashMap<ContentKey, (u64, u64)> = HashMap::new();
     for (key, sequence, expiry) in entries {
-        if expiry <= now {
-            continue;
-        }
-        dedup
-            .entry(key)
-            .and_modify(|cur| {
-                if sequence > cur.0 || (sequence == cur.0 && expiry > cur.1) {
-                    *cur = (sequence, expiry);
-                }
-            })
-            .or_insert((sequence, expiry));
+        let cur = dedup.entry(key).or_default();
+        cur.0 = cur.0.max(sequence);
+        cur.1 = cur.1.max(expiry);
     }
-    let mut live: Vec<(ContentKey, u64, u64)> = dedup
+    dedup.retain(|_, (_, expiry)| *expiry > now);
+    if dedup.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{} live announce-seq counters exceed capacity {cap}",
+                dedup.len()
+            ),
+        ));
+    }
+    Ok(dedup
         .into_iter()
         .map(|(k, (seq, exp))| (k, seq, exp))
-        .collect();
-    if live.len() > cap {
-        let dropped = live.len() - cap;
-        tracing::warn!(
-            total = live.len(),
-            cap,
-            dropped,
-            "durable announce-seq file exceeded entry cap on reload; retaining longest-lived entries"
-        );
-        live.sort_unstable_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
-        });
-        live.truncate(cap);
-    }
-    live
+        .collect())
 }
 
-/// Load the announcer's per-key sequence floor with explicit `now` and `cap` for TTL sweep
-/// and startup bound enforcement. Propagates read/header errors (fail-closed) while treating
-/// an absent file as an empty floor.
+/// First boot initializes the sidecars before calling this. Any subsequent
+/// read failure must stop startup to avoid restarting a live counter at one.
 pub fn load_seqs_checked(
     path: &Path,
     now: u64,
     cap: usize,
 ) -> std::io::Result<Vec<(ContentKey, u64, u64)>> {
-    let raw = match fs::read_to_string(path) {
-        Ok(text) => deserialize_seqs(&text)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(why) => return Err(why),
-    };
-    Ok(sweep_and_cap_seqs(raw, now, cap))
-}
-
-/// Load the announcer's per-key sequence floor with explicit `now` and `cap` for TTL sweep
-/// and startup bound enforcement.
-pub fn load_seqs_bounded(path: &Path, now: u64, cap: usize) -> Vec<(ContentKey, u64, u64)> {
-    match load_seqs_checked(path, now, cap) {
-        Ok(entries) => entries,
-        Err(why) => {
-            tracing::error!(%why, path = %path.display(), "could not read announce sequence");
-            Vec::new()
-        }
-    }
-}
-
-/// Load the announcer's per-key sequence floor, sweeping expired entries and enforcing
-/// [`crate::floor_store::DEFAULT_STORE_CAP`] at startup.
-pub fn load_seqs(path: &Path) -> Vec<(ContentKey, u64, u64)> {
-    load_seqs_bounded(
-        path,
-        crate::unix_now(),
-        crate::floor_store::DEFAULT_STORE_CAP,
-    )
+    let raw = deserialize_seqs(&fs::read_to_string(path)?)?;
+    sweep_and_cap_seqs(raw, now, cap)
 }
 
 #[cfg(test)]
@@ -648,6 +725,7 @@ mod tests {
         let text = serialize_seqs(&[(key, 12, 9_999)]);
         let back = deserialize_seqs(&text).expect("valid seq header");
         assert_eq!(back, vec![(key, 12, 9_999)]);
+        assert!(deserialize_seqs(&format!("{text}malformed\n")).is_err());
     }
 
     #[test]
@@ -722,11 +800,28 @@ mod tests {
             "error must clearly report lock contention, got: {err}"
         );
 
+        // Model a child between fork and exec. Closing the original file
+        // alone leaves the shared open-file description locked.
+        let inherited = guard.file.try_clone().unwrap();
         drop(guard);
         let _reacquired =
             StateDirLock::acquire(&dir).expect("lock can be reacquired after prior holder drops");
+        drop(inherited);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_sec42_checked_reload_never_truncates_live_counters() {
+        let path = std::env::temp_dir().join(format!("sec42-{}", libp2p::PeerId::random()));
+        let first = ContentKey::from_bytes([1; 32]);
+        let second = ContentKey::from_bytes([2; 32]);
+        save_seqs_checked(&path, &[(first, 7, 101), (second, 3, 200)]).unwrap();
+        let full = load_seqs_checked(&path, 100, 1);
+        let reclaimed = load_seqs_checked(&path, 101, 1);
+        fs::remove_file(path).unwrap();
+        assert_eq!(reclaimed.unwrap(), vec![(second, 3, 200)]);
+        assert!(full.is_err(), "live sequence silently dropped: {full:?}");
     }
 
     #[test]
@@ -758,12 +853,9 @@ mod tests {
         entries.push((ContentKey::from_bytes([17u8; 32]), 2, now + 9_999));
 
         save_seqs_checked(&path, &entries).unwrap();
-        let loaded = load_seqs_bounded(&path, now, 4);
-        assert_eq!(
-            loaded.len(),
-            4,
-            "oversized announce-seq file must be capped at startup"
-        );
+        assert!(load_seqs_checked(&path, now, 4).is_err());
+        let loaded = load_seqs_checked(&path, now, 8).unwrap();
+        assert_eq!(loaded.len(), 8);
         assert!(
             loaded.iter().all(|(_, _, exp)| *exp > now),
             "no expired sequence entry may survive reload"
@@ -772,6 +864,7 @@ mod tests {
             .iter()
             .find(|(k, _, _)| *k == ContentKey::from_bytes([17u8; 32]))
             .expect("longest-lived live key 17 retained");
+        assert_eq!(key17.2, now + 9_999);
         assert_eq!(
             key17.1, 17,
             "duplicate lower-sequence line must not regress the higher floor"

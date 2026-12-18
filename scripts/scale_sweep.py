@@ -1625,8 +1625,7 @@ def main() -> int:
     image = e2e.load_image()
     e2e.cleanup_pods()
 
-    scratch = Path(os.environ.get("TMPDIR", "/tmp")) / f"nix-p2p-scale-{os.getpid()}"
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = e2e.private_scratch("scale")
     ctx = e2e.Ctx(podman=e2e.podman(), image=image, fixtures=fixtures, scratch=scratch)
 
     wanted = set(args.axis) or {"clients", "chain", "knobs"}

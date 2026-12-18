@@ -55,6 +55,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -599,6 +600,12 @@ def build_p2p_seed_dir(
             P2pSeed(filename, nar_hash, entry["nar_size"], entry["store_path"])
         )
     return seed_dir, seeds
+
+
+def private_scratch(tag: str) -> Path:
+    """Atomically create a private run directory before creating writable mounts."""
+    parent = os.environ.get("TMPDIR") or "/tmp"
+    return Path(tempfile.mkdtemp(prefix=f"nix-p2p-{tag}-", dir=parent))
 
 
 def libp2p_allowlist_volume(scratch: Path, tag: str) -> list[str]:
@@ -10715,8 +10722,7 @@ def main() -> int:
     cleanup_pods()  # clear stale pods from a crashed prior run with this run id
     cleanup_pods(label=PORTS_LABEL)  # and a dead run's pods still holding our ports
 
-    scratch = Path(os.environ.get("TMPDIR", "/tmp")) / f"nix-p2p-e2e-{os.getpid()}"
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = private_scratch("e2e")
     ctx = Ctx(podman=podman(), image=image, fixtures=fixtures, scratch=scratch)
 
     selected = SCENARIOS

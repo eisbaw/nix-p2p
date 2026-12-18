@@ -4,7 +4,7 @@ title: Prefetch the next closure level's narinfos from References
 status: In Progress
 assignee: []
 created_date: '2026-12-03T22:44:00Z'
-updated_date: '2026-12-17T23:26:00Z'
+updated_date: '2026-12-18T11:24:00Z'
 labels:
   - performance
 dependencies:
@@ -23,7 +23,7 @@ Nix resolves a closure level by level, paying one round trip per level. The daem
 - [ ] #1 Closure realise through the daemon is faster than direct in the lan-overhead gate's absent-peer arm
 - [ ] #2 Prefetch is bounded (fan-out, depth, bytes) and never delays the request that triggered it
 - [x] #3 Re-confirm SEC-31 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #4 If confirmed, fix with a failing regression first. Drive a generated chain, cycle and malformed metadata. Bound total speculative fetches and stop expanding invalid answers.
+- [x] #4 If confirmed, fix with a failing regression first. Drive a generated chain, cycle and malformed metadata. Bound total speculative fetches and stop expanding invalid answers.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -38,4 +38,6 @@ TASK-395 landed the prefetch side of this (in-flight shared both directions).
 SEC-31 review at 2a51d95. Bound recursive prefetch per root. daemon-core/src/prefetch.rs follows references from malformed 200 responses and long chains despite the concurrency limit.
 
 Reconfirmed at HEAD 9ba5837. Run just cargo-test and inspect sec31. All new regression cases failed in GitLab pipeline 1337 job 20665 before remediation.
+
+GitLab pipeline 1402 at c801f07 passed all 115 scheduled jobs including cargo-test 28130, listeners 28131 and routing VM 28214. Bounded generated chain, malformed input and explicit three-node cycles passed. Original red job 20665.
 <!-- SECTION:NOTES:END -->
