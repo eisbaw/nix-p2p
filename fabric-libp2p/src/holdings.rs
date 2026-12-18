@@ -2109,6 +2109,80 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn perf33_bloom_removals_refresh_every_stale_receiver() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        publisher.update(holdings(0..100));
+        let old = publisher.full().generation();
+        publisher.update(holdings(50..100));
+        let first = publisher.message_for(old).unwrap();
+        assert!(matches!(first, HoldingsMessage::Full { .. }));
+        let fresh = first.generation();
+        assert!(publisher.message_for(fresh).is_none());
+        assert!(
+            matches!(
+                publisher.message_for(old),
+                Some(HoldingsMessage::Full { .. })
+            ),
+            "refreshing one receiver left the next receiver with removed items"
+        );
+        // A peer may miss a scheduling round while the refreshed peers advance.
+        publisher.update(holdings(50..101));
+        assert!(matches!(
+            publisher.message_for(fresh),
+            Some(HoldingsMessage::Delta { .. })
+        ));
+        assert!(matches!(
+            publisher.message_for(old),
+            Some(HoldingsMessage::Full { .. })
+        ));
+    }
+
+    #[test]
+    fn perf33_bloom_growth_survives_unrelated_full_requests() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        publisher.update(holdings(0..100));
+        let old = publisher.full().generation();
+        publisher.update(holdings(0..140));
+        assert!(matches!(
+            publisher.message_for(old),
+            Some(HoldingsMessage::Delta { .. })
+        ));
+        let intermediate = publisher.generation();
+        // A newcomer receives a full set before the cumulative growth threshold.
+        assert!(matches!(
+            publisher.message_for(0),
+            Some(HoldingsMessage::Full { .. })
+        ));
+        publisher.update(holdings(0..200));
+        let current = publisher.message_for(0).unwrap().generation();
+        for stale in [intermediate, old] {
+            assert!(
+                matches!(
+                    publisher.message_for(stale),
+                    Some(HoldingsMessage::Full { .. })
+                ),
+                "a new connection hid cumulative growth from an older receiver"
+            );
+        }
+        assert!(publisher.message_for(current).is_none());
+    }
+
+    #[test]
+    fn perf33_exact_receivers_still_use_deltas_after_churn() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..100));
+        let old = publisher.full().generation();
+        for range in [50..100, 50..300] {
+            publisher.update(holdings(range));
+            let _ = publisher.message_for(0);
+            assert!(matches!(
+                publisher.message_for(old),
+                Some(HoldingsMessage::Delta { .. })
+            ));
+        }
+    }
+
     struct FixedSource(Mutex<LocalHoldings>);
     impl HoldingsSource for FixedSource {
         fn holdings(&self) -> Option<LocalHoldings> {

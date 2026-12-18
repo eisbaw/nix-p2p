@@ -4,7 +4,7 @@ title: SEC-14 Apply default privacy redaction to daemon logs
 status: In Progress
 assignee: []
 created_date: '2026-12-17T13:42:00Z'
-updated_date: '2026-12-18T09:35:00Z'
+updated_date: '2026-12-18T09:46:00Z'
 labels:
   - security
   - security-review
@@ -24,6 +24,8 @@ Static review of 6f34981. Re-confirm against current HEAD before fixing. Compare
 - [ ] #2 If confirmed, address the root cause. Capture stdout and stderr for successful and failed operations. Verify default logs hide sensitive identifiers and explicit diagnostics retain their warning.
 - [x] #3 Re-confirm SEC-61 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #4 If confirmed, fix with a failing regression first. Enable the disk cache in a disposable process and exercise malformed upstream metadata and cache corruption. Verify default logs omit hashes and retain useful errors.
+- [ ] #5 Re-confirm SEC-66 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #6 If confirmed, fix with a failing regression first. Test periodic output with a peer sample both with and without diagnostics. Keep distinct estimation keys and safe upstream labels.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -34,4 +36,6 @@ Reproduced against 6f34981 before remediation. Default success and abort logs ex
 SEC-61 review at fe0571e. Redact identifiers in disk cache diagnostics. Uncacheable HTTP 200 responses and per-entry cache errors print store hashes or filenames to stderr even without diagnostics. Earlier coverage disabled disk caching.
 
 Reconfirmed at HEAD ec570ff before fixing. Disk cache stderr includes store_hash and full .nic paths. MR !25 exercises uncacheable metadata, corrupt files and read failure.
+
+SEC-66 review at 5edd9d3. Redact periodic transfer source identifiers by default. run.rs prints full node identity keys from transfer stats every thirty seconds even with diagnostics disabled.
 <!-- SECTION:NOTES:END -->
