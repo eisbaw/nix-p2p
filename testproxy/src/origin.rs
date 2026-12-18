@@ -25,6 +25,21 @@ pub fn spawn(root: PathBuf, port: u16) -> io::Result<Server> {
 }
 
 fn handle(root: &Path, request: Request, mut stream: TcpStream) {
+    let not_found = |stream: &mut TcpStream| {
+        let body = b"not found\n";
+        if request.is_head() {
+            http::write_head(
+                stream,
+                404,
+                &[
+                    ("Content-Type", "text/plain".into()),
+                    ("Content-Length", body.len().to_string()),
+                ],
+            )
+        } else {
+            http::write_response(stream, 404, "text/plain", body)
+        }
+    };
     let relative = request.path().strip_prefix('/').unwrap_or("");
     // Same traversal guard as the cache: refuse anything that could escape.
     if relative.is_empty()
@@ -32,28 +47,30 @@ fn handle(root: &Path, request: Request, mut stream: TcpStream) {
             .split('/')
             .any(|c| c.is_empty() || c == "." || c == "..")
     {
-        let _ = http::write_response(&mut stream, 404, "text/plain", b"not found\n");
+        let _ = not_found(&mut stream);
         return;
     }
 
     let path = root.join(relative);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            let _ = http::write_response(&mut stream, 404, "text/plain", b"not found\n");
-            return;
-        }
-    };
-
     let content_type = content_type_for(relative);
     if request.is_head() {
+        // Check readability and type just as GET does, without loading the file.
+        let length = match std::fs::File::open(&path).and_then(|file| file.metadata()) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => {
+                let _ = not_found(&mut stream);
+                return;
+            }
+        };
         let headers = [
             ("Content-Type", content_type.to_string()),
-            ("Content-Length", bytes.len().to_string()),
+            ("Content-Length", length.to_string()),
         ];
         let _ = http::write_head(&mut stream, 200, &headers);
-    } else {
+    } else if let Ok(bytes) = std::fs::read(&path) {
         let _ = http::write_response(&mut stream, 200, content_type, &bytes);
+    } else {
+        let _ = not_found(&mut stream);
     }
 }
 
@@ -98,4 +115,78 @@ pub fn get(addr: SocketAddr, path: &str) -> io::Result<(u16, Vec<u8>)> {
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no status"))?;
     Ok((status, raw[split + 4..].to_vec()))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    // Count bytes returned to this thread even when the file is in page cache.
+    fn read_bytes() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn assert_metadata_only(label: &str, serve: impl FnOnce(&Path, Request, TcpStream)) {
+        const SIZE: u64 = 8 * 1024 * 1024;
+        let root = std::env::temp_dir().join(format!(
+            "testproxy-perf23-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("nar")).unwrap();
+        std::fs::File::create(root.join("nar/sparse.nar"))
+            .unwrap()
+            .set_len(SIZE)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let request = Request {
+            method: "HEAD".into(),
+            target: "/nar/sparse.nar".into(),
+            headers: Vec::new(),
+        };
+        let before = read_bytes();
+        serve(&root, request, server);
+        let read = read_bytes() - before;
+        std::fs::remove_dir_all(root).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "));
+        assert!(
+            head.lines()
+                .any(|line| line == format!("Content-Length: {SIZE}"))
+        );
+        assert!(body.is_empty());
+        assert!(read < 64 * 1024, "{label} HEAD read {read} bytes");
+    }
+
+    #[test]
+    fn perf23_origin_head_does_not_read_nar() {
+        assert_metadata_only("origin", handle);
+    }
+
+    #[test]
+    fn perf23_cached_head_does_not_read_nar() {
+        assert_metadata_only("cached", |root, request, stream| {
+            let state = crate::proxy::State::new(crate::config::Config {
+                cache_dir: root.to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+            crate::proxy::handle(&state, request, stream);
+        });
+    }
 }
