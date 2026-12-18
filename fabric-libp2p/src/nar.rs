@@ -1852,7 +1852,9 @@ async fn serve_stream_with_process_pools<S>(
     // peer that opens a stream then stalls (sends a partial request, or nothing) cannot park
     // this task forever.
     let mut request = [0u8; 33];
-    match tokio::time::timeout_at(deadline_at, read_half.read_exact(&mut request)).await {
+    // The tiny preamble never needs the full large-download allowance.
+    let header_deadline = serve_started + serve_duration.min(Duration::from_secs(5));
+    match tokio::time::timeout_at(header_deadline, read_half.read_exact(&mut request)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             tracing::debug!(%error, "libp2p serve: inbound NAR stream closed before its request");
@@ -1860,8 +1862,8 @@ async fn serve_stream_with_process_pools<S>(
         }
         Err(_elapsed) => {
             tracing::debug!(
-                ?serve_duration,
-                "libp2p serve: inbound NAR request did not arrive within the serve deadline"
+                ?header_deadline,
+                "libp2p serve: inbound NAR request did not arrive within the header deadline"
             );
             return;
         }
@@ -3203,6 +3205,7 @@ impl ServeGate {
             {
                 return ServeCountAcquire::Admitted(ServeCountPermit {
                     serves: Arc::clone(&self.inflight_serves),
+                    peer: None,
                 });
             }
         }
@@ -3554,6 +3557,39 @@ pub(crate) enum ServeCountAcquire {
     Full,
 }
 
+/// One map per accept loop, spanning gate replacements and all connections.
+/// Only identities with a live global permit occupy a map entry.
+#[derive(Default, Clone)]
+pub(crate) struct PeerServeCounts(Arc<std::sync::Mutex<std::collections::HashMap<PeerId, u64>>>);
+
+impl PeerServeCounts {
+    pub(crate) fn admit(&self, gate: Option<Arc<ServeGate>>, peer: PeerId) -> StreamAdmission {
+        let mut admission = ServeGate::admit_accepted_stream(gate);
+        if let StreamAdmission::Spawn {
+            gate,
+            permit: Some(permit),
+        } = &mut admission
+        {
+            // Share a 64-slot provider equally between two busy clients.
+            // Smaller ceilings still allow one normal 25-download Nix batch,
+            // subject to the global cap already checked above.
+            let max = gate.max_concurrent_serves.expect("bounded count permit");
+            let per_peer = max.div_ceil(2).max(25);
+            let mut active = self.0.lock().expect("peer serve counts poisoned");
+            let count = active.entry(peer).or_default();
+            if *count >= per_peer {
+                gate.declined_concurrency.fetch_add(1, Ordering::Relaxed);
+                return StreamAdmission::Decline {
+                    cause: DeclineCause::CeilingFull,
+                };
+            }
+            *count += 1;
+            permit.peer = Some((self.clone(), peer));
+        }
+        admission
+    }
+}
+
 /// A RAII reservation against a [`ServeGate`]'s CONCURRENT-SERVE COUNT ceiling (TASK-303).
 /// Acquired at the ACCEPT loop — BEFORE the per-stream serve task is spawned and BEFORE the
 /// request digest is read — and held through the WHOLE serve, so the `n` ceiling bounds
@@ -3566,10 +3602,19 @@ pub(crate) enum ServeCountAcquire {
 /// discipline [`InflightReservation`] uses for the byte ceiling, so a slot can never leak.
 pub(crate) struct ServeCountPermit {
     serves: Arc<AtomicU64>,
+    peer: Option<(PeerServeCounts, PeerId)>,
 }
 
 impl Drop for ServeCountPermit {
     fn drop(&mut self) {
+        if let Some((counts, peer)) = &self.peer {
+            let mut active = counts.0.lock().expect("peer serve counts poisoned");
+            let count = active.get_mut(peer).expect("live peer permit");
+            *count -= 1;
+            if *count == 0 {
+                active.remove(peer);
+            }
+        }
         self.serves.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -3618,6 +3663,66 @@ mod tests {
             max_inflight_bytes_uncompressed_nar: max_inflight,
             max_serve_duration: Duration::from_secs(120),
         }
+    }
+
+    #[test]
+    fn security_sec64_gate_replacement_preserves_peer_and_global_limits() {
+        let total = Arc::new(AtomicU64::new(0));
+        let gate = || {
+            Arc::new(
+                ServeGate::new(
+                    budget(1024, 4096),
+                    Arc::new(MemoryNarSupplier::new([b"unused".to_vec()])),
+                    TaskSupervisorHandle::disconnected(),
+                )
+                .with_serve_concurrency(64, total.clone()),
+            )
+        };
+        let first = gate();
+        let next = gate();
+        let counts = PeerServeCounts::default();
+        let a = PeerId::random();
+        let b = PeerId::random();
+        let mut held = Vec::new();
+        for _ in 0..32 {
+            held.push(counts.admit(Some(first.clone()), a));
+        }
+        assert_eq!(total.load(Ordering::Acquire), 32);
+        assert!(matches!(
+            counts.admit(Some(next.clone()), a),
+            StreamAdmission::Decline { .. }
+        ));
+        for _ in 0..32 {
+            held.push(counts.admit(Some(next.clone()), b));
+        }
+        assert_eq!(total.load(Ordering::Acquire), 64);
+        assert!(matches!(
+            counts.admit(Some(next.clone()), PeerId::random()),
+            StreamAdmission::Decline { .. }
+        ));
+        drop(held);
+        assert_eq!(total.load(Ordering::Acquire), 0);
+        assert!(counts.0.lock().unwrap().is_empty());
+        assert!(matches!(
+            counts.admit(Some(next), a),
+            StreamAdmission::Spawn { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn security_sec64_partial_request_expires_before_download_deadline() {
+        let gate = Arc::new(ServeGate::new(
+            budget(1024, 4096),
+            Arc::new(MemoryNarSupplier::new([b"unused".to_vec()])),
+            TaskSupervisorHandle::disconnected(),
+        ));
+        let (stream, _) = captured_request(b"unused", true);
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            serve_stream(stream, gate, test_peer()),
+        )
+        .await
+        .expect("partial header held a slot for the full download deadline");
     }
 
     /// A fixed authenticated remote id for the serve-side tests. These gates wire no

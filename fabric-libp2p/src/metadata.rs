@@ -1,12 +1,12 @@
 //! Bounded, named-key LAN metadata exchange. No inventory or public DHT writes.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
 use libp2p::{PeerId, StreamProtocol};
-use tokio::sync::Semaphore;
 
 use crate::swarm::SwarmHandle;
 pub use crate::swarm::abort::AbortOnDropHandle as LanMetadataServer;
@@ -14,6 +14,10 @@ pub use crate::swarm::abort::AbortOnDropHandle as LanMetadataServer;
 pub(crate) const LAN_METADATA_FANOUT: usize = 8;
 /// Concurrent metadata serve streams per node. A cold closure asks once per path.
 pub(crate) const METADATA_SERVE_SLOTS: usize = 32;
+/// Nix can request 25 narinfos concurrently from a single client.
+const METADATA_SLOTS_PER_PEER: usize = 25;
+/// The request is a single 32-byte hash, independent of lookup time.
+const METADATA_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const MAX_LAN_METADATA_ADDRESSES: usize = 8;
 
 pub const MAX_LAN_NARINFO: usize = 64 * 1024;
@@ -39,6 +43,44 @@ pub fn valid_store_hash(hash: &str) -> bool {
             .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))
 }
 
+#[derive(Default)]
+struct MetadataSlots(Mutex<HashMap<PeerId, usize>>);
+
+struct MetadataPermit {
+    slots: Arc<MetadataSlots>,
+    peer: PeerId,
+}
+
+impl MetadataSlots {
+    fn admit(self: &Arc<Self>, peer: PeerId) -> Option<MetadataPermit> {
+        let mut active = self.0.lock().expect("metadata admission poisoned");
+        // Only active identities are retained, so this sum visits at most 32 entries.
+        if active.values().sum::<usize>() >= METADATA_SERVE_SLOTS {
+            return None;
+        }
+        let count = active.entry(peer).or_default();
+        if *count >= METADATA_SLOTS_PER_PEER {
+            return None;
+        }
+        *count += 1;
+        Some(MetadataPermit {
+            slots: self.clone(),
+            peer,
+        })
+    }
+}
+
+impl Drop for MetadataPermit {
+    fn drop(&mut self) {
+        let mut active = self.slots.0.lock().expect("metadata admission poisoned");
+        let count = active.get_mut(&self.peer).expect("live metadata permit");
+        *count -= 1;
+        if *count == 0 {
+            active.remove(&self.peer);
+        }
+    }
+}
+
 impl SwarmHandle {
     /// Install only on a LAN-confined node. Each accepted stream is authorized
     /// by its actual connection, before spending a bounded concurrency slot.
@@ -55,7 +97,7 @@ impl SwarmHandle {
         // A cold closure's narinfo burst asks one metadata question per path (the
         // holdings-lag probe), so a single-digit slot count makes the peers queue
         // behind it; Nix's own fetch parallelism (http-connections, 25) is the ceiling.
-        let slots = Arc::new(Semaphore::new(METADATA_SERVE_SLOTS));
+        let slots = Arc::new(MetadataSlots::default());
         Ok(LanMetadataServer::new(tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
             loop {
@@ -64,13 +106,14 @@ impl SwarmHandle {
                     item = incoming.next() => {
                         let Some((peer, connection, mut stream)) = item else { break };
                         if !handle.metadata_connection_permitted(peer, connection) { continue; }
-                        let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                        let Some(permit) = slots.admit(peer) else { continue };
                         let source = source.clone();
                         tasks.spawn(async move {
                             let _permit = permit;
                             let exchange = async {
                                 let mut hash = [0u8; 32];
-                                stream.read_exact(&mut hash).await.ok()?;
+                                tokio::time::timeout(METADATA_HEADER_TIMEOUT, stream.read_exact(&mut hash))
+                                    .await.ok()?.ok()?;
                                 let hash = std::str::from_utf8(&hash).ok()?;
                                 if !valid_store_hash(hash) { return None; }
                                 let bytes = source.lookup(peer, hash).await.unwrap_or_default();
@@ -277,6 +320,27 @@ mod tests {
                 .with_relay_server(false),
         )
         .expect("confined test node")
+    }
+
+    #[tokio::test]
+    async fn security_sec63_metadata_permits_release_on_cancellation() {
+        let slots = Arc::new(MetadataSlots::default());
+        let peer = PeerId::random();
+        let batch: Vec<_> = (0..25).map(|_| slots.admit(peer).unwrap()).collect();
+        assert!(slots.admit(peer).is_none());
+        let others: Vec<_> = (25..METADATA_SERVE_SLOTS)
+            .map(|_| slots.admit(PeerId::random()).unwrap())
+            .collect();
+        assert!(slots.admit(PeerId::random()).is_none());
+        let job = tokio::spawn(async move {
+            let _batch = batch;
+            std::future::pending::<()>().await;
+        });
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        assert!(slots.admit(peer).is_some());
+        drop(others);
+        assert!(slots.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

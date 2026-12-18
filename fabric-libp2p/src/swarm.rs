@@ -3687,6 +3687,7 @@ async fn accept_loop_core<St, T, G, F, Fut>(
     F: FnMut(PeerId, ConnectionId, T, Arc<ServeGate>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    let peer_counts = nar::PeerServeCounts::default();
     while let Some((peer, connection, item)) = incoming.next().await {
         // LAN-confinement serve gate: see `lan_serve_permitted`. The gate keys on the EXACT
         // connection the stream arrived on, so a non-LAN connection of an otherwise LAN-connected
@@ -3706,7 +3707,7 @@ async fn accept_loop_core<St, T, G, F, Fut>(
         // stream (dropped, not spawned), so a peer that opens streams but never sends an admissible
         // request cannot create more than `n` pre-admission serve tasks.
         let gate = snapshot_gate();
-        match ServeGate::admit_accepted_stream(gate) {
+        match peer_counts.admit(gate, peer) {
             nar::StreamAdmission::Spawn { gate, permit } => {
                 // Bound to a name (not `let _`) so it is not a bare discarded future
                 // (`clippy::let_underscore_future`); dropping a `JoinHandle` detaches the task.
