@@ -1126,6 +1126,42 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn security_sec75_continuously_readable_pipes_yield_for_cancellation_and_reaping() {
+        // Model a writer that always has another byte ready. A finite sentinel
+        // makes an unbounded drain fail deterministically instead of hanging CI.
+        struct BusyPipe(usize);
+        impl Read for BusyPipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 1024 {
+                    return Ok(0);
+                }
+                buf[0] = self.0 as u8;
+                self.0 += 1;
+                Ok(1)
+            }
+        }
+
+        for (name, limit, stop) in [("stderr", Some(3), false), ("stdout", None, true)] {
+            let mut pipe = BusyPipe(0);
+            let mut retained = Vec::new();
+            loop {
+                let before = pipe.0;
+                let state = drain_pipe(&mut pipe, &mut retained, limit, stop).unwrap();
+                let reads = pipe.0 - before;
+                assert!(reads <= 64, "{name} monopolized one turn for {reads} reads");
+                if matches!(state, DrainState::Eof) {
+                    break;
+                }
+                assert!(!matches!(state, DrainState::Exceeded));
+                assert!(reads > 0, "{name} made no progress");
+            }
+            assert_eq!(pipe.0, 1024);
+            let expected: Vec<_> = (0..limit.unwrap_or(1024)).map(|n| n as u8).collect();
+            assert_eq!(retained, expected, "{name} lost or duplicated bytes");
+        }
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum GroupEvent {
         SignalWhileLeaderWaitable,

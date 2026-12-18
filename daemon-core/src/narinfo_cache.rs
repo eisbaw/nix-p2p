@@ -2698,6 +2698,116 @@ NarSize: 40";
         assert_eq!(source.inner.asked(), 2);
     }
 
+    fn stalled_install_burst(replace: bool) {
+        let dir = TempCacheDir::new("perf49");
+        let cache = cache_with_cap(dir.path(), 256);
+        let now = SystemClock.now_unix_secs();
+        cache.shared.install(VALID_KEY, &positive(now));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(16)
+            .build()
+            .unwrap();
+        // Hold every writer before rename. Even obsolete jobs for one key
+        // retain their payloads and occupy workers until publication resumes.
+        let stalled = cache.shared.publication.lock().unwrap();
+        let hit = rt.block_on(async {
+            for i in 0..128 {
+                let key = key_n(if replace { 0 } else { i });
+                cache.install_in_background(&StoreHash::new(key), positive(now));
+            }
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                cache.fetch(&StoreHash::new(VALID_KEY)),
+            )
+            .await
+        });
+        let pending = cache.shared.pending.lock().unwrap().len();
+        drop(stalled);
+        drop(rt);
+        assert!(
+            (1..=8).contains(&pending),
+            "{pending} pending cache entries"
+        );
+        assert!(
+            matches!(hit, Ok(Ok(response)) if response.status == 200),
+            "stalled installs starved an unrelated disk hit"
+        );
+        assert!(cache.shared.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn perf49_distinct_installs_have_bounded_pending_entries() {
+        stalled_install_burst(false);
+    }
+
+    #[test]
+    fn perf49_replaced_installs_leave_capacity_for_reads() {
+        stalled_install_burst(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec77_startup_does_not_reap_a_linked_staging_directory() {
+        let dir = TempCacheDir::new("sec77");
+        let victim = TempCacheDir::new("sec77-victim");
+        std::fs::create_dir(dir.path()).unwrap();
+        std::fs::create_dir(victim.path()).unwrap();
+        let sentinel = victim.path().join("sentinel");
+        std::fs::write(&sentinel, b"preserve").unwrap();
+        std::os::unix::fs::symlink(victim.path(), dir.path().join(".tmp")).unwrap();
+        let opened = NarinfoDiskCache::new(dir.path(), std::sync::Arc::new(NoopSource), a_clock());
+        assert!(sentinel.exists(), "startup removed an unrelated file");
+        assert!(opened.is_err(), "accepted a symlinked staging directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec77_real_staging_under_a_linked_state_directory_is_reaped() {
+        let dir = TempCacheDir::new("sec77-control");
+        let state = dir.path().join("private");
+        let link = dir.path().join("state");
+        std::fs::create_dir_all(state.join("cache/.tmp")).unwrap();
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        let orphan = state.join("cache/.tmp/orphan");
+        std::fs::write(&orphan, b"orphan").unwrap();
+        let cache = cache_with_cap(&link.join("cache"), 2);
+        assert!(!orphan.exists());
+        cache
+            .shared
+            .install(VALID_KEY, &positive(SystemClock.now_unix_secs()));
+        assert!(cache.shared.read_fresh(VALID_KEY).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec78_cache_reads_refuse_symlinked_leaves() {
+        let dir = TempCacheDir::new("sec78");
+        std::fs::create_dir(dir.path()).unwrap();
+        let sentinel = dir.path().join("sentinel");
+        std::fs::write(&sentinel, b"preserve").unwrap();
+        assert_eq!(read_bounded(&sentinel, 8).unwrap().unwrap(), b"preserve");
+        for path in [
+            dir.path().join(INDEX_FILE),
+            dir.path().join(format!("{VALID_KEY}.nic")),
+        ] {
+            std::os::unix::fs::symlink(&sentinel, &path).unwrap();
+            assert!(
+                !matches!(read_bounded(&path, 8), Ok(Some(_))),
+                "followed {path:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec78_cache_reads_bound_actual_bytes_when_metadata_underreports() {
+        // procfs provides a finite regular file with zero advertised length.
+        let path = Path::new("/proc/self/status");
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+        assert!(matches!(read_bounded(path, 8), Ok(None)));
+    }
+
     #[test]
     fn perf46_cancelled_lookups_do_not_drain_obsolete_reads_after_disk_recovery() {
         use std::sync::Arc;

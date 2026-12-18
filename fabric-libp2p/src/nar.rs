@@ -1804,12 +1804,31 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShapingWriter<W> {
 #[cfg(test)]
 static STORE_PATH_DUMP_CALLS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+struct PausedDump {
+    path: PathBuf,
+    started: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static PAUSED_DUMP: std::sync::Mutex<Option<PausedDump>> = std::sync::Mutex::new(None);
+
 /// The ONE in-process production call on the serve path: serialise `path` as a NAR bounded by
 /// `declared_size` (the admission-bounded, index-verified size - a tree that outgrew it fails
 /// closed). Runs on a `spawn_blocking` worker; see [`NarSource::StorePath`].
 fn dump_store_path_nar(path: &std::path::Path, declared_size: u64) -> io::Result<Vec<u8>> {
     #[cfg(test)]
-    STORE_PATH_DUMP_CALLS.fetch_add(1, Ordering::Relaxed);
+    {
+        STORE_PATH_DUMP_CALLS.fetch_add(1, Ordering::Relaxed);
+        let pause = PAUSED_DUMP.lock().unwrap().take_if(|p| p.path == path);
+        if let Some(pause) = pause {
+            let _ = pause.started.send(());
+            // Dropping the sender on a test panic also unblocks this worker.
+            let _ = pause.release.recv();
+            return Err(io::Error::other("simulated delayed store read failure"));
+        }
+    }
     peer_fabric::nar_dump::dump(path, declared_size)
 }
 
@@ -5581,6 +5600,64 @@ mod tests {
             make: Box::new(move || ProbedSource::StorePath(root.to_path_buf())),
         };
         CatalogNarSupplier::new(probe, "unused-helper")
+    }
+
+    #[tokio::test]
+    async fn security_sec76_timed_out_store_dump_retains_count_and_bytes_until_exit() {
+        let _guard = DUMP_COUNTER_LOCK.lock().await;
+        let root = unique_temp("paused-store-dump");
+        let nar = b"fixture";
+        let size = nar.len() as u64;
+        let content = Blake3Digest::from_raw_nar(nar);
+        let active = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(
+            ServeGate::new(
+                ServeBudget {
+                    max_serve_duration: Duration::from_secs(2),
+                    ..budget(size, size)
+                },
+                Arc::new(store_path_supplier(&root, nar)),
+                TaskSupervisorHandle::disconnected(),
+            )
+            .with_serve_concurrency(1, active.clone()),
+        );
+        let ServeCountAcquire::Admitted(permit) = gate.try_acquire_serve_count() else {
+            panic!("first stream must be admitted");
+        };
+        let (started, observed) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *PAUSED_DUMP.lock().unwrap() = Some(PausedDump {
+            path: root,
+            started,
+            release: wait,
+        });
+        let request = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
+        let permit = Arc::new(permit);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            serve_stream_with_permit(request, gate.clone(), test_peer(), Some(permit.clone())),
+        )
+        .await
+        .expect("stream deadline must still fire while the worker is blocked");
+        drop(permit); // The accept loop releases its reference when the stream ends.
+        observed.try_recv().expect("dump started before timeout");
+        let full = matches!(gate.try_acquire_serve_count(), ServeCountAcquire::Full);
+        let reserved = gate.inflight_bytes.load(Ordering::Acquire);
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while active.load(Ordering::Acquire) != 0
+                || gate.inflight_bytes.load(Ordering::Acquire) != 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both reservations must release after the worker exits");
+        assert_eq!(
+            (full, reserved),
+            (true, size),
+            "a timed-out dump is still running and must retain both reservations"
+        );
     }
 
     /// A DECLINED (Busy) store-path serve performs ZERO filesystem production: the in-flight
