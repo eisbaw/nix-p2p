@@ -170,9 +170,13 @@ fn owned_reference(hash: &str, name: &str) -> (String, String) {
 /// The `References:` of a narinfo as `(store hash, full store path name)` pairs, minus the
 /// narinfo's own path (a self-reference). Malformed entries are skipped.
 pub fn references(narinfo: &[u8]) -> Vec<(String, String)> {
-    let Ok(text) = std::str::from_utf8(narinfo) else {
-        return Vec::new();
-    };
+    borrowed_references(narinfo)
+        .map(|(hash, name)| owned_reference(hash, name))
+        .collect()
+}
+
+fn borrowed_references(narinfo: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    let text = std::str::from_utf8(narinfo).unwrap_or_default();
     let own = text
         .lines()
         .find_map(|l| l.strip_prefix("StorePath: "))
@@ -182,15 +186,21 @@ pub fn references(narinfo: &[u8]) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|l| l.strip_prefix("References:"))
         .flat_map(str::split_whitespace)
-        .filter_map(|name| {
+        .filter_map(move |name| {
             let hash = name.get(..32)?;
             let valid = !name.contains('/')
                 && name.len() > 33
                 && name.as_bytes().get(32) == Some(&b'-')
                 && crate::nixbase32::is_valid_store_hash_bytes(hash.as_bytes());
-            (valid && hash != own).then(|| owned_reference(hash, name))
+            (valid && hash != own).then_some((hash, name))
         })
-        .collect()
+}
+
+// Keep the first name per hash in input order. The set borrows the bounded
+// narinfo and grows only as far as the scheduler actually reads.
+fn prefetch_candidates(narinfo: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    let mut distinct = HashSet::new();
+    borrowed_references(narinfo).filter(move |&(hash, _)| distinct.insert(hash))
 }
 
 /// Only warm from cacheable, unambiguous metadata for the requested path.
@@ -223,12 +233,12 @@ impl State {
     /// Start background prefetches for the references of `narinfo`, as far as the task
     /// ceiling allows.
     fn prefetch_references(self: &Arc<Self>, narinfo: &[u8], budget: &Arc<Semaphore>) {
-        for (hash, name) in references(narinfo) {
+        for (hash, name) in prefetch_candidates(narinfo) {
             let task = {
                 let mut seen = self.seen.lock().expect("prefetch seen poisoned");
                 #[cfg(test)]
                 SEEN_LOCKS.set(SEEN_LOCKS.get() + 1);
-                if seen.contains(&hash) {
+                if seen.contains(hash) {
                     continue;
                 }
                 // Past the ceiling the reference is skipped, not queued.
@@ -239,9 +249,10 @@ impl State {
                     return;
                 };
                 cost.forget();
-                remember(&mut seen, &hash);
+                remember(&mut seen, hash);
                 task
             };
+            let (hash, name) = owned_reference(hash, name);
             let state = Arc::clone(self);
             let remaining = Arc::clone(budget);
             tokio::spawn(async move {
@@ -873,6 +884,33 @@ mod tests {
             (2..=1 + MAX_PREFETCH_TASKS).contains(&counts[0]) && counts[1] == 1,
             "request counts for a chain and malformed root: {counts:?}"
         );
+    }
+
+    #[test]
+    fn prop_perf32_prefetch_keeps_first_name_in_wire_order() {
+        use proptest::prelude::*;
+        crate::prop_support::runner()
+            .run(&prop::collection::vec(0usize..16, 0..96), |ids| {
+                let mut bytes = narinfo(A, &[]);
+                let mut all = Vec::new();
+                let mut first = Vec::new();
+                for (i, id) in ids.iter().enumerate() {
+                    let hash = store_hash(*id);
+                    let name = format!("{hash}-item-{i}");
+                    bytes.extend_from_slice(format!("References: {name}\n").as_bytes());
+                    if !ids[..i].contains(id) {
+                        first.push((hash.clone(), name.clone()));
+                    }
+                    all.push((hash, name));
+                }
+                prop_assert_eq!(references(&bytes), all);
+                let selected: Vec<_> = prefetch_candidates(&bytes)
+                    .map(|(hash, name)| (hash.to_owned(), name.to_owned()))
+                    .collect();
+                prop_assert_eq!(selected, first);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[tokio::test]
