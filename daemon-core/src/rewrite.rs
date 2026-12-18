@@ -977,6 +977,76 @@ FileHash: sha256:a\nFileSize: 1\nNarHash: sha256:abc\nNarSize: not-a-number\nRef
     }
 
     #[test]
+    fn security_sec65_signed_whitespace_cannot_amplify_filehash_rewrites() {
+        use crate::public_allowlist::{prove_public, tests::trusted};
+        let fixture = std::str::from_utf8(XZ).unwrap();
+        let sig = fixture
+            .lines()
+            .find(|line| line.starts_with("Sig:"))
+            .unwrap();
+        let multi = format!("{fixture}{sig}\n");
+        let control = to_raw(multi.as_bytes()).unwrap();
+        prove_public(&control.body, &trusted()).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&control.body)
+                .unwrap()
+                .matches(sig)
+                .count(),
+            2
+        );
+
+        // 1 KiB of padding and 128 extra lines keep the old expansion small
+        // while exercising a genuine, still-valid signature.
+        let mut hostile =
+            multi.replace("\nNarSize:", &format!("{}\nNarSize:", "\u{a0}".repeat(512)));
+        hostile.push_str(&"FileHash:\n".repeat(128));
+        let bytes = hostile.as_bytes();
+        prove_public(bytes, &trusted()).unwrap();
+        let correlation = crate::catalog::parse_correlation(bytes).unwrap();
+        assert_eq!(correlation.nar_hash.as_str(), control.nar_hash);
+        if let Ok(rewritten) = to_raw(bytes) {
+            assert!(
+                rewritten.body.len() <= 4 * bytes.len(),
+                "{} bytes expanded to {}",
+                bytes.len(),
+                rewritten.body.len()
+            );
+            panic!("accepted ambiguous transport fields");
+        }
+    }
+
+    #[test]
+    fn prop_security_sec65_transport_singletons_and_linear_output() {
+        use proptest::prelude::*;
+        let fixture = std::str::from_utf8(XZ).unwrap();
+        let fields = ["URL", "Compression", "FileHash", "FileSize"];
+        let expected = crate::catalog::parse_correlation(XZ).unwrap();
+        crate::prop_support::runner()
+            .run(
+                &(0..fields.len(), 0usize..17, 0usize..129, any::<bool>()),
+                |(index, duplicates, padding, scoped)| {
+                    let mut input = fixture.replace(
+                        "\nNarSize:",
+                        &format!("{}\nNarSize:", "\u{a0}".repeat(padding)),
+                    );
+                    input.push_str(&format!("{}: x\n", fields[index]).repeat(duplicates));
+                    let result = to_raw_scoped(input.as_bytes(), scoped);
+                    if let Ok(rw) = &result {
+                        prop_assert!(rw.body.len() <= 4 * input.len());
+                        prop_assert_eq!(rw.nar_hash.as_str(), expected.nar_hash.as_str());
+                    }
+                    if duplicates > 0 {
+                        prop_assert!(result.is_err());
+                    } else if padding == 0 {
+                        prop_assert!(result.is_ok());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn prop_adversarial_narinfo_preserves_signed_lines_and_rejects_hostile_sizes() {
         use proptest::prelude::*;
         let bad_size = prop_oneof![

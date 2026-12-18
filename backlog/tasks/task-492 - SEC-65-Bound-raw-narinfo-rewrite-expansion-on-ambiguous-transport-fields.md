@@ -1,0 +1,24 @@
+---
+id: TASK-492
+title: SEC-65 Bound raw narinfo rewrite expansion on ambiguous transport fields
+status: To Do
+assignee: []
+created_date: '2026-12-18T09:37:00Z'
+labels:
+  - security
+  - review-followup
+dependencies: []
+priority: high
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Static review at fb9f898. Re-confirm against current HEAD before fixing. Different whitespace normalization between proof and rewrite lets long signed hash fields be repeated into duplicate FileHash lines. SEC-01 covers fingerprint generation and SEC-56 covers retained fields only.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [ ] #1 Re-confirm SEC-65 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #2 If confirmed, fix with a failing regression first. Use a scaled real signed fixture, check bounded output or rejection for duplicate transport fields and Unicode whitespace, property and fuzz coverage including valid multiple signatures.
+<!-- AC:END -->

@@ -6592,6 +6592,85 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn security_sec64_partial_requests_leave_a_public_serve_slot_for_another_peer() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const LIMIT: u64 = 64;
+        let body = b"healthy public NAR control";
+        let count = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(
+            ServeGate::new(
+                peer_fabric::ServeBudget {
+                    max_nar_bytes_uncompressed_nar: 1 << 20,
+                    max_inflight_bytes_uncompressed_nar: 1 << 30,
+                    max_serve_duration: Duration::from_secs(120),
+                },
+                Arc::new(nar::MemoryNarSupplier::new([body.to_vec()])),
+                proc_supervisor::TaskSupervisorHandle::disconnected(),
+            )
+            .with_serve_concurrency(LIMIT, count.clone()),
+        );
+        let attacker = PeerId::random();
+        let healthy = PeerId::random();
+        let mut requests = Vec::new();
+        for i in 0..LIMIT {
+            // Use two connections so a per-connection cap cannot masquerade
+            // as a limit on the authenticated identity.
+            let connection = ConnectionId::new_unchecked(1 + i as usize % 2);
+            requests.push((attacker, connection, nar::captured_request(body, true).0));
+        }
+        let (control, output) = nar::captured_request(body, false);
+        requests.push((healthy, ConnectionId::new_unchecked(3), control));
+        let (release, _) = tokio::sync::watch::channel(());
+        let (done, mut completed) = tokio::sync::mpsc::channel(1);
+        let mut admitted = 0;
+        accept_loop_core(
+            futures::stream::iter(requests),
+            None,
+            || Some(gate.clone()),
+            |peer, _, stream, gate| {
+                admitted += usize::from(peer == attacker);
+                let mut cancel = release.subscribe();
+                let done = (peer == healthy).then(|| done.clone());
+                async move {
+                    tokio::select! {
+                        _ = cancel.changed() => {}
+                        _ = nar::serve_stream(stream, gate, peer) => {
+                            if let Some(done) = done {
+                                let _ = done.send(()).await;
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        drop(done);
+        let result = tokio::time::timeout(Duration::from_secs(3), completed.recv()).await;
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while count.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancellation leaked public serve slots");
+        assert!(admitted >= 25, "preserve a normal Nix download batch");
+        assert_eq!(
+            result.unwrap(),
+            Some(()),
+            "partial requests excluded a healthy peer"
+        );
+        assert_eq!(gate.counters().admitted, 1);
+        assert!(
+            output
+                .lock()
+                .unwrap()
+                .windows(body.len())
+                .any(|window| window == body)
+        );
+    }
+
     /// TASK-303 AC#2 BITE (the concurrent-serve COUNT gate bounds PRE-admission accepted streams):
     /// drive the PRODUCTION `accept_loop_core` seam with `N+K` accepted sentinel streams that NEVER
     /// send an admissible request (the `T` item is a `&str`, so no real request is parsed) and a REAL

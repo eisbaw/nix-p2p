@@ -3604,6 +3604,9 @@ pub(crate) enum DeclineCause {
 }
 
 #[cfg(test)]
+pub(crate) use tests::captured_request;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use peer_fabric::{ACCEPT_RAW_AND_ZSTD, DEFAULT_ZSTD_LEVEL};
@@ -5069,6 +5072,23 @@ mod tests {
         close_pending_once: bool,
         close_started: bool,
         fail_after_response_bytes: Option<usize>,
+    }
+
+    pub(crate) fn captured_request(
+        body: &[u8],
+        partial: bool,
+    ) -> (
+        impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+    ) {
+        let content = Blake3Digest::from_raw_nar(body);
+        let mut stream = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
+        if partial {
+            // Return a single byte, then stay pending forever.
+            stream.read_pos = 32;
+        }
+        let captured = stream.written.clone();
+        (stream, captured)
     }
 
     impl RequestThenCapture {

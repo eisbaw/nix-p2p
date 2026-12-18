@@ -280,6 +280,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn security_sec63_one_peer_cannot_occupy_every_metadata_slot() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let provider = confined_node(135);
+            let busy = confined_node(136);
+            let healthy = confined_node(137);
+            let _server = provider
+                .handle
+                .serve_lan_metadata(Arc::new(EchoMetadata))
+                .unwrap();
+            provider
+                .handle
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = provider.handle.listen_addrs().await.remove(0);
+            let peer = provider.peer_id;
+            let hash = "00000000000000000000000000000000";
+            let expected = format!("metadata-for-{hash}").into_bytes();
+            for client in [&busy, &healthy] {
+                client.handle.add_address(peer, address.clone()).await;
+                assert_eq!(
+                    client.handle.fetch_lan_metadata(peer, hash).await,
+                    Some(expected.clone())
+                );
+            }
+            let connection = busy.handle.metadata_peer_route(peer).await.0.unwrap();
+            let protocol = busy.handle.lan_metadata_protocol().unwrap();
+            let mut stalled = Vec::new();
+            for _ in 0..METADATA_SERVE_SLOTS {
+                let mut stream = busy
+                    .handle
+                    .metadata_control()
+                    .open_stream_on_connection(peer, connection, protocol.clone())
+                    .await
+                    .unwrap();
+                // A per-peer limit can close excess streams before this write.
+                if stream.write_all(&hash.as_bytes()[..1]).await.is_ok() {
+                    let _ = stream.flush().await;
+                }
+                stalled.push(stream);
+            }
+            // Wait for rejection of a subsequent stream on the same connection.
+            // This orders the healthy probe after admission without a timing sleep.
+            let mut excess = busy
+                .handle
+                .metadata_control()
+                .open_stream_on_connection(peer, connection, protocol)
+                .await
+                .unwrap();
+            let _ = excess.write_all(hash.as_bytes()).await;
+            let _ = excess.flush().await;
+            assert!(!matches!(excess.read(&mut [0u8; 1]).await, Ok(1)));
+            assert_eq!(
+                healthy.handle.fetch_lan_metadata(peer, hash).await,
+                Some(expected.clone()),
+                "one peer's partial requests blocked a distinct metadata client"
+            );
+            // A normal Nix batch of 25 concurrent requests must still fit.
+            for mut stream in stalled.into_iter().take(25) {
+                stream.write_all(&hash.as_bytes()[1..]).await.unwrap();
+                stream.flush().await.unwrap();
+                let mut answer = vec![0u8; 4 + expected.len()];
+                stream.read_exact(&mut answer).await.unwrap();
+                assert_eq!(&answer[4..], expected.as_slice());
+            }
+        })
+        .await
+        .expect("admission must not wait for the 20s metadata timeout");
+    }
+
+    #[tokio::test]
     async fn metadata_reconnects_to_known_lan_peer_after_connection_loss() {
         tokio::time::timeout(Duration::from_secs(15), async {
             let consumer = confined_node(131);
