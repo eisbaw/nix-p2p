@@ -109,7 +109,7 @@ const MAX_BUFFERED_BODY: usize = MAX_NARINFO_BYTES;
 /// text at most, so it is capped far below the narinfo bound. Reading every status
 /// under the narinfo bound made the size cap fire BEFORE status discrimination and
 /// turned a large error body into a spurious 502, discarding the true status.
-const MAX_ERROR_BODY: usize = 64 * 1024;
+pub const MAX_ERROR_BODY: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // TASK-33: the COMPOSING per-hop header budget.
@@ -975,7 +975,7 @@ impl UpstreamHttp {
     }
 
     /// Read a non-200's body up to the short [`MAX_ERROR_BODY`] bound, honouring
-    /// the same body-idle deadline as the buffered path. If the body is larger, the
+    /// the same whole-body deadline as the buffered path. If the body is larger, the
     /// bounded PREFIX is returned (the status is the whole machine answer) and the
     /// upstream's own `Content-Length` is dropped - it now disagrees with the bytes
     /// served, and the serving layer re-frames the known-size body honestly rather
@@ -989,17 +989,23 @@ impl UpstreamHttp {
         let mut headers = response.headers().clone();
         let mut body = std::pin::pin!(response.into_body());
         let mut buf: Vec<u8> = Vec::new();
+        // An origin can drip small frames below the idle timeout indefinitely.
+        // Every frame, including empty frames and trailers, shares this deadline.
+        let started = TokioInstant::now();
+        let expired = || {
+            SourceError::Upstream(format!(
+                "reading body from {path}: not complete within {:?}",
+                self.body_idle_timeout
+            ))
+        };
         let oversize = loop {
-            let frame =
-                match tokio::time::timeout(self.body_idle_timeout, body.as_mut().frame()).await {
-                    Ok(frame) => frame,
-                    Err(_) => {
-                        return Err(SourceError::Upstream(format!(
-                            "reading body from {path}: not complete within {:?}",
-                            self.body_idle_timeout
-                        )));
-                    }
-                };
+            let remaining = self
+                .body_idle_timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(expired)?;
+            let frame = tokio::time::timeout(remaining, body.as_mut().frame())
+                .await
+                .map_err(|_| expired())?;
             let Some(frame) = frame else {
                 break false;
             };
@@ -1451,6 +1457,11 @@ impl NarSource for UpstreamHttp {
         expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
+        if key.lan_only() {
+            return Err(SourceError::Unreachable(
+                "custom path: LAN-only metadata".to_owned(),
+            ));
+        }
         // The content identity becomes an upstream URL HERE and nowhere else -
         // the seam that lets wave 2 swap in an iroh source (which resolves the
         // SignedNarHash over p2p, and rejects UpstreamPath) behind the same
@@ -2792,6 +2803,56 @@ mod streaming_bounds_tests {
             transport: Transport::Plain,
             tls_budget: TlsBudget::tls_upstream_v1(),
             idle: Default::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn security_sec24_error_body_has_one_total_deadline() {
+        let budget = Duration::from_secs(10);
+        let upstream = plain_client("127.0.0.1:1".parse().unwrap(), budget);
+        for gap in [Duration::from_secs(1), Duration::from_secs(6)] {
+            let (io, mut origin) = tokio::io::duplex(1024);
+            let writer = tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(origin.read_u8().await.unwrap());
+                }
+                origin
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\na")
+                    .await
+                    .unwrap();
+                for byte in b"bcd" {
+                    tokio::time::sleep(gap).await;
+                    if origin.write_u8(*byte).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            let path = "/missing.narinfo";
+            let response = upstream
+                .send_over(TokioIo::new(io), path, None, Instant::now())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 404);
+            let start = TokioInstant::now();
+            let result = upstream.read_error_body(path, 404, response).await;
+            let elapsed = start.elapsed();
+            writer.abort();
+            if gap == Duration::from_secs(1) {
+                let response = result.unwrap();
+                assert_eq!(response.status, 404);
+                assert_eq!(
+                    response.body.collect().await.unwrap().to_bytes(),
+                    &b"abcd"[..]
+                );
+            } else {
+                // Three gaps less than the idle timeout add up to 18 s.
+                // A total deadline may preserve status or return a timeout.
+                assert!(
+                    elapsed <= budget + Duration::from_millis(10),
+                    "dripping 404 spent {elapsed:?} against one {budget:?} budget"
+                );
+            }
         }
     }
 

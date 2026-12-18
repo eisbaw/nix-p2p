@@ -56,6 +56,13 @@ impl DhtBuilder {
         self
     }
 
+    /// Filter untrusted addresses before traversal or address confirmation.
+    /// Operator-configured bootstrap endpoints remain reachable.
+    pub fn referral_filter(&mut self, allow: fn(SocketAddrV4) -> bool) -> &mut Self {
+        self.0.referral_filter = Some(allow);
+        self
+    }
+
     /// Set a custom settings for the node to use at server mode.
     ///
     /// Defaults to [ServerSettings::default]

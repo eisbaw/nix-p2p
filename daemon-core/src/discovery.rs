@@ -95,7 +95,7 @@ use crate::claim::{
     encode_batch_hold_response, encode_hold_query, encode_hold_response,
 };
 use crate::derive_ledger::PeerDeriveLedger;
-use crate::source::{NarKey, NarSource, SourceError, UpstreamResponse};
+use crate::source::{NarKey, NarSource, PrimaryOutcome, SourceError, UpstreamResponse};
 use crate::transport::NODE_ID_LEN;
 use crate::transport::NodeId;
 
@@ -1291,14 +1291,23 @@ impl NarSource for FallbackNarSource {
         // Anchor the shared end-to-end clock at the START of the primary attempt so
         // the secondary's grant is decremented by the time the primary actually
         // spent (a genuine shrinking deadline, not a fresh timeout).
-        let started = Instant::now();
-        match self
+        let started = tokio::time::Instant::now();
+        let served = match self
             .primary
-            .resolve_within(key, expected_size, budget)
+            .resolve_primary(key, expected_size, budget)
             .await
         {
-            Ok(resp) => Ok(resp),
-            Err(err @ (SourceError::Unreachable(_) | SourceError::Upstream(_))) => {
+            PrimaryOutcome::HedgedUpstream(result) => {
+                if let Some(m) = &self.metrics {
+                    m.record_upstream_attempt();
+                }
+                result
+            }
+            PrimaryOutcome::Primary(Ok(resp)) => return Ok(resp),
+            PrimaryOutcome::Primary(Err(err @ SourceError::TooLarge { .. })) => return Err(err),
+            PrimaryOutcome::Primary(Err(
+                err @ (SourceError::Unreachable(_) | SourceError::Upstream(_)),
+            )) => {
                 // p2p could not serve it here: fall back to upstream (S2). The miss
                 // is already bounded upstream of here (DirectDiscovery / the
                 // transport timeout), so this does not re-introduce a hang.
@@ -1329,8 +1338,7 @@ impl NarSource for FallbackNarSource {
                     // answers — the denominator of the upstream lifecycle counters.
                     m.record_upstream_attempt();
                 }
-                let served = self
-                    .secondary
+                self.secondary
                     .resolve_within(key, expected_size, remaining)
                     .await
                     .map(|resp| {
@@ -1349,29 +1357,27 @@ impl NarSource for FallbackNarSource {
                                 secondary_started,
                             )
                         }
-                    });
-                // The upstream outcome, classified by STATUS — the single serve-source boundary
-                // for the upstream path. Only a 2xx head is a HIT: the upstream supplied a NAR.
-                // A 3xx is a client-facing REDIRECT (a location, not bytes), and a received
-                // 404/503 answered NO NAR — an attempt, never a hit. The counter wraps the 2xx
-                // body so a COMPLETED transfer (the body fully delivered) is counted at body
-                // end, not at head time.
-                match (&self.metrics, served) {
-                    (Some(m), Ok(resp)) if (200..300).contains(&resp.status) => {
-                        m.record_upstream_serve();
-                        Ok(crate::observ::count_upstream_transfer(resp, m))
-                    }
-                    (Some(m), Ok(resp)) => {
-                        if (300..400).contains(&resp.status) {
-                            m.record_upstream_redirect();
-                        }
-                        Ok(resp)
-                    }
-                    (_, served) => served,
-                }
+                    })
             }
-            // A size abort is not a "try elsewhere" - do not paper over it.
-            Err(err @ SourceError::TooLarge { .. }) => Err(err),
+        };
+        // The upstream outcome, classified by STATUS — the single serve-source boundary
+        // for the upstream path. Only a 2xx head is a HIT: the upstream supplied a NAR.
+        // A 3xx is a client-facing REDIRECT (a location, not bytes), and a received
+        // 404/503 answered NO NAR — an attempt, never a hit. The counter wraps the 2xx
+        // body so a COMPLETED transfer (the body fully delivered) is counted at body
+        // end, not at head time.
+        match (&self.metrics, served) {
+            (Some(m), Ok(resp)) if (200..300).contains(&resp.status) => {
+                m.record_upstream_serve();
+                Ok(crate::observ::count_upstream_transfer(resp, m))
+            }
+            (Some(m), Ok(resp)) => {
+                if (300..400).contains(&resp.status) {
+                    m.record_upstream_redirect();
+                }
+                Ok(resp)
+            }
+            (_, served) => served,
         }
     }
 }

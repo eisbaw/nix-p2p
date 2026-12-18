@@ -51,7 +51,7 @@ use crate::catalog::NarCatalog;
 use crate::claim::NarHashKey;
 use crate::source::{
     NarBody, NarCompression, NarKey, NarPathToken, NarSource, NarinfoSource, NarinfoTransport,
-    SourceError, StoreHash, UpstreamResponse,
+    PrimaryOutcome, SourceError, StoreHash, UpstreamResponse,
 };
 
 /// How long a peer whose RTT is NOT measured may take to commit headers for a raw NAR:
@@ -118,6 +118,13 @@ const CHANNEL_DEPTH: usize = 4;
 /// accepts every preset-compressed NAR while capping a hostile file at this much memory;
 /// the decoded BYTES are capped at NarSize by the sink, so the window is the whole bound.
 const XZ_MEMLIMIT: u64 = 128 * 1024 * 1024;
+/// One fallback can hold a blocking worker and a complete decoder dictionary
+/// until either endpoint makes progress. Six concurrent files cap the xz
+/// dictionary budget at 768 MiB across direct, hedged and resumed downloads.
+const MAX_RAW_DECODERS: usize = 6;
+/// Allow short bursts to queue without letting a stalled batch hold every
+/// HTTP connection waiting for a decoder.
+const DECODER_WAIT: Duration = Duration::from_secs(1);
 
 type Chunk = Result<Bytes, io::Error>;
 
@@ -322,11 +329,35 @@ impl Read for ChannelReader {
     }
 }
 
+/// Transport activity alone is insufficient. A sequence of empty compressed
+/// frames can deliver bytes forever without producing a single NAR byte.
+/// None suspends the decoder clock during downstream backpressure.
+struct DecodeProgress(std::sync::Mutex<Option<tokio::time::Instant>>);
+
+impl DecodeProgress {
+    async fn stalled(&self, idle: Duration) {
+        loop {
+            let last = *self.0.lock().expect("decoder progress poisoned");
+            let now = tokio::time::Instant::now();
+            let deadline = last.unwrap_or(now) + idle;
+            if deadline <= now {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+
+    fn update(&self, last: Option<tokio::time::Instant>) {
+        *self.0.lock().expect("decoder progress poisoned") = last;
+    }
+}
+
 /// Blocking `Write` of the decoded NAR: fails once it exceeds `limit` (NarSize: the
 /// decompression bound), drops the first `skip` bytes (already sent by a peer), forwards
 /// the rest.
 struct SkippingSink {
     tx: tokio::sync::mpsc::Sender<Chunk>,
+    progress: Arc<DecodeProgress>,
     written: u64,
     limit: u64,
     skip: u64,
@@ -344,9 +375,14 @@ impl Write for SkippingSink {
         let skipped = (self.skip.min(buf.len() as u64)) as usize;
         self.skip -= skipped as u64;
         if skipped < buf.len() {
+            self.progress.update(None);
             self.tx
                 .blocking_send(Ok(Bytes::copy_from_slice(&buf[skipped..])))
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client went away"))?;
+        }
+        // A continuation must decode its already-delivered prefix too.
+        if !buf.is_empty() {
+            self.progress.update(Some(tokio::time::Instant::now()));
         }
         Ok(buf.len())
     }
@@ -516,6 +552,8 @@ pub type HedgeRtt = Arc<dyn Fn(&[u8; 32]) -> Option<Duration> + Send + Sync>;
 /// fallback behind the p2p source: a raw key is served here, any other key by `other` (the
 /// upstream proxy or redirect, unchanged).
 pub struct UpstreamRawNar {
+    decoders: Arc<tokio::sync::Semaphore>,
+    decoder_idle: Duration,
     /// Upstream-only narinfos, optionally cached separately from LAN metadata.
     narinfo: Arc<dyn NarinfoSource>,
     /// The upstream's files, proxied (never redirected: the bytes are decoded here).
@@ -539,6 +577,8 @@ impl UpstreamRawNar {
         other: Arc<dyn NarSource>,
     ) -> Self {
         Self {
+            decoders: Arc::new(tokio::sync::Semaphore::new(MAX_RAW_DECODERS)),
+            decoder_idle: Duration::from_millis(crate::upstream::BODY_IDLE_TIMEOUT_MS),
             narinfo,
             files,
             catalog,
@@ -579,15 +619,28 @@ impl UpstreamRawNar {
         budget: Option<Duration>,
     ) -> Option<Result<UpstreamResponse, SourceError>> {
         let (hash, token) = raw_key(key)?;
-        let store_hash = self
-            .catalog
-            .meta_for_token(token.as_str())
-            .and_then(|meta| meta.store_path)
-            .and_then(|path| store_hash_of(&path))?;
-        Some(
-            self.open_store_hash(hash, want, &store_hash, nar_size, skip, budget)
-                .await,
-        )
+        if key.lan_only() {
+            return Some(Err(SourceError::Unreachable(
+                "custom path: LAN-only metadata".to_owned(),
+            )));
+        }
+        let meta = self.catalog.meta_for_token(token.as_str())?;
+        if meta.lan_only {
+            return Some(Err(SourceError::Unreachable(
+                "custom path: LAN-only metadata".to_owned(),
+            )));
+        }
+        let store_hash = store_hash_of(&meta.store_path?)?;
+        // An early peer miss leaves the header race before this fallback starts.
+        // Bound the entire open, including metadata body reads and file headers,
+        // with one timer. The returned NAR stream has its own progress limits.
+        let open = self.open_store_hash(hash, want, &store_hash, nar_size, skip, budget);
+        Some(match budget {
+            None => open.await,
+            Some(grant) => tokio::time::timeout(grant, open)
+                .await
+                .unwrap_or_else(|_| Ok(status_only(503))),
+        })
     }
 
     async fn open_store_hash(
@@ -613,6 +666,11 @@ impl UpstreamRawNar {
                 "custom path: no upstream copy exists (LAN holdings)".to_owned(),
             ));
         }
+        // Metadata and the file are serial HTTP requests on one grant.
+        if budget == Some(Duration::ZERO) {
+            return Ok(status_only(503));
+        }
+        let started = tokio::time::Instant::now();
         let narinfo = self.narinfo.fetch_within(store_hash, budget).await?;
         if narinfo.status != 200 {
             eprintln!(
@@ -643,6 +701,19 @@ impl UpstreamRawNar {
             upstream_hint: file.token.clone(),
             transport: NarinfoTransport { compression },
         };
+        // Reserve before opening the file, after metadata and privacy checks.
+        // A busy hedge is a non-200, leaving a working peer free to win.
+        let remaining = || budget.map(|b| b.saturating_sub(started.elapsed()));
+        let wait = remaining().map_or(DECODER_WAIT, |b| b.min(DECODER_WAIT));
+        let Ok(Ok(permit)) =
+            tokio::time::timeout(wait, self.decoders.clone().acquire_owned()).await
+        else {
+            return Ok(status_only(503));
+        };
+        let budget = remaining();
+        if budget == Some(Duration::ZERO) {
+            return Ok(status_only(503));
+        }
         let file_started = Instant::now();
         let response = self
             .files
@@ -666,7 +737,7 @@ impl UpstreamRawNar {
             file_started,
             self.stats,
         );
-        Ok(self.decoded(metered.body, file.codec, nar_size.get(), skip))
+        Ok(self.decoded(metered.body, file.codec, nar_size.get(), skip, permit))
     }
 
     fn decoded(
@@ -675,6 +746,7 @@ impl UpstreamRawNar {
         codec: Codec,
         nar_size: u64,
         skip: u64,
+        permit: tokio::sync::OwnedSemaphorePermit,
     ) -> UpstreamResponse {
         let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Chunk>(CHANNEL_DEPTH);
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Chunk>(CHANNEL_DEPTH);
@@ -683,13 +755,13 @@ impl UpstreamRawNar {
         // the decoder's input channel - a decoder blocked on its input ends at its next
         // read instead of waiting for a send that never comes.
         let gone = out_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                let frame = tokio::select! {
-                    _ = gone.closed() => return,
-                    frame = compressed.frame() => frame,
-                };
-                let Some(frame) = frame else { return };
+        let progress = Arc::new(DecodeProgress(std::sync::Mutex::new(Some(
+            tokio::time::Instant::now(),
+        ))));
+        let monitor = progress.clone();
+        let idle = self.decoder_idle;
+        let pump = async move {
+            while let Some(frame) = compressed.frame().await {
                 let chunk = match frame {
                     Ok(frame) => match frame.into_data() {
                         Ok(data) => Ok(data),
@@ -702,10 +774,26 @@ impl UpstreamRawNar {
                     return;
                 }
             }
+        };
+        tokio::spawn(async move {
+            // Cancel either an input read or a queued send. Dropping the
+            // pump closes the decoder input and releases the upstream body.
+            tokio::select! {
+                biased;
+                _ = gone.closed() => {}
+                _ = monitor.stalled(idle) => {
+                    let _ = gone.send(Err(io::Error::new(io::ErrorKind::TimedOut, "upstream decoder made no progress"))).await;
+                }
+                _ = pump => {}
+            }
         });
         tokio::task::spawn_blocking(move || {
+            // A client hang-up signals cancellation but cannot interrupt a
+            // running codec. Free capacity only when the worker actually exits.
+            let _permit = permit;
             let sink = SkippingSink {
                 tx: out_tx.clone(),
+                progress,
                 written: 0,
                 limit: nar_size,
                 skip,
@@ -824,23 +912,23 @@ impl BoundedRawPeer {
         expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
         mut peer: Pin<&mut impl Future<Output = Result<UpstreamResponse, SourceError>>>,
-    ) -> Result<UpstreamResponse, SourceError> {
+    ) -> PrimaryOutcome {
         let upstream = self.upstream.resolve_within(key, expected_size, budget);
         tokio::pin!(upstream);
         tokio::select! {
             answer = &mut peer => match answer {
                 Ok(response) if response.status == 200 => {
-                    Ok(self.continued(response, key.clone(), want, nar_size))
+                    PrimaryOutcome::Primary(Ok(self.continued(response, key.clone(), want, nar_size)))
                 }
-                _ => upstream.await,
+                _ => PrimaryOutcome::HedgedUpstream(upstream.await),
             },
             answer = &mut upstream => match answer {
-                Ok(response) if response.status == 200 => Ok(response),
+                Ok(response) if response.status == 200 => PrimaryOutcome::HedgedUpstream(Ok(response)),
                 miss => match peer.await {
                     Ok(response) if response.status == 200 => {
-                        Ok(self.continued(response, key.clone(), want, nar_size))
+                        PrimaryOutcome::Primary(Ok(self.continued(response, key.clone(), want, nar_size)))
                     }
-                    _ => miss,
+                    _ => PrimaryOutcome::HedgedUpstream(miss),
                 },
             },
         }
@@ -956,7 +1044,14 @@ impl BoundedRawPeer {
             };
             match opened {
                 Some(Ok(mut rest)) if rest.status == 200 => {
-                    while let Some(frame) = rest.body.frame().await {
+                    loop {
+                        let frame = tokio::select! {
+                            _ = tx.closed() => return,
+                            next = rest.body.frame() => match next {
+                                Some(frame) => frame,
+                                None => break,
+                            },
+                        };
                         match frame {
                             Ok(frame) => match frame.into_data() {
                                 Ok(data) => {
@@ -1020,11 +1115,47 @@ impl NarSource for BoundedRawPeer {
         expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
+        self.resolve_primary(key, expected_size, budget)
+            .await
+            .into_result()
+    }
+
+    async fn resolve_primary(
+        &self,
+        key: &NarKey,
+        expected_size: Option<SignedNarSize>,
+        budget: Option<Duration>,
+    ) -> PrimaryOutcome {
         let (Some((hash, _)), Some(nar_size)) = (raw_key(key), expected_size) else {
-            return self.peer.resolve_within(key, expected_size, budget).await;
+            return PrimaryOutcome::Primary(
+                self.peer.resolve_within(key, expected_size, budget).await,
+            );
         };
-        let want = promised_hash(hash)?;
-        let started = Instant::now();
+        let want = match promised_hash(hash) {
+            Ok(want) => want,
+            Err(err) => return PrimaryOutcome::Primary(Err(err)),
+        };
+        let race = self.race_headers(key, want, nar_size, expected_size, budget);
+        match budget {
+            None => race.await,
+            Some(grant) => tokio::time::timeout(grant, race)
+                .await
+                .unwrap_or_else(|_| PrimaryOutcome::Primary(Ok(status_only(503)))),
+        }
+    }
+}
+
+impl BoundedRawPeer {
+    async fn race_headers(
+        &self,
+        key: &NarKey,
+        want: NarHashKey,
+        nar_size: SignedNarSize,
+        expected_size: Option<SignedNarSize>,
+        budget: Option<Duration>,
+    ) -> PrimaryOutcome {
+        let started = tokio::time::Instant::now();
+        let remaining = || budget.map(|b| b.saturating_sub(started.elapsed()));
         let headers_within = self.headers_bound(want.as_bytes(), nar_size.get());
         // A holder that died between its narinfo and this NAR request (liveness reports
         // every known holder down) gets no headers grace: the upstream is hedged at once,
@@ -1039,7 +1170,7 @@ impl NarSource for BoundedRawPeer {
         if usable == Some(0) {
             eprintln!("daemon: raw NAR: every known holder is down; asking the upstream at once");
             return self
-                .hedged(key, want, nar_size, expected_size, budget, peer)
+                .hedged(key, want, nar_size, expected_size, remaining(), peer)
                 .await;
         }
         let peer_answer = match tokio::time::timeout(headers_within, &mut peer).await {
@@ -1052,11 +1183,11 @@ impl NarSource for BoundedRawPeer {
                     "daemon: peer sent no NAR headers within {headers_within:?}; asking the upstream too"
                 );
                 return self
-                    .hedged(key, want, nar_size, expected_size, budget, peer)
+                    .hedged(key, want, nar_size, expected_size, remaining(), peer)
                     .await;
             }
         };
-        match peer_answer {
+        PrimaryOutcome::Primary(match peer_answer {
             Ok(response) if response.status == 200 => {
                 tracing::debug!(
                     target: "request_timing",
@@ -1067,7 +1198,7 @@ impl NarSource for BoundedRawPeer {
                 Ok(self.continued(response, key.clone(), want, nar_size))
             }
             other => other,
-        }
+        })
     }
 }
 
@@ -1293,6 +1424,276 @@ mod tests {
             Arc::new(BoundedRawPeer::new(Arc::new(peer), upstream.clone())),
             upstream,
         )
+    }
+
+    #[tokio::test]
+    async fn perf37_one_upstream_attempt_even_when_the_hedge_fails() {
+        #[derive(Default)]
+        struct Unavailable(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl NarinfoSource for Unavailable {
+            async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(SourceError::Upstream("metadata unavailable".into()))
+            }
+        }
+
+        let raw = b"raw nar bytes";
+        for live in [1, 0] {
+            let metadata = Arc::new(Unavailable::default());
+            let upstream = Arc::new(UpstreamRawNar::new(
+                metadata.clone(),
+                Arc::new(Peer::Fails),
+                catalog_for(raw),
+                Arc::new(Peer::Fails),
+            ));
+            // The live holder declines before the hedge. The down holder races
+            // an immediate upstream request. Both paths share the same fallback.
+            let peer = BoundedRawPeer::new(Arc::new(Peer::Fails), upstream.clone())
+                .with_usable_holders(Arc::new(move |_| Some(live)));
+            let metrics = Arc::new(crate::observ::RuntimeMetrics::new());
+            let chain =
+                FallbackNarSource::new(Arc::new(peer), upstream).with_metrics(metrics.clone());
+            let result = chain
+                .resolve(
+                    &raw_key_for(raw),
+                    Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+                )
+                .await;
+            assert_eq!(
+                metadata.0.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "live holders {live}"
+            );
+            assert!(matches!(result, Err(SourceError::Upstream(_))));
+            assert_eq!(metrics.upstream_totals(), (1, 0, 0));
+            assert_eq!(metrics.serve_totals(), (0, 0));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn perf39_immediate_peer_miss_limits_the_secondary_metadata_body_wait() {
+        const RAW: &[u8] = b"raw nar bytes";
+        const GRANT: Duration = Duration::from_millis(50);
+        const STALL: Duration = Duration::from_millis(500);
+        #[derive(Default)]
+        struct Origin {
+            metadata: Mutex<usize>,
+            files: Mutex<usize>,
+            metadata_delay: Duration,
+        }
+        #[async_trait]
+        impl NarinfoSource for Origin {
+            async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                *self.metadata.lock().unwrap() += 1;
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                let delay = self.metadata_delay;
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let bytes = upstream_narinfo(RAW, "nar/f.nar", "none");
+                    let _ = tx.send(Ok(Bytes::from(bytes))).await;
+                    let _ = tx.send(end_marker()).await;
+                });
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: channel_body(rx),
+                    source: None,
+                })
+            }
+        }
+        #[async_trait]
+        impl NarSource for Origin {
+            async fn resolve(
+                &self,
+                _: &NarKey,
+                _: Option<SignedNarSize>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                *self.files.lock().unwrap() += 1;
+                tokio::time::sleep(STALL).await;
+                Ok(status_only(404))
+            }
+        }
+
+        for (grant, metadata_delay) in [
+            (None, STALL),
+            (Some(GRANT), STALL),
+            // Metadata spends part of the grant before file headers stall.
+            (Some(GRANT), GRANT / 2),
+        ] {
+            let origin = Arc::new(Origin {
+                metadata_delay,
+                ..Origin::default()
+            });
+            let upstream = Arc::new(UpstreamRawNar::new(
+                origin.clone(),
+                origin.clone(),
+                catalog_for(RAW),
+                Arc::new(Peer::Fails),
+            ));
+            // A prompt peer miss exits race_headers before the secondary opens.
+            let peer = BoundedRawPeer::new(Arc::new(Peer::Fails), upstream.clone());
+            let chain = FallbackNarSource::new(Arc::new(peer), upstream);
+            let started = tokio::time::Instant::now();
+            let response = chain
+                .resolve_within(
+                    &raw_key_for(RAW),
+                    Some(SignedNarSize::from_verified_narinfo(RAW.len() as u64)),
+                    grant,
+                )
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(*origin.metadata.lock().unwrap(), 1);
+            if let Some(limit) = grant {
+                assert_eq!(response.status, 503);
+                assert_eq!(
+                    *origin.files.lock().unwrap(),
+                    usize::from(metadata_delay < limit)
+                );
+                assert!(
+                    elapsed >= limit && elapsed <= limit + Duration::from_millis(2),
+                    "secondary took {elapsed:?} on a {limit:?} grant with metadata delay {metadata_delay:?}"
+                );
+            } else {
+                assert_eq!(response.status, 404);
+                assert_eq!(*origin.files.lock().unwrap(), 1);
+                assert!(elapsed >= STALL);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn perf38_hedged_file_grant_deducts_peer_grace_and_metadata_headers() {
+        const GRACE: Duration = Duration::from_millis(40);
+        const HEADERS: Duration = Duration::from_millis(60);
+        const GRANT: Duration = Duration::from_millis(250);
+        const RAW: &[u8] = b"raw nar bytes";
+        #[derive(Default)]
+        struct Grants(Mutex<Vec<Option<Duration>>>);
+        #[async_trait]
+        impl NarinfoSource for Grants {
+            async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.fetch_within(hash, None).await
+            }
+            async fn fetch_within(
+                &self,
+                _: &StoreHash,
+                budget: Option<Duration>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.0.lock().unwrap().push(budget);
+                tokio::time::sleep(HEADERS).await;
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: crate::body::full(Bytes::from(upstream_narinfo(
+                        RAW,
+                        "nar/f.nar",
+                        "none",
+                    ))),
+                    source: None,
+                })
+            }
+        }
+        #[async_trait]
+        impl NarSource for Grants {
+            async fn resolve(
+                &self,
+                key: &NarKey,
+                size: Option<SignedNarSize>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.resolve_within(key, size, None).await
+            }
+            async fn resolve_within(
+                &self,
+                key: &NarKey,
+                size: Option<SignedNarSize>,
+                budget: Option<Duration>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.0.lock().unwrap().push(budget);
+                Files {
+                    token: "f.nar".into(),
+                    file: RAW.to_vec(),
+                }
+                .resolve(key, size)
+                .await
+            }
+        }
+        for grant in [None, Some(GRANT), Some(GRACE + HEADERS / 2)] {
+            let grants = Arc::new(Grants::default());
+            let upstream = Arc::new(UpstreamRawNar::new(
+                grants.clone(),
+                grants.clone(),
+                catalog_for(RAW),
+                Arc::new(Peer::Fails),
+            ));
+            let mut peer = BoundedRawPeer::new(Arc::new(Peer::Hangs), upstream.clone());
+            peer.headers_within = GRACE;
+            let metrics = Arc::new(crate::observ::RuntimeMetrics::new());
+            let chain =
+                FallbackNarSource::new(Arc::new(peer), upstream).with_metrics(metrics.clone());
+            let response = tokio::time::timeout(
+                Duration::from_secs(2),
+                chain.resolve_within(
+                    &raw_key_for(RAW),
+                    Some(SignedNarSize::from_verified_narinfo(RAW.len() as u64)),
+                    grant,
+                ),
+            )
+            .await
+            .expect("hedge should complete despite the frozen peer")
+            .unwrap();
+            if grant.is_some_and(|b| b < GRACE + HEADERS) {
+                assert_eq!(response.status, 503);
+                assert_eq!(grants.0.lock().unwrap().len(), 1, "no expired file request");
+                continue;
+            }
+            assert_eq!(response.status, 200);
+            assert_eq!(metrics.upstream_totals(), (1, 0, 0));
+            assert_eq!(metrics.serve_totals(), (0, 1));
+            let seen = grants.0.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            if let Some(initial) = grant {
+                let metadata = seen[0].unwrap();
+                let file = seen[1].unwrap();
+                assert!(
+                    metadata <= initial - GRACE
+                        && file <= metadata.saturating_sub(HEADERS)
+                        && !file.is_zero(),
+                    "grants {seen:?}"
+                );
+            } else {
+                assert_eq!(&*seen, &[None, None]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn security_sec19_eviction_cannot_unpin_a_private_request() {
+        let raw = b"private";
+        let mut key = raw_key_for(raw);
+        let NarKey::SignedNarHash { upstream_hint, .. } = &mut key else {
+            unreachable!()
+        };
+        *upstream_hint = upstream_hint.clone().restrict_to_lan(true);
+        // No catalog entry survives the peer wait. An ordinary fallback would
+        // now reach Peer::Fails and return "peer declined".
+        let upstream = UpstreamRawNar::new(
+            Arc::new(Narinfos {
+                body: None,
+                asked: Mutex::new(Vec::new()),
+            }),
+            Arc::new(Peer::Fails),
+            Arc::new(NarCatalog::new()),
+            Arc::new(Peer::Fails),
+        );
+        let answer = upstream
+            .resolve(
+                &key,
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
+            .await;
+        assert!(matches!(answer, Err(SourceError::Unreachable(why)) if why.contains("LAN-only")));
     }
 
     /// A raw NAR whose store path the LAN holdings prove custom never reaches the
@@ -2241,6 +2642,300 @@ mod tests {
             "the decoder thread did not end after the client hung up \
              (the blocking pool waited {decoder_ended:?})"
         );
+    }
+
+    #[tokio::test]
+    async fn security_sec57_saturation_limits_direct_and_resumed_downloads_but_not_peers() {
+        let raw = nar();
+        let key = raw_key_for(&raw);
+        let size = Some(SignedNarSize::from_verified_narinfo(raw.len() as u64));
+        let mut source = bounded(Peer::StallsAfter(vec![raw[..100].to_vec()]), &raw);
+        let held = source
+            .upstream
+            .decoders
+            .clone()
+            .try_acquire_many_owned(MAX_RAW_DECODERS as u32)
+            .unwrap();
+        let direct = source
+            .upstream
+            .resolve_within(&key, size, Some(Duration::ZERO))
+            .await
+            .unwrap();
+        assert_eq!(direct.status, 503);
+        let partial = source.resolve(&key, size).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), body_of(partial))
+            .await
+            .expect("continuation must fail promptly when saturated")
+            .unwrap_err();
+        assert!(error.to_string().contains("503"), "{error}");
+        source.peer = Arc::new(Peer::Sends(chunks_of(&raw)));
+        let complete = source.resolve(&key, size).await.unwrap();
+        assert_eq!(body_of(complete).await.unwrap(), raw);
+        drop(held);
+        let recovered = source.upstream.resolve(&key, size).await.unwrap();
+        assert_eq!(body_of(recovered).await.unwrap(), raw);
+    }
+
+    #[test]
+    fn security_sec57_stalled_decoders_leave_blocking_capacity_and_recover() {
+        const WORKERS: usize = 8;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(WORKERS)
+            .build()
+            .unwrap();
+        let responsive = rt.block_on(async {
+            let raw = nar();
+            let compressed = xz_of(&raw);
+            let files = Arc::new(FeedingFile {
+                token: "f.nar.xz".into(),
+                body: Mutex::new(None),
+            });
+            let upstream = UpstreamRawNar::new(
+                Arc::new(Narinfos {
+                    body: Some(upstream_narinfo(&raw, "nar/f.nar.xz", "xz")),
+                    asked: Mutex::new(Vec::new()),
+                }),
+                files.clone(),
+                catalog_for(&raw),
+                Arc::new(Peer::Fails),
+            );
+            let key = raw_key_for(&raw);
+            let size = Some(SignedNarSize::from_verified_narinfo(raw.len() as u64));
+            let mut stalled = Vec::new();
+            let mut clients = Vec::new();
+            for _ in 0..WORKERS {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+                *files.body.lock().unwrap() = Some(rx);
+                let result =
+                    tokio::time::timeout(Duration::from_secs(2), upstream.resolve(&key, size))
+                        .await
+                        .expect("admission must not hang behind stalled bodies");
+                if let Ok(response) = result
+                    && response.status == 200
+                {
+                    clients.push(response);
+                    stalled.push(tx);
+                }
+                files.body.lock().unwrap().take();
+            }
+            assert!(
+                !clients.is_empty(),
+                "a healthy first request must be admitted"
+            );
+            // The upstream has returned headers but no body bytes. Queue work
+            // behind the decoders before allowing any upstream to reach EOF.
+            let mut sentinel = tokio::task::spawn_blocking(|| ());
+            let responsive = tokio::time::timeout(Duration::from_secs(2), &mut sentinel)
+                .await
+                .is_ok_and(|result| result.is_ok());
+            drop(clients);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                for tx in stalled {
+                    tx.closed().await;
+                }
+                // Admission may return as the blocking closure itself exits.
+                loop {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+                    tx.send(Ok(Bytes::copy_from_slice(&compressed)))
+                        .await
+                        .unwrap();
+                    drop(tx);
+                    *files.body.lock().unwrap() = Some(rx);
+                    if let Ok(response) = upstream.resolve(&key, size).await
+                        && response.status == 200
+                    {
+                        assert_eq!(body_of(response).await.unwrap(), raw);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("disconnect must release the input and permit a verified fetch");
+            responsive
+        });
+        rt.shutdown_timeout(Duration::from_secs(2));
+        assert!(
+            responsive,
+            "stalled upstream files exhausted the blocking pool"
+        );
+    }
+
+    fn zstd_feed(raw: &[u8]) -> (UpstreamRawNar, Arc<FeedingFile>) {
+        let files = Arc::new(FeedingFile {
+            token: "f.nar.zst".into(),
+            body: Mutex::new(None),
+        });
+        let mut upstream = UpstreamRawNar::new(
+            Arc::new(Narinfos {
+                body: Some(upstream_narinfo(raw, "nar/f.nar.zst", "zstd")),
+                asked: Mutex::new(Vec::new()),
+            }),
+            files.clone(),
+            catalog_for(raw),
+            Arc::new(Peer::Fails),
+        );
+        upstream.decoder_idle = Duration::from_millis(300);
+        (upstream, files)
+    }
+
+    #[tokio::test]
+    async fn security_sec58_empty_zstd_frames_cannot_pin_decoders() {
+        let raw = nar();
+        let (upstream, files) = zstd_feed(&raw);
+        let key = raw_key_for(&raw);
+        let size = Some(SignedNarSize::from_verified_narinfo(raw.len() as u64));
+        let empty = Bytes::from(zstd_of(&[]));
+        assert!(!empty.is_empty());
+        let mut streams = Vec::new();
+        for _ in 0..MAX_RAW_DECODERS {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+            *files.body.lock().unwrap() = Some(rx);
+            let response = upstream.resolve(&key, size).await.unwrap();
+            assert_eq!(response.status, 200);
+            let frame = empty.clone();
+            let producer = tokio::spawn(async move {
+                let mut sent = 0;
+                while tx.send(Ok(frame.clone())).await.is_ok() {
+                    sent += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                sent
+            });
+            streams.push((response, producer));
+        }
+        assert_eq!(upstream.decoders.available_permits(), 0);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (response, producer) in streams {
+                body_of(response).await.expect_err("decoded no NAR");
+                assert!(producer.await.unwrap() > CHANNEL_DEPTH);
+            }
+            let available = upstream
+                .decoders
+                .clone()
+                .acquire_many_owned(MAX_RAW_DECODERS as u32)
+                .await
+                .unwrap();
+            drop(available);
+        })
+        .await
+        .expect("empty zstd frames kept raw decoders busy without output");
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(Ok(Bytes::from(zstd_of(&raw)))).await.unwrap();
+        drop(tx);
+        *files.body.lock().unwrap() = Some(rx);
+        let response = upstream.resolve(&key, size).await.unwrap();
+        assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn security_sec58_downstream_backpressure_pauses_decoder_clock() {
+        let raw = nar();
+        let (upstream, files) = zstd_feed(&raw);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        *files.body.lock().unwrap() = Some(rx);
+        let size = SignedNarSize::from_verified_narinfo(raw.len() as u64);
+        let response = upstream
+            .resolve(&raw_key_for(&raw), Some(size))
+            .await
+            .unwrap();
+        // Fill the decoded channel before offering the final frame. The
+        // decoder cannot continue until the client starts draining the body.
+        let split = raw.len() - 1;
+        tx.send(Ok(Bytes::from(zstd_of(&raw[..split]))))
+            .await
+            .unwrap();
+        tokio::time::sleep(upstream.decoder_idle * 2).await;
+        tx.send(Ok(Bytes::from(zstd_of(&raw[split..]))))
+            .await
+            .unwrap();
+        drop(tx);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), body_of(response))
+                .await
+                .unwrap()
+                .unwrap(),
+            raw
+        );
+    }
+
+    #[tokio::test]
+    async fn security_sec58_continuation_skipped_bytes_are_progress() {
+        let raw = nar();
+        let (upstream, files) = zstd_feed(&raw);
+        let skip = 160_000;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        *files.body.lock().unwrap() = Some(rx);
+        let response = upstream
+            .open(
+                &raw_key_for(&raw),
+                nar_hash(&raw),
+                SignedNarSize::from_verified_narinfo(raw.len() as u64),
+                skip as u64,
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let feed = async {
+            for frame in raw.chunks(16_000) {
+                tx.send(Ok(Bytes::from(zstd_of(frame)))).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            drop(tx);
+        };
+        let (body, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(body_of(response), feed)
+        })
+        .await
+        .expect("continuation hung");
+        assert_eq!(body.unwrap(), raw[skip..]);
+    }
+
+    #[tokio::test]
+    async fn security_sec40_disconnect_drops_pending_continuation_after_headers() {
+        let raw = nar();
+        let (feed_tx, feed_rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+        let upstream = Arc::new(UpstreamRawNar::new(
+            Arc::new(Narinfos {
+                body: Some(upstream_narinfo(&raw, "nar/f.nar", "none")),
+                asked: Mutex::new(Vec::new()),
+            }),
+            Arc::new(FeedingFile {
+                token: "f.nar".into(),
+                body: Mutex::new(Some(feed_rx)),
+            }),
+            catalog_for(&raw),
+            Arc::new(Peer::Fails),
+        ));
+        let mut bounded = BoundedRawPeer::new(Arc::new(Peer::StallsAfter(Vec::new())), upstream);
+        bounded.body_idle = Duration::from_millis(10);
+        let response = bounded
+            .resolve(
+                &raw_key_for(&raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
+            .await
+            .unwrap();
+        let mut body = response.body;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for bytes in raw[..200].chunks(100) {
+                feed_tx
+                    .send(Ok(Bytes::copy_from_slice(bytes)))
+                    .await
+                    .unwrap();
+            }
+            let frame = body.frame().await.unwrap().unwrap();
+            assert!(frame.data_ref().is_some_and(|d| !d.is_empty()));
+        })
+        .await
+        .expect("continuation must be serving data");
+        drop(body);
+        tokio::time::timeout(Duration::from_secs(2), feed_tx.closed())
+            .await
+            .expect("client disconnect left the continuation reading upstream");
     }
 
     /// A hang-up while the peer body stalls opens no upstream request: the continuation

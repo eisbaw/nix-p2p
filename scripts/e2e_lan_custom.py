@@ -14,6 +14,23 @@ import time
 import uuid
 
 
+# A real HTTP miss establishes that the upstream does not have the path.
+# A transient server error must never grant the same authority to a peer.
+EMPTY_ORIGIN = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+class Origin(BaseHTTPRequestHandler):
+    def do_GET(self):
+        outage = self.path.endswith(".narinfo") and Path("/tmp/metadata-outage").exists()
+        self.send_error(503 if outage else 404)
+
+    do_HEAD = do_GET
+
+ThreadingHTTPServer(("127.0.0.1", 8081), Origin).serve_forever()
+"""
+
+
 def scenario_lan_custom_private_bootstrap(ctx, expect):
     scenario_lan_custom(ctx, expect, private_bootstrap=True)
 
@@ -73,7 +90,9 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             detail = "\n".join(f"{role}: {logs(role)}" for role in sorted(pending))
             raise RuntimeError(f"mDNS discovery did not become ready: {detail}")
 
-    def start(role, key, share=True, record_ttl=12):
+    def start(
+        role, key, share=True, record_ttl=12, trace_publication=False, no_cache=False
+    ):
         argv = [
             "/bin/daemon-libp2p",
             "--diagnostics",  # Match the exact NAR and source in this isolated fixture.
@@ -91,6 +110,8 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             "--libp2p-record-ttl-secs",
             str(record_ttl),
         ]
+        if no_cache:
+            argv.append("--no-narinfo-cache")
         if private_bootstrap:
             argv += [
                 "--libp2p-no-mdns",
@@ -111,7 +132,11 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             role,
             "bash",
             "-c",
-            "RUST_LOG=info "
+            (
+                "RUST_LOG=info,lan_publication=debug "
+                if trace_publication
+                else "RUST_LOG=info "
+            )
             + shlex.join(argv)
             + " >/tmp/daemon.log 2>&1 & echo $! >/tmp/daemon.pid",
         )
@@ -293,12 +318,12 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         foreign = execute("untrusted", "cat", "/tmp/foreign.pub").stdout.strip()
         # Only the PUBLIC half crosses nodes. The secret never leaves A.
         for role in roles:
-            execute(role, "mkdir", "/tmp/empty-cache")
             execute(
                 role,
                 "bash",
                 "-c",
-                "python3 -m http.server 8081 --bind 127.0.0.1 --directory /tmp/empty-cache >/tmp/upstream.log 2>&1 &",
+                shlex.join(["python3", "-c", EMPTY_ORIGIN])
+                + " >/tmp/upstream.log 2>&1 &",
             )
             start(role, key)
 
@@ -430,20 +455,23 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             execute(role, "nix-store", "--query", "--hash", output).stdout.strip()
             for role in ("producer", "consumer")
         ]
+        metadata_get = rf'"GET /{re.escape(store_hash)}\.narinfo HTTP/[^"]+" '
+        origin_log = execute("consumer", "cat", "/tmp/upstream.log").stdout
         expect(
-            ".narinfo" not in execute("consumer", "cat", "/tmp/upstream.log").stdout,
-            "custom LAN: no upstream metadata dependency",
+            bool(re.search(metadata_get + "404 ", origin_log)),
+            "custom LAN: consumer checks this exact path and receives upstream 404",
+            origin_log,
         )
         expect(
             hashes[0] == hashes[1], "custom LAN: producer and consumer NarHash match"
         )
-        nar_digest = hashes[0].removeprefix("sha256:")
+        nar_token = "nix-p2p-lan-" + hashes[0].removeprefix("sha256:") + ".nar"
         nar_size = execute(
             "consumer", "nix-store", "--query", "--size", output
         ).stdout.strip()
         consumer_log = logs("consumer")
         peer_subst_re = re.compile(
-            rf"daemon: substituted path=/nar/{re.escape(nar_digest)}\.nar "
+            rf"daemon: substituted path=/nar/{re.escape(nar_token)} "
             rf"source=peer:[0-9a-f]{{64}} bytes={re.escape(nar_size)} duration_ms=\d+"
         )
         expect(
@@ -452,14 +480,12 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             consumer_log,
         )
         expect(
-            f"daemon: substitution-aborted path=/nar/{nar_digest}.nar "
-            not in consumer_log,
+            f"daemon: substitution-aborted path=/nar/{nar_token} " not in consumer_log,
             "custom LAN: consumer does not log false substitution-aborted for completed peer NAR",
             consumer_log,
         )
         expect(
-            f"path=/nar/{nar_digest}.nar source=http://127.0.0.1:8081 "
-            not in consumer_log,
+            f"path=/nar/{nar_token} source=http://127.0.0.1:8081 " not in consumer_log,
             "custom LAN: consumer does not misattribute peer NAR to configured upstream",
             consumer_log,
         )
@@ -549,6 +575,19 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
                 "builders",
                 "",
             )
+            # A build completes before the quiet-store admission pass. Wait
+            # for this exact path, since both aliases share a NAR hash.
+            deadline = time.monotonic() + 60
+            while not any(
+                alias_out in line
+                and "LAN custom metadata published with verified store supply" in line
+                for line in logs("producer").splitlines()
+            ):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"alias {alias_out} was not published: {logs('producer')}"
+                    )
+                time.sleep(0.5)
             alias_result = realize("consumer", alias_drv, key)
             expect(
                 alias_result.returncode == 0,
@@ -601,6 +640,30 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         execute("consumer", "test", "!", "-e", "/tmp/custom-builder-invoked")
 
         if not baseline:
+            # This node trusts the producer and has never requested this path.
+            # The next realization exercises the same peer once the origin
+            # recovers, with Nix independently checking a different key.
+            execute("untrusted", "touch", "/tmp/metadata-outage")
+            try:
+                status = execute(
+                    "untrusted",
+                    "python3",
+                    "-c",
+                    "import http.client, sys\n"
+                    "conn = http.client.HTTPConnection('127.0.0.1', 8082, timeout=60)\n"
+                    "conn.request('GET', sys.argv[1])\n"
+                    "print(conn.getresponse().status)",
+                    f"/{store_hash}.narinfo",
+                ).stdout.strip()
+            finally:
+                execute("untrusted", "rm", "/tmp/metadata-outage")
+            origin_log = execute("untrusted", "cat", "/tmp/upstream.log").stdout
+            expect(
+                bool(re.search(metadata_get + "503 ", origin_log))
+                and (status == "404" or 500 <= int(status) < 600),
+                "custom LAN: upstream outage cannot authorize peer-only metadata",
+                f"daemon status={status}\n{origin_log}",
+            )
             rejected = realize("untrusted", drv, foreign)
             expect(
                 rejected.returncode != 0,
@@ -667,11 +730,53 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         stop_daemon("producer")
         start("producer", key, share=False)
         await_mdns("producer")
+        # A cached raw URL must retain its privacy after the only certified
+        # holder disconnects, including through a consumer restart.
+        raw_path = next(
+            line[5:] for line in warm.stdout.splitlines() if line.startswith("URL: ")
+        )
+        expect(raw_path == f"nar/{nar_token}", "custom LAN: warmed raw URL", raw_path)
+
+        def probe_private_url():
+            before = execute("untrusted", "cat", "/tmp/upstream.log").stdout
+            response = execute(
+                "untrusted",
+                "python3",
+                "-c",
+                "import urllib.request, urllib.error, sys\n"
+                "try: print(urllib.request.urlopen(sys.argv[1], timeout=90).status)\n"
+                "except urllib.error.HTTPError as error: print(error.code)",
+                f"http://127.0.0.1:8082/{raw_path}",
+            )
+            after = execute("untrusted", "cat", "/tmp/upstream.log").stdout
+            return response.stdout.strip(), after[len(before) :]
+
+        disconnected = probe_private_url()
         declined = realize("untrusted", drv, key, cache_name="disabled-consumer")
         expect(
             declined.returncode != 0,
             "custom LAN: sharing-disabled consumer does not serve its retained custom output",
             declined.stderr,
+        )
+        stop_daemon("untrusted")
+        start("untrusted", key)
+        await_mdns("untrusted")
+        restarted = probe_private_url()
+        expect(
+            all(
+                status in {"404", "502", "503"} and not leaked
+                for status, leaked in (disconnected, restarted)
+            ),
+            "custom LAN: private raw requests fail without contacting origin after disconnect and restart",
+            repr((disconnected, restarted)),
+        )
+        stop_daemon("untrusted")
+        start("untrusted", key, no_cache=True)
+        cold_status, cold_leak = probe_private_url()
+        expect(
+            cold_status in {"404", "502", "503"} and not cold_leak,
+            "custom LAN: client-retained private NAR URL stays private without either cache",
+            repr((cold_status, cold_leak)),
         )
         expect(
             execute("consumer", "cat", output).stdout == expected_content,
@@ -688,8 +793,31 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         )
         execute("consumer", "test", "!", "-e", output)
         stop_daemon("producer")
-        start("producer", key)
+        start("producer", key, trace_publication=True)
+        publication_start = time.monotonic()
         await_mdns("producer")
+        # Discovery can finish before the producer re-publishes this NAR.
+        # Require the actual signed provider record within one record lifetime.
+        # Keep Nix's cached URL and make a single realization attempt.
+        target_hash = next(
+            line[9:]
+            for line in warm.stdout.splitlines()
+            if line.startswith("NarHash: ")
+        )
+        while not any(
+            "LAN provider published" in line and target_hash in line
+            for line in logs("producer").splitlines()
+        ):
+            if time.monotonic() - publication_start > 12:
+                raise RuntimeError(
+                    f"producer did not republish {target_hash} within one TTL: {logs('producer')[-3000:]}"
+                )
+            time.sleep(0.1)
+        print(
+            f"LAN publication ready after {time.monotonic() - publication_start:.2f}s",
+            flush=True,
+        )
+        consumer_offset = len(logs("consumer"))
         recovered = realize("consumer", drv, key)
         expect(
             recovered.returncode == 0,
@@ -698,7 +826,8 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         )
         if recovered.returncode != 0:
             raise RuntimeError(
-                f"producer did not recover before corruption arm: {logs('producer')}"
+                f"producer did not recover before corruption arm: {logs('producer')[-3000:]}"
+                f" consumer: {logs('consumer')[consumer_offset:][-4000:]}"
             )
         expect(
             execute("consumer", "cat", output).stdout == expected_content,

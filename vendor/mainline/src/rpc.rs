@@ -103,6 +103,7 @@ pub struct Rpc {
     /// promotion is disabled — see `try_switching_to_server_mode` and
     /// [`Config::no_adaptive`](config::Config::no_adaptive).
     no_adaptive: bool,
+    referral_filter: Option<fn(SocketAddrV4) -> bool>,
 }
 
 impl Rpc {
@@ -155,6 +156,7 @@ impl Rpc {
 
             // LOCAL VENDOR PATCH (nix-p2p TASK-284): carry the client-only flag from config.
             no_adaptive: config.no_adaptive,
+            referral_filter: config.referral_filter,
         })
     }
 
@@ -603,7 +605,9 @@ impl Rpc {
 
             if let Some(nodes) = message.get_closer_nodes() {
                 for node in nodes {
-                    query.add_candidate(node.clone());
+                    if self.referral_filter.is_none_or(|allow| allow(node.address())) {
+                        query.add_candidate(node.clone());
+                    }
                 }
             }
 
@@ -611,7 +615,11 @@ impl Rpc {
                 query.add_responding_node(Node::new_with_token(responder_id, from, token.into()));
             }
 
-            if let Some(proposed_ip) = message.requester_ip {
+            // An address vote can itself trigger a confirmation ping.
+            if let Some(proposed_ip) = message
+                .requester_ip
+                .filter(|addr| self.referral_filter.is_none_or(|allow| allow(*addr)))
+            {
                 query.add_address_vote(proposed_ip);
             }
 

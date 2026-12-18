@@ -326,6 +326,7 @@ pub struct Behaviour {
     /// session (the swarm upgrades the transport before ANY behaviour hook runs), but it guarantees no
     /// sibling behaviour ever acts on a non-LAN connection.
     pub lan_dial_guard: Toggle<LanDialGuard>,
+    pub admission: crate::admission::Admission,
     pub kad: kad::Behaviour<ReservedStore>,
     pub identify: identify::Behaviour,
     pub stream: libp2p_stream::Behaviour,
@@ -386,6 +387,12 @@ pub enum ConnPath {
     None,
 }
 
+type ExpectedReplica = (
+    peer_fabric::ContentKey,
+    PeerId,
+    Option<crate::floor_store::ReplicaGuard>,
+);
+
 /// A command sent to the swarm worker. Each carries a oneshot the worker replies on
 /// once the corresponding swarm event arrives (or immediately, for synchronous ops).
 pub enum Command {
@@ -435,6 +442,10 @@ pub enum Command {
     MetadataPeerRoute {
         peer: PeerId,
         reply: oneshot::Sender<(Option<ConnectionId>, Vec<Multiaddr>)>,
+    },
+    /// Any live post-handshake connection, including peers without a kad route.
+    HasConnectedPeer {
+        reply: oneshot::Sender<bool>,
     },
     RoutingPeers {
         reply: oneshot::Sender<usize>,
@@ -501,7 +512,7 @@ pub enum Command {
         reply: oneshot::Sender<Result<ProviderFanOut, QueryFail>>,
     },
     GetRecord {
-        expected: Option<(peer_fabric::ContentKey, PeerId)>,
+        expected: Option<ExpectedReplica>,
         key: kad::RecordKey,
         /// See [`Command::GetProviders::id_reply`] (TASK-154).
         id_reply: oneshot::Sender<kad::QueryId>,
@@ -642,6 +653,7 @@ type MetadataPeersCache = Option<(std::time::Instant, Vec<PeerId>)>;
 
 #[derive(Clone)]
 pub struct SwarmHandle {
+    pub(crate) local_value_cap: usize,
     tx: mpsc::Sender<Command>,
     /// The LOSSLESS query-cancel channel (TASK-154 B3): a dropped [`CancelOnDrop`] guard sends
     /// the abandoned query's [`kad::QueryId`] here. Unbounded + dedicated so a cancel is never
@@ -740,12 +752,12 @@ impl NarFetchRequest {
 
 /// The ATTRIBUTED outcome of a streaming NAR fetch: whether a failure happened
 /// BEFORE the substream opened or AFTER. This distinction is load-bearing for the
-/// relay-reachability oracle - only a `NotOpened` failure means the provider was UNREACHABLE.
+/// relay-reachability oracle. The transport handles local overload separately.
 ///
 ///   * [`FetchOutcome::Ok`] - the NAR was fetched and Bao-authenticated.
 ///   * [`FetchOutcome::NotOpened`] - the substream was NEVER opened: `open_stream` returned an
-///     error or the dial timed out. Over a relay this is a dial / circuit-establishment failure
-///     (the provider was NOT reached at any resolved dial address).
+///     error or the dial timed out. The peer-wide measurement API also returns this for
+///     local admission failures, which do not establish remote unreachability.
 ///   * [`FetchOutcome::DroppedBeforeRequest`] - `open_stream` succeeded (a substream was opened
 ///     and `/nar/4` negotiated), but `write_request` failed because the stream was reset/closed
 ///     before the request could be delivered (for example, a non-serving peer dropping the inbound
@@ -775,9 +787,17 @@ pub enum FetchOutcome {
 /// happens BEFORE any body byte so no `200` is committed and the pre-head clean fallback holds.
 pub(crate) enum NarStreamOutcome {
     Ok(crate::nar::MeteredNarStream),
+    /// Local admission failed before negotiation. A fresh dial would add load.
+    LocalQueueFull(TransferError),
     NotOpened(TransferError),
     ProtocolIncompatible(TransferError),
     OpenedThenFailed(TransferError),
+}
+
+/// The vendored stream control returns WouldBlock on a full local open queue.
+/// Only inspect the open result, never a later read or write on the wire.
+pub(crate) fn open_queue_full(error: &libp2p_stream::OpenStreamError) -> bool {
+    matches!(error, libp2p_stream::OpenStreamError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 /// Reports data read from a provider's NAR stream to
@@ -863,6 +883,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<'_, R> {
 }
 
 impl SwarmHandle {
+    #[cfg(test)]
+    pub(crate) fn test_command_channel(&mut self) -> mpsc::Receiver<Command> {
+        let (tx, rx) = mpsc::channel(16);
+        self.tx = tx;
+        rx
+    }
+
     pub(crate) fn metadata_control(&self) -> Control {
         self.control.clone()
     }
@@ -950,23 +977,44 @@ impl SwarmHandle {
     }
 
     /// Skip `peer` as a LAN metadata candidate for [`crate::metadata::LAN_METADATA_BACKOFF`].
-    pub(crate) fn back_off_metadata_peer(&self, peer: PeerId) {
-        let until = std::time::Instant::now() + crate::metadata::LAN_METADATA_BACKOFF;
-        self.metadata_backoff
+    pub(crate) fn back_off_metadata_peer(&self, watch: crate::liveness::MetadataWatch<'_>) {
+        // An identity need never return. Reclaim its expired entry on the
+        // next insertion and cap even a burst of distinct failures.
+        const MAX_BACKOFF_PEERS: usize = 1024;
+        let mut backoff = self
+            .metadata_backoff
             .lock()
-            .expect("metadata backoff poisoned")
-            .insert(peer, until);
+            .expect("metadata backoff poisoned");
+        // Check under the same lock as clear_metadata_backoff. A newer
+        // reply either invalidates this watch first or clears this entry.
+        let Some(peer) = watch.current_peer() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        backoff.retain(|_, until| *until > now);
+        if backoff.len() >= MAX_BACKOFF_PEERS
+            && !backoff.contains_key(&peer)
+            && let Some(oldest) = backoff
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(id, _)| *id)
+        {
+            backoff.remove(&oldest);
+        }
+        backoff.insert(peer, now + crate::metadata::LAN_METADATA_BACKOFF);
+        drop(backoff);
+        tracing::debug!(%peer, "LAN metadata peer did not answer; backing off");
     }
 
     pub(crate) fn clear_metadata_backoff(&self, peer: PeerId) {
-        self.metadata_backoff
+        let mut backoff = self
+            .metadata_backoff
             .lock()
-            .expect("metadata backoff poisoned")
-            .remove(&peer);
+            .expect("metadata backoff poisoned");
+        self.liveness.answered(peer);
+        backoff.remove(&peer);
     }
 
-    /// Whether `peer` is currently skipped as a LAN metadata candidate. Expired entries are
-    /// dropped here, so the map holds only peers inside their backoff window.
     /// Is `peer` known DOWN (it stopped answering LAN pings, TASK-337)?
     pub fn peer_down(&self, peer: &PeerId) -> bool {
         self.liveness.is_down(peer)
@@ -1006,6 +1054,18 @@ impl SwarmHandle {
             }
             None => false,
         }
+    }
+
+    pub(crate) fn connected_store_routes(&self, hash: &str, page: &[PeerId]) -> Vec<PeerId> {
+        let Some(connections) = &self.metadata_lan_conns else {
+            return Vec::new();
+        };
+        let mut routes = self.lan_holdings().store_routes(hash, page);
+        if !routes.is_empty() {
+            let live = connections.lock().expect("LAN connections poisoned");
+            routes.retain(|peer| live.get(peer).is_some_and(|ids| !ids.is_empty()));
+        }
+        routes
     }
 
     pub(crate) async fn metadata_peers(&self) -> Vec<PeerId> {
@@ -1289,6 +1349,13 @@ impl SwarmHandle {
         rx.await.unwrap_or(0)
     }
 
+    /// Address-only bootstrap cannot name the peer until the handshake completes.
+    pub async fn has_connected_peer(&self) -> bool {
+        let (reply, receiver) = oneshot::channel();
+        self.send(Command::HasConnectedPeer { reply }).await;
+        receiver.await.unwrap_or(false)
+    }
+
     /// Is there a fully-established connection to `peer` right now (Noise + yamux upgrade already
     /// complete)? (TASK-198 F3). A `dial` only INITIATES a connection and returns before the
     /// handshake finishes; a caller that must EXCLUDE the handshake from a wall-clock polls this
@@ -1565,7 +1632,7 @@ impl SwarmHandle {
     pub(crate) async fn get_record_for(
         &self,
         key: kad::RecordKey,
-        expected: Option<(peer_fabric::ContentKey, PeerId)>,
+        expected: Option<ExpectedReplica>,
     ) -> Result<Option<Vec<u8>>, QueryFail> {
         let (reply, rx) = oneshot::channel();
         let (id_reply, id_rx) = oneshot::channel();
@@ -1696,9 +1763,8 @@ impl SwarmHandle {
     }
 
     /// Streaming NAR fetch that ATTRIBUTES the failure to BEFORE vs AFTER the substream opened
-    /// (TASK-218). The split point is `open_stream`: an error/timeout there is a dial /
-    /// circuit-establishment failure ([`FetchOutcome::NotOpened`] — the provider was UNREACHABLE
-    /// at every resolved dial address); once the stream is open the provider WAS reached and
+    /// (TASK-218). The split point is `open_stream`: a local or remote failure there
+    /// returns [`FetchOutcome::NotOpened`]. Once the stream is open the provider WAS reached and
     /// every subsequent failure (a `NotHeld`/`Declined` reply, declared-size rejection, Bao
     /// `AuthenticationFailed`, malformed/truncated framing, a body-idle timeout, or a post-open
     /// write error) is
@@ -1725,18 +1791,20 @@ impl SwarmHandle {
             ),
         )
         .await
+        .unwrap_or_else(FetchOutcome::NotOpened)
     }
 
     /// Production offer fetch: open the NAR protocol only on `connection`. The vendored stream
     /// control atomically verifies `(connection, peer)` and has no random peer-wide selection,
     /// auto-dial, or fallback. A route that closes between authorization and this call is an
-    /// honest pre-open `NotConnected` failure.
+    /// honest pre-open `NotConnected` failure. Local queue refusal returns
+    /// `Err` separately so the transport never reports the peer unreachable.
     pub(crate) async fn fetch_nar_streaming_attributed_on_connection(
         &self,
         peer: PeerId,
         connection: ConnectionId,
         request: NarFetchRequest,
-    ) -> FetchOutcome {
+    ) -> Result<FetchOutcome, TransferError> {
         self.fetch_nar_streaming_attributed_inner(peer, Some(connection), request)
             .await
     }
@@ -1746,14 +1814,8 @@ impl SwarmHandle {
         peer: PeerId,
         connection: Option<ConnectionId>,
         request: NarFetchRequest,
-    ) -> FetchOutcome {
-        let NarFetchRequest {
-            content,
-            expected_size,
-            dial_timeout,
-            body_idle_timeout,
-            offer_zstd,
-        } = request;
+    ) -> Result<FetchOutcome, TransferError> {
+        let dial_timeout = request.dial_timeout;
         // Clone the Control per fetch: `open_stream` takes `&mut self` and opens one stream
         // at a time, so a fresh clone is the natural unit of concurrency here.
         let mut control = self.control.clone();
@@ -1768,27 +1830,49 @@ impl SwarmHandle {
                 None => control.open_stream(peer, protocol).await,
             }
         };
-        // THE ATTRIBUTION BOUNDARY: a failure to open/dial the substream means the provider was
-        // never reached (unreachable). Everything past this point is a post-open transfer error.
-        let mut stream = match tokio::time::timeout(dial_timeout, open).await {
+        let stream = match tokio::time::timeout(dial_timeout, open).await {
             Ok(Ok(stream)) => stream,
+            Ok(Err(error)) if open_queue_full(&error) => {
+                return Err(TransferError::Unavailable(
+                    "local NAR stream open queue full".into(),
+                ));
+            }
             Ok(Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(protocol))) => {
-                return FetchOutcome::ProtocolIncompatible(TransferError::Unavailable(format!(
-                    "peer {peer} does not support required {protocol}; /nar/3 downgrade is forbidden"
-                )));
+                return Ok(FetchOutcome::ProtocolIncompatible(
+                    TransferError::Unavailable(format!(
+                        "peer {peer} does not support required {protocol}; /nar/3 downgrade is forbidden"
+                    )),
+                ));
             }
             Ok(Err(error)) => {
-                return FetchOutcome::NotOpened(TransferError::Unavailable(format!(
-                    "libp2p could not open a NAR stream to {peer}: {error}"
+                return Ok(FetchOutcome::NotOpened(TransferError::Unavailable(
+                    format!("libp2p could not open a NAR stream to {peer}: {error}"),
                 )));
             }
             Err(_elapsed) => {
-                return FetchOutcome::NotOpened(TransferError::Unavailable(format!(
-                    "libp2p dialing/opening a NAR stream to {peer} exceeded the dial timeout \
+                return Ok(FetchOutcome::NotOpened(TransferError::Unavailable(
+                    format!(
+                        "libp2p dialing/opening a NAR stream to {peer} exceeded the dial timeout \
                      {dial_timeout:?}"
+                    ),
                 )));
             }
         };
+        Ok(Self::collect_open_nar(stream, peer, request).await)
+    }
+
+    async fn collect_open_nar(
+        mut stream: libp2p::Stream,
+        peer: PeerId,
+        request: NarFetchRequest,
+    ) -> FetchOutcome {
+        let NarFetchRequest {
+            content,
+            expected_size,
+            body_idle_timeout,
+            offer_zstd,
+            ..
+        } = request;
         let accept = if offer_zstd {
             peer_fabric::ACCEPT_RAW_AND_ZSTD
         } else {
@@ -1897,6 +1981,11 @@ impl SwarmHandle {
                     format!(
                         "peer {peer} does not support required {protocol}; /nar/3 downgrade is forbidden"
                     ),
+                ));
+            }
+            Ok(Err(error)) if open_queue_full(&error) => {
+                return NarStreamOutcome::LocalQueueFull(TransferError::Unavailable(
+                    "local NAR stream open queue full".into(),
                 ));
             }
             Ok(Err(error)) => {
@@ -2023,7 +2112,7 @@ enum Pending {
         reply: oneshot::Sender<Result<ProviderFanOut, QueryFail>>,
     },
     GetRecord {
-        expected: Option<(peer_fabric::ContentKey, PeerId)>,
+        expected: Option<ExpectedReplica>,
         reply: oneshot::Sender<Result<Option<Vec<u8>>, QueryFail>>,
     },
     /// A kad peer-routing lookup awaiting its terminal `GetClosestPeers` event. `target`
@@ -2604,7 +2693,7 @@ impl Worker {
                 self.swarm.add_external_address(addr);
             }
             Command::AddAddress { peer, addr } => {
-                self.swarm.behaviour_mut().kad.add_address(&peer, addr);
+                add_discovered_address(&mut self.swarm.behaviour_mut().kad, &peer, addr);
             }
             Command::Dial { addr, reply } => {
                 let result = self.swarm.dial(addr).map_err(|e| e.to_string());
@@ -2706,6 +2795,9 @@ impl Worker {
                     }
                 }
                 let _ = reply.send((connection, addresses));
+            }
+            Command::HasConnectedPeer { reply } => {
+                let _ = reply.send(self.swarm.connected_peers().next().is_some());
             }
             Command::RoutingPeers { reply } => {
                 let count: usize = self
@@ -3051,7 +3143,26 @@ impl Worker {
                 }
                 let kad = &mut self.swarm.behaviour_mut().kad;
                 for addr in admitted {
-                    kad.add_address(&peer_id, addr);
+                    add_discovered_address(kad, &peer_id, addr);
+                }
+            }
+            // Kademlia can add outbound connection addresses internally too.
+            // Inspect the current entry because the event's snapshot may be stale.
+            SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::RoutingUpdated {
+                peer,
+                addresses,
+                ..
+            })) if addresses.len() > MAX_ROUTING_ADDRESSES => {
+                let kad = &mut self.swarm.behaviour_mut().kad;
+                if let Some(bucket) = kad.kbucket(peer) {
+                    let stale = bucket
+                        .iter()
+                        .find(|entry| entry.node.key.preimage() == &peer)
+                        .map(|entry| oldest_addresses(entry.node.value, MAX_ROUTING_ADDRESSES))
+                        .unwrap_or_default();
+                    for old in stale {
+                        kad.remove_address(&peer, &old);
+                    }
                 }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
@@ -3165,7 +3276,7 @@ impl Worker {
                             "DISCOVERY-LATENCY-MDNS first LAN peer discovered (elapsed since node start)"
                         );
                     }
-                    kad.add_address(&peer_id, addr);
+                    add_discovered_address(kad, &peer_id, addr);
                 }
             }
             SwarmEvent::Behaviour(BehaviourEvent::Mdns(mdns::Event::Expired(peers))) => {
@@ -3191,7 +3302,11 @@ impl Worker {
                         if self.liveness.ping_ok(peer, rtt) {
                             tracing::info!(%peer, ?rtt, "fabric-libp2p: LAN peer answers pings again");
                             if let Some(addr) = self.liveness.addr(&peer) {
-                                self.swarm.behaviour_mut().kad.add_address(&peer, addr);
+                                add_discovered_address(
+                                    &mut self.swarm.behaviour_mut().kad,
+                                    &peer,
+                                    addr,
+                                );
                             }
                         }
                     }
@@ -3341,18 +3456,27 @@ impl Worker {
                     // Keep the original bounded query running past poisoned
                     // replicas, including a locally cached incorrect value.
                     if let Some(Pending::GetRecord {
-                        expected: Some((key, peer)),
+                        expected: Some((key, peer, guard)),
                         ..
                     }) = self.pending.get(&id)
                     {
+                        let now = crate::unix_now();
                         let Ok(assertion) = peer_fabric::decode_provider_assertion(
                             &peer_record.record.value,
                             key,
-                            crate::unix_now(),
+                            now,
                         ) else {
                             return;
                         };
-                        if crate::keys::peer_id_of_provider(assertion.provider()) != Some(*peer) {
+                        // This snapshot only filters known bad replicas. The
+                        // directory rechecks the live floor after fan-out.
+                        if crate::keys::peer_id_of_provider(assertion.provider()) != Some(*peer)
+                            || assertion.expiry()
+                                > now.saturating_add(crate::announcer::MAX_RECORD_TTL_SECS)
+                            || guard
+                                .as_ref()
+                                .is_some_and(|floor| !floor.accepts(&assertion, now))
+                        {
                             return;
                         }
                     }
@@ -3420,7 +3544,7 @@ impl Worker {
 /// between requests takes effect without racing the poll loop. The loop ends when the swarm
 /// shuts down (the behaviour drops, closing `incoming`).
 ///
-/// Task-count backpressure: each spawned [`nar::serve_stream`] is itself DEADLINE-BOUND in
+/// Task-count backpressure: each spawned [`nar::serve_stream_with_permit`] is itself DEADLINE-BOUND in
 /// every phase (it self-terminates within the serve deadline), and inbound substreams are
 /// capped per connection by yamux. On TOP of those transport-level bounds, TASK-303 acquires a
 /// per-profile concurrent-serve COUNT permit ([`ServeGate::admit_accepted_stream`]) BEFORE spawning
@@ -3516,6 +3640,50 @@ fn identify_admitted_addresses(
         .collect()
 }
 
+const MAX_ROUTING_ADDRESSES: usize = 16;
+
+/// Kademlia appends each new address and clones the entire list into its
+/// RoutingUpdated event. Bound that list before inserting a discovery, keeping
+/// recent ports when a peer restarts. Pending bucket entries cannot be inspected,
+/// so leave an outstanding candidate alone until it is promoted or discarded.
+fn add_discovered_address(
+    kad: &mut kad::Behaviour<ReservedStore>,
+    peer: &PeerId,
+    address: Multiaddr,
+) {
+    let Ok(address) = address.with_p2p(*peer) else {
+        return;
+    };
+    let Some(bucket) = kad.kbucket(*peer) else {
+        return;
+    };
+    let existing = bucket
+        .iter()
+        .find(|entry| entry.node.key.preimage() == peer);
+    let stale = match existing {
+        Some(entry) => {
+            if entry.node.value.iter().any(|a| a == &address) {
+                return;
+            }
+            oldest_addresses(entry.node.value, MAX_ROUTING_ADDRESSES - 1)
+        }
+        None if bucket.has_pending() => return,
+        None => Vec::new(),
+    };
+    for old in stale {
+        kad.remove_address(peer, &old);
+    }
+    kad.add_address(peer, address);
+}
+
+fn oldest_addresses(addresses: &kad::Addresses, keep: usize) -> Vec<Multiaddr> {
+    addresses
+        .iter()
+        .take(addresses.len().saturating_sub(keep))
+        .cloned()
+        .collect()
+}
+
 fn lan_serve_permitted(
     lan_serve_conns: &Option<LanServeConns>,
     peer: &PeerId,
@@ -3555,9 +3723,10 @@ async fn accept_loop_core<St, T, G, F, Fut>(
 ) where
     St: futures::Stream<Item = (PeerId, ConnectionId, T)> + Unpin,
     G: FnMut() -> Option<Arc<ServeGate>>,
-    F: FnMut(PeerId, ConnectionId, T, Arc<ServeGate>) -> Fut,
+    F: FnMut(PeerId, ConnectionId, T, Arc<ServeGate>, Option<Arc<nar::ServeCountPermit>>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    let peer_counts = nar::PeerServeCounts::default();
     while let Some((peer, connection, item)) = incoming.next().await {
         // LAN-confinement serve gate: see `lan_serve_permitted`. The gate keys on the EXACT
         // connection the stream arrived on, so a non-LAN connection of an otherwise LAN-connected
@@ -3577,12 +3746,13 @@ async fn accept_loop_core<St, T, G, F, Fut>(
         // stream (dropped, not spawned), so a peer that opens streams but never sends an admissible
         // request cannot create more than `n` pre-admission serve tasks.
         let gate = snapshot_gate();
-        match ServeGate::admit_accepted_stream(gate) {
+        match peer_counts.admit(gate, peer) {
             nar::StreamAdmission::Spawn { gate, permit } => {
                 // Bound to a name (not `let _`) so it is not a bare discarded future
                 // (`clippy::let_underscore_future`); dropping a `JoinHandle` detaches the task.
-                let _detached =
-                    spawn_serve_holding_permit(permit, serve(peer, connection, item, gate));
+                let _detached = spawn_serve_holding_permit(permit, |slot| {
+                    serve(peer, connection, item, gate, slot)
+                });
             }
             nar::StreamAdmission::Decline {
                 cause: nar::DeclineCause::CeilingFull,
@@ -3625,12 +3795,12 @@ async fn run_accept_loop(
         // clone or `None`), never held across the serve `.await`. An install/uninstall between
         // streams then takes effect without racing the poll loop.
         move || serve_slot.lock().expect("serve slot poisoned").clone(),
-        |peer, _connection, stream, gate| {
+        |peer, _connection, stream, gate, slot| {
             tracing::trace!(%peer, "fabric-libp2p: inbound NAR stream accepted");
             // `peer` is the post-Noise AUTHENTICATED remote id (the same identity the
             // LAN-provenance gate above trusts); thread it to the serve gate so the per-peer
             // regenerate amplification budget is keyed by the real requester, not a placeholder.
-            nar::serve_stream(stream, gate, peer)
+            nar::serve_stream_with_permit(stream, gate, peer, slot)
         },
     )
     .await;
@@ -3647,11 +3817,15 @@ async fn run_accept_loop(
 /// tests can substitute a controllable future for `nar::serve_stream`.
 fn spawn_serve_holding_permit<Fut>(
     permit: Option<nar::ServeCountPermit>,
-    serve: Fut,
+    serve: impl FnOnce(Option<Arc<nar::ServeCountPermit>>) -> Fut,
 ) -> tokio::task::JoinHandle<()>
 where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    // A catalog lookup may outlive its stream. Share the same global and
+    // per-peer reservation until both the lookup and the stream are gone.
+    let permit = permit.map(Arc::new);
+    let serve = serve(permit.clone());
     tokio::spawn(async move {
         // HOLD the permit for the whole serve, incl. a pre-first-poll drop (the async block owns it,
         // so aborting the task before its first poll still releases the slot).
@@ -3824,67 +3998,170 @@ pub const MDNS_ADMISSION_CAP: usize = 64;
 pub const MDNS_ADMISSION_WINDOW_SECS: u64 = 30;
 
 // ---------------------------------------------------------------------------------------
-/// Independent provider budgets prevent remote advertisements consuming
-/// local publication slots. Values always reside in the shared remote store.
+/// Maximum configured store path count for LAN publication.
+pub const MAX_LAN_SERVABLE_PATHS: usize = 150_000;
+
+#[derive(Clone, Copy)]
+struct LocalLimits {
+    providers: usize,
+    values: usize,
+}
+
+impl Default for LocalLimits {
+    fn default() -> Self {
+        Self {
+            providers: STORE_MAX_PROVIDED_KEYS,
+            values: STORE_MAX_RECORDS,
+        }
+    }
+}
+
+/// Independent budgets for provider advertisements and values keep remote
+/// traffic from consuming either half of a local publication.
 pub struct ReservedStore {
     local: PeerId,
     own: MemoryStore,
     remote: MemoryStore,
+    local_value_cap: usize,
+    // At most one expiry per admitted remote slot, even under refresh churn.
+    remote_expiries: BTreeSet<(Instant, Vec<u8>, PeerId)>,
+    remote_providers: HashMap<kad::RecordKey, HashMap<PeerId, kad::ProviderRecord>>,
 }
 impl ReservedStore {
-    fn new(local: PeerId) -> Self {
-        let mut config = content_store_config();
-
-        config.max_providers_per_key -= 1;
+    fn new(local: PeerId, limits: LocalLimits) -> Self {
         Self {
             local,
             own: MemoryStore::with_config(
                 local,
                 MemoryStoreConfig {
-                    max_provided_keys: STORE_MAX_PROVIDED_KEYS,
+                    max_provided_keys: limits.providers,
+                    max_records: limits.values,
                     max_providers_per_key: 1,
                     ..content_store_config()
                 },
             ),
-            remote: MemoryStore::with_config(local, config),
+            remote: MemoryStore::with_config(local, content_store_config()),
+            local_value_cap: limits.values,
+            remote_expiries: BTreeSet::new(),
+            remote_providers: HashMap::new(),
         }
     }
-    fn provider_store(&mut self, peer: &PeerId) -> &mut MemoryStore {
-        if *peer == self.local {
-            &mut self.own
-        } else {
-            &mut self.remote
+    fn remove_remote(&mut self, key: &kad::RecordKey, peer: &PeerId) {
+        let Some(group) = self.remote_providers.get_mut(key) else {
+            return;
+        };
+        if let Some(record) = group.remove(peer)
+            && let Some(until) = record.expires
+        {
+            self.remote_expiries.remove(&(until, key.to_vec(), *peer));
+        }
+        if group.is_empty() {
+            self.remote_providers.remove(key);
+        }
+    }
+
+    fn expire_remote(&mut self, now: Instant) {
+        while let Some((expiry, key, peer)) = self.remote_expiries.first()
+            && *expiry <= now
+        {
+            let key = kad::RecordKey::new(key);
+            let peer = *peer;
+            self.remove_remote(&key, &peer);
         }
     }
 }
 impl kad::store::RecordStore for ReservedStore {
-    type RecordsIter<'a> = <MemoryStore as kad::store::RecordStore>::RecordsIter<'a>;
+    type RecordsIter<'a> = std::iter::Chain<
+        <MemoryStore as kad::store::RecordStore>::RecordsIter<'a>,
+        <MemoryStore as kad::store::RecordStore>::RecordsIter<'a>,
+    >;
     type ProvidedIter<'a> = <MemoryStore as kad::store::RecordStore>::ProvidedIter<'a>;
     fn get(&self, key: &kad::RecordKey) -> Option<std::borrow::Cow<'_, kad::Record>> {
-        self.remote.get(key)
+        self.own.get(key).or_else(|| self.remote.get(key))
     }
     fn put(&mut self, r: kad::Record) -> kad::store::Result<()> {
+        // provider_value_key produces one BLAKE3 digest. MemoryStore caps
+        // only the value. Reject oversized keys before storage so the
+        // inbound handler also skips replication bookkeeping for this PUT.
+        if r.key.as_ref().len() > blake3::OUT_LEN {
+            return Err(kad::store::Error::ValueTooLarge);
+        }
+        // libp2p-kad 0.49 put_record sets the local publisher before
+        // storage. record_received discards network claims of that identity.
+        if r.publisher == Some(self.local) {
+            let key = r.key.clone();
+            if self.own.records().len() >= self.local_value_cap && self.own.get(&key).is_none() {
+                let now = Instant::now();
+                self.own.retain(|_, record| !record.is_expired(now));
+            }
+            self.own.put(r)?;
+            self.remote.remove(&key);
+            return Ok(());
+        }
+        // Never allow an older remote copy to shadow our publication or
+        // to resurface on local removal. A lapsed record releases the key.
+        if let Some(local) = self.own.get(&r.key) {
+            if !local.is_expired(Instant::now()) {
+                return Ok(());
+            }
+            self.own.remove(&r.key);
+        }
         self.remote.put(r)
     }
     fn remove(&mut self, key: &kad::RecordKey) {
-        self.remote.remove(key)
+        self.own.remove(key);
+        self.remote.remove(key);
     }
     fn records(&self) -> Self::RecordsIter<'_> {
-        self.remote.records()
+        self.own.records().chain(self.remote.records())
     }
-    fn add_provider(&mut self, r: kad::ProviderRecord) -> kad::store::Result<()> {
-        self.provider_store(&r.provider).add_provider(r)
+    fn add_provider(&mut self, mut r: kad::ProviderRecord) -> kad::store::Result<()> {
+        if r.provider == self.local {
+            return self.own.add_provider(r);
+        }
+        let now = Instant::now();
+        self.expire_remote(now);
+        // Only raw ContentKey bytes are valid index keys in this protocol.
+        if r.key.as_ref().len() > peer_fabric::CONTENT_KEY_LEN || r.is_expired(now) {
+            return Ok(());
+        }
+        if self.remote_providers.len() >= STORE_MAX_PROVIDED_KEYS
+            && !self.remote_providers.contains_key(&r.key)
+        {
+            return Err(kad::store::Error::MaxProvidedKeys);
+        }
+        let group = self.remote_providers.entry(r.key.clone()).or_default();
+        if group.len() >= STORE_MAX_PROVIDERS_PER_KEY - 1 && !group.contains_key(&r.provider) {
+            return Ok(());
+        }
+        if let Some(old) = group.get(&r.provider).and_then(|p| p.expires) {
+            self.remote_expiries
+                .remove(&(old, r.key.to_vec(), r.provider));
+        }
+        if let Some(expiry) = r.expires {
+            self.remote_expiries
+                .insert((expiry, r.key.to_vec(), r.provider));
+        }
+        r.addresses = kad::KadPeer::bounded_addresses(r.addresses);
+        group.insert(r.provider, r);
+        Ok(())
     }
     fn providers(&self, key: &kad::RecordKey) -> Vec<kad::ProviderRecord> {
         let mut records = self.own.providers(key);
-        records.extend(self.remote.providers(key));
+        if let Some(group) = self.remote_providers.get(key) {
+            records.extend(group.values().cloned());
+        }
         records
     }
     fn provided(&self) -> Self::ProvidedIter<'_> {
         self.own.provided()
     }
     fn remove_provider(&mut self, key: &kad::RecordKey, peer: &PeerId) {
-        self.provider_store(peer).remove_provider(key, peer)
+        if *peer == self.local {
+            self.own.remove_provider(key, peer)
+        } else {
+            self.remove_remote(key, peer)
+        }
     }
 }
 
@@ -3910,25 +4187,18 @@ impl kad::store::RecordStore for ReservedStore {
 //     always accepted - the store's check is `len >= max`, so the ceiling must exceed the
 //     largest legal record) yet ~32x BELOW the library's 65 KiB, so a peer cannot park 64 KiB
 //     of junk per key on us. This is the value that stops per-record amplification.
-//   * RECORD COUNT bounds total distinct value-store keys we hold. 4096 (vs the 1024 default,
-//     raised for real-network headroom) * the 2 KiB value ceiling bounds the worst-case
-//     VALUE-PAYLOAD bytes at ~8 MiB (4096 * 2 KiB). This is a bound on the record VALUES only:
-//     it EXCLUDES the record keys, the store's index maps, the separate provider+address
-//     records (see PROVIDERS-PER-KEY / PROVIDED KEYS below), and per-entry allocator overhead,
-//     so TOTAL store memory is larger than 8 MiB by those addends. Every one of those addends
-//     is ALSO independently bounded (see below), so total store memory stays hard-bounded -
-//     just not AT 8 MiB. Do not read ~8 MiB as the whole-store figure; it is the value-payload
-//     component, the most DIRECTLY attacker-controllable one (a peer sets the value bytes
-//     directly), NOT necessarily the largest component - the provider/address store's byte size
-//     is not quantified here (see the AMPLIFICATION note), so no ordering between them is claimed.
+//   * RECORD COUNT bounds remote storage at 4096 values (8 MiB of payloads).
+//     Local storage has the same baseline plus the configured LAN path budget
+//     up to 150000, giving at most 154096 local values. Only the local
+//     publisher can use those slots. Keys, maps and provider records are extra.
 //   * PROVIDERS-PER-KEY is the DIRECT sybil-flood cap libp2p itself documents ("if the
 //     providers list is full, we ignore the new provider ... can mitigate Sybil attacks"). We
 //     pin it EXPLICITLY at the kad replication factor 20 (k) so the anti-sybil intent is a
 //     decision, not an inherited default. Note this caps providers ONE node stores per key;
 //     the consumer-side fan-out cap (`find_providers`, `DiscoveryBudget.max_peers`) bounds how
 //     many of the aggregated providers a lookup then chases.
-//   * PROVIDED KEYS bounds how many keys WE announce as a provider (our own store paths),
-//     kept at 1024 explicitly.
+//   * PROVIDED KEYS bounds the remote index at 1024 distinct keys.
+//     The local index reserves 1024 keys plus the LAN path budget.
 //
 // All values are integers (no-float rule).
 //
@@ -3944,10 +4214,11 @@ impl kad::store::RecordStore for ReservedStore {
 //     answer, and Nix re-verifies every fetched byte regardless. The cap's job is only to
 //     stop a poisoning FLOOD from costing unbounded memory.
 //   * AMPLIFICATION (junk parked to inflate our memory/serve cost). `STORE_MAX_VALUE_BYTES`
-//     (per record) and `STORE_MAX_RECORDS` (count) hard-bound the value-PAYLOAD memory (~8 MiB
-//     worst case - values ONLY). The provider/address store is a SEPARATE structure bounded by
-//     its OWN caps: at most `STORE_MAX_PROVIDERS_PER_KEY` * `STORE_MAX_PROVIDED_KEYS`
-//     (20 * 1024 = 20480) provider records, each itself size-limited by libp2p's internal
+//     and `STORE_MAX_RECORDS` bound remote value payloads at 8 MiB. Each
+//     value key adds at most 32 bytes (128 KiB across 4096 remote records,
+//     excluding map and allocation overhead). Remote
+//     provider advertisements consume at most 19 slots per key across 1024
+//     keys, each itself size-limited by libp2p's internal
 //     per-record address-list cap. That bounds its record COUNT; we do NOT quantify its BYTE
 //     size here (a provider record's bytes derive from libp2p's address cap, not one of OUR
 //     frozen value caps) and make NO claim it is "smaller" than the value payload - only that it
@@ -3974,13 +4245,8 @@ impl kad::store::RecordStore for ReservedStore {
 // "sybil/eclipse solved"; read it as "the resource cost of attempting them is bounded, and
 // integrity never depends on these bounds".
 
-/// Max distinct value-store records this node holds for OTHER peers' keys (it is k-closest
-/// to). 4096, vs the library default 1024: real-network headroom, still hard-bounded. With
-/// [`STORE_MAX_VALUE_BYTES`] this caps the worst-case VALUE-PAYLOAD memory at ~8 MiB (4096 * 2
-/// KiB) - the record values ONLY. Keys, index maps and the provider/address store are separate
-/// structures, each independently bounded by its own cap (the provider store by
-/// [`STORE_MAX_PROVIDERS_PER_KEY`] * [`STORE_MAX_PROVIDED_KEYS`] records); total store memory is
-/// larger than 8 MiB but still hard-bounded, and no per-structure byte figure is claimed here.
+/// Maximum remote value count and baseline local value count.
+/// Local publication can reserve additional slots for LAN paths.
 pub const STORE_MAX_RECORDS: usize = 4096;
 
 /// Hard per-value byte ceiling for the kad value store. 2 KiB (`2 * 1024`): strictly ABOVE
@@ -3994,8 +4260,7 @@ pub const STORE_MAX_VALUE_BYTES: usize = 2 * 1024;
 /// with fake provider records"); we pin it EXPLICITLY so the anti-sybil bound is a decision.
 pub const STORE_MAX_PROVIDERS_PER_KEY: usize = 20;
 
-/// Max keys for which THIS node is itself a provider (our own announced store paths). Kept at
-/// the library default 1024, set explicitly.
+/// Maximum remote index keys and baseline local publication slots.
 pub const STORE_MAX_PROVIDED_KEYS: usize = 1024;
 
 /// The EXPLICIT kad [`MemoryStoreConfig`] for a shipped node (TASK-154 AC#1): every cap is
@@ -4024,6 +4289,9 @@ const _: () = assert!(
 
 /// Configuration for one libp2p node.
 pub struct NodeConfig {
+    local_limits: LocalLimits,
+    #[cfg(test)]
+    admission_probe: Option<fn(&mut Behaviour)>,
     /// The 32-byte ed25519 secret that IS this node's identity and record-signing key.
     pub identity_seed: [u8; 32],
     /// The kad/identify protocol suffix scope (in-process tests isolate networks by
@@ -4114,10 +4382,24 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
+    /// Size only this node's publication slots. Keep baseline headroom for
+    /// static seeds and for withdrawals retained after alias eviction.
+    pub fn with_lan_publication_budget(mut self, paths: usize) -> Self {
+        let paths = paths.min(MAX_LAN_SERVABLE_PATHS);
+        self.local_limits = LocalLimits {
+            providers: STORE_MAX_PROVIDED_KEYS + paths,
+            values: STORE_MAX_RECORDS + paths,
+        };
+        self
+    }
+
     /// A config for `seed` on the default network scope with the default
     /// [`DEFAULT_KAD_QUERY_TIMEOUT`].
     pub fn new(identity_seed: [u8; 32]) -> Self {
         NodeConfig {
+            local_limits: LocalLimits::default(),
+            #[cfg(test)]
+            admission_probe: None,
             identity_seed,
             network_scope: "v1".to_string(),
             kad_query_timeout: DEFAULT_KAD_QUERY_TIMEOUT,
@@ -4315,11 +4597,12 @@ fn build_kad_behaviour(
     kad_protocol: StreamProtocol,
     kad_query_timeout: Duration,
     kad_server: bool,
+    limits: LocalLimits,
 ) -> kad::Behaviour<ReservedStore> {
     // EXPLICIT storage caps for a shipped home node (TASK-154 AC#1), never the library
     // defaults - a poisoning/amplification/sybil flood against the store costs only bounded
     // memory. See `content_store_config`.
-    let store = ReservedStore::new(peer_id);
+    let store = ReservedStore::new(peer_id, limits);
     let mut kad_config = kad::Config::new(kad_protocol);
     // Configurable per-query deadline (TASK-210). Was a hardcoded 10s, which TASK-209's RTT
     // sweep showed covers only up to ~250ms one-way and silently DeadlineExceeds GEO-satellite
@@ -4431,6 +4714,7 @@ impl Node {
         let kad_query_timeout = config.kad_query_timeout;
         // TASK-120 fix A: the kad server/client mode derives from the participation profile.
         let kad_server = config.kad_server;
+        let local_limits = config.local_limits;
         // The relay-server opt-out (TASK-208). `bool` is `Copy`; capture it before the
         // behaviour closure so it can decide whether to install the relay SERVER behaviour.
         let relay_server_enabled = config.relay_server_enabled;
@@ -4498,8 +4782,13 @@ impl Node {
                     // and the configurable query timeout (TASK-210). The AC#3 SEMANTIC guard test
                     // asserts `.protocol_names()` on exactly this construction, so a swap to the
                     // default `kad::Behaviour::new` (the PUBLIC IPFS DHT preset) bites (TASK-154 F2).
-                    let kad =
-                        build_kad_behaviour(peer_id, kad_protocol, kad_query_timeout, kad_server);
+                    let kad = build_kad_behaviour(
+                        peer_id,
+                        kad_protocol,
+                        kad_query_timeout,
+                        kad_server,
+                        local_limits,
+                    );
                     // TASK-280 #4 (codex fix-review BLOCKER): the identify RECEIVE-gate below only
                     // suppresses the app's explicit `kad.add_address`, but libp2p-identify 0.47
                     // INTERNALLY caches every advertised listen address (default cache 100) and emits
@@ -4568,6 +4857,7 @@ impl Node {
                         })
                         .into();
                     Ok(Behaviour {
+                        admission: crate::admission::Admission::default(),
                         kad,
                         identify,
                         stream,
@@ -4590,6 +4880,15 @@ impl Node {
             .map_err(|e| NodeError::Build(e.to_string()))?
             .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
             .build();
+
+        // Drive admission on the actual composed behaviour without opening
+        // sockets or racing the worker. Never run this synthetic swarm.
+        #[cfg(test)]
+        if let Some(probe) = config.admission_probe {
+            let mut swarm = swarm;
+            probe(swarm.behaviour_mut());
+            return Err(NodeError::Build("admission probe finished".into()));
+        }
 
         // TASK-154 F2 (AC#3) — PRODUCTION-PATH fail-fast public-DHT isolation invariant.
         // Assert the kad behaviour THIS node will actually run (`swarm.behaviour().kad`, the
@@ -4653,6 +4952,7 @@ impl Node {
 
         Ok(Node {
             handle: SwarmHandle {
+                local_value_cap: local_limits.values,
                 tx,
                 cancels: cancel_tx,
                 exact_dial_cancels: exact_dial_cancel_tx,
@@ -4685,6 +4985,404 @@ mod tests {
     use proc_supervisor::TaskSupervisor;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    fn probe_inbound<const ESTABLISH: bool, const SAME_PEER: bool>(behaviour: &mut Behaviour) {
+        use libp2p::swarm::{FromSwarm, NetworkBehaviour, behaviour::ConnectionEstablished};
+        let local: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let repeated = PeerId::random();
+        let mut handlers = Vec::new();
+        let upper = if SAME_PEER { 16 } else { 256 };
+        for i in 0..=upper {
+            let id = ConnectionId::new_unchecked(i + 1);
+            let remote: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", 5000 + i).parse().unwrap();
+            if behaviour
+                .handle_pending_inbound_connection(id, &local, &remote)
+                .is_err()
+            {
+                assert!(i > 0 && !ESTABLISH, "unexpected pending rejection at {i}");
+                return;
+            }
+            if !ESTABLISH {
+                continue;
+            }
+            let peer = if SAME_PEER {
+                repeated
+            } else {
+                PeerId::random()
+            };
+            let Ok(handler) =
+                behaviour.handle_established_inbound_connection(id, peer, &local, &remote)
+            else {
+                assert!(i > 0, "first legitimate peer refused");
+                return;
+            };
+            handlers.push(handler);
+            let endpoint = ConnectedPoint::Listener {
+                local_addr: local.clone(),
+                send_back_addr: remote,
+            };
+            behaviour.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+                peer_id: peer,
+                connection_id: id,
+                endpoint: &endpoint,
+                failed_addresses: &[],
+                other_established: if SAME_PEER { i } else { 0 },
+            }));
+        }
+        panic!(
+            "no rejection after {upper} inbound connections (established={ESTABLISH}, same peer={SAME_PEER})"
+        );
+    }
+
+    fn check_admission(probe: fn(&mut Behaviour)) {
+        check_configured_admission(NodeConfig::new([221; 32]).with_lan_confinement(true), probe);
+    }
+
+    fn check_configured_admission(mut config: NodeConfig, probe: fn(&mut Behaviour)) {
+        config.admission_probe = Some(probe);
+        assert!(
+            matches!(Node::start(config), Err(NodeError::Build(reason)) if reason == "admission probe finished")
+        );
+    }
+
+    #[tokio::test]
+    async fn security_sec27_pending_handshakes_are_bounded() {
+        check_admission(probe_inbound::<false, false>);
+    }
+
+    #[tokio::test]
+    async fn security_sec27_established_connections_are_bounded() {
+        check_admission(probe_inbound::<true, false>);
+    }
+
+    #[tokio::test]
+    async fn security_sec27_repeated_peer_connections_are_bounded() {
+        check_admission(probe_inbound::<true, true>);
+    }
+
+    #[tokio::test]
+    async fn perf31_sole_certified_holder_outside_first_page_prevents_false_absence() {
+        use crate::holdings::{
+            HoldingsMessage, HoldingsSet, holdings_certificate_message, store_fingerprint,
+        };
+        use crate::metadata::LAN_METADATA_FANOUT;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let node = Node::start(
+            NodeConfig::new([230; 32])
+                .with_lan_confinement(true)
+                .with_relay_server(false),
+        )
+        .unwrap();
+        let handle = &node.handle;
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let mut peers: Vec<_> = (0..=LAN_METADATA_FANOUT)
+            .map(|_| PeerId::random())
+            .collect();
+        peers.sort_unstable();
+        let holder = *peers.last().unwrap();
+        let signer = SigningKey::from_bytes(&[21; 32]);
+        let key = signer.verifying_key().to_bytes();
+        let mut proof = [0; 96];
+        proof[..32].copy_from_slice(&key);
+        proof[32..].copy_from_slice(
+            &signer
+                .sign(&holdings_certificate_message(holder))
+                .to_bytes(),
+        );
+        // Seed the same LAN connection registry read by the swarm command,
+        // avoiding nine real sockets and any discovery timing dependency.
+        for (i, peer) in peers.into_iter().enumerate() {
+            handle
+                .metadata_lan_conns
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .entry(peer)
+                .or_default()
+                .insert(ConnectionId::new_unchecked(i + 1));
+            let items = if peer == holder {
+                vec![store_fingerprint(hash)]
+            } else {
+                vec![]
+            };
+            let message = HoldingsMessage::Full {
+                generation: 1,
+                store_quiet: true,
+                store: HoldingsSet::Exact(items.clone()),
+                custom: HoldingsSet::Exact(items),
+                nar: HoldingsSet::Exact(vec![]),
+            };
+            let ack = if peer == holder {
+                handle
+                    .lan_holdings()
+                    .apply_certified(peer, message, &proof, &[key])
+            } else {
+                handle.lan_holdings().apply(peer, message)
+            };
+            assert_eq!(ack, 1);
+        }
+        assert!(handle.lan_holdings().known_custom_store(hash));
+        let (holders, skipped) = handle.lan_metadata_candidates_for(hash).await;
+        assert!(holders.len() + skipped.len() <= LAN_METADATA_FANOUT);
+        assert!(
+            skipped
+                .iter()
+                .all(|peer| handle.lan_holdings().store_quiet(peer) == Some(true))
+        );
+        assert_eq!(
+            holders,
+            [holder],
+            "a partial page of quiet peers cannot prove absence"
+        );
+        handle.back_off_metadata_peer(handle.liveness().watch_metadata(holder));
+        assert!(handle.lan_metadata_candidates_for(hash).await.0.is_empty());
+        assert!(handle.lan_holdings().known_custom_store(hash));
+        handle.clear_metadata_backoff(holder);
+        assert_eq!(handle.lan_metadata_candidates_for(hash).await.0, [holder]);
+    }
+
+    #[tokio::test]
+    async fn security_sec26_metadata_backoff_prunes_disconnected_identities() {
+        let node = Node::start(
+            NodeConfig::new([231; 32])
+                .with_lan_confinement(true)
+                .with_relay_server(false),
+        )
+        .unwrap();
+        let handle = &node.handle;
+        for _ in 0..1536 {
+            handle.back_off_metadata_peer(handle.liveness().watch_metadata(PeerId::random()));
+        }
+        assert_eq!(handle.metadata_backoff.lock().unwrap().len(), 1024);
+        // Expire the whole previous generation without sleeping for 30 seconds.
+        for deadline in handle.metadata_backoff.lock().unwrap().values_mut() {
+            *deadline = std::time::Instant::now() - Duration::from_secs(1);
+        }
+        let recent = PeerId::random();
+        handle.back_off_metadata_peer(handle.liveness().watch_metadata(recent));
+        assert!(!handle.metadata_peer_backed_off(PeerId::random()));
+        assert!(handle.metadata_peer_backed_off(recent));
+        assert_eq!(
+            handle.metadata_backoff.lock().unwrap().len(),
+            1,
+            "disconnected peers must not need to return for their backoff to expire"
+        );
+    }
+
+    fn discovered_address(port: u16) -> Multiaddr {
+        format!("/ip4/192.168.1.2/tcp/{port}").parse().unwrap()
+    }
+
+    #[test]
+    fn perf44_mixed_mdns_targets_keep_ptr_order_and_longest_expiration() {
+        let peers = [
+            (PeerId::random(), discovered_address(9000)),
+            (PeerId::random(), discovered_address(9001)),
+        ];
+        let events = mdns::tokio::Behaviour::mixed_ptr_response(peers.clone());
+        let [a, b] = peers.map(|(id, addr)| addr.with_p2p(id).unwrap());
+        assert_eq!(
+            events,
+            [(a, Duration::from_secs(90)), (b, Duration::from_secs(20))]
+        );
+    }
+
+    #[test]
+    fn sec70_mdns_multicast_replies_share_a_burst_limit() {
+        let [ordinary, flood, recovered] = mdns::tokio::Behaviour::query_burst_replies();
+        assert_eq!(ordinary, 4);
+        assert!(
+            ordinary + flood <= 32,
+            "{flood} multicast replies to 512 questions"
+        );
+        assert_eq!(recovered, 4);
+    }
+
+    #[test]
+    fn perf44_distinct_mdns_targets_share_one_scan_of_additionals() {
+        // DNS compression lets distinct PTR names share a long common suffix.
+        // Each additional is a small TXT record naming the first target.
+        const TXT: u16 = 110;
+        for targets in [1u16, 8, 96] {
+            let mut wire = vec![0, 0, 0x84, 0, 0, 0];
+            wire.extend(targets.to_be_bytes());
+            wire.extend([0, 0]);
+            wire.extend(TXT.to_be_bytes());
+            let mut first = 0u16;
+            for i in 0..targets {
+                if i == 0 {
+                    wire.extend(b"\x04_p2p\x04_udp\x05local\0");
+                } else {
+                    wire.extend([0xc0, 12]); // service name
+                }
+                wire.extend([0, 12, 0, 1, 0, 0, 0, 60]); // PTR IN TTL 60
+                let len: u16 = if i == 0 { 3 + 4 * 61 + 1 } else { 5 };
+                wire.extend(len.to_be_bytes());
+                if i == 0 {
+                    first = 0xc000 | u16::try_from(wire.len()).unwrap();
+                }
+                wire.push(2);
+                wire.extend(format!("{i:02x}").bytes());
+                if i == 0 {
+                    for _ in 0..4 {
+                        wire.push(60);
+                        wire.extend([b'a'; 60]);
+                    }
+                    wire.push(0);
+                } else {
+                    wire.extend((first + 3).to_be_bytes()); // skip the unique prefix
+                }
+            }
+            for _ in 0..TXT {
+                wire.extend(first.to_be_bytes());
+                wire.extend([0, 16, 0, 1, 0, 0, 0, 60, 0, 2, 1, b'x']);
+            }
+            assert!(wire.len() <= 4096);
+            assert_eq!(
+                mdns::tokio::Behaviour::additional_visits(&wire),
+                usize::from(TXT),
+                "{targets} distinct targets"
+            );
+        }
+    }
+
+    #[test]
+    fn perf40_repeated_mdns_ptrs_do_not_multiply_txt_discoveries() {
+        let peer = PeerId::random();
+        let addresses: Vec<_> = (9000..9008).map(discovered_address).collect();
+        for copies in [1, 2, 8, 32] {
+            let mut ttls = vec![10; copies];
+            ttls[copies / 2] = 90;
+            let events = mdns::tokio::Behaviour::repeated_ptr_response(peer, &addresses, &ttls);
+            assert_eq!(events.len(), addresses.len(), "{copies} PTR answers");
+            for addr in &addresses {
+                let expected = addr.clone().with_p2p(peer).unwrap();
+                assert!(events.contains(&(expected, Duration::from_secs(90))));
+            }
+        }
+    }
+
+    /// The records are injected at the decoded mDNS interface boundary, before
+    /// the swarm emits Discovered and the application's admission window starts.
+    #[tokio::test]
+    async fn security_sec34_mdns_caps_retained_discoveries() {
+        let mut mdns = mdns::tokio::Behaviour::new(Default::default(), PeerId::random()).unwrap();
+        let expiry = std::time::Instant::now() + Duration::from_secs(300);
+        let first = PeerId::random();
+        for port in 1..=64 {
+            mdns.inject_discovery(first, discovered_address(port), expiry);
+        }
+        let retained = mdns.discovered_nodes().count();
+        for port in 1..=1100 {
+            mdns.inject_discovery(PeerId::random(), discovered_address(port), expiry);
+        }
+        let total = mdns.discovered_nodes().count();
+        assert!(
+            (1..=16).contains(&retained) && total > retained && total <= 1024,
+            "first peer retained {retained} addresses, total retained {total}"
+        );
+        mdns.expire_discoveries_at(expiry);
+        assert_eq!(mdns.discovered_nodes().count(), 0);
+        mdns.inject_discovery(
+            first,
+            discovered_address(4020),
+            expiry + Duration::from_secs(30),
+        );
+        assert_eq!(mdns.discovered_nodes().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn security_sec34_live_timer_releases_expired_addresses() {
+        use libp2p::swarm::{NetworkBehaviour, ToSwarm};
+        let mut mdns = mdns::tokio::Behaviour::new(Default::default(), PeerId::random()).unwrap();
+        let peer = PeerId::random();
+        let address = discovered_address(3);
+        let expires = std::time::Instant::now() + Duration::from_millis(100);
+        mdns.inject_discovery(peer, address.clone(), expires);
+        // Drive the actual timer through Ready, including unrelated interface
+        // notifications that may precede the expiry event.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = std::future::poll_fn(|cx| NetworkBehaviour::poll(&mut mdns, cx)).await;
+                if let ToSwarm::GenerateEvent(mdns::Event::Expired(entries)) = event
+                    && entries
+                        .iter()
+                        .any(|(id, addr)| *id == peer && addr == &address)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("mDNS must expire the retained address");
+        assert!(!mdns.discovered_nodes().any(|id| id == &peer));
+    }
+
+    #[tokio::test]
+    async fn security_sec34_mdns_caps_remote_ttl_even_on_refresh() {
+        let mut mdns = mdns::tokio::Behaviour::new(Default::default(), PeerId::random()).unwrap();
+        let now = std::time::Instant::now();
+        let peer = PeerId::random();
+        mdns.inject_discovery(peer, discovered_address(1), now + Duration::from_secs(20));
+        mdns.inject_discovery(
+            peer,
+            discovered_address(1),
+            now + Duration::from_secs(u64::from(u32::MAX)),
+        );
+        assert_eq!(mdns.discovered_nodes().count(), 1);
+        let lifetime = mdns.latest_expiry().unwrap().duration_since(now);
+        assert!(
+            lifetime > Duration::from_secs(20)
+                && lifetime <= now.elapsed() + Duration::from_secs(600),
+            "untrusted TTL extended retention to {lifetime:?}"
+        );
+    }
+
+    /// Rotating addresses over many small updates must not accumulate
+    /// indefinitely under a single identity, even across discovery sources.
+    #[tokio::test]
+    async fn security_sec35_kad_bounds_addresses_across_peer_updates() {
+        let mut kad = build_kad_behaviour(
+            PeerId::random(),
+            StreamProtocol::new("/test/kad"),
+            Duration::from_secs(10),
+            true,
+            LocalLimits::default(),
+        );
+        let peer = PeerId::random();
+        let other = PeerId::random();
+        let mut admission = MdnsAdmission::new(4, Duration::from_secs(30), Instant::now());
+        for port in 1..=128 {
+            if port % 2 == 0 {
+                for addr in
+                    identify_admitted_addresses(true, "scope", "scope", [discovered_address(port)])
+                {
+                    add_discovered_address(&mut kad, &peer, addr);
+                }
+            } else {
+                assert!(admission.admit(peer, Instant::now()));
+                add_discovered_address(&mut kad, &peer, discovered_address(port));
+            }
+        }
+        add_discovered_address(&mut kad, &other, discovered_address(4001));
+        let mut counts = HashMap::new();
+        for bucket in kad.kbuckets() {
+            for entry in bucket.iter() {
+                if *entry.node.key.preimage() == peer {
+                    let newest = discovered_address(128).with_p2p(peer).unwrap();
+                    assert!(entry.node.value.iter().any(|addr| addr == &newest));
+                }
+                counts.insert(*entry.node.key.preimage(), entry.node.value.iter().count());
+            }
+        }
+        assert_eq!(counts.get(&other), Some(&1));
+        assert!(
+            (1..=16).contains(&counts[&peer]),
+            "retained addresses: {counts:?}"
+        );
+    }
 
     /// TASK-257 F-1: the mDNS admission gate bounds how many DISTINCT LAN peers we act on per
     /// window, so an unauthenticated flood cannot make us dial/admit an unbounded set. BITE: emit
@@ -5232,6 +5930,7 @@ mod tests {
             StreamProtocol::new("/test/kad"),
             Duration::from_secs(5),
             true,
+            LocalLimits::default(),
         );
         let remote = PeerId::random();
         // Exercise the configured store boundary used by unfiltered ADD_PROVIDER.
@@ -5244,6 +5943,273 @@ mod tests {
         }
         kad.start_providing(kad::RecordKey::new(&[0x75; 32]))
             .expect("one remote identity exhausted local publication");
+    }
+
+    #[test]
+    fn security_sec48_provider_store_bounds_address_capacity() {
+        use libp2p::kad::store::RecordStore;
+        let mut store = ReservedStore::new(PeerId::random(), LocalLimits::default());
+        let key = kad::RecordKey::new(&[5; 32]);
+        let peer = PeerId::random();
+        let addr: Multiaddr = "/ip4/192.0.2.1/tcp/9000".parse().unwrap();
+        store
+            .add_provider(kad::ProviderRecord::new(
+                key.clone(),
+                peer,
+                vec![addr.clone(); 5000],
+            ))
+            .unwrap();
+        let saved = &store.remote_providers[&key][&peer].addresses;
+        assert!(saved.capacity() <= 8);
+        assert_eq!(saved, &[addr]);
+    }
+
+    #[test]
+    fn security_sec08_expired_unqueried_providers_release_remote_capacity() {
+        use libp2p::kad::store::RecordStore;
+        let mut store = ReservedStore::new(PeerId::random(), LocalLimits::default());
+        let peer = PeerId::random();
+        let record = |i: usize, expires| {
+            let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
+            let mut r = kad::ProviderRecord::new(key, peer, Vec::new());
+            r.expires = Some(expires);
+            r
+        };
+        let now = Instant::now();
+        let later = now + Duration::from_secs(3600);
+        let live = record(0, later);
+        store.add_provider(live.clone()).unwrap();
+        for i in 1..STORE_MAX_PROVIDED_KEYS {
+            store.add_provider(record(i, now)).unwrap();
+        }
+        // No lookup for any of the expired keys. A fresh, unrelated key
+        // must still fit and the live record must survive the reclamation.
+        let fresh = record(STORE_MAX_PROVIDED_KEYS, later);
+        store
+            .add_provider(fresh.clone())
+            .expect("expired remote keys exhausted provider capacity");
+        assert_eq!(store.providers(&fresh.key), vec![fresh]);
+        assert_eq!(store.providers(&live.key), vec![live]);
+    }
+
+    #[test]
+    fn security_sec08_provider_refresh_replaces_expiry_and_only_expired_keys_are_reclaimed() {
+        use libp2p::kad::store::RecordStore;
+        let mut store = ReservedStore::new(PeerId::random(), LocalLimits::default());
+        let peer = PeerId::random();
+        let now = Instant::now();
+        let mut r = kad::ProviderRecord::new(kad::RecordKey::new(&[1; 32]), peer, Vec::new());
+        for seconds in 60..160 {
+            r.expires = Some(now + Duration::from_secs(seconds));
+            store.add_provider(r.clone()).unwrap();
+            assert_eq!(store.remote_expiries.len(), 1);
+        }
+        store.expire_remote(now + Duration::from_secs(120));
+        assert_eq!(store.providers(&r.key).len(), 1);
+        store.expire_remote(now + Duration::from_secs(160));
+        assert!(store.providers(&r.key).is_empty());
+        assert!(store.remote_expiries.is_empty());
+    }
+
+    #[test]
+    fn perf16_lan_reservations_cannot_grow_remote_budgets() {
+        use libp2p::kad::store::RecordStore;
+        let limits = NodeConfig::new([221; 32])
+            .with_lan_publication_budget(usize::MAX)
+            .local_limits;
+        assert_eq!(limits.values, STORE_MAX_RECORDS + MAX_LAN_SERVABLE_PATHS);
+        assert_eq!(
+            limits.providers,
+            STORE_MAX_PROVIDED_KEYS + MAX_LAN_SERVABLE_PATHS
+        );
+        let mut store = ReservedStore::new(PeerId::random(), limits);
+        let peer = PeerId::random();
+        for n in 0..=STORE_MAX_PROVIDED_KEYS {
+            let key = kad::RecordKey::new(blake3::hash(&n.to_le_bytes()).as_bytes());
+            let record = kad::ProviderRecord::new(key, peer, Vec::new());
+            assert_eq!(
+                store.add_provider(record).is_ok(),
+                n < STORE_MAX_PROVIDED_KEYS
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn perf16_lan_provider_capacity_matches_large_path_budget() {
+        use libp2p::kad::store::RecordStore;
+        check_configured_admission(
+            NodeConfig::new([221; 32])
+                .with_lan_confinement(true)
+                .with_lan_publication_budget(4097),
+            |behaviour| {
+                for i in 0..4097usize {
+                    let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
+                    let query = behaviour.kad.start_providing(key).unwrap_or_else(|e| {
+                        panic!("LAN provider index full at path {}: {e}", i + 1)
+                    });
+                    behaviour.kad.query_mut(&query).unwrap().finish();
+                }
+                assert_eq!(behaviour.kad.store_mut().provided().count(), 4097);
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn perf16_lan_value_capacity_matches_large_path_budget() {
+        use libp2p::kad::store::RecordStore;
+        check_configured_admission(
+            NodeConfig::new([221; 32]).with_lan_publication_budget(4097),
+            |behaviour| {
+                let store = behaviour.kad.store_mut();
+                for i in 0..4097usize {
+                    let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
+                    let mut value = kad::Record::new(key, vec![1]);
+                    value.publisher = Some(store.local);
+                    store
+                        .put(value)
+                        .unwrap_or_else(|e| panic!("LAN local values full at path {}: {e}", i + 1));
+                }
+                assert_eq!(store.records().count(), 4097);
+            },
+        );
+    }
+
+    #[test]
+    fn security_sec52_remote_put_bounds_record_keys_before_storage_and_replication() {
+        use libp2p::kad::store::RecordStore;
+        let remote = PeerId::random();
+        let mut kad = build_kad_behaviour(
+            PeerId::random(),
+            StreamProtocol::new("/test/kad"),
+            Duration::from_secs(5),
+            true,
+            LocalLimits::default(),
+        );
+        // PUT_VALUE decodes the nested record key even if the outer key
+        // is omitted. A single 15 KiB key fits in the 16 KiB wire frame.
+        for size in [15 * 1024, peer_fabric::CONTENT_KEY_LEN + 1] {
+            let key = kad::RecordKey::from(vec![9; size]);
+            kad.inject_remote_value(remote, kad::Record::new(key.clone(), vec![1]));
+            assert!(
+                kad.store_mut().get(&key).is_none(),
+                "remote PUT retained a {size}-byte key with a one-byte value"
+            );
+            assert_eq!(kad.replication_skip_usage(), (0, 0));
+        }
+        assert_eq!(kad.store_mut().records().count(), 0);
+        assert!(kad.run_replication_for_test().is_none());
+        let content = peer_fabric::ContentKey::from_bytes([7; 32]);
+        let valid = crate::keys::provider_value_key(&content, &remote);
+        kad.inject_remote_value(remote, kad::Record::new(valid.clone(), vec![1]));
+        assert_eq!(kad.store_mut().get(&valid).unwrap().value, vec![1]);
+        assert_eq!(kad.replication_skip_usage(), (1, 32));
+    }
+
+    #[test]
+    fn security_sec52_remote_provider_index_also_rejects_long_keys() {
+        use libp2p::kad::store::RecordStore;
+        let remote = PeerId::random();
+        let mut store = ReservedStore::new(PeerId::random(), LocalLimits::default());
+        let content = peer_fabric::ContentKey::from_bytes([7; 32]);
+        let valid = crate::keys::provider_index_key(&content);
+        for size in [peer_fabric::CONTENT_KEY_LEN + 1, 15 * 1024] {
+            let key = kad::RecordKey::from(vec![9; size]);
+            let _ = store.add_provider(kad::ProviderRecord::new(key.clone(), remote, Vec::new()));
+            assert!(store.providers(&key).is_empty());
+        }
+        store
+            .add_provider(kad::ProviderRecord::new(valid.clone(), remote, Vec::new()))
+            .unwrap();
+        assert_eq!(store.providers(&valid).len(), 1);
+        assert_eq!(store.remote_providers.len(), 1);
+    }
+
+    #[test]
+    fn security_sec08_remote_value_flood_leaves_local_publish_and_withdraw_capacity() {
+        use libp2p::kad::store::{Error, RecordStore};
+        let local = PeerId::random();
+        let remote = PeerId::random();
+        let mut kad = build_kad_behaviour(
+            local,
+            StreamProtocol::new("/test/kad"),
+            Duration::from_secs(5),
+            true,
+            LocalLimits::default(),
+        );
+        let incoming = |n: usize| {
+            let key = kad::RecordKey::new(blake3::hash(&n.to_le_bytes()).as_bytes());
+            let mut record = kad::Record::new(key, vec![0]);
+            record.publisher = Some(remote);
+            record
+        };
+        for n in 0..STORE_MAX_RECORDS {
+            kad.store_mut().put(incoming(n)).unwrap();
+        }
+        assert!(matches!(
+            kad.store_mut().put(incoming(STORE_MAX_RECORDS)),
+            Err(Error::MaxRecords)
+        ));
+        let key = kad::RecordKey::new(&[0x76; 32]);
+        // The announcer publishes a positive value, then replaces it with
+        // a tombstone under the same composite key on withdrawal.
+        for value in [b"provide".to_vec(), b"withdraw".to_vec()] {
+            kad.put_record(
+                kad::Record::new(key.clone(), value.clone()),
+                kad::Quorum::One,
+            )
+            .expect("remote values exhausted local publication");
+            let store = kad.store_mut();
+            let saved = store.get(&key).unwrap();
+            assert_eq!(saved.publisher, Some(local));
+            assert_eq!(saved.value, value);
+            assert_eq!(store.records().count(), STORE_MAX_RECORDS + 1);
+        }
+    }
+
+    #[test]
+    fn security_sec08_remote_put_cannot_replace_a_local_value() {
+        use libp2p::kad::store::RecordStore;
+        let local = PeerId::random();
+        let mut kad = build_kad_behaviour(
+            local,
+            StreamProtocol::new("/test/kad"),
+            Duration::from_secs(5),
+            true,
+            LocalLimits::default(),
+        );
+        let key = kad::RecordKey::new(&[0x77; 32]);
+        kad.put_record(kad::Record::new(key.clone(), vec![1]), kad::Quorum::One)
+            .unwrap();
+        let mut incoming = kad::Record::new(key.clone(), vec![0]);
+        incoming.publisher = Some(PeerId::random());
+        let store = kad.store_mut();
+        let _ = store.put(incoming);
+        let saved = store.get(&key).unwrap();
+        assert_eq!(saved.publisher, Some(local));
+        assert_eq!(saved.value, vec![1]);
+        assert_eq!(store.records().filter(|r| r.key == key).count(), 1);
+    }
+
+    #[test]
+    fn security_sec08_local_replacement_and_expiry_keep_one_visible_value() {
+        use libp2p::kad::store::RecordStore;
+        let local = PeerId::random();
+        let mut store = ReservedStore::new(local, LocalLimits::default());
+        let key = kad::RecordKey::new(&[0x78; 32]);
+        let remote = kad::Record::new(key.clone(), vec![1]);
+        store.put(remote.clone()).unwrap();
+        let mut own = kad::Record::new(key.clone(), vec![2]);
+        own.publisher = Some(local);
+        store.put(own.clone()).unwrap();
+        assert_eq!(store.records().count(), 1);
+        assert_eq!(store.get(&key).unwrap().value, vec![2]);
+        store.remove(&key);
+        assert!(store.get(&key).is_none());
+        own.expires = Some(Instant::now());
+        store.put(own).unwrap();
+        store.put(remote.clone()).unwrap();
+        assert_eq!(store.records().count(), 1);
+        assert_eq!(*store.get(&key).unwrap(), remote);
     }
 
     #[test]
@@ -5284,7 +6250,13 @@ mod tests {
         // actually advertises — not what the source says it advertises.
         let kad_protocol = StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/kad/1.0.0"))
             .expect("the scoped kad protocol name is valid");
-        let kad = build_kad_behaviour(peer, kad_protocol, DEFAULT_KAD_QUERY_TIMEOUT, true);
+        let kad = build_kad_behaviour(
+            peer,
+            kad_protocol,
+            DEFAULT_KAD_QUERY_TIMEOUT,
+            true,
+            LocalLimits::default(),
+        );
         let names: Vec<String> = kad.protocol_names().iter().map(|p| p.to_string()).collect();
 
         // The library DEFAULT preset (`kad::Behaviour::new` / `kad::Config::default()`) — the
@@ -5350,7 +6322,13 @@ mod tests {
         let scope = "prod-path-scope";
         let kad_protocol = StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/kad/1.0.0"))
             .expect("the scoped kad protocol name is valid");
-        let kad = build_kad_behaviour(peer, kad_protocol, DEFAULT_KAD_QUERY_TIMEOUT, true);
+        let kad = build_kad_behaviour(
+            peer,
+            kad_protocol,
+            DEFAULT_KAD_QUERY_TIMEOUT,
+            true,
+            LocalLimits::default(),
+        );
         assert_private_kad_isolation(kad.protocol_names(), scope, peer)
             .expect("the real private-scoped production kad must satisfy the startup invariant");
     }
@@ -5646,7 +6624,7 @@ mod tests {
             incoming,
             Some(map),
             move || unbounded.clone(),
-            move |_peer, connection, tag, _gate| {
+            move |_peer, connection, tag, _gate, _slot| {
                 sink.lock().unwrap().push((connection, tag));
                 std::future::ready(())
             },
@@ -5712,7 +6690,7 @@ mod tests {
             items(),
             None,
             || None,
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 sink.lock().unwrap().push(());
                 std::future::ready(())
             },
@@ -5734,7 +6712,7 @@ mod tests {
             items(),
             None,
             move || unbounded.clone(),
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 sink2.lock().unwrap().push(());
                 std::future::ready(())
             },
@@ -5745,6 +6723,172 @@ mod tests {
             NK,
             "a wired-but-uncapped gate admits every accepted stream — the decline above is the \
              missing-gate fail-closed rule"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf48_catalog_probe_runs_off_worker_and_retains_capacity_past_deadline() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::thread::{ThreadId, current};
+
+        struct StalledCatalog {
+            executor: ThreadId,
+            started: tokio::sync::mpsc::Sender<ThreadId>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl nar::CatalogProbe for StalledCatalog {
+            fn probe(&self, _: &Blake3Digest) -> Option<nar::ProbedSupply> {
+                let thread = current().id();
+                self.started.try_send(thread).unwrap();
+                // Never deadlock the regression case: only the offloaded probe
+                // waits for the executor to observe the request deadline.
+                if thread != self.executor {
+                    let _ = self.release.lock().unwrap().recv();
+                }
+                None
+            }
+        }
+
+        let executor = current().id();
+        let (started, mut observed) = tokio::sync::mpsc::channel(1);
+        let (release, stalled) = std::sync::mpsc::channel();
+        let probe = StalledCatalog {
+            executor,
+            started,
+            release: std::sync::Mutex::new(stalled),
+        };
+        let count = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(
+            ServeGate::new(
+                peer_fabric::ServeBudget {
+                    max_nar_bytes_uncompressed_nar: 1024,
+                    max_inflight_bytes_uncompressed_nar: 4096,
+                    max_serve_duration: Duration::from_secs(1),
+                },
+                Arc::new(nar::CatalogNarSupplier::new(probe, "unused")),
+                proc_supervisor::TaskSupervisorHandle::disconnected(),
+            )
+            .with_serve_concurrency(1, count.clone()),
+        );
+        let peer = PeerId::random();
+        let counts = nar::PeerServeCounts::default();
+        let nar::StreamAdmission::Spawn { permit, .. } = counts.admit(Some(gate.clone()), peer)
+        else {
+            panic!("first stream must be admitted");
+        };
+        let (stream, wire) = nar::captured_request(b"known digest", false);
+        let task = spawn_serve_holding_permit(permit, |slot| {
+            nar::serve_stream_with_permit(stream, gate.clone(), peer, slot)
+        });
+        let watchdog = Duration::from_secs(5);
+        let thread = tokio::time::timeout(watchdog, observed.recv())
+            .await
+            .expect("catalog was never queried")
+            .expect("catalog dropped");
+        assert_ne!(thread, executor, "store metadata blocked the async worker");
+        tokio::time::timeout(watchdog, task)
+            .await
+            .expect("request deadline did not cover catalog lookup")
+            .unwrap();
+        assert!(wire.lock().unwrap().is_empty());
+        assert!(
+            matches!(
+                counts.admit(Some(gate.clone()), peer),
+                nar::StreamAdmission::Decline { .. }
+            ),
+            "a detached catalog lookup must still consume its slot"
+        );
+        drop(release);
+        tokio::time::timeout(watchdog, async {
+            while count.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("finished catalog lookup leaked its slot");
+        assert!(matches!(
+            counts.admit(Some(gate), peer),
+            nar::StreamAdmission::Spawn { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn security_sec64_partial_requests_leave_a_public_serve_slot_for_another_peer() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const LIMIT: u64 = 64;
+        let body = b"healthy public NAR control";
+        let count = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(
+            ServeGate::new(
+                peer_fabric::ServeBudget {
+                    max_nar_bytes_uncompressed_nar: 1 << 20,
+                    max_inflight_bytes_uncompressed_nar: 1 << 30,
+                    max_serve_duration: Duration::from_secs(120),
+                },
+                Arc::new(nar::MemoryNarSupplier::new([body.to_vec()])),
+                proc_supervisor::TaskSupervisorHandle::disconnected(),
+            )
+            .with_serve_concurrency(LIMIT, count.clone()),
+        );
+        let attacker = PeerId::random();
+        let healthy = PeerId::random();
+        let mut requests = Vec::new();
+        for i in 0..LIMIT {
+            // Use two connections so a per-connection cap cannot masquerade
+            // as a limit on the authenticated identity.
+            let connection = ConnectionId::new_unchecked(1 + i as usize % 2);
+            requests.push((attacker, connection, nar::captured_request(body, true).0));
+        }
+        let (control, output) = nar::captured_request(body, false);
+        requests.push((healthy, ConnectionId::new_unchecked(3), control));
+        let (release, _) = tokio::sync::watch::channel(());
+        let (done, mut completed) = tokio::sync::mpsc::channel(1);
+        let mut admitted = 0;
+        accept_loop_core(
+            futures::stream::iter(requests),
+            None,
+            || Some(gate.clone()),
+            |peer, _, stream, gate, slot| {
+                admitted += usize::from(peer == attacker);
+                let mut cancel = release.subscribe();
+                let done = (peer == healthy).then(|| done.clone());
+                async move {
+                    tokio::select! {
+                        _ = cancel.changed() => {}
+                        _ = nar::serve_stream_with_permit(stream, gate, peer, slot) => {
+                            if let Some(done) = done {
+                                let _ = done.send(()).await;
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        drop(done);
+        let result = tokio::time::timeout(Duration::from_secs(3), completed.recv()).await;
+        drop(release);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while count.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancellation leaked public serve slots");
+        assert!(admitted >= 25, "preserve a normal Nix download batch");
+        assert_eq!(
+            result.unwrap(),
+            Some(()),
+            "partial requests excluded a healthy peer"
+        );
+        assert_eq!(gate.counters().admitted, 1);
+        assert!(
+            output
+                .lock()
+                .unwrap()
+                .windows(body.len())
+                .any(|window| window == body)
         );
     }
 
@@ -5809,7 +6953,7 @@ mod tests {
             items(),
             None,
             move || gate_for_snapshot.clone(),
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 *sink.lock().unwrap() += 1;
                 let release = Arc::clone(&release_for_tasks);
                 async move {
@@ -5850,7 +6994,7 @@ mod tests {
             items(),
             None,
             move || unbounded.clone(),
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 sink2.lock().unwrap().push(());
                 std::future::ready(())
             },
@@ -5949,7 +7093,7 @@ mod tests {
                 incoming,
                 None,
                 move || Some(Arc::clone(&gate_for_loop)),
-                |_peer, _conn, signal, _gate| async move {
+                |_peer, _conn, signal, _gate, _slot| async move {
                     let _ = signal.entered.send(());
                     let _ = signal.release.await;
                 },
@@ -6048,7 +7192,7 @@ mod tests {
         };
         assert_eq!(shared.load(Ordering::Acquire), 1);
         let (_never_tx, never_rx) = tokio::sync::oneshot::channel::<()>();
-        let handle2 = spawn_serve_holding_permit(Some(permit2), async move {
+        let handle2 = spawn_serve_holding_permit(Some(permit2), |_| async move {
             let _ = never_rx.await;
         });
         handle2.abort();

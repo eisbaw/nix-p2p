@@ -37,7 +37,9 @@ DEFAULT_CACHE = "https://cache.nixos.org"
 CUSTOM_UPSTREAM = "https://cache.example.org"
 
 
-def nix_eval(enable: bool, upstream: str) -> list[str]:
+def nix_eval(
+    enable: bool, upstream: str, *, relay: bool = False, reject_loop: bool = False
+) -> list[str]:
     """Eval the nix-p2p NixOS module's merged nix.settings.substituters into
     JSON, with the module merged into a minimal host config. Returns the
     substituter URL list (the NixOS default entries included)."""
@@ -60,10 +62,14 @@ def nix_eval(enable: bool, upstream: str) -> list[str]:
               services.nix-p2p.enable = {str(enable).lower()};
               services.nix-p2p.package = nixpkgs.legacyPackages.x86_64-linux.hello;
               services.nix-p2p.upstream = {json.dumps(upstream)};
+              services.nix-p2p.upstreamRelay.enable = {str(relay).lower()};
             }})
           ];
         }}).config;
-      in cfg.nix.settings.substituters
+      in {{
+        substituters = cfg.nix.settings.substituters;
+        failures = map (a: a.message) (builtins.filter (a: !a.assertion) cfg.assertions);
+      }}
     """
     proc = subprocess.run(
         ["nix", "eval", "--impure", "--json", "--expr", expr],
@@ -74,7 +80,36 @@ def nix_eval(enable: bool, upstream: str) -> list[str]:
         sys.exit(
             f"FAIL check-nixos-substituters: nix eval errored:\n{proc.stderr.strip()}"
         )
-    return json.loads(proc.stdout)
+    result = json.loads(proc.stdout)
+    failures = result["failures"]
+    if reject_loop:
+        if not any("services.nix-p2p.upstream " in msg for msg in failures):
+            sys.exit(
+                f"FAIL SEC-38: missing self-loop assertion for {upstream}, relay={relay}, {failures=}"
+            )
+    elif failures:
+        sys.exit(
+            f"FAIL: unexpected assertions for {upstream}, relay={relay}, {failures=}"
+        )
+    return result["substituters"]
+
+
+def self_loop_scan() -> None:
+    # 8083 can host an unrelated local cache when the relay is disabled.
+    nix_eval(True, "http://127.0.0.1:8083")
+    nix_eval(True, "http://127.0.0.1:8083", relay=True, reject_loop=True)
+    nix_eval(True, "http://localhost:8082", relay=True, reject_loop=True)
+    nix_eval(True, "http://127.0.0.1:8082", reject_loop=True)
+    nix_eval(True, "http://10.1.2.3:8082")
+    nix_eval(True, "http://[2001:db8::7]:8082")
+    for mapped in ("::ffff:127.0.0.1", "::ffff:7f00:1", "[::ffff:7f00:1]"):
+        nix_eval(True, f"http://{mapped}:8082", reject_loop=True)
+    for alias in ("2130706433", "0x7f000001", "0177.0.0.1", "127.1"):
+        nix_eval(True, f"http://{alias}:8082", reject_loop=True)
+    for host in ("127.0.0.1", "http://0.0.0.0"):
+        nix_eval(True, f"{host}:8082", reject_loop=True)
+        nix_eval(True, f"{host}:8083", relay=True, reject_loop=True)
+        nix_eval(True, f"{host}:8083")
 
 
 def names(substituters: list[str], host: str) -> list[str]:
@@ -170,6 +205,7 @@ def main() -> None:
     self_test()
     default_upstream_scan()
     custom_upstream_scan()
+    self_loop_scan()
     print("check-nixos-substituters: OK")
 
 

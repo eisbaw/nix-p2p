@@ -191,6 +191,11 @@ impl NarSource for UpstreamNarRedirect {
         expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
+        if key.lan_only() {
+            return Err(SourceError::Unreachable(
+                "custom path: LAN-only metadata".to_owned(),
+            ));
+        }
         if let Some(location) = redirect_location(&self.base, key) {
             #[cfg(test)]
             let (claim, lookups) = self

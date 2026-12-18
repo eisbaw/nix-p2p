@@ -15,7 +15,10 @@ use daemon_core::claim::{
     encode_hold_query, encode_hold_response,
 };
 use fabric_libp2p::fuzz_support::{decode_nar_v4_bao, parse_nar_v4_header};
-use fabric_libp2p::holdings::{HoldingsMessage, HoldingsSet, MAX_HOLDINGS_MESSAGE};
+use fabric_libp2p::holdings::{
+    HoldingsDelta, HoldingsMessage, HoldingsSet, PeerHoldings, StoreGainObserver,
+    MAX_HOLDINGS_MESSAGE,
+};
 use fabric_libp2p::metadata::valid_store_hash;
 use fabric_libp2p::NarV4WireAccounting;
 use libfuzzer_sys::fuzz_target;
@@ -23,6 +26,8 @@ use peer_fabric::{
     decode_provider_assertion, encode_provider_assertion, ContentKey, SignedNarSize, WireCodec,
     ACCEPT_RAW, ACCEPT_RAW_AND_ZSTD, ACCEPT_ZSTD, NAR_HASH_LEN,
 };
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 fn check_holdings_set(set: &HoldingsSet, input_len: usize) {
     assert!(
@@ -48,6 +53,71 @@ fn check_holdings_set(set: &HoldingsSet, input_len: usize) {
     let _ = set.contains(u64::MAX);
 }
 
+// Use small overlapping domains to exercise cancellations, repeated adds and
+// genuine gains without waiting for a random input to encode two legal frames.
+fn check_exact_store_gain(bytes: &[u8]) {
+    #[derive(Default)]
+    struct Gains(Mutex<Vec<u64>>);
+    impl StoreGainObserver for Gains {
+        fn store_gained(&self, added: &[u64]) {
+            self.0.lock().unwrap().extend_from_slice(added);
+        }
+        fn store_gained_unknown(&self) {
+            panic!("an exact delta must not invalidate unrelated entries");
+        }
+    }
+
+    let mut before = BTreeSet::new();
+    let mut delta = HoldingsDelta::default();
+    for &byte in bytes.iter().take(128) {
+        let item = u64::from(byte & 31);
+        if byte & 32 != 0 {
+            before.insert(item);
+        }
+        if byte & 64 != 0 {
+            delta.store_added.push(item);
+        }
+        if byte & 128 != 0 {
+            delta.store_removed.push(item);
+        }
+    }
+    let mut after = before.clone();
+    after.extend(delta.store_added.iter().copied());
+    for removed in &delta.store_removed {
+        after.remove(removed);
+    }
+    let receiver = PeerHoldings::default();
+    let peer =
+        fabric_libp2p::PeerId::from_bytes(&[&[0x12, 0x20][..], &[0x42; 32]].concat()).unwrap();
+    let initial = HoldingsMessage::Full {
+        generation: 1,
+        store_quiet: false,
+        store: HoldingsSet::Exact(before.iter().copied().collect()),
+        nar: HoldingsSet::Exact(vec![]),
+        custom: HoldingsSet::Exact(vec![]),
+    };
+    assert_eq!(receiver.apply(peer, initial), 1);
+    let gains = Arc::new(Gains::default());
+    receiver.set_store_gain_observer(gains.clone());
+    let wire = HoldingsMessage::Delta {
+        generation: 2,
+        base: 1,
+        store_quiet: false,
+        delta,
+    }
+    .encode();
+    assert_eq!(
+        receiver.apply(peer, HoldingsMessage::decode(&wire).unwrap()),
+        2
+    );
+    let mut actual = gains.0.lock().unwrap();
+    actual.sort_unstable();
+    assert_eq!(
+        *actual,
+        after.difference(&before).copied().collect::<Vec<_>>()
+    );
+}
+
 fuzz_target!(|data: &[u8]| {
     let Some((&selector, bytes)) = data.split_first() else {
         return;
@@ -56,6 +126,7 @@ fuzz_target!(|data: &[u8]| {
     match selector % 8 {
         // 0: LAN holdings v2/v3 Exact & Bloom wire codec.
         0 => {
+            check_exact_store_gain(bytes);
             if let Ok(msg) = HoldingsMessage::decode(bytes) {
                 assert!(
                     bytes.len() <= MAX_HOLDINGS_MESSAGE,

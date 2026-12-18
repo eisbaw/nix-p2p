@@ -163,7 +163,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -397,6 +397,17 @@ pub trait NarDumper: nar_dumper_sealed::Sealed + Send + Sync {
         &self,
         path: &StorePath,
         cancellation: &dyn CancellationCheck,
+    ) -> Result<Vec<u8>, DumpError> {
+        self.dump_up_to(path, u64::MAX, cancellation)
+    }
+
+    /// Reject output above the byte ceiling during production. A prefix is
+    /// never a successful dump, even when it hashes to the requested key.
+    fn dump_up_to(
+        &self,
+        path: &StorePath,
+        max_size: u64,
+        cancellation: &dyn CancellationCheck,
     ) -> Result<Vec<u8>, DumpError>;
 
     /// The UNCOMPRESSED NAR byte size (NarSize) this path WOULD dump to, answered
@@ -457,9 +468,10 @@ impl CommandNarDumper {
 }
 
 impl NarDumper for CommandNarDumper {
-    fn dump(
+    fn dump_up_to(
         &self,
         path: &StorePath,
+        max_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<Vec<u8>, DumpError> {
         if cancellation.is_cancelled() {
@@ -474,8 +486,10 @@ impl NarDumper for CommandNarDumper {
         // Only for the stock `nix-store`; an explicit program (tests, a pinned nix) keeps
         // the process path.
         if self.program.as_os_str() == "nix-store"
-            && let Ok(raw) =
-                crate::nar_dump::dump(path.as_path(), crate::nar_dump::IN_PROCESS_MAX_BYTES)
+            && let Ok(raw) = crate::nar_dump::dump(
+                path.as_path(),
+                crate::nar_dump::IN_PROCESS_MAX_BYTES.min(max_size),
+            )
         {
             return Ok(raw);
         }
@@ -485,7 +499,7 @@ impl NarDumper for CommandNarDumper {
                 program: self.program.clone(),
                 args: vec![OsString::from("--dump"), path.as_path().as_os_str().into()],
                 environment: Vec::new(),
-                stdout_limit: None,
+                stdout_limit: Some(usize::try_from(max_size).unwrap_or(usize::MAX)),
                 stderr_limit: 64 * 1024,
             },
         )
@@ -512,6 +526,9 @@ impl NarDumper for CommandNarDumper {
             }
             std::thread::sleep(Duration::from_millis(1));
         };
+        if output.stdout_exceeded_limit {
+            return Err(DumpError("NAR exceeds size limit".into()));
+        }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(DumpError(format!(
@@ -647,9 +664,10 @@ impl nar_dumper_sealed::Sealed for MemoryNarDumper {
 }
 
 impl NarDumper for MemoryNarDumper {
-    fn dump(
+    fn dump_up_to(
         &self,
         _path: &StorePath,
+        max_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<Vec<u8>, DumpError> {
         self.calls.fetch_add(1, Ordering::AcqRel);
@@ -662,6 +680,9 @@ impl NarDumper for MemoryNarDumper {
         }
         if cancellation.is_cancelled() {
             return Err(DumpError("in-memory NAR dump cancelled".into()));
+        }
+        if self.bytes.len() as u64 > max_size {
+            return Err(DumpError("NAR exceeds size limit".into()));
         }
         Ok(self.bytes.as_ref().clone())
     }
@@ -696,9 +717,10 @@ impl nar_dumper_sealed::Sealed for RegularFileNarDumper {
 }
 
 impl NarDumper for RegularFileNarDumper {
-    fn dump(
+    fn dump_up_to(
         &self,
         path: &StorePath,
+        max_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<Vec<u8>, DumpError> {
         use rustix::fs::{FileType, Mode, OFlags};
@@ -729,6 +751,9 @@ impl NarDumper for RegularFileNarDumper {
                 .map_err(|error| DumpError(format!("reading raw NAR {path}: {error}")))?;
             if read == 0 {
                 break;
+            }
+            if read as u64 > max_size.saturating_sub(bytes.len() as u64) {
+                return Err(DumpError("NAR exceeds size limit".into()));
             }
             bytes.extend_from_slice(&chunk[..read]);
         }
@@ -795,6 +820,17 @@ pub trait IndexStore: Send + Sync {
 
     /// Atomically replace the persisted registrations with `entries`.
     fn save(&self, entries: &[PersistedRegistration]) -> Result<(), PersistError>;
+
+    /// Atomically upsert one registration or remove it when absent. Return
+    /// None without writing to request a full snapshot instead. Only called
+    /// after loading the initial set, under the same lock as snapshot writes.
+    fn save_change(
+        &self,
+        _key: NarHashKey,
+        _entry: Option<&PersistedRegistration>,
+    ) -> Option<Result<(), PersistError>> {
+        None
+    }
 }
 
 /// The on-disk VALUE for one key. FORWARD/BACKWARD compatible by shape: a
@@ -1314,6 +1350,11 @@ pub struct AvailabilityIndex {
     /// mutation's disk write briefly serialises other mutations - an accepted
     /// latency-coupling limit for a small index (see the module-level honest limits).
     entries: Mutex<HashMap<NarHashKey, Arc<Entry>>>,
+    /// Changed under the entries lock when the advertised key set changes.
+    registration_revision: AtomicU64,
+    /// Serialized by entries. A failed removal still retires in memory, so
+    /// the next write must reconcile disk before incremental writes resume.
+    needs_snapshot: AtomicBool,
     /// Provider-facing SUPPLY direction (task-72 AC#2). The catalog contains
     /// inert records keyed by digest and scalar registration identity. It never
     /// contains `Arc<Entry>` or an index callback, and is rebuilt on demand.
@@ -1341,6 +1382,8 @@ pub struct AvailabilityIndex {
     /// until its first probe, exactly as before.
     supply_catalog: SupplyCatalog,
     dumper: Arc<dyn NarDumper>,
+    /// Byte ceiling for each dump this index buffers, including cold local holds.
+    dump_limit: u64,
     store: Arc<dyn IndexStore>,
     announce: Arc<dyn AnnounceSink>,
 }
@@ -1438,11 +1481,23 @@ impl AvailabilityIndex {
         Ok(AvailabilityIndex {
             node_id,
             entries: Mutex::new(entries),
+            registration_revision: AtomicU64::new(0),
+            needs_snapshot: AtomicBool::new(false),
             supply_catalog,
             dumper,
+            dump_limit: u64::MAX,
             store,
             announce,
         })
+    }
+
+    /// Limit buffered output at the producer. A provider sets this to its
+    /// per-NAR serve limit before verifying any registrations. Warm persisted
+    /// bindings do not dump and still need the caller's declared-size check.
+    #[must_use]
+    pub fn with_dump_limit(mut self, bytes: u64) -> Self {
+        self.dump_limit = bytes;
+        self
     }
 
     /// Register that this node holds `key` at `store_path`, persisting it so it
@@ -1485,9 +1540,32 @@ impl AvailabilityIndex {
         expected_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<DerivedNar, AvailabilityError> {
-        let raw = self.dumper.dump(store_path, cancellation)?;
+        let derived = self.verify_candidate_up_to(key, store_path, expected_size, cancellation)?;
+        if derived.nar_size_uncompressed_nar != expected_size {
+            return Err(
+                DumpError("candidate registration NAR size differs from metadata".into()).into(),
+            );
+        }
+        Ok(derived)
+    }
+
+    /// Verify a local candidate when only a serve ceiling is known. The size
+    /// and digest come from the same dump. No index or supply entry changes
+    /// until the caller accepts the result via [`Self::register_verified`].
+    pub fn verify_candidate_up_to(
+        &self,
+        key: NarHashKey,
+        store_path: &StorePath,
+        max_size: u64,
+        cancellation: &dyn CancellationCheck,
+    ) -> Result<DerivedNar, AvailabilityError> {
+        let max_size = max_size.min(self.dump_limit);
+        let raw = self.dumper.dump_up_to(store_path, max_size, cancellation)?;
         if cancellation.is_cancelled() {
             return Err(DumpError("candidate registration cancelled".into()).into());
+        }
+        if raw.len() as u64 > max_size {
+            return Err(DumpError("candidate registration NAR exceeds size limit".into()).into());
         }
         let computed = NarHashKey::from_raw_nar(&raw);
         if computed != key {
@@ -1497,11 +1575,6 @@ impl AvailabilityIndex {
                 store_path: store_path.clone(),
             }
             .into());
-        }
-        if raw.len() as u64 != expected_size {
-            return Err(
-                DumpError("candidate registration NAR size differs from metadata".into()).into(),
-            );
         }
         Ok(DerivedNar {
             blake3: Blake3Digest::from_raw_nar(&raw),
@@ -1563,7 +1636,7 @@ impl AvailabilityIndex {
                     persisted_derived: Mutex::new(verified),
                 }),
             );
-            if let Err(error) = self.persist_locked(&entries) {
+            if let Err(error) = self.persist_locked(&entries, key) {
                 // The new entry has never published a catalog record. Restore the
                 // previous Arc without retiring its verified supply on rejection.
                 let rejected = match replaced {
@@ -1578,6 +1651,8 @@ impl AvailabilityIndex {
             // Only a committed replacement retires the old backing's supply.
             if let Some(replaced) = replaced {
                 self.retire_supply_registration(&replaced);
+            } else {
+                self.registration_revision.fetch_add(1, Ordering::Release);
             }
         }
         Ok(())
@@ -1723,7 +1798,7 @@ impl AvailabilityIndex {
             // LOUD but does NOT fail the serve - the node can still hand over these
             // bytes; the only cost is a re-derive on the next boot (pre-task-82
             // behaviour). The in-memory warm state is unaffected.
-            if freshly_derived && let Err(error) = self.persist_locked(&entries) {
+            if freshly_derived && let Err(error) = self.persist_locked(&entries, *key) {
                 eprintln!(
                     "daemon: availability index: persisting the verified derived binding \
                      for {key} failed ({error}); it will be re-derived after a restart"
@@ -1818,7 +1893,9 @@ impl AvailabilityIndex {
                 )))
             })?;
         let store_path = StorePath::new(record.store_path);
-        let raw_nar = self.dumper.dump(&store_path, cancellation)?;
+        let raw_nar = self
+            .dumper
+            .dump_up_to(&store_path, self.dump_limit, cancellation)?;
         if cancellation.is_cancelled() {
             return Err(AvailabilityError::Dump(DumpError(
                 "NAR supply cancelled".into(),
@@ -1849,6 +1926,12 @@ impl AvailabilityIndex {
     /// persist, announce, or reach an [`AvailabilityIndex`] entry.
     pub fn supply_catalog(&self) -> SupplyCatalogHandle {
         self.supply_catalog.read_handle()
+    }
+
+    /// Sample before enumerating keys. A racing mutation then invalidates
+    /// the snapshot on the next poll, even for a same-size key substitution.
+    pub fn registration_revision(&self) -> u64 {
+        self.registration_revision.load(Ordering::Acquire)
     }
 
     /// Every registered NarHash key. The one enumeration accessor, for the LAN
@@ -2152,8 +2235,9 @@ impl AvailabilityIndex {
     pub fn unregister(&self, key: &NarHashKey) -> Result<(), PersistError> {
         let mut entries = self.entries.lock().expect("entries mutex");
         if let Some(removed) = entries.remove(key) {
+            self.registration_revision.fetch_add(1, Ordering::Release);
             self.retire_supply_registration(&removed);
-            self.persist_locked(&entries)?;
+            self.persist_locked(&entries, *key)?;
         }
         Ok(())
     }
@@ -2203,8 +2287,9 @@ impl AvailabilityIndex {
                     return Ok(());
                 }
                 entries.remove(key);
+                self.registration_revision.fetch_add(1, Ordering::Release);
                 self.retire_supply_registration(observed);
-                self.persist_locked(&entries)?;
+                self.persist_locked(&entries, *key)?;
             }
             // A concurrent register replaced (or a concurrent drop already removed)
             // the entry: leave the newer state alone.
@@ -2295,7 +2380,9 @@ impl AvailabilityIndex {
                 return Ok(DeriveStep::Deferred);
             }
         }
-        let raw_nar = self.dumper.dump(&entry.store_path, gate.cancellation)?;
+        let raw_nar =
+            self.dumper
+                .dump_up_to(&entry.store_path, self.dump_limit, gate.cancellation)?;
         // Verify the caller's binding BEFORE trusting the dump. sha256 of the same
         // buffer that BLAKE3 will hash: honest registration => this equals `key`.
         let computed = NarHashKey::from_raw_nar(&raw_nar);
@@ -2357,19 +2444,35 @@ impl AvailabilityIndex {
     fn persist_locked(
         &self,
         entries: &HashMap<NarHashKey, Arc<Entry>>,
+        changed: NarHashKey,
     ) -> Result<(), PersistError> {
-        let snapshot: Vec<PersistedRegistration> = entries
+        let registration = |key: NarHashKey, entry: &Arc<Entry>| PersistedRegistration {
+            key,
+            store_path: entry.store_path.clone(),
+            derived: *entry
+                .persisted_derived
+                .lock()
+                .expect("persisted-derived mutex"),
+        };
+        if !self.needs_snapshot.load(Ordering::Relaxed) {
+            let update = entries
+                .get(&changed)
+                .map(|entry| registration(changed, entry));
+            if let Some(result) = self.store.save_change(changed, update.as_ref()) {
+                if update.is_none() && result.is_err() {
+                    self.needs_snapshot.store(true, Ordering::Relaxed);
+                }
+                return result;
+            }
+        }
+        let snapshot: Vec<_> = entries
             .iter()
-            .map(|(key, entry)| PersistedRegistration {
-                key: *key,
-                store_path: entry.store_path.clone(),
-                derived: *entry
-                    .persisted_derived
-                    .lock()
-                    .expect("persisted-derived mutex"),
-            })
+            .map(|(&key, entry)| registration(key, entry))
             .collect();
-        self.store.save(&snapshot)
+        let result = self.store.save(&snapshot);
+        self.needs_snapshot
+            .store(result.is_err(), Ordering::Relaxed);
+        result
     }
 }
 
@@ -2474,6 +2577,49 @@ mod tests {
     }
 
     #[test]
+    fn failed_incremental_removal_forces_resync_before_next_delta() {
+        #[derive(Default)]
+        struct DeltaStore(RejectingStore);
+        impl IndexStore for DeltaStore {
+            fn load(&self) -> Result<Vec<PersistedRegistration>, PersistError> {
+                self.0.load()
+            }
+            fn save(&self, entries: &[PersistedRegistration]) -> Result<(), PersistError> {
+                self.0.save(entries)
+            }
+            fn save_change(
+                &self,
+                key: NarHashKey,
+                entry: Option<&PersistedRegistration>,
+            ) -> Option<Result<(), PersistError>> {
+                let mut entries = self.load().unwrap();
+                entries.retain(|e| e.key != key);
+                entries.extend(entry.cloned());
+                Some(self.save(&entries))
+            }
+        }
+        let store = Arc::new(DeltaStore::default());
+        let index = AvailabilityIndex::open(
+            node(),
+            Arc::new(MemoryNarDumper::new(Vec::new())),
+            store.clone(),
+            Arc::new(NullAnnounce),
+        )
+        .unwrap();
+        let old = NarHashKey::from_sha256_bytes([1; 32]);
+        let new = NarHashKey::from_sha256_bytes([2; 32]);
+        let path = TempFile::new("delta-recovery");
+        index.register(old, StorePath::new(path.0.clone())).unwrap();
+        store.0.reject.store(true, Ordering::Relaxed);
+        assert!(index.unregister(&old).is_err());
+        assert_eq!(store.load().unwrap()[0].key, old);
+        store.0.reject.store(false, Ordering::Relaxed);
+        // The store only accepts one key. A delta against stale disk would fail.
+        index.register(new, StorePath::new(path.0.clone())).unwrap();
+        assert_eq!(store.load().unwrap()[0].key, new);
+    }
+
+    #[test]
     fn rejected_registration_does_not_retain_a_binding_or_replace_live_supply() {
         let original = TempFile::new("registration-original");
         let candidate = TempFile::new("registration-candidate");
@@ -2526,6 +2672,62 @@ mod tests {
             bytes
         );
         assert_eq!(store.load().unwrap()[0].store_path.as_path(), original.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_verification_stops_oversized_dump_at_the_producer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // The size query always reports a fitting NAR. Only a successful write
+        // of the entire dump marks the fixture complete. Four MiB exceeds pipe
+        // capacity but keeps even a broken, unbounded implementation cheap.
+        let script = TempFile::new("candidate-dump");
+        std::fs::write(
+            &script.0,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = --query ]; then echo 4096; exit 0; fi
+[ "$1" = --dump ]
+count=$(cat "$2")
+echo started > "$2"
+head -c "$count" /dev/zero
+echo complete > "$2"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let index = AvailabilityIndex::open(
+            node(),
+            Arc::new(CommandNarDumper::with_program(script.0.clone())),
+            Arc::new(NullStore),
+            Arc::new(NullAnnounce),
+        )
+        .unwrap();
+        let bytes = [0; 4096];
+        let key = NarHashKey::from_raw_nar(&bytes);
+        let verify = |file: &TempFile, count: usize| {
+            std::fs::write(&file.0, count.to_string()).unwrap();
+            index.verify_candidate_up_to(
+                key,
+                &StorePath::new(file.0.clone()),
+                bytes.len() as u64,
+                &NeverCancelled,
+            )
+        };
+        let exact = TempFile::new("candidate-exact");
+        let derived = verify(&exact, bytes.len()).unwrap();
+        assert_eq!(derived.nar_size_uncompressed_nar, bytes.len() as u64);
+        assert_eq!(derived.blake3, Blake3Digest::from_raw_nar(&bytes));
+        assert_eq!(std::fs::read_to_string(&exact.0).unwrap(), "complete\n");
+
+        let oversized = TempFile::new("candidate-oversized");
+        assert!(verify(&oversized, 4 * 1024 * 1024).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&oversized.0).unwrap(),
+            "started\n",
+            "verification let the producer finish writing the oversized NAR"
+        );
     }
 
     #[test]

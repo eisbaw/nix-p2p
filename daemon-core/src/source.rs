@@ -103,14 +103,25 @@ impl NarHash {
 /// cache.nixos.org; a transport detail, NOT a signed hash. Only meaningful to an
 /// HTTP upstream, which is why a p2p source rejects it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NarPathToken(String);
+pub struct NarPathToken {
+    value: String,
+    // Pin policy to the request across peer awaits and catalog eviction.
+    lan_only: bool,
+}
 
 impl NarPathToken {
     pub fn new(value: impl Into<String>) -> Self {
-        NarPathToken(value.into())
+        NarPathToken {
+            value: value.into(),
+            lan_only: false,
+        }
+    }
+    pub(crate) fn restrict_to_lan(mut self, lan_only: bool) -> Self {
+        self.lan_only |= lan_only;
+        self
     }
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.value
     }
 }
 
@@ -192,6 +203,15 @@ pub enum NarKey {
     },
     /// Un-correlated cold-start fallback: the raw URL token. HTTP-only.
     UpstreamPath(NarPathToken),
+}
+
+impl NarKey {
+    pub(crate) fn lan_only(&self) -> bool {
+        match self {
+            Self::SignedNarHash { upstream_hint, .. } => upstream_hint.lan_only,
+            Self::UpstreamPath(token) => token.lan_only,
+        }
+    }
 }
 
 /// One upstream response, uniform across narinfo, NAR and passthrough.
@@ -491,7 +511,7 @@ pub(crate) fn connection_header_is_malformed(headers: &HeaderMap) -> bool {
 /// narinfo disk cache: reject unsupported transfer codings, malformed `Connection`
 /// tokens, dual `Transfer-Encoding` + `Content-Length` framing, and malformed or
 /// conflicting `Content-Length` headers.
-pub(crate) fn headers_must_fail_closed(headers: &HeaderMap) -> bool {
+pub fn headers_must_fail_closed(headers: &HeaderMap) -> bool {
     has_unsupported_transfer_coding(headers)
         || connection_header_is_malformed(headers)
         || has_ambiguous_framing(headers)
@@ -555,10 +575,25 @@ impl std::fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
+/// Classify signed metadata on the bounded blocking pool alongside allowlist verification.
+pub type LanClassifier = std::sync::Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
+
 /// Narinfo lookup. Wave-1 impl fetches upstream HTTP; task-8 layers a disk
 /// cache in front; v2 adds a p2p relay - all behind this one method.
 #[async_trait]
 pub trait NarinfoSource: Send + Sync {
+    /// A previous upstream miss must never authorize a custom answer on a
+    /// subsequent request. Disk correlation for NAR URLs remains available.
+    fn requires_fresh_authority(&self) -> bool {
+        false
+    }
+
+    /// Whether a raw fallback would reveal a pool-only store path. Classify
+    /// signed bytes, including cache hits, independently of live peers.
+    fn lan_classifier(self: std::sync::Arc<Self>) -> Option<LanClassifier> {
+        None
+    }
+
     async fn fetch(&self, store_hash: &StoreHash) -> Result<UpstreamResponse, SourceError>;
 
     /// Budget-aware variant (TASK-33). `budget` is the remaining end-to-end
@@ -582,6 +617,21 @@ pub trait NarinfoSource: Send + Sync {
     ) -> Result<UpstreamResponse, SourceError> {
         let _ = budget;
         self.fetch(store_hash).await
+    }
+}
+
+/// Outcome of an attempt in the primary slot of a fallback chain.
+/// An upstream hedge is already the secondary attempt, even if it failed.
+pub enum PrimaryOutcome {
+    Primary(Result<UpstreamResponse, SourceError>),
+    HedgedUpstream(Result<UpstreamResponse, SourceError>),
+}
+
+impl PrimaryOutcome {
+    pub(crate) fn into_result(self) -> Result<UpstreamResponse, SourceError> {
+        match self {
+            Self::Primary(result) | Self::HedgedUpstream(result) => result,
+        }
     }
 }
 
@@ -620,6 +670,17 @@ pub trait NarSource: Send + Sync {
     ) -> Result<UpstreamResponse, SourceError> {
         let _ = budget;
         self.resolve(key, expected_size).await
+    }
+
+    /// Primary sources which can race their own upstream must identify its
+    /// answer so the outer fallback does not repeat the same HTTP request.
+    async fn resolve_primary(
+        &self,
+        key: &NarKey,
+        expected_size: Option<SignedNarSize>,
+        budget: Option<Duration>,
+    ) -> PrimaryOutcome {
+        PrimaryOutcome::Primary(self.resolve_within(key, expected_size, budget).await)
     }
 }
 

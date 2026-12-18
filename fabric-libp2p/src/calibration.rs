@@ -2,8 +2,9 @@
 //!
 //! The peer-or-upstream rule ([`peer_fabric::transfer_stats`]) may only call a peer slower
 //! than the upstream from a measured bandwidth, and a closure's narinfos are all decided
-//! before its first NAR arrives. So each lan-share node measures every LAN-connected peer
-//! soon after connecting and then every [`INTERVAL`]: it asks for [`PROBE_BYTES`] of
+//! before its first NAR arrives. Each node rotates through connected peers under a
+//! shared budget and waits at least [`INTERVAL`] between probes of the same peer.
+//! It asks for [`PROBE_BYTES`] of
 //! pseudo-random bytes and records request-to-first-byte and the body rate with
 //! [`TransferStats::record_calibration`](peer_fabric::transfer_stats::TransferStats::record_calibration)
 //! under the peer's provider key. The bytes are pseudo-random so no layer could compress
@@ -38,6 +39,13 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 const TICK: Duration = Duration::from_millis(250);
 /// Calibrations served at once; one more request is refused (stream dropped).
 const SERVE_SLOTS: usize = 2;
+/// At most two outbound probes in flight and 64 starts per rolling
+/// minute (64 MB requested), even when every connection uses a new identity.
+const MEASURE_SLOTS: usize = 2;
+const MEASURE_STARTS: usize = 64;
+/// Independently cap serve starts across identities. Each admitted identity
+/// consumes its full allowance even if it abandons the request early.
+const SERVE_STARTS: usize = 64;
 /// The per-peer serve allowance: at most one served calibration per [`INTERVAL`], the
 /// measure side's cadence. Each serve is up to [`PROBE_BYTES`] of filler egress for a
 /// ~5-byte request, so a peer looping requests must not turn the LAN into its pipe.
@@ -118,6 +126,67 @@ async fn measure(
     Ok(sample(started, first_byte.unwrap_or(done), done, got))
 }
 
+/// Reconnecting does not reset a peer's allowance. A rotating cursor gives
+/// later entries a turn even when the connected set exceeds the minute budget.
+#[derive(Default)]
+struct ProbeBudget {
+    last: HashMap<PeerId, Instant>,
+    cursor: usize,
+}
+
+impl ProbeBudget {
+    fn available(&mut self, now: Instant, in_flight: usize) -> usize {
+        self.last.retain(|_, at| now.duration_since(*at) < INTERVAL);
+        MEASURE_SLOTS
+            .saturating_sub(in_flight)
+            .min(MEASURE_STARTS - self.last.len())
+    }
+
+    fn select<T: Copy>(
+        &mut self,
+        peers: &[(PeerId, T)],
+        now: Instant,
+        slots: usize,
+        unusable: impl Fn(&PeerId) -> bool,
+    ) -> Vec<(PeerId, T)> {
+        let mut selected = Vec::new();
+        for _ in 0..peers.len() {
+            if selected.len() >= slots {
+                break;
+            }
+            let (peer, connection) = peers[self.cursor % peers.len()];
+            self.cursor = (self.cursor + 1) % peers.len();
+            if self.last.contains_key(&peer) || unusable(&peer) {
+                continue;
+            }
+            self.last.insert(peer, now);
+            selected.push((peer, connection));
+        }
+        selected
+    }
+}
+
+#[derive(Default)]
+struct ServeBudget(HashMap<PeerId, Instant>);
+
+impl ServeBudget {
+    fn admit(
+        &mut self,
+        peer: PeerId,
+        now: Instant,
+        slots: &Arc<Semaphore>,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let permit = slots.clone().try_acquire_owned().ok()?;
+        self.0
+            .retain(|_, at| now.duration_since(*at) < SERVE_ALLOWANCE);
+        if self.0.len() >= SERVE_STARTS || self.0.contains_key(&peer) {
+            return None;
+        }
+        self.0.insert(peer, now);
+        Some(permit)
+    }
+}
+
 impl SwarmHandle {
     /// Serve calibration requests from LAN peers and calibrate every LAN-connected peer
     /// (once soon after it connects, then every [`INTERVAL`]). Refused without LAN
@@ -131,10 +200,9 @@ impl SwarmHandle {
         let handle = self.clone();
         let slots = Arc::new(Semaphore::new(SERVE_SLOTS));
         Ok(LanCalibrationTask::new(tokio::spawn(async move {
-            // Per peer: when the last calibration started (and on which connection).
-            let mut last: HashMap<PeerId, (libp2p::swarm::ConnectionId, Instant)> = HashMap::new();
+            let mut budget = ProbeBudget::default();
             // Per peer: when the last calibration was SERVED (the egress allowance).
-            let mut served: HashMap<PeerId, Instant> = HashMap::new();
+            let mut served = ServeBudget::default();
             let mut serving = tokio::task::JoinSet::new();
             let mut measuring: tokio::task::JoinSet<(PeerId, Result<Sample, String>)> =
                 tokio::task::JoinSet::new();
@@ -164,17 +232,7 @@ impl SwarmHandle {
                     item = incoming.next() => {
                         let Some((peer, connection, stream)) = item else { break };
                         if !handle.metadata_connection_permitted(peer, connection) { continue; }
-                        // The serve allowance: a second request from the same peer
-                        // within the interval is refused (the stream is dropped).
-                        let now = Instant::now();
-                        if !served
-                            .get(&peer)
-                            .is_none_or(|at| now.duration_since(*at) >= SERVE_ALLOWANCE)
-                        {
-                            continue;
-                        }
-                        served.insert(peer, now);
-                        let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
+                        let Some(permit) = served.admit(peer, Instant::now(), &slots) else { continue; };
                         serving.spawn(async move {
                             let _permit = permit;
                             match tokio::time::timeout(TIMEOUT, serve(stream)).await {
@@ -185,18 +243,11 @@ impl SwarmHandle {
                         });
                     }
                     _ = tick.tick() => {
-                        let connected = handle.lan_connected_peers();
-                        last.retain(|peer, _| connected.iter().any(|(p, _)| p == peer));
                         let now = Instant::now();
-                        // The allowance map only needs the live interval's entries.
-                        served.retain(|_, at| now.duration_since(*at) < SERVE_ALLOWANCE);
-                        for (peer, connection) in connected {
-                            let due = match last.get(&peer) {
-                                None => true,
-                                Some((conn, at)) => *conn != connection || now.duration_since(*at) >= INTERVAL,
-                            };
-                            if !due || handle.peer_unusable(&peer) { continue; }
-                            last.insert(peer, (connection, now));
+                        let available = budget.available(now, measuring.len());
+                        if available == 0 { continue; }
+                        let connected = handle.lan_connected_peers();
+                        for (peer, connection) in budget.select(&connected, now, available, |p| handle.peer_unusable(p)) {
                             let control = handle.metadata_control();
                             let protocol = protocol.clone();
                             measuring.spawn(async move {
@@ -253,6 +304,97 @@ mod tests {
                 .with_relay_server(false),
         )
         .expect("test node")
+    }
+
+    #[test]
+    fn security_sec25_reconnects_and_identity_churn_share_a_rolling_budget() {
+        let mut budget = ProbeBudget::default();
+        let now = Instant::now();
+        let peers: Vec<_> = (0..=MEASURE_STARTS)
+            .map(|id| (PeerId::random(), id))
+            .collect();
+        let slots = budget.available(now, MEASURE_SLOTS - 1);
+        assert_eq!(budget.select(&peers, now, slots, |_| false), peers[..1]);
+        let reconnected = [(peers[0].0, 999)];
+        assert!(
+            budget
+                .select(&reconnected, now, slots, |_| false)
+                .is_empty()
+        );
+        for _ in 1..MEASURE_STARTS {
+            let slots = budget.available(now, MEASURE_SLOTS - 1);
+            assert_eq!(budget.select(&peers, now, slots, |_| false).len(), 1);
+        }
+        assert_eq!(budget.available(now + INTERVAL / 2, 0), 0);
+        let later = now + INTERVAL;
+        let slots = budget.available(later, MEASURE_SLOTS - 1);
+        assert_eq!(
+            budget.select(&peers, later, slots, |_| false),
+            peers[MEASURE_STARTS..]
+        );
+    }
+
+    #[tokio::test]
+    async fn security_sec25_stalled_calibrations_bound_outbound_fanout() {
+        let client = node(210);
+        let mut peers = Vec::new();
+        let mut stalled = tokio::task::JoinSet::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(SERVE_SLOTS + 1);
+        for seed in 211..=211 + SERVE_SLOTS as u8 {
+            let peer = node(seed);
+            let mut incoming = peer
+                .handle
+                .metadata_control()
+                .accept(peer.handle.lan_calibration_protocol().unwrap())
+                .unwrap();
+            let started = tx.clone();
+            stalled.spawn(async move {
+                let (_, _, mut stream) = incoming.next().await.unwrap();
+                let mut len = [0; 4];
+                stream.read_exact(&mut len).await.unwrap();
+                // Retain the open stream without answering the request.
+                started
+                    .send((u32::from_be_bytes(len), stream))
+                    .await
+                    .unwrap();
+            });
+            peer.handle
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            client
+                .handle
+                .dial(peer.handle.listen_addrs().await.remove(0))
+                .await
+                .unwrap();
+            peers.push(peer);
+        }
+        tokio::time::timeout(TIMEOUT, async {
+            while client.handle.lan_connected_peers().len() != peers.len() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("all calibration candidates connected");
+        let _task = client.handle.run_lan_calibration().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..SERVE_SLOTS {
+            let (len, stream) = tokio::time::timeout(TIMEOUT / 2, rx.recv())
+                .await
+                .expect("outbound probes started")
+                .unwrap();
+            assert_eq!(len, PROBE_BYTES);
+            held.push(stream);
+        }
+        assert!(
+            tokio::time::timeout(4 * TICK, rx.recv()).await.is_err(),
+            "outbound measurements exceeded the concurrent probe budget"
+        );
+        drop(held);
+        tokio::time::timeout(TIMEOUT / 2, rx.recv())
+            .await
+            .expect("deferred peer should make progress after a slot frees")
+            .unwrap();
     }
 
     /// Two LAN-confined nodes calibrate each other soon after connecting.
@@ -344,6 +486,75 @@ mod tests {
             served_ok, 1,
             "the allowance is one serve per peer per interval"
         );
+    }
+
+    #[test]
+    fn security_sec28_saturation_and_expiry_do_not_leak_allowances() {
+        let slots = Arc::new(Semaphore::new(1));
+        let mut budget = ServeBudget::default();
+        let now = Instant::now();
+        let peer = PeerId::random();
+        let held = budget.admit(peer, now, &slots).unwrap();
+        for _ in 0..SERVE_STARTS {
+            assert!(budget.admit(PeerId::random(), now, &slots).is_none());
+        }
+        assert_eq!(budget.0.len(), 1);
+        drop(held);
+        assert!(budget.admit(peer, now, &slots).is_none());
+        for _ in 1..SERVE_STARTS {
+            assert!(budget.admit(PeerId::random(), now, &slots).is_some());
+        }
+        assert!(budget.admit(PeerId::random(), now, &slots).is_none());
+        assert_eq!(budget.0.len(), SERVE_STARTS);
+        assert!(budget.admit(peer, now + SERVE_ALLOWANCE, &slots).is_some());
+        assert_eq!(budget.0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn security_sec28_rotating_inbound_identities_share_a_serve_budget() {
+        let server = node(246);
+        let _task = server.handle.run_lan_calibration().unwrap();
+        server
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = server.handle.listen_addrs().await.remove(0);
+        // Sequential one-byte requests spend one start each without requiring
+        // dozens of concurrent sockets or transferring 65 MB of filler.
+        tokio::time::timeout(SERVE_ALLOWANCE, async {
+            for i in 0..=MEASURE_STARTS {
+                let client = node(i as u8 + 1);
+                client.handle.dial(address.clone()).await.unwrap();
+                let connection = loop {
+                    if let Some((_, connection)) = client
+                        .handle
+                        .lan_connected_peers()
+                        .into_iter()
+                        .find(|(peer, _)| peer == &server.peer_id)
+                    {
+                        break connection;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                let mut stream = client
+                    .handle
+                    .metadata_control()
+                    .open_stream_on_connection(
+                        server.peer_id,
+                        connection,
+                        client.handle.lan_calibration_protocol().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let served = stream.write_all(&1u32.to_be_bytes()).await.is_ok()
+                    && stream.flush().await.is_ok()
+                    && stream.read_exact(&mut [0u8; 1]).await.is_ok();
+                assert_eq!(served, i < MEASURE_STARTS, "rotating identity #{}", i + 1);
+            }
+        })
+        .await
+        .expect("exercise all identities inside one serve interval");
     }
 
     #[test]

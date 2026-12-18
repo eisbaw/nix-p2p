@@ -98,6 +98,7 @@
 //! raw kad immediately before a transient circuit dial. No provider-keyed relay cache is
 //! kept beside the exact signed record.
 
+mod admission;
 mod announcer;
 pub mod calibration;
 mod directory;
@@ -140,14 +141,15 @@ pub use nar::{
 };
 pub use nar_v4::NarV4WireAccounting;
 pub use persist::{
-    StateDirInit, check_state_dir_trichotomy, init_empty_floor_sidecars,
+    StateDirInit, StateDirLock, check_state_dir_trichotomy, init_empty_floor_sidecars,
     validate_floor_sidecar_headers, validate_state_initialized_marker,
     write_state_initialized_marker,
 };
 pub use server::Libp2pServer;
 pub use swarm::{
-    ConnPath, DEFAULT_KAD_QUERY_TIMEOUT, DEFAULT_LISTEN_READY_TIMEOUT, FetchOutcome, Node,
-    NodeConfig, NodeError, ProviderFanOut, QueryFail, QueryReach, StreamedFetch, SwarmHandle,
+    ConnPath, DEFAULT_KAD_QUERY_TIMEOUT, DEFAULT_LISTEN_READY_TIMEOUT, FetchOutcome,
+    MAX_LAN_SERVABLE_PATHS, Node, NodeConfig, NodeError, ProviderFanOut, QueryFail, QueryReach,
+    StreamedFetch, SwarmHandle,
 };
 pub use transport::Libp2pTransport;
 
@@ -178,6 +180,7 @@ pub(crate) fn unix_now() -> u64 {
 pub mod fuzz_support {
     use std::io;
 
+    pub use crate::persist::sweep_and_cap_seqs;
     use peer_fabric::{SignedNarSize, TransferError, WireCodec};
 
     pub fn parse_nar_v4_header(

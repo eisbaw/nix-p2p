@@ -46,6 +46,8 @@ use crate::source::{NarCompression, NarHash, NarPathToken, NarinfoTransport};
 /// What the catalog remembers about one NAR, learned from its narinfo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NarMeta {
+    /// Retain the origin policy even after the last peer disconnects.
+    pub lan_only: bool,
     pub nar_hash: NarHash,
     /// Signed `NarSize` (uncompressed NAR bytes) - the wave-2 abort bound.
     pub nar_size: u64,
@@ -188,17 +190,29 @@ impl NarCatalog {
         transport: NarinfoTransport,
         store_path: Option<String>,
     ) {
-        let key = token.as_str().to_string();
-        let mut inner = self.inner.write().expect("catalog lock poisoned");
-        inner.touch(
-            &key,
+        self.record_meta(
+            token,
             NarMeta {
                 nar_hash,
                 nar_size,
                 transport,
                 store_path,
+                lan_only: false,
             },
         );
+    }
+
+    pub(crate) fn record_meta(&self, token: NarPathToken, meta: NarMeta) {
+        if !fits_correlation(
+            token.as_str(),
+            meta.nar_hash.as_str(),
+            meta.store_path.as_deref(),
+        ) {
+            return;
+        }
+        let key = token.as_str().to_string();
+        let mut inner = self.inner.write().expect("catalog lock poisoned");
+        inner.touch(&key, meta);
         // Evict the least-recently-used entries while over the cap. The
         // just-recorded token is never a victim (the disk cache's spare rule):
         // the newest always survives its own eviction pass, and an evicted entry
@@ -264,6 +278,18 @@ pub fn file_size(body: &[u8]) -> Option<u64> {
     values.next().is_none().then_some(first)
 }
 
+// Bound every retained string before copying. The sidecar stores both the
+// upstream token and a synthetic digest plus ".nar" on the same line.
+pub(crate) const MAX_TOKEN_BYTES: usize = 320;
+pub(crate) const MAX_NAR_HASH_BYTES: usize = 120;
+const MAX_STORE_PATH_BYTES: usize = 1024;
+
+fn fits_correlation(token: &str, hash: &str, path: Option<&str>) -> bool {
+    token.len() <= MAX_TOKEN_BYTES
+        && hash.len() <= MAX_NAR_HASH_BYTES
+        && path.is_none_or(|s| s.len() <= MAX_STORE_PATH_BYTES)
+}
+
 pub fn parse_correlation(body: &[u8]) -> Option<Correlation> {
     let text = String::from_utf8_lossy(body);
     // FIRST-occurrence, DUPLICATE-REJECTING for the SIGNED trio - the SAME canonical field
@@ -316,6 +342,9 @@ pub fn parse_correlation(body: &[u8]) -> Option<Correlation> {
     let nar_hash = nar_hash?;
     let nar_size = nar_size_str?.parse::<u64>().ok()?;
     let token = url.strip_prefix("nar/").unwrap_or(url);
+    if !fits_correlation(token, nar_hash, store_path) {
+        return None;
+    }
 
     // AUTHORITATIVE raw-vs-compressed (TASK-25): `Compression: none` is raw; any other
     // value is compressed; absent or DUPLICATED (ambiguous) is Unknown -> NOT raw, so the
@@ -360,6 +389,26 @@ NarHash: sha256:1b2c3d\n\
 NarSize: 4096\n\
 References: \n\
 Sig: k:AAAA==\n";
+
+    #[test]
+    fn security_sec56_correlation_rejects_oversized_retained_fields() {
+        let valid = std::str::from_utf8(NARINFO).unwrap();
+        assert!(parse_correlation(NARINFO).is_some());
+        let mut accepted = Vec::new();
+        for size in [4096, 65536] {
+            for field in ["1abc.nar.xz", "1b2c3d", "aaaa-x"] {
+                let body = valid.replace(field, &"a".repeat(size));
+                assert!(body.len() < crate::source::MAX_NARINFO_BYTES);
+                if parse_correlation(body.as_bytes()).is_some() {
+                    accepted.push((field, size));
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "retained oversized fields {accepted:?}"
+        );
+    }
 
     #[test]
     fn file_size_is_first_and_unambiguous() {

@@ -111,18 +111,20 @@ fmt-check: _toolchain
 fuzz-check: _toolchain
     cd fuzz && cargo check --locked --bins
 
-# Run all Kani formal-verification harnesses across the workspace (pinned Kani
-# + CBMC in `devShells.kani`; default dev shell stays on stable).
-kani:
+# Run all Kani proofs, or select a package and optionally one harness.
+kani package="" harness="":
     #!/usr/bin/env bash
     set -euo pipefail
-    if [ -n "${NIX_P2P_KANI:-}" ]; then
-        for pkg in peer-fabric fabric-libp2p daemon-core daemon-libp2p; do
-            cargo-kani kani --lib -p "${pkg}"
-        done
-    else
-        nix develop .#kani -c bash -c 'set -euo pipefail; for pkg in peer-fabric fabric-libp2p daemon-core daemon-libp2p; do cargo-kani kani --lib -p "${pkg}"; done'
+    if [ -z "${NIX_P2P_KANI:-}" ]; then
+        exec nix develop .#kani -c just kani {{quote(package)}} {{quote(harness)}}
     fi
+    packages=(peer-fabric fabric-libp2p daemon-core daemon-libp2p)
+    if [[ -n {{quote(package)}} ]]; then packages=({{quote(package)}}); fi
+    args=()
+    if [[ -n {{quote(harness)}} ]]; then args=(--harness {{quote(harness)}}); fi
+    for pkg in "${packages[@]}"; do
+        cargo-kani kani --lib -p "$pkg" "${args[@]}"
+    done
 
 # Ruff lint over scripts/: the gate scripts are safety-critical and the repo gates at -D warnings.
 ruff-check: _python
@@ -205,7 +207,29 @@ check-commit-msg range="HEAD~1..HEAD":
 # the same properties at a free seed for exploration.
 # Run the workspace's unit and integration tests.
 cargo-test: _headroom _toolchain
-    cargo test --locked --workspace
+    cargo test --locked --workspace --no-fail-fast
+
+# Exercise real loopback listeners and lower only the disposable child's limits.
+security-listeners: _headroom _toolchain _python
+    cargo build --locked --bin daemon-libp2p --bin testproxy
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/test_security_listeners.py -v
+
+# Test Mainline referrals in a private namespace with no external network.
+referral-canaries: _toolchain _headroom
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo test --locked -p daemon-libp2p --lib --no-run
+    cargo test --locked -p fabric-libp2p --test lan_inbound --no-run
+    unshare -Urn bash -eu -c '
+      ip link set lo up
+      for ip in 10.77.0.2 10.77.0.3 10.77.0.4 169.254.77.2 1.1.1.1; do
+        ip addr add "$ip/32" dev lo
+      done
+      ISOLATED_CANARIES=1 cargo test --offline --locked -p daemon-libp2p --lib mainline_bootstrap::tests::security_sec -- --include-ignored
+      ip route replace local 10.77.0.2/32 dev lo src 1.1.1.1 table local
+      ip route replace local 10.77.0.4/32 dev lo src 10.77.0.3 table local
+      ISOLATED_CANARIES=1 cargo test --offline --locked -p fabric-libp2p --test lan_inbound -- --ignored
+    '
 
 # Real nix accepts the daemon's rewritten narinfo + raw nar (none/xz/zstd) and
 # rejects a signed-field mutation. Depends on `build` for the daemon-libp2p
@@ -438,7 +462,26 @@ vm-tournament variant="" flake="." evidence="evidence/task-340": _headroom
     set -euo pipefail
     attr=vm-tournament{{ if variant == "" { "" } else { "-" + variant } }}
     load_before=$(cat /proc/loadavg)
-    out=$(nix build -L --no-link --print-out-paths "{{ flake }}#${attr}")
+    if [[ -n "${NIX_P2P_VM_RUN:-}" ]]; then
+        # A distinct loadNote forces fresh timing samples without removing any
+        # shared store paths. The comparison job runs the default mpv workload.
+        [[ "$attr" == vm-tournament ]]
+        export TOURNAMENT_FLAKE="{{ flake }}"
+        out=$(nix build -L --no-link --print-out-paths --impure --expr '
+            let
+              f = builtins.getFlake (builtins.getEnv "TOURNAMENT_FLAKE");
+              system = "x86_64-linux";
+            in import (f.outPath + "/nixos/vm-tournament-test.nix") {
+              pkgs = import f.inputs.nixpkgs {
+                inherit system;
+                overlays = [ (import f.inputs.rust-overlay) ];
+              };
+              daemonLibp2p = f.packages.${system}.daemon-libp2p;
+              loadNote = builtins.getEnv "NIX_P2P_VM_RUN";
+            }')
+    else
+        out=$(nix build -L --no-link --print-out-paths "{{ flake }}#${attr}")
+    fi
     dest="{{ evidence }}/$(date -u +%Y%m%dT%H%M%SZ)-${attr}"
     mkdir -p "${dest}"
     cp "${out}/results.json" "${out}/results.txt" "${dest}/"
@@ -594,6 +637,10 @@ discovery-evidence-verify out="artifacts/decentralized-content-discovery": _pyth
 # sample_size=20 / 2s measure / 0.5s warmup (the harness's bounded() config);
 # hyperfine --warmup 2 --runs 10, each invocation --iters 20000. JSON goes under
 # artifacts/profiling/ for a later report layer.
+# Compare stream throughput and idle CPU on HEAD and STREAM_BASE in temporary trees.
+bench-stream: _toolchain _headroom _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/bench_stream.py
+
 # Criterion in-process microbench of the libp2p claim-wire codec (per-op estimate).
 bench-criterion: _toolchain
     cargo bench --locked -p daemon-core --bench claim_wire

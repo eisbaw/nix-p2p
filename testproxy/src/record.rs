@@ -1,10 +1,8 @@
 //! The request log - the ground-truth oracle for every e2e scenario.
 //!
-//! Every served request appends one [`Record`]. Counters (received, upstream
-//! hits, cache hits, bytes, faults) are **derived from the log on demand**, not
-//! maintained alongside it: the log is the single source of truth, so the stats
-//! endpoint and the counts a scenario asserts can never disagree (MPED: compute
-//! derived views, do not duplicate state).
+//! Each completed request contributes once to the counters. Retain the
+//! detailed prefix until its budget fills, then report omitted records
+//! explicitly so the harness can reject incomplete scenario histories.
 //!
 //! What the oracle answers, per its TESTING.md definitions:
 //!   * request-count oracle: `received` vs `upstream` per kind. The
@@ -60,10 +58,16 @@ impl Record {
     }
 }
 
+/// Independent limits for request detail and pending gap URLs.
+pub(crate) const HISTORY_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const HISTORY_ENTRIES: usize = 65_536;
+
 /// The append-only request log.
 #[derive(Default)]
 pub struct Log {
     records: Vec<Record>,
+    retained_bytes: usize,
+    totals: Stats,
     next_seq: u64,
 }
 
@@ -77,6 +81,28 @@ impl Log {
     }
 
     pub fn push(&mut self, record: Record) {
+        let stats = &mut self.totals;
+        *stats.received.entry(record.kind).or_insert(0) += 1;
+        if record.upstream {
+            *stats.upstream.entry(record.kind).or_insert(0) += 1;
+        } else if record.status == 200 {
+            *stats.cache_hits.entry(record.kind).or_insert(0) += 1;
+        }
+        stats.bytes_sent += record.bytes_sent;
+        if let Some(fault) = &record.fault {
+            *stats.faults.entry(fault.clone()).or_insert(0) += 1;
+        }
+        let bytes = record.path.capacity()
+            + record.method.capacity()
+            + record.fault.as_ref().map_or(0, String::capacity);
+        if stats.dropped_records > 0
+            || self.records.len() >= HISTORY_ENTRIES
+            || bytes > HISTORY_BYTES - self.retained_bytes
+        {
+            stats.dropped_records += 1;
+            return;
+        }
+        self.retained_bytes += bytes;
         self.records.push(record);
     }
 
@@ -84,6 +110,8 @@ impl Log {
     /// stale reference to an old seq is never silently reused.
     pub fn clear(&mut self) {
         self.records.clear();
+        self.retained_bytes = 0;
+        self.totals = Stats::default();
     }
 
     pub fn records(&self) -> &[Record] {
@@ -95,29 +123,18 @@ impl Log {
         json::array(self.records.iter().map(Record::to_json))
     }
 
-    /// Derive counters from the log. This is the only place counts come from.
+    /// Includes completions whose detailed records exceeded the budget.
     pub fn stats(&self) -> Stats {
-        let mut stats = Stats::default();
-        for record in &self.records {
-            *stats.received.entry(record.kind).or_insert(0) += 1;
-            if record.upstream {
-                *stats.upstream.entry(record.kind).or_insert(0) += 1;
-            } else if record.status == 200 {
-                *stats.cache_hits.entry(record.kind).or_insert(0) += 1;
-            }
-            stats.bytes_sent += record.bytes_sent;
-            if let Some(fault) = &record.fault {
-                *stats.faults.entry(fault.clone()).or_insert(0) += 1;
-            }
-        }
-        stats
+        self.totals.clone()
     }
 }
 
 /// Counters derived from the log. `received`/`upstream` are what the request-
 /// count oracle and its pairing rule read.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Stats {
+    pub dropped_records: u64,
+    pub dropped_gaps: u64,
     pub received: BTreeMap<Kind, u64>,
     pub upstream: BTreeMap<Kind, u64>,
     pub cache_hits: BTreeMap<Kind, u64>,
@@ -165,6 +182,8 @@ impl Stats {
             .raw("upstream_total", self.upstream_total())
             .raw("bytes_sent", self.bytes_sent)
             .raw("faults", faults)
+            .raw("dropped_records", self.dropped_records)
+            .raw("dropped_gaps", self.dropped_gaps)
             .finish()
     }
 }
@@ -187,6 +206,31 @@ mod tests {
             duration_ms: 0.0,
             gap_ms: None,
         }
+    }
+
+    #[test]
+    fn security_sec33_history_bounds_long_paths_without_losing_stats() {
+        let mut log = Log::default();
+        let padding = "a".repeat(8192);
+        for i in 0..4096 {
+            let mut r = rec(Kind::Other, true, 404, 3);
+            r.seq = log.next_seq();
+            r.path = format!("/{i}/{padding}");
+            log.push(r);
+        }
+        let retained: usize = log.records().iter().map(|r| r.path.len()).sum();
+        let stats = log.stats();
+        assert_eq!(stats.received_of(Kind::Other), 4096);
+        assert_eq!(stats.upstream_of(Kind::Other), 4096);
+        assert_eq!(stats.bytes_sent, 4096 * 3);
+        assert_eq!(stats.dropped_records + log.records().len() as u64, 4096);
+        assert!(
+            retained <= 16 * 1024 * 1024,
+            "retained {retained} bytes of paths alone"
+        );
+        log.clear();
+        assert_eq!(log.stats().received_of(Kind::Other), 0);
+        assert_eq!(log.stats().dropped_records, 0);
     }
 
     #[test]
