@@ -2614,6 +2614,96 @@ mod tests {
         assert_eq!(receiver.may_hold_store(&peer, HELD), Some(true));
     }
 
+    async fn stalled_holdings_pushes(identities: u8) {
+        use ed25519_dalek::{Signer, SigningKey};
+        let receiver = node(211, true);
+        let producer = node(212, true);
+        let signer = SigningKey::from_bytes(&[22; 32]);
+        let key = signer.verifying_key().to_bytes();
+        let mut proof = [0; 96];
+        proof[..32].copy_from_slice(&key);
+        proof[32..].copy_from_slice(
+            &signer
+                .sign(&holdings_certificate_message(producer.peer_id))
+                .to_bytes(),
+        );
+        let _task = receiver
+            .handle
+            .run_certified_lan_holdings(None, None, vec![key])
+            .unwrap();
+        receiver
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = receiver.handle.listen_addrs().await.remove(0);
+        let attackers: Vec<_> = (0..identities).map(|id| node(213 + id, true)).collect();
+        for client in attackers.iter().chain([&producer]) {
+            client.handle.dial(address.clone()).await.unwrap();
+            wait_until(|| !client.handle.lan_connected_peers().is_empty()).await;
+        }
+        wait_until(|| receiver.handle.lan_connected_peers().len() == attackers.len() + 1).await;
+        let plain = producer.handle.lan_holdings_protocol().unwrap();
+        let signed = StreamProtocol::try_from_owned(format!("{plain}/certified/1")).unwrap();
+        let mut stalled = Vec::new();
+        for (i, client) in attackers.iter().cycle().take(4).enumerate() {
+            let (peer, connection) = client.handle.lan_connected_peers()[0];
+            let protocol = if i < 2 { plain.clone() } else { signed.clone() };
+            let mut stream = client
+                .handle
+                .metadata_control()
+                .open_stream_on_connection(peer, connection, protocol)
+                .await
+                .unwrap();
+            // Partial length, incomplete proof, and a valid proof replayed
+            // from the wrong PeerId followed by an incomplete length.
+            let prefix: &[u8] = match i {
+                2 => &proof[..8],
+                3 => &proof,
+                _ => &[0],
+            };
+            if stream.write_all(prefix).await.is_ok() {
+                let _ = stream.flush().await;
+            }
+            stalled.push(stream);
+        }
+        // Give the receiver a tick to accept the partial streams before
+        // dialing the producer on its independent connection.
+        tokio::time::sleep(PUSH_TICK).await;
+        let mut inventory = local(&[HELD]);
+        inventory.custom.insert(store_fingerprint(HELD));
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(inventory);
+        let (peer, connection) = producer.handle.lan_connected_peers()[0];
+        let ack = push_once(
+            producer.handle.metadata_control(),
+            peer,
+            connection,
+            signed,
+            publisher.full().encode(),
+            Some(proof),
+        )
+        .await
+        .expect("stalled peers crowded out a certified push");
+        assert_eq!(ack, publisher.generation());
+        assert!(receiver.handle.lan_holdings().known_custom_store(HELD));
+        drop(stalled);
+    }
+
+    #[tokio::test]
+    async fn security_sec62_one_identity_cannot_monopolize_holdings_streams() {
+        tokio::time::timeout(PUSH_TIMEOUT, stalled_holdings_pushes(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn security_sec62_unsigned_and_forged_streams_leave_certified_capacity() {
+        tokio::time::timeout(PUSH_TIMEOUT, stalled_holdings_pushes(4))
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn security_sec10_zero_ack_must_back_off_full_snapshots() {
         let publisher = node(201, true);
