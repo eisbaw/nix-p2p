@@ -33,11 +33,11 @@ use daemon_libp2p::{
     LAN_INITIAL_ANNOUNCE_GRACE_WINDOW, LAN_SHARE_SCOPE_HINT, LanAnnounceRetryTask, LanAnnounced,
     LanInitialAnnounceConfig, LanReachability, LanShare, Libp2pAnnounceAfterFetch,
     Libp2pCatalogProbe, Libp2pSourceConfig, PublicationPlan, SeedResignAuthority, SeedResignTask,
-    StoreProvision, SwarmStatusFacts, announce_lan_initial_supply, announce_public_supply,
+    StoreProvision, SwarmStatusFacts, announce_lan_initial_supply, announce_shared_public_supply,
     build_libp2p_nar_source, build_libp2p_provider_source_with_lan_budget, effective_network_scope,
     lan_isolation_or_refuse, lan_serving_disclosures, libp2p_leg_consume_capable,
     open_public_allowlist, resolve_durable_identity_seed, should_hint_lan_share_scope,
-    spawn_supply_resign, verify_store_provisions, wire_disclose_serve_provider,
+    spawn_shared_supply_resign, verify_store_provisions, wire_disclose_serve_provider,
 };
 use ed25519_dalek::SigningKey;
 use fabric_libp2p::{
@@ -71,6 +71,7 @@ struct Config {
     lan_min_peer_bandwidth: u64,
     lan_signing_key_file: Option<String>,
     lan_trusted_public_keys: Vec<String>,
+    lan_upstream_public_keys: Vec<String>,
     store_dir: String,
     priority: u32,
     want_mass_query: bool,
@@ -346,6 +347,13 @@ const DAEMON_FLAGS: &[FlagHelp] = &[
         value: Some("<path>"),
         default: "none",
         summary: "Secret signing key file for custom LAN builds",
+    },
+    FlagHelp {
+        flag: "--lan-upstream-public-key",
+        alias: None,
+        value: Some("<name:base64>"),
+        default: "cache.nixos.org-1",
+        summary: "Metadata authority for an alternate upstream in LAN mode (repeatable)",
     },
     FlagHelp {
         flag: "--lan-trusted-public-key",
@@ -891,6 +899,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         lan_min_peer_bandwidth: 0,
         lan_signing_key_file: None,
         lan_trusted_public_keys: Vec::new(),
+        lan_upstream_public_keys: Vec::new(),
         store_dir: "/nix/store".to_string(),
         priority: DEFAULT_PRIORITY,
         want_mass_query: true,
@@ -967,6 +976,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
                     .map_err(|_| "--lan-min-peer-bandwidth needs bytes per second")?
             }
             "--lan-signing-key-file" => cfg.lan_signing_key_file = Some(value()?),
+            "--lan-upstream-public-key" => cfg.lan_upstream_public_keys.push(value()?),
             "--lan-trusted-public-key" => cfg.lan_trusted_public_keys.push(value()?),
             "--store-dir" => cfg.store_dir = value()?,
             "--priority" => {
@@ -1338,6 +1348,9 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         }
     }
 
+    if !cfg.lan_upstream_public_keys.is_empty() && cfg.lan_trusted_public_keys.is_empty() {
+        return Err("--lan-upstream-public-key requires LAN metadata".into());
+    }
     if cfg.lan_share_custom_builds != cfg.lan_signing_key_file.is_some() {
         return Err("custom build sharing requires BOTH --lan-share-custom-builds and --lan-signing-key-file".into());
     }
@@ -1357,7 +1370,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
                 "--lan-share-custom-builds requires --libp2p-state-dir for durable supply".into(),
             );
         }
-        TrustedNarKeys::from_lines(&cfg.lan_trusted_public_keys).map_err(|e| e.to_string())?;
+        validate_metadata_keys(&cfg)?;
         if cfg.lan_signing_key_file.is_some() && cfg.lan_trusted_public_keys.is_empty() {
             return Err("--lan-signing-key-file requires explicit --lan-trusted-public-key".into());
         }
@@ -1713,7 +1726,7 @@ struct ProviderSupply {
     supplier: Arc<dyn Libp2pNarSupplier>,
     /// The in-memory `--libp2p-seed-nar` set (empty iff the seed leg was not built), announced by
     /// the seed door and reported as `S`.
-    seeds: Vec<(daemon_core::NarHashKey, Vec<u8>)>,
+    seeds: Vec<(daemon_core::NarHashKey, Arc<Vec<u8>>)>,
     /// The store-supply availability index; `Some` iff the store leg was built
     /// (`--libp2p-provide-store` non-empty OR `--libp2p-announce-after-fetch`). The
     /// announce-after-fetch hook grows THIS index, so it must exist for the hook.
@@ -1726,7 +1739,7 @@ struct ProviderSupply {
 }
 
 /// Build the additive [`ProviderSupply`] from the CLI (TASK-278 AC#1) WITHOUT touching the network:
-/// read + size-guard the seed leg, register + verify + size-guard the store leg, and UNION them.
+/// read, size-check and verify each seed, register and verify the store leg, and UNION them.
 /// `dumper` is the store-path NAR producer (production: `CommandNarDumper`; tests inject a
 /// `RegularFileNarDumper` so `verify_store_provisions` runs a real dump without a `/nix/store`).
 ///
@@ -1742,26 +1755,40 @@ fn build_provider_supply(
     let mut legs: Vec<Arc<dyn Libp2pNarSupplier>> = Vec::new();
 
     // SEED leg: read every `--libp2p-seed-nar`, size-guard it, and hold it in memory.
-    let mut seeds: Vec<(daemon_core::NarHashKey, Vec<u8>)> =
+    let mut seeds: Vec<(daemon_core::NarHashKey, Arc<Vec<u8>>)> =
         Vec::with_capacity(cfg.libp2p_seed_nar.len());
     for (nar_hash, path) in &cfg.libp2p_seed_nar {
-        let bytes =
-            std::fs::read(path).map_err(|e| format!("reading --libp2p-seed-nar {path:?}: {e}"))?;
-        seeds.push((*nar_hash, bytes));
-    }
-    for (nar_hash, bytes) in &seeds {
-        if bytes.len() as u64 > serve_budget.max_nar_bytes_uncompressed_nar {
-            return Err(format!(
-                "seeded NAR {nar_hash} is {} B but the per-NAR serve bound is {}: announcing it \
-                 would publish a claim this node would then decline to serve",
-                bytes.len(),
-                serve_budget.max_nar_bytes_uncompressed_nar
-            ));
+        use std::io::Read;
+        let bound = serve_budget.max_nar_bytes_uncompressed_nar;
+        let read_error = |e| format!("reading --libp2p-seed-nar {path:?}: {e}");
+        let file = std::fs::File::open(path).map_err(read_error)?;
+        let size = file.metadata().map_err(read_error)?.len();
+        let too_large = || {
+            format!(
+                "seeded NAR {nar_hash} exceeds the per-NAR serve bound of {bound} B: announcing it \
+             would publish a claim this node would then decline to serve"
+            )
+        };
+        if size > bound {
+            return Err(too_large());
         }
+        // Metadata is only a hint. Cap the read too, including a sentinel byte for
+        // growing files and streams. A stable file needs just one allocation.
+        let mut bytes = Vec::with_capacity(usize::try_from(size).map_err(|_| too_large())?);
+        file.take(bound.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(read_error)?;
+        if bytes.len() as u64 > bound {
+            return Err(too_large());
+        }
+        seeds.push((*nar_hash, Arc::new(bytes)));
     }
     if !seeds.is_empty() {
-        legs.push(Arc::new(MemoryNarSupplier::new(
-            seeds.iter().map(|(_, b)| b.clone()),
+        // Direct requests use the actual BLAKE3 digest as soon as serving
+        // starts. Verify the declared NarHashes before indexing any bytes.
+        daemon_libp2p::verify_seed_batch(&seeds).map_err(|e| e.to_string())?;
+        legs.push(Arc::new(MemoryNarSupplier::from_shared(
+            seeds.iter().map(|(_, bytes)| Arc::clone(bytes)),
         )));
     }
 
@@ -1795,7 +1822,8 @@ fn build_provider_supply(
         };
         let store_index =
             AvailabilityIndex::open(node_id, dumper, index_store, Arc::new(NullAnnounce))
-                .map_err(|e| format!("opening the availability index for store supply: {e}"))?;
+                .map_err(|e| format!("opening the availability index for store supply: {e}"))?
+                .with_dump_limit(serve_budget.max_nar_bytes_uncompressed_nar);
         let mut nar_hashes = Vec::with_capacity(cfg.libp2p_provide_store.len());
         for (nar_hash, path) in &cfg.libp2p_provide_store {
             store_index
@@ -1821,8 +1849,8 @@ fn build_provider_supply(
         // AC#2 gate: verify EVERY provided store path (dump + sha256==NarHash + quarantine) before
         // any announce; a quarantined/absent path fails the whole batch here.
         provisions = verify_store_provisions(&store_index, &nar_hashes)?;
-        // Store analogue of the seed-size guard: refuse to announce a path whose verified NarSize is
-        // over the per-NAR serve bound (it would publish a claim this node then declines TooLarge).
+        // Cold verifications enforce the limit during production. A warm binding
+        // may have been verified under a different serve limit and skips the dump.
         for provision in &provisions {
             if provision.declared_size() > serve_budget.max_nar_bytes_uncompressed_nar {
                 return Err(format!(
@@ -2008,7 +2036,7 @@ async fn install_provider(
     // mode keeps the TASK-102 `lan_share_or_refuse` stopgap.
     //
     // TASK-279 AC#2 (TRANSACTION — atomic public publish): for a PUBLIC (allowlist) plan, authorize
-    // EVERY leg (seeds AND provisions) BEFORE announcing ANY record via `announce_public_supply`
+    // EVERY leg (seeds AND provisions) BEFORE announcing ANY record via `announce_shared_public_supply`
     // (authorize-all-then-announce-all). An un-allowlisted provision therefore publishes ZERO seed
     // records, instead of the old ordering that announced the seed leg to the DHT and only then
     // authorized the provision leg (leaving seed records to linger to TTL on a provision refusal).
@@ -2047,7 +2075,7 @@ async fn install_provider(
 
     let lan_announce_retry = match &plan {
         PublicationPlan::Allowlist => {
-            let (seed_records, provision_records) = announce_public_supply(
+            let (seed_records, provision_records) = announce_shared_public_supply(
                 &fabric,
                 &readiness,
                 announce_config,
@@ -2159,7 +2187,7 @@ async fn install_provider(
             PublicationPlan::Allowlist => SeedResignAuthority::Public(allowlist.clone()),
             PublicationPlan::Lan(_) => SeedResignAuthority::Lan,
         };
-        spawn_supply_resign(
+        spawn_shared_supply_resign(
             Arc::clone(&fabric),
             readiness.clone(),
             identity_seed,
@@ -2209,7 +2237,7 @@ async fn install_provider(
                         .chain(cfg.libp2p_provide_store.iter())
                         .map(|(hash, _)| *hash)
                         .collect(),
-                    upstream_keys: lan_upstream_keys(&cfg.libp2p_trusted_public_keys),
+                    upstream_keys: lan_upstream_keys(&cfg.lan_upstream_public_keys),
                 },
             )?,
         ))
@@ -2476,14 +2504,56 @@ fn remember_links(state_dir: &std::path::Path) {
 /// cache.nixos.org's narinfo signing key: a path it signed is public.
 const CACHE_NIXOS_ORG_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 
-/// Keys that prove a LAN-held path public, so preferring the upstream for it leaks no
-/// custom build (TASK-341): the configured `--libp2p-trusted-public-key`s, else
-/// cache.nixos.org's.
+fn validate_metadata_keys(cfg: &Config) -> Result<(), String> {
+    let base = UpstreamHttp::new(&cfg.upstream)?.base_url();
+    let uri = base.parse::<http::Uri>().map_err(|e| e.to_string())?;
+    if uri.host().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("cache.nixos.org")
+    }) && (uri.scheme_str() != Some("https") || !cfg.lan_upstream_public_keys.is_empty())
+    {
+        return Err("cache.nixos.org requires HTTPS and the built-in metadata authority".into());
+    }
+    let custom =
+        TrustedNarKeys::from_lines(&cfg.lan_trusted_public_keys).map_err(|e| e.to_string())?;
+    let alternate =
+        TrustedNarKeys::from_lines(&cfg.lan_upstream_public_keys).map_err(|e| e.to_string())?;
+    if custom.len() != cfg.lan_trusted_public_keys.len()
+        || alternate.len() != cfg.lan_upstream_public_keys.len()
+    {
+        return Err("duplicate LAN metadata key name".into());
+    }
+    let authorities = cfg
+        .lan_upstream_public_keys
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(CACHE_NIXOS_ORG_KEY));
+    let authority_bytes = TrustedNarKeys::from_lines(authorities.clone())
+        .map_err(|e| e.to_string())?
+        .public_keys();
+    let mut names = std::collections::BTreeSet::new();
+    if authorities
+        .chain(cfg.lan_trusted_public_keys.iter().map(String::as_str))
+        .any(|line| !names.insert(line.split_once(':').expect("validated key").0))
+        || custom
+            .public_keys()
+            .iter()
+            .any(|key| authority_bytes.contains(key))
+    {
+        return Err(
+            "LAN signer keys and names must be distinct from the upstream authority".into(),
+        );
+    }
+    Ok(())
+}
+
+/// The official cache is pinned by default. An alternate origin can
+/// specify its own authority independently of the custom signing keys.
 fn lan_upstream_keys(configured: &[String]) -> TrustedNarKeys {
     if configured.is_empty() {
         TrustedNarKeys::from_lines([CACHE_NIXOS_ORG_KEY]).expect("built-in cache public key")
     } else {
-        TrustedNarKeys::from_lines(configured).expect("validated --libp2p-trusted-public-key")
+        TrustedNarKeys::from_lines(configured).expect("validated --lan-upstream-public-key")
     }
 }
 
@@ -3161,10 +3231,8 @@ async fn main() -> ExitCode {
                 .and_then(|guard| guard.lan_metadata.clone()),
             keys: TrustedNarKeys::from_lines(&cfg.lan_trusted_public_keys)
                 .expect("validated LAN keys"),
-            upstream_keys: lan_upstream_keys(&cfg.libp2p_trusted_public_keys),
+            upstream_keys: lan_upstream_keys(&cfg.lan_upstream_public_keys),
             min_peer_bytes_per_s: cfg.lan_min_peer_bandwidth,
-            delegate_absent: nar_redirect_allowed(cfg.profile, cfg.listen, cfg.no_nar_redirect)
-                .is_ok(),
         })
     };
     // TASK-29: narinfo disk cache ON BY DEFAULT (a default XDG state dir is resolved
@@ -3180,9 +3248,13 @@ async fn main() -> ExitCode {
     if !cfg.lan_trusted_public_keys.is_empty() {
         let mut keys = cfg.lan_trusted_public_keys.clone();
         keys.sort();
+        let mut authorities = cfg.lan_upstream_public_keys.clone();
+        authorities.sort();
+        let identity = serde_json::to_vec(&(upstream.base_url(), authorities, keys))
+            .expect("string vectors serialize");
         let namespace = format!(
-            "lan-v1-{}",
-            peer_fabric::Blake3Digest::from_raw_nar(keys.join("\n").as_bytes())
+            "lan-v2-{}",
+            peer_fabric::Blake3Digest::from_raw_nar(&identity)
         );
         use daemon_core::narinfo_cache::NarinfoCacheChoice;
         choice = match choice {
@@ -3278,13 +3350,9 @@ async fn main() -> ExitCode {
             )
         };
     // TASK-353: a raw NAR URL whose peer fails is served from the upstream's own file.
-    // A store hash the LAN holdings prove CUSTOM has no upstream copy, so the raw-NAR
-    // upstream hedge refuses it at once (the same rule the narinfo race applies).
-    let known_custom = (!cfg.lan_trusted_public_keys.is_empty()).then(|| {
-        let handle = swarm_handle.clone().expect("validated LAN swarm");
-        Arc::new(move |hash: &str| handle.lan_holdings().known_custom_store(hash))
-            as daemon_core::raw_fallback::KnownCustom
-    });
+    // A peer cannot veto fallback for a verified public path. Private
+    // URLs and catalog records are still blocked by UpstreamRawNar::open.
+    let known_custom = None;
     // Raw requests also need the upstream file descriptor. Reuse the same
     // cached upstream narinfo as the frontend, including for Compression: none.
     // A LAN-combined cache can instead contain a peer's raw URL, which cannot
@@ -3742,6 +3810,7 @@ mod bootstrap_guard_tests {
             lan_min_peer_bandwidth: 0,
             lan_signing_key_file: None,
             lan_trusted_public_keys: Vec::new(),
+            lan_upstream_public_keys: Vec::new(),
             store_dir: "/nix/store".to_string(),
             priority: 0,
             want_mass_query: true,
@@ -5467,6 +5536,61 @@ mod additive_supply_tests {
         std::env::temp_dir().join(format!("nix-p2p-task278-{stem}-{suffix}"))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sec74_provide_store_startup_stops_oversized_dump_during_production() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let dir = unique_temp("sec74-startup");
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let program = dir.join("dump");
+        // A fitting size query cannot substitute for bounding actual output.
+        // The marker changes only after the entire finite dump clears the pipe.
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = --query ]; then echo 4096; exit 0; fi
+[ "$1" = --dump ]
+count=$(cat "$2")
+echo started > "$2"
+head -c "$count" /dev/zero
+echo complete > "$2"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut budget = provider_serve_budget();
+        budget.max_nar_bytes_uncompressed_nar = 4096;
+        let build = |size: usize| {
+            let path = dir.join(format!("store-{size}"));
+            std::fs::write(&path, size.to_string()).unwrap();
+            let key = NarHashKey::from_raw_nar(&vec![0; size]);
+            let cfg = supply_cfg(
+                vec![],
+                vec![(key, path.to_string_lossy().into_owned())],
+                false,
+            );
+            let result = build_provider_supply(
+                &cfg,
+                &budget,
+                Arc::new(daemon_core::CommandNarDumper::with_program(program.clone())),
+                NodeId::from_bytes([0; 32]),
+            );
+            (result, std::fs::read_to_string(path).unwrap())
+        };
+        let (exact, exact_progress) = build(4096);
+        let (oversized, oversized_progress) = build(4 * 1024 * 1024);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(exact.unwrap().provisions[0].declared_size(), 4096);
+        assert_eq!(exact_progress, "complete\n");
+        assert!(oversized.is_err());
+        assert_eq!(
+            oversized_progress, "started\n",
+            "startup buffered an entire oversized store provision before rejecting it"
+        );
+    }
+
     /// A PROVIDER config carrying the seed + provide-store + announce-after-fetch fields under test;
     /// every other field is an immaterial safe default (`build_provider_supply` reads only the three
     /// supply fields).
@@ -5487,6 +5611,7 @@ mod additive_supply_tests {
             lan_min_peer_bandwidth: 0,
             lan_signing_key_file: None,
             lan_trusted_public_keys: Vec::new(),
+            lan_upstream_public_keys: Vec::new(),
             store_dir: "/nix/store".to_string(),
             priority: 0,
             want_mass_query: true,
@@ -5682,6 +5807,50 @@ mod additive_supply_tests {
             read < 64 * 1024,
             "read {read} bytes before rejecting oversized seed"
         );
+    }
+
+    #[test]
+    fn sec67_mixed_seed_batch_rejects_same_length_substitution_before_serving() {
+        let first = unique_temp("honest.nar");
+        let second = unique_temp("substituted.nar");
+        let honest = b"nix-archive-1 first";
+        let declared = b"nix-archive-1 expected";
+        let substituted = b"nix-archive-1 replaced";
+        assert_eq!(declared.len(), substituted.len());
+        std::fs::write(&first, honest).unwrap();
+        std::fs::write(&second, substituted).unwrap();
+        let cfg = supply_cfg(
+            vec![
+                (
+                    NarHashKey::from_raw_nar(honest),
+                    first.to_string_lossy().into_owned(),
+                ),
+                (
+                    NarHashKey::from_raw_nar(declared),
+                    second.to_string_lossy().into_owned(),
+                ),
+            ],
+            vec![],
+            false,
+        );
+        let result = build_provider_supply(
+            &cfg,
+            &provider_serve_budget(),
+            Arc::new(RegularFileNarDumper),
+            NodeId::from_bytes([0; 32]),
+        );
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
+        match result {
+            Err(error) => assert!(error.contains("NarHash mismatch"), "{error}"),
+            Ok(supply) => panic!(
+                "accepted invalid seed batch before announcement, substituted bytes retrievable by actual BLAKE3 = {}",
+                supply
+                    .supplier
+                    .plan(&Blake3Digest::from_raw_nar(substituted))
+                    .is_some()
+            ),
+        }
     }
 
     #[test]
@@ -5888,6 +6057,47 @@ mod lan_custom_config_tests {
             .is_err()
         );
     }
+    #[test]
+    fn lan_metadata_separates_custom_keys_from_upstream_authority() {
+        let custom = "lan-test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let alternate = CACHE_NIXOS_ORG_KEY.replace("cache.nixos.org-1", "fixture");
+        let parse = |url: &str, key: &str| {
+            config(&[
+                "--profile",
+                "lan-share",
+                "--upstream",
+                url,
+                "--lan-trusted-public-key",
+                custom,
+                "--lan-upstream-public-key",
+                key,
+            ])
+        };
+        assert!(parse("https://cache.nixos.org", &alternate).is_err());
+        assert!(parse("http://127.0.0.1:5000", custom).is_err());
+        assert!(parse("http://127.0.0.1:5000", &alternate).is_ok());
+        assert!(
+            config(&[
+                "--profile",
+                "lan-share",
+                "--lan-trusted-public-key",
+                &alternate
+            ])
+            .is_err()
+        );
+        assert!(
+            config(&[
+                "--profile",
+                "lan-share",
+                "--upstream",
+                "http://cache.nixos.org",
+                "--lan-trusted-public-key",
+                custom
+            ])
+            .is_err()
+        );
+    }
+
     #[test]
     fn lan_metadata_cannot_be_enabled_in_a_public_scope() {
         let key = "lan-test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
