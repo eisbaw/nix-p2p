@@ -81,8 +81,15 @@ let
   # must never start a stopped worker. A missing backend closes the request.
   httpSocket = port: {
     wantedBy = [ "sockets.target" ];
+    # Reserve the listener even if the kernel lacks the additional guard.
+    # No ordinary user should be able to bind it during boot.
+    wants = [ "nix-p2p-loopback-guard.service" ];
+    after = [ "nix-p2p-loopback-guard.service" ];
     listenStreams = [ "127.0.0.1:${toString port}" ];
     socketConfig.NoDelay = true;
+    # IP_TRANSPARENT requires network privileges. The bind address remains
+    # exactly 127.0.0.1. The input rule below checks this flag on the listener.
+    socketConfig.Transparent = true;
   };
   backendPath = name: "/run/${name}/http.sock";
   httpProxy = name: {
@@ -101,6 +108,37 @@ let
   # Reject an obvious local loop before either service starts. Hostname aliases
   # still require the operator to point upstream at the actual external cache.
   listenerPorts = [ cfg.port ] ++ lib.optional cfg.upstreamRelay.enable cfg.upstreamRelay.port;
+  guardRules = ''
+    chain verify_listener {
+      socket transparent 1 socket wildcard 0 return
+      reject with tcp reset
+    }
+    chain check_loopback {
+      type filter hook input priority -10; policy accept;
+      iifname "lo" ip daddr 127.0.0.1 tcp dport { ${lib.concatMapStringsSep ", " toString listenerPorts} } tcp flags & (syn | ack) == syn jump verify_listener
+    }
+  '';
+  # Apply the whole policy in one transaction. Other tables and the host's
+  # choice of firewall backend are independent of these two loopback ports.
+  guardFile = pkgs.writeText "nix-p2p-loopback.nft" ''
+    table ip nix_p2p_loopback
+    delete table ip nix_p2p_loopback
+    table ip nix_p2p_loopback {
+      ${guardRules}
+    }
+    table ip nix_p2p_switch
+    delete table ip nix_p2p_switch
+  '';
+  # Keep the previous ports covered until /etc has changed. The service
+  # replaces both rulesets atomically after the new configuration is live.
+  switchGuard = pkgs.writeText "nix-p2p-switch.nft" ''
+    table ip nix_p2p_switch
+    delete table ip nix_p2p_switch
+    table ip nix_p2p_switch {
+      ${guardRules}
+    }
+  '';
+  installGuard = "${pkgs.nftables}/bin/nft -f ${guardFile}";
   upstreamLoops = lib.any (port:
     let
       # parse_authority accepts bare local authorities. Linux also routes
@@ -142,8 +180,11 @@ in
       default = 8082;
       description = ''
         Loopback TCP port reserved by nix-p2p-http.socket. Leave the socket
-        active when stopping the daemon. The daemon is
-        a local substituter, not a network service.
+        active when stopping the daemon. A dedicated nftables input rule
+        protects configured loopback ports from unprivileged listeners.
+        Live activation requires nftables socket matching. The guard stays
+        installed until reboot if the module is disabled, so old clients
+        cannot send cache requests to a replacement listener.
       '';
     };
 
@@ -613,6 +654,35 @@ in
 
     users.groups.nix-p2p-daemon-ipc = { };
     users.groups.nix-p2p-upstream-ipc = lib.mkIf cfg.upstreamRelay.enable { };
+    # On a live switch protect the new URLs before /etc/nix/nix.conf exposes
+    # them, even if a process already owns a port and the socket unit fails.
+    system.activationScripts.nixP2pGuard = lib.stringAfter [ "specialfs" ] ''
+      if [ -e /run/current-system ]; then
+        ${pkgs.nftables}/bin/nft -f ${switchGuard} || exit 1
+      fi
+    '';
+    system.activationScripts.etc.deps = [ "nixP2pGuard" ];
+    # Include the guard in atomic firewall reloads on hosts using nftables.
+    networking.nftables.tables.nix_p2p_loopback = lib.mkIf
+      (config.networking.nftables.enable && config.networking.nftables.flushRuleset) {
+      family = "ip";
+      content = guardRules;
+    };
+    systemd.services.nix-p2p-loopback-guard = {
+      description = "Protect Nix cache URLs from unprivileged listeners";
+      wantedBy = [ "sysinit.target" ];
+      before = [ "sysinit.target" "shutdown.target" ];
+      after = [ "systemd-modules-load.service" "local-fs.target" ];
+      conflicts = [ "shutdown.target" ];
+      unitConfig.DefaultDependencies = false;
+      reloadIfChanged = true;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = installGuard;
+        ExecReload = installGuard;
+      };
+    };
     systemd.sockets.nix-p2p-http = httpSocket cfg.port;
     systemd.services.nix-p2p-http = httpProxy "nix-p2p-daemon";
     systemd.sockets.nix-p2p-relay-http = lib.mkIf cfg.upstreamRelay.enable (httpSocket cfg.upstreamRelay.port);

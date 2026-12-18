@@ -1,9 +1,10 @@
 ---
 id: TASK-429
 title: Protect NixOS HTTP endpoints against pre-existing listeners during activation
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-17T20:26:00Z'
+updated_date: '2026-12-18T07:30:00Z'
 labels:
   - security
   - nixos
@@ -20,6 +21,12 @@ SEC-16 follow-up from review. The loopback reservation protects normal worker do
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Reproduce or disprove on current HEAD in a multi-user VM by claiming the configured port before enabling the module
+- [x] #1 Reproduce or disprove on current HEAD in a multi-user VM by claiming the configured port before enabling the module
 - [ ] #2 Prevent disclosure to the wrong process during live enable or failed socket activation, retain direct fallback and test recovery
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD 87c64c1 before fixing. GitLab 1364 VM job 23745 switched on the module with unprivileged listeners on both ports. The signed fallback completed but alice received /nix-cache-info on 8082.
+<!-- SECTION:NOTES:END -->
