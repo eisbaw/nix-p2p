@@ -403,14 +403,18 @@ async fn run_serves_a_discovered_libp2p_nar_and_falls_back_on_miss() {
         let deadline_push = Instant::now() + Duration::from_secs(25);
         loop {
             let h = consumer.handle().lan_holdings();
-            if h.may_hold_nar(&provider.peer_id(), &hit_nar_hash_bytes) == Some(true)
-                && h.may_hold_nar(&boot_peer, &hit_nar_hash_bytes) == Some(false)
-            {
+            let provider_hit = h.may_hold_nar(&provider.peer_id(), &hit_nar_hash_bytes);
+            let bootstrap_hit = h.may_hold_nar(&boot_peer, &hit_nar_hash_bytes);
+            if provider_hit == Some(true) && bootstrap_hit == Some(false) {
                 break;
             }
             assert!(
                 Instant::now() < deadline_push,
-                "the LAN holdings pushes never arrived at the consumer"
+                "LAN holdings not ready: provider={provider_hit:?} (expected Some(true)), \
+                 bootstrap={bootstrap_hit:?} (expected Some(false)), provider connected={}, \
+                 bootstrap connected={}",
+                consumer.handle().is_connected(provider.peer_id()).await,
+                consumer.handle().is_connected(boot_peer).await,
             );
             tokio::time::sleep(Duration::from_millis(150)).await;
         }

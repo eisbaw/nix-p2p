@@ -647,7 +647,7 @@ async fn verified_nar_stream_with_pools(
 /// the 1-byte `accept` codec bitmask (which codecs the fetcher can DECODE - raw is mandatory,
 /// TASK-99), flushed. Deliberately does NOT close the write half - the open write half is the
 /// requester's "still interested" signal the server watches, so closing it early would look
-/// like an abandoned request (see [`serve_stream`]).
+/// like an abandoned request (see [`serve_stream_with_permit`]).
 pub(crate) async fn write_request<W>(
     writer: &mut W,
     content: &Blake3Digest,
@@ -1804,20 +1804,78 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ShapingWriter<W> {
 #[cfg(test)]
 static STORE_PATH_DUMP_CALLS: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+struct PausedDump {
+    path: PathBuf,
+    started: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static PAUSED_DUMP: std::sync::Mutex<Option<PausedDump>> = std::sync::Mutex::new(None);
+
 /// The ONE in-process production call on the serve path: serialise `path` as a NAR bounded by
 /// `declared_size` (the admission-bounded, index-verified size - a tree that outgrew it fails
 /// closed). Runs on a `spawn_blocking` worker; see [`NarSource::StorePath`].
 fn dump_store_path_nar(path: &std::path::Path, declared_size: u64) -> io::Result<Vec<u8>> {
     #[cfg(test)]
-    STORE_PATH_DUMP_CALLS.fetch_add(1, Ordering::Relaxed);
+    {
+        STORE_PATH_DUMP_CALLS.fetch_add(1, Ordering::Relaxed);
+        let pause = PAUSED_DUMP.lock().unwrap().take_if(|p| p.path == path);
+        if let Some(pause) = pause {
+            let _ = pause.started.send(());
+            // Dropping the sender on a test panic also unblocks this worker.
+            let _ = pause.release.recv();
+            return Err(io::Error::other("simulated delayed store read failure"));
+        }
+    }
     peer_fabric::nar_dump::dump(path, declared_size)
 }
 
+/// The stream can stop waiting, but an active filesystem call cannot be
+/// interrupted. Keep its slot in the worker and cancel any still-queued job.
+/// The same fallback pool bounds probes and dumps for unprofiled embedders.
+async fn store_work_before<T: Send + 'static>(
+    deadline: tokio::time::Instant,
+    permit: Option<Arc<ServeCountPermit>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<Result<T, tokio::sync::oneshot::error::RecvError>> {
+    static UNPROFILED: Semaphore = Semaphore::const_new(BAO_SERVE_WORKER_MAX_CONCURRENT);
+    let fallback = if permit.is_none() {
+        Some(UNPROFILED.try_acquire().ok()?)
+    } else {
+        None
+    };
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let _worker =
+        crate::swarm::abort::AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+            if !send.is_closed() && tokio::time::Instant::now() < deadline {
+                let result = work();
+                drop((permit, fallback));
+                let _ = send.send(result);
+            }
+        }));
+    let result = tokio::time::timeout_at(deadline, receive).await.ok()?;
+    (tokio::time::Instant::now() < deadline).then_some(result)
+}
+
+pub(crate) async fn serve_stream_with_permit<S>(
+    stream: S,
+    gate: Arc<ServeGate>,
+    peer: PeerId,
+    permit: Option<Arc<ServeCountPermit>>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    serve_stream_with_process_pools(stream, gate, peer, &BAO_WORKER_POOLS, permit).await;
+}
+
+#[cfg(test)]
 pub(crate) async fn serve_stream<S>(stream: S, gate: Arc<ServeGate>, peer: PeerId)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    serve_stream_with_process_pools(stream, gate, peer, &BAO_WORKER_POOLS).await;
+    serve_stream_with_permit(stream, gate, peer, None).await;
 }
 
 /// Test seam for overriding the Bao pools consulted by process-backed pass 1/pass 2 serving.
@@ -1829,6 +1887,7 @@ async fn serve_stream_with_process_pools<S>(
     gate: Arc<ServeGate>,
     peer: PeerId,
     pools: &BaoWorkerPools,
+    permit: Option<Arc<ServeCountPermit>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1881,7 +1940,13 @@ async fn serve_stream_with_process_pools<S>(
     // synchronously at admit, so dropping this task at ANY point after admit - including a
     // drop before the first poll - releases the reserve exactly once (`None` for a non-admit,
     // which reserved nothing).
-    let admitted = match gate.admit(&content) {
+    let Some(admission) = gate
+        .admit_before(content, deadline_at, permit.clone())
+        .await
+    else {
+        return;
+    };
+    let admitted = match admission {
         Serve::Now {
             response,
             reservation,
@@ -1969,15 +2034,16 @@ async fn serve_stream_with_process_pools<S>(
                     // declared size - the index's VERIFIED NarSize - is the serialiser's limit,
                     // and the exactness check below turns a tree that changed since verification
                     // into a supply failure instead of wrong bytes on the wire.
-                    match tokio::time::timeout_at(
-                        deadline_at,
-                        tokio::task::spawn_blocking(move || {
-                            dump_store_path_nar(&dump_path, declared_size)
-                        }),
-                    )
+                    // Return ownership of the bytes reservation with the result.
+                    // If the stream expires, the worker releases it after the walk.
+                    match store_work_before(deadline_at, permit, move || {
+                        (dump_store_path_nar(&dump_path, declared_size), reservation)
+                    })
                     .await
                     {
-                        Ok(Ok(Ok(bytes))) if bytes.len() as u64 == declared_size => {
+                        Some(Ok((Ok(bytes), reservation)))
+                            if bytes.len() as u64 == declared_size =>
+                        {
                             AdmittedServe::Immediate {
                                 response: NarResponse::Nar(Arc::new(bytes)),
                                 reservation: Some(reservation),
@@ -1989,27 +2055,27 @@ async fn serve_stream_with_process_pools<S>(
                             // reservation releases on return). An EXPIRED deadline cannot write
                             // a decline either, so it only logs and returns.
                             match outcome {
-                                Ok(Ok(Ok(bytes))) => tracing::warn!(
+                                Some(Ok((Ok(bytes), _))) => tracing::warn!(
                                     %content,
                                     declared_size,
                                     actual = bytes.len(),
                                     "libp2p serve: store path no longer dumps to its verified size"
                                 ),
-                                Ok(Ok(Err(why))) => tracing::warn!(
+                                Some(Ok((Err(why), _))) => tracing::warn!(
                                     %content,
                                     %why,
                                     "libp2p serve: in-process store-path dump failed"
                                 ),
-                                Ok(Err(join)) => tracing::warn!(
+                                Some(Err(join)) => tracing::warn!(
                                     %content,
                                     %join,
                                     "libp2p serve: store-path dump worker failed"
                                 ),
-                                Err(_elapsed) => {
+                                None => {
                                     tracing::debug!(
                                         ?serve_duration,
                                         %content,
-                                        "libp2p serve: store-path dump exceeded the serve deadline"
+                                        "libp2p serve: store-path dump timed out or no worker slot available"
                                     );
                                     return;
                                 }
@@ -2260,6 +2326,7 @@ async fn serve_stream_with_process_pools<S>(
                     tracing::info!(
                         %content,
                         single_pass,
+                        nar_codec = ?codec,
                         pass1_ms,
                         encode_transfer_ms,
                         pass1_bytes,
@@ -2392,7 +2459,7 @@ async fn serve_stream_with_process_pools<S>(
         Ok(Ok(())) => {
             if served_nar {
                 gate.admitted.fetch_add(1, Ordering::Relaxed);
-                tracing::info!(%content, "libp2p serve: in-memory NAR served");
+                tracing::info!(%content, nar_codec = ?codec, "libp2p serve: in-memory NAR served");
             }
         }
         Ok(Err(ResponseWriteError::Supply(why))) => {
@@ -2505,6 +2572,13 @@ impl ReplayableProcessSource {
 }
 
 impl NarSupplyPlan {
+    /// Check whether an inline plan reuses a caller's entire seed allocation
+    /// without exposing the stored bytes or triggering production.
+    #[doc(hidden)]
+    pub fn shares_seed_storage(&self, seed: &[u8]) -> bool {
+        matches!(&self.source, NarSource::Memory(bytes) if std::ptr::eq(bytes.as_slice(), seed))
+    }
+
     /// The uncompressed NAR size, for admission BEFORE any bytes are produced.
     ///
     /// DECLARED-SIZE-BEFORE-PRODUCE (AC#1): for a real node this value comes from the
@@ -2587,6 +2661,11 @@ impl NarSupplyPlan {
 /// `iter` / `len`. Implemented by a real node over its availability catalog (TASK-158);
 /// [`MemoryNarSupplier`] is the in-memory test double.
 pub trait Libp2pNarSupplier: Send + Sync {
+    /// Only in-memory suppliers can guarantee a nonblocking plan lookup.
+    fn plan_may_block(&self) -> bool {
+        true
+    }
+
     /// Plan the supply of `content`; `None` iff this node cannot produce it.
     fn plan(&self, content: &Blake3Digest) -> Option<NarSupplyPlan>;
 }
@@ -2603,10 +2682,15 @@ impl MemoryNarSupplier {
     /// A supplier holding each NAR under its OWN honest content digest
     /// (`BLAKE3(RawNarV1)`), the normal case.
     pub fn new(nars: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        Self::from_shared(nars.into_iter().map(Arc::new))
+    }
+
+    /// Retain the same immutable allocations used by the provider's announcement tasks.
+    pub fn from_shared(nars: impl IntoIterator<Item = Arc<Vec<u8>>>) -> Self {
         MemoryNarSupplier {
             nars: nars
                 .into_iter()
-                .map(|nar| (Blake3Digest::from_raw_nar(&nar), Arc::new(nar)))
+                .map(|nar| (Blake3Digest::from_raw_nar(&nar), nar))
                 .collect(),
             declared_size_overrides: std::collections::HashMap::new(),
         }
@@ -2627,6 +2711,10 @@ impl MemoryNarSupplier {
 }
 
 impl Libp2pNarSupplier for MemoryNarSupplier {
+    fn plan_may_block(&self) -> bool {
+        false
+    }
+
     fn plan(&self, content: &Blake3Digest) -> Option<NarSupplyPlan> {
         let bytes = self.nars.get(content)?;
         let declared_size = self
@@ -2801,6 +2889,10 @@ impl UnionNarSupplier {
 }
 
 impl Libp2pNarSupplier for UnionNarSupplier {
+    fn plan_may_block(&self) -> bool {
+        self.0.iter().any(|leg| leg.plan_may_block())
+    }
+
     fn plan(&self, content: &Blake3Digest) -> Option<NarSupplyPlan> {
         self.0.iter().find_map(|supplier| supplier.plan(content))
     }
@@ -3124,7 +3216,7 @@ impl ServeGate {
     }
 
     /// The node-wide upload shaper this gate was wired with, if any. Threaded into the response
-    /// writer ([`serve_stream`]) so the ACTUAL compressed-wire octets are charged as they are
+    /// writer ([`serve_stream_with_permit`]) so the ACTUAL compressed-wire octets are charged as they are
     /// written, independent of the admission decline check.
     pub(crate) fn upload_shaper(&self) -> Option<Arc<dyn ServeUploadShaper>> {
         self.upload_shaper.clone()
@@ -3149,7 +3241,7 @@ impl ServeGate {
         self
     }
 
-    /// The serve-side link-compression policy, read by [`serve_stream`] to negotiate the
+    /// The serve-side link-compression policy, read by [`serve_stream_with_permit`] to negotiate the
     /// per-request codec against the fetcher's `accept` bitmask.
     pub(crate) fn codec_policy(&self) -> ServeCodecPolicy {
         self.codec_policy
@@ -3388,7 +3480,25 @@ impl ServeGate {
         response
     }
 
-    /// Admit one inbound request on the swarm poll loop, deciding WHERE its bytes are
+    /// Catalog probes can stat a slow store mount. A timed-out or cancelled
+    /// request aborts queued work, but an already-running syscall still owns
+    /// its slot until it exits, even across a gate replacement.
+    async fn admit_before(
+        self: &Arc<Self>,
+        content: Blake3Digest,
+        deadline: tokio::time::Instant,
+        permit: Option<Arc<ServeCountPermit>>,
+    ) -> Option<Serve> {
+        if !self.supplier.plan_may_block() {
+            return Some(self.admit(&content));
+        }
+        let gate = Arc::clone(self);
+        store_work_before(deadline, permit, move || gate.admit(&content))
+            .await?
+            .ok()
+    }
+
+    /// Admit one inbound request, deciding WHERE its bytes are
     /// produced (TASK-193). A [`NarSource::Memory`] is produced inline on the spot
     /// ([`Serve::Now`]); a [`NarSource::Process`] (store-dump / raw-NAR helper) is admitted
     /// and its reservation HELD for OFF-loop supervised production ([`Serve::OffLoop`]); a
@@ -3493,7 +3603,7 @@ impl ServeGate {
 
     /// The serve exchange deadline (`ServeBudget::max_serve_duration`): bounds both process
     /// passes AND the serve-side request read / response
-    /// write ([`serve_stream`]), so no phase of an inbound serve can hang unbounded.
+    /// write ([`serve_stream_with_permit`]), so no phase of an inbound serve can hang unbounded.
     pub(crate) fn max_serve_duration(&self) -> Duration {
         self.budget.max_serve_duration
     }
@@ -3504,7 +3614,7 @@ impl ServeGate {
 pub(crate) enum Serve {
     /// Answer NOW (on the per-stream serve task): either a non-admit (NotHeld / Declined,
     /// `reservation: None` - nothing was reserved) or an inline Memory NAR produced on the
-    /// spot (`reservation: Some`, the in-flight reserve that [`serve_stream`] must hold
+    /// spot (`reservation: Some`, the in-flight reserve that [`serve_stream_with_permit`] must hold
     /// THROUGH the response write so the ceiling bounds concurrent Memory serve writes exactly
     /// as it bounds Process ones - a never-reading consumer must not park a reservation-free
     /// blocked write).
@@ -4216,6 +4326,27 @@ mod tests {
     }
 
     #[test]
+    fn perf48_memory_only_admission_stays_inline_without_a_runtime() {
+        use futures::FutureExt;
+
+        let body = b"resident".to_vec();
+        let content = Blake3Digest::from_raw_nar(&body);
+        let supplier = Arc::new(MemoryNarSupplier::new([body]));
+        let union = Arc::new(UnionNarSupplier::new(vec![supplier.clone()]));
+        for gate in [memory_gate(supplier), memory_gate(union)] {
+            let gate = Arc::new(gate);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            assert!(matches!(
+                gate.admit_before(content, deadline, None).now_or_never(),
+                Some(Some(Serve::Now {
+                    response: NarResponse::Nar(_),
+                    ..
+                }))
+            ));
+        }
+    }
+
+    #[test]
     fn stopped_gate_refuses_admission() {
         let nar = b"held after stop".to_vec();
         let content = Blake3Digest::from_raw_nar(&nar);
@@ -4429,7 +4560,12 @@ mod tests {
                     .expect("encoder hands off its next wire item")
                     .expect("encoder remains connected before its first leaf");
                 let is_leaf = match codec {
-                    WireCodec::Raw => item.bytes.len() == LEAF,
+                    WireCodec::Raw => {
+                        // The first leaf of this four-leaf tree carries the
+                        // root and left subtree parent pairs in the same item.
+                        assert_eq!(item.bytes.len(), 2 * 64 + LEAF);
+                        true
+                    }
                     WireCodec::Zstd => item.bytes.len() != 64,
                 };
                 if is_leaf {
@@ -4591,8 +4727,14 @@ mod tests {
         let task_gate = Arc::clone(&gate);
         let task_pools = Arc::clone(&pools);
         let serve = tokio::spawn(async move {
-            serve_stream_with_process_pools(mock, task_gate, test_peer(), task_pools.as_ref())
-                .await;
+            serve_stream_with_process_pools(
+                mock,
+                task_gate,
+                test_peer(),
+                task_pools.as_ref(),
+                None,
+            )
+            .await;
         });
 
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -5478,6 +5620,97 @@ mod tests {
             make: Box::new(move || ProbedSource::StorePath(root.to_path_buf())),
         };
         CatalogNarSupplier::new(probe, "unused-helper")
+    }
+
+    #[test]
+    fn security_sec76_dropped_request_skips_queued_store_work() {
+        use futures::FutureExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            let calls = Arc::new(AtomicU64::new(0));
+            let worker_calls = calls.clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            // Poll once to enqueue behind the blocker, then drop the request.
+            let queued = store_work_before(deadline, None, move || {
+                worker_calls.fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(queued.now_or_never().is_none());
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            // A sentinel on the sole blocking thread fences the cancelled job.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn security_sec76_timed_out_store_dump_retains_count_and_bytes_until_exit() {
+        let _guard = DUMP_COUNTER_LOCK.lock().await;
+        let root = unique_temp("paused-store-dump");
+        let nar = b"fixture";
+        let size = nar.len() as u64;
+        let content = Blake3Digest::from_raw_nar(nar);
+        let active = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(
+            ServeGate::new(
+                ServeBudget {
+                    max_serve_duration: Duration::from_secs(2),
+                    ..budget(size, size)
+                },
+                Arc::new(store_path_supplier(&root, nar)),
+                TaskSupervisorHandle::disconnected(),
+            )
+            .with_serve_concurrency(1, active.clone()),
+        );
+        let ServeCountAcquire::Admitted(permit) = gate.try_acquire_serve_count() else {
+            panic!("first stream must be admitted");
+        };
+        let (started, observed) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        *PAUSED_DUMP.lock().unwrap() = Some(PausedDump {
+            path: root,
+            started,
+            release: wait,
+        });
+        let request = RequestThenCapture::new(&content, peer_fabric::ACCEPT_RAW);
+        let permit = Arc::new(permit);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            serve_stream_with_permit(request, gate.clone(), test_peer(), Some(permit.clone())),
+        )
+        .await
+        .expect("stream deadline must still fire while the worker is blocked");
+        drop(permit); // The accept loop releases its reference when the stream ends.
+        observed.try_recv().expect("dump started before timeout");
+        let full = matches!(gate.try_acquire_serve_count(), ServeCountAcquire::Full);
+        let reserved = gate.inflight_bytes.load(Ordering::Acquire);
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while active.load(Ordering::Acquire) != 0
+                || gate.inflight_bytes.load(Ordering::Acquire) != 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both reservations must release after the worker exits");
+        assert_eq!(
+            (full, reserved),
+            (true, size),
+            "a timed-out dump is still running and must retain both reservations"
+        );
     }
 
     /// A DECLINED (Busy) store-path serve performs ZERO filesystem production: the in-flight

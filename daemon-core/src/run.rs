@@ -135,12 +135,20 @@ fn served_narinfo(
 
 fn transfer_stats_lines(
     stats: &peer_fabric::transfer_stats::TransferStats,
-    _diagnostics: bool,
+    diagnostics_opt_in: bool,
 ) -> impl Iterator<Item = String> {
-    stats
-        .summaries()
-        .into_iter()
-        .map(|(source, summary)| peer_fabric::transfer_stats::summary_line(&source, &summary))
+    use peer_fabric::transfer_stats::{UPSTREAM, summary_line};
+
+    let privacy = crate::operator::PrivacyPolicy { diagnostics_opt_in };
+    stats.summaries().into_iter().map(move |(source, summary)| {
+        // Keep full peer keys for transfer estimates. Only redact their log labels.
+        let label = if source == UPSTREAM {
+            source
+        } else {
+            privacy.node_id(&source)
+        };
+        summary_line(&label, &summary)
+    })
 }
 
 /// Serve the Nix binary-cache frontend over `fabric` until the listener errors (or the

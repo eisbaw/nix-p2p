@@ -234,3 +234,52 @@ async fn uncorrelated_nar_request_falls_back_to_upstream_path_which_the_p2p_sour
         "the fallback path must carry UpstreamPath, and only on a cold miss"
     );
 }
+
+#[tokio::test]
+async fn correlated_nar_announces_once_per_get_and_never_for_head() {
+    use daemon_core::nar_redirect::UpstreamNarRedirect;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Announcements(AtomicUsize);
+
+    impl daemon_core::PostFetchAnnounce for Announcements {
+        fn on_fetched(&self, hash: &daemon_core::NarHash, path: &str) {
+            assert_eq!(hash.as_str(), NARHASH);
+            assert_eq!(path, "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x");
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut calls = Vec::new();
+    for status in [200, 302] {
+        let hook = Arc::new(Announcements::default());
+        let mut app = build_app(b"payload", Arc::default());
+        let config = Arc::get_mut(&mut app).unwrap();
+        config.post_fetch_announce = Some(hook.clone());
+        if status == 302 {
+            config.nar = Arc::new(UpstreamNarRedirect::new(
+                "http://up.example",
+                config.nar.clone(),
+            ));
+        }
+
+        let (addr, _daemon) = common::spawn_app(app).await;
+        let info = common::get(addr, "/somestorehash.narinfo").await;
+        assert_eq!(info.status, Some(200));
+        for method in ["HEAD", "GET"] {
+            let response = common::request(addr, method, &format!("/nar/{TOKEN}")).await;
+            assert_eq!(response.status, Some(status));
+            calls.push((status, method, hook.0.swap(0, Ordering::SeqCst)));
+        }
+    }
+    assert_eq!(
+        calls,
+        [
+            (200, "HEAD", 0),
+            (200, "GET", 1),
+            (302, "HEAD", 0),
+            (302, "GET", 1),
+        ]
+    );
+}
