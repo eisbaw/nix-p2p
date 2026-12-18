@@ -2693,12 +2693,14 @@ fn validate_store_path(store_path: &str, store_dir: &str) -> Result<(), String> 
     }
     // The immediate parent must be EXACTLY the node's real store dir, so a store-shaped path
     // outside `/nix/store` (a decoy `/tmp/store/<hash>-x`) is refused rather than dumped (FIX C).
-    match path.parent() {
-        Some(parent) if parent == Path::new(store_dir) => Ok(()),
-        _ => Err(format!(
+    // Compare the raw spelling: Path equality normalises trailing / and /.
+    // which can make symlink_metadata follow a symlink at the store entry.
+    if path.as_os_str() != Path::new(store_dir).join(name).as_os_str() || name.contains('\0') {
+        return Err(format!(
             "store path {store_path:?} is not directly under the store dir {store_dir:?}"
-        )),
+        ));
     }
+    Ok(())
 }
 
 /// The pure AC#3 core: STRUCTURALLY validate `store_path` (FIX 3a), register `key -> store_path`
@@ -2794,16 +2796,30 @@ impl Default for MaterialiseWait {
 impl MaterialiseWait {
     async fn wait_for(
         self,
-        _store_dir: &str,
+        store_dir: &str,
         store_path: &str,
         probe: impl Fn(&Path) -> bool + Send + Sync + 'static,
     ) -> bool {
-        for _ in 0..self.max_polls {
-            if probe(Path::new(store_path)) {
-                return true;
-            }
-            tokio::time::sleep(self.poll_interval).await;
+        // Correlation alone does not establish that the upstream StorePath is safe
+        // to probe. Keep the independent eligibility check at registration as well.
+        if validate_store_path(store_path, store_dir).is_err() {
+            eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=invalid-store-path");
+            return false;
         }
+        let path = PathBuf::from(store_path);
+        let check = Arc::new(move || probe(&path));
+        for _ in 0..self.max_polls {
+            let check = Arc::clone(&check);
+            match tokio::task::spawn_blocking(move || check()).await {
+                Ok(true) => return true,
+                Ok(false) => tokio::time::sleep(self.poll_interval).await,
+                Err(_) => {
+                    eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=probe-task-failed");
+                    return false;
+                }
+            }
+        }
+        eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=not-materialised");
         false
     }
 }
@@ -3028,10 +3044,6 @@ impl Grower for GrowWorker {
             .wait_for(&self.store_dir, store_path, StorePath::path_exists)
             .await;
         if !materialised {
-            eprintln!(
-                "LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=not-materialised \
-                 (store path did not appear within the wait bound; not announced)"
-            );
             return None; // clean pre-publication failure -> refund
         }
 
