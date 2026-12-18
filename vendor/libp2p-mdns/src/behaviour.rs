@@ -260,6 +260,12 @@ where
 
     #[cfg(feature = "test-injection")]
     #[doc(hidden)]
+    pub fn query_burst_replies() -> [usize; 3] {
+        iface::query_burst_replies()
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
     pub fn additional_visits(wire: &[u8]) -> usize {
         iface::additional_visits(wire)
     }

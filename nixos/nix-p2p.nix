@@ -77,6 +77,13 @@ let
     builtins.match "https?://cache[.]nixos[.]org([/?#].*)?" cfg.upstream != null;
   upstreamRelayUrl = "http://127.0.0.1:${toString cfg.upstreamRelay.port}";
   daemonUpstream = if cfg.upstreamRelay.enable then upstreamRelayUrl else cfg.upstream;
+  # NixOS leaves changed .socket units running across a live switch. Give a
+  # new bind address its own socket and matching proxy so that removal stops
+  # the old pair even when the proxy has never been activated.
+  primaryUnit = "nix-p2p-http-${toString cfg.port}";
+  relayUnit = "nix-p2p-relay-http-${toString cfg.upstreamRelay.port}";
+  primarySocket = "${primaryUnit}.socket";
+  relaySocket = "${relayUnit}.socket";
   # Reserve both addresses independently of the workers. Activating a proxy
   # must never start a stopped worker. A missing backend closes the request.
   httpSocket = port: {
@@ -200,7 +207,8 @@ in
       type = lib.types.port;
       default = 8082;
       description = ''
-        Loopback TCP port reserved by nix-p2p-http.socket. Leave the socket
+        Loopback TCP port reserved by a port-specific socket unit
+        (nix-p2p-http-8082.socket by default). Leave the socket
         active when stopping the daemon. A dedicated nftables input rule
         protects configured loopback ports from unprivileged listeners.
         Live activation requires nftables socket matching. All daemon and
@@ -231,7 +239,8 @@ in
         type = lib.types.port;
         default = 8083;
         description = ''
-          Loopback port reserved by nix-p2p-relay-http.socket. Keep this socket
+          Loopback port reserved by a port-specific socket unit
+          (nix-p2p-relay-http-8083.socket by default). Keep this socket
           active when stopping the relay. Must differ from port.
           This process follows normal host routing, has its own DynamicUser,
           no peer transport, no signing credentials and no persistent cache.
@@ -586,6 +595,11 @@ in
     # `nixos-rebuild` time instead of a systemd restart-loop.
     assertions = [
       {
+        assertion = lcfg.customBuilds.trustedPublicKeys == [ ] ||
+          builtins.match "http://cache[.]nixos[.]org[.]?([:/?#].*)?" (lib.toLower cfg.upstream) == null;
+        message = "LAN metadata authorization requires HTTPS for cache.nixos.org, including through the relay.";
+      }
+      {
         assertion = !cfg.upstreamRelay.enable || cfg.upstreamRelay.port != cfg.port;
         message = "services.nix-p2p.upstreamRelay.port must differ from services.nix-p2p.port.";
       }
@@ -701,16 +715,16 @@ in
         ExecReload = installGuard;
       };
     };
-    systemd.sockets.nix-p2p-http = httpSocket cfg.port;
-    systemd.services.nix-p2p-http = httpProxy "nix-p2p-daemon";
-    systemd.sockets.nix-p2p-relay-http = lib.mkIf cfg.upstreamRelay.enable (httpSocket cfg.upstreamRelay.port);
-    systemd.services.nix-p2p-relay-http = lib.mkIf cfg.upstreamRelay.enable (httpProxy "nix-p2p-upstream");
+    systemd.sockets.${primaryUnit} = httpSocket cfg.port;
+    systemd.services.${primaryUnit} = httpProxy "nix-p2p-daemon";
+    systemd.sockets.${relayUnit} = lib.mkIf cfg.upstreamRelay.enable (httpSocket cfg.upstreamRelay.port);
+    systemd.services.${relayUnit} = lib.mkIf cfg.upstreamRelay.enable (httpProxy "nix-p2p-upstream");
 
     systemd.services.nix-p2p-daemon = {
       description = "nix-p2p decentralized binary cache daemon";
       wantedBy = [ "multi-user.target" ];
-      requires = [ "nix-p2p-http.socket" ] ++ lib.optional cfg.upstreamRelay.enable "nix-p2p-relay-http.socket";
-      after = [ "network.target" "nix-p2p-http.socket" ] ++ lib.optionals cfg.upstreamRelay.enable [ "nix-p2p-relay-http.socket" "nix-p2p-upstream.service" ];
+      requires = [ primarySocket ] ++ lib.optional cfg.upstreamRelay.enable relaySocket;
+      after = [ "network.target" primarySocket ] ++ lib.optionals cfg.upstreamRelay.enable [ relaySocket "nix-p2p-upstream.service" ];
       environment.NIX_CACHE_HTTP_SOCKET = backendPath "nix-p2p-daemon";
       wants = lib.optional cfg.upstreamRelay.enable "nix-p2p-upstream.service";
       # A libp2p PROVIDER serving real store paths (`--libp2p-provide-store`)
@@ -876,8 +890,8 @@ in
     # Wants+After, deliberately not Requires: its outage must not stop peers.
     systemd.services.nix-p2p-upstream = lib.mkIf cfg.upstreamRelay.enable {
       description = "nix-p2p upstream HTTP forwarding";
-      requires = [ "nix-p2p-relay-http.socket" ];
-      after = [ "network.target" "nix-p2p-relay-http.socket" ];
+      requires = [ relaySocket ];
+      after = [ "network.target" relaySocket ];
       environment.NIX_CACHE_HTTP_SOCKET = backendPath "nix-p2p-upstream";
       serviceConfig = {
         Group = "nix-p2p-upstream-ipc";
