@@ -555,6 +555,19 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
                 "builders",
                 "",
             )
+            # A build completes before the quiet-store admission pass. Wait
+            # for this exact path, since both aliases share a NAR hash.
+            deadline = time.monotonic() + 60
+            while not any(
+                alias_out in line
+                and "LAN custom metadata published with verified store supply" in line
+                for line in logs("producer").splitlines()
+            ):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"alias {alias_out} was not published: {logs('producer')}"
+                    )
+                time.sleep(0.5)
             alias_result = realize("consumer", alias_drv, key)
             expect(
                 alias_result.returncode == 0,
