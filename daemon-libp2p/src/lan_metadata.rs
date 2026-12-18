@@ -489,10 +489,12 @@ impl LanAliases {
                 }
                 return Err(error);
             }
-            if let Some((victim, _)) = &evicted_info {
+            if let Some((victim, _)) = &evicted_info
+                && victim != &hash
+            {
                 state.unlink(victim);
             }
-            // A rebuild can replace an existing store hash with another NAR.
+            // Both refresh and replacement re-index this hash exactly once.
             state.unlink(&hash);
             state
                 .by_nar
