@@ -2791,6 +2791,23 @@ impl Default for MaterialiseWait {
     }
 }
 
+impl MaterialiseWait {
+    async fn wait_for(
+        self,
+        _store_dir: &str,
+        store_path: &str,
+        probe: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> bool {
+        for _ in 0..self.max_polls {
+            if probe(Path::new(store_path)) {
+                return true;
+            }
+            tokio::time::sleep(self.poll_interval).await;
+        }
+        false
+    }
+}
+
 /// The clonable WORKER that does the actual grow (verify + announce) for one fetched path. It
 /// holds only cheap-to-clone handles (Arcs + Copy budgets), so [`PostFetchAnnounce::on_fetched`]
 /// can clone it into a detached task without needing `Arc<Self>`. The stateful ledger stays on
@@ -3006,14 +3023,10 @@ impl Grower for GrowWorker {
     async fn grow(&self, key: &NarHashKey, store_path: &str) -> Option<ContentKey> {
         // Bounded wait for the local store to materialise the path (the daemon relayed the bytes;
         // nix imports them a moment later). A never-materialising path times out -> CLEAN failure.
-        let mut materialised = false;
-        for _ in 0..self.materialise.max_polls {
-            if StorePath::path_exists(Path::new(store_path)) {
-                materialised = true;
-                break;
-            }
-            tokio::time::sleep(self.materialise.poll_interval).await;
-        }
+        let materialised = self
+            .materialise
+            .wait_for(&self.store_dir, store_path, StorePath::path_exists)
+            .await;
         if !materialised {
             eprintln!(
                 "LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=not-materialised \
@@ -6417,6 +6430,59 @@ mod announce_after_fetch_tests {
             "a fetched path whose bytes do not hash to the registered NarHash must never be \
              announced; got {refused:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn security_sec71_invalid_correlations_never_reach_materialisation_probes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let valid = store_path_str(1);
+        // A trailing slash or /. can cause even symlink_metadata to traverse
+        // a symlink at the store entry. Path::parent normalises both suffixes.
+        for invalid in [
+            format!("/tmp/store/{HASH32}-decoy"),
+            format!("relative/{HASH32}-pkg"),
+            format!("{STORE_DIR}/../{HASH32}-pkg"),
+            format!("{STORE_DIR}/bad-pkg"),
+            format!("{valid}/"),
+            format!("{valid}/."),
+            format!("{valid}/nested"),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            let start = tokio::time::Instant::now();
+            let found = super::MaterialiseWait::default()
+                .wait_for(STORE_DIR, &invalid, move |_| {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    false
+                })
+                .await;
+            assert!(!found);
+            assert_eq!(calls.load(Ordering::Relaxed), 0, "probed {invalid}");
+            assert_eq!(tokio::time::Instant::now(), start, "waited on {invalid}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn security_sec71_valid_materialisation_polls_off_the_async_worker() {
+        let executor = std::thread::current().id();
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&probes);
+        let valid = store_path_str(2);
+        let found = super::MaterialiseWait::default()
+            .wait_for(STORE_DIR, &valid, move |path| {
+                let mut calls = observed.lock().unwrap();
+                calls.push((std::thread::current().id(), path.to_owned()));
+                calls.len() == 2
+            })
+            .await;
+        assert!(found);
+        let calls = probes.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (thread, path) in calls.iter() {
+            assert_eq!(path, &PathBuf::from(&valid));
+            assert_ne!(*thread, executor, "metadata probe ran on the async worker");
+        }
     }
 
     /// AC#3 FIX C BITE: `validate_store_path` requires the path DIRECTLY under the real store dir -
