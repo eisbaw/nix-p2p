@@ -638,6 +638,18 @@ mod tests {
     }
 
     #[test]
+    fn fast_lan_offer_selects_lz4_and_retains_legacy_choices() {
+        let policy = ServeCodecPolicy::default();
+        let select = |mask, size| negotiate_serve_codec(mask, &policy, size).unwrap().0.wire();
+        assert_eq!(select(0b101, 65536), 2);
+        assert_eq!(select(0b101, 512), CODEC_RAW);
+        assert_eq!(select(ACCEPT_RAW, 65536), CODEC_RAW);
+        assert_eq!(select(ACCEPT_RAW_AND_ZSTD, 65536), CODEC_ZSTD);
+        assert_eq!(WireCodec::from_wire(2).unwrap().wire(), 2);
+        assert!(WireCodec::from_wire(3).is_none());
+    }
+
+    #[test]
     fn round_trips_a_nar_body_chunked() {
         let raw =
             b"a raw nar body that should survive a compress/streaming-decode round trip".repeat(64);
