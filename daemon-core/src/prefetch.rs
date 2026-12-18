@@ -4,8 +4,8 @@
 //! `References:`, then asks for those, so a closure of depth D costs at least D serial
 //! round trips to the substituter. The daemon sees every narinfo it serves, so it can
 //! fetch the referenced narinfos in the background, through the SAME source chain (disk
-//! cache -> LAN metadata race -> upstream). When Nix asks for the next level, the answer is
-//! already in the disk cache.
+//! cache -> upstream). A source that requires fresh authority can share concurrent
+//! queries but cannot reuse a completed prefetch, so it skips speculative work.
 //!
 //! Bounds and honesty:
 //!   * Paths that already exist in the local Nix store are skipped, with their whole
@@ -170,9 +170,13 @@ fn owned_reference(hash: &str, name: &str) -> (String, String) {
 /// The `References:` of a narinfo as `(store hash, full store path name)` pairs, minus the
 /// narinfo's own path (a self-reference). Malformed entries are skipped.
 pub fn references(narinfo: &[u8]) -> Vec<(String, String)> {
-    let Ok(text) = std::str::from_utf8(narinfo) else {
-        return Vec::new();
-    };
+    borrowed_references(narinfo)
+        .map(|(hash, name)| owned_reference(hash, name))
+        .collect()
+}
+
+fn borrowed_references(narinfo: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    let text = std::str::from_utf8(narinfo).unwrap_or_default();
     let own = text
         .lines()
         .find_map(|l| l.strip_prefix("StorePath: "))
@@ -182,15 +186,21 @@ pub fn references(narinfo: &[u8]) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|l| l.strip_prefix("References:"))
         .flat_map(str::split_whitespace)
-        .filter_map(|name| {
+        .filter_map(move |name| {
             let hash = name.get(..32)?;
             let valid = !name.contains('/')
                 && name.len() > 33
                 && name.as_bytes().get(32) == Some(&b'-')
                 && crate::nixbase32::is_valid_store_hash_bytes(hash.as_bytes());
-            (valid && hash != own).then(|| owned_reference(hash, name))
+            (valid && hash != own).then_some((hash, name))
         })
-        .collect()
+}
+
+// Keep the first name per hash in input order. The set borrows the bounded
+// narinfo and grows only as far as the scheduler actually reads.
+fn prefetch_candidates(narinfo: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    let mut distinct = HashSet::new();
+    borrowed_references(narinfo).filter(move |&(hash, _)| distinct.insert(hash))
 }
 
 /// Only warm from cacheable, unambiguous metadata for the requested path.
@@ -223,12 +233,12 @@ impl State {
     /// Start background prefetches for the references of `narinfo`, as far as the task
     /// ceiling allows.
     fn prefetch_references(self: &Arc<Self>, narinfo: &[u8], budget: &Arc<Semaphore>) {
-        for (hash, name) in references(narinfo) {
+        for (hash, name) in prefetch_candidates(narinfo) {
             let task = {
                 let mut seen = self.seen.lock().expect("prefetch seen poisoned");
                 #[cfg(test)]
                 SEEN_LOCKS.set(SEEN_LOCKS.get() + 1);
-                if seen.contains(&hash) {
+                if seen.contains(hash) {
                     continue;
                 }
                 // Past the ceiling the reference is skipped, not queued.
@@ -239,9 +249,10 @@ impl State {
                     return;
                 };
                 cost.forget();
-                remember(&mut seen, &hash);
+                remember(&mut seen, hash);
                 task
             };
+            let (hash, name) = owned_reference(hash, name);
             let state = Arc::clone(self);
             let remaining = Arc::clone(budget);
             tokio::spawn(async move {
@@ -338,6 +349,10 @@ async fn wait_for_answer<T: Clone>(
 
 #[async_trait]
 impl NarinfoSource for PrefetchingNarinfoSource {
+    fn requires_fresh_authority(&self) -> bool {
+        self.state.inner.requires_fresh_authority()
+    }
+
     fn lan_classifier(self: std::sync::Arc<Self>) -> Option<crate::source::LanClassifier> {
         self.state.inner.clone().lan_classifier()
     }
@@ -404,7 +419,10 @@ impl NarinfoSource for PrefetchingNarinfoSource {
                 body: bytes.clone(),
             }));
         }
-        if status == 200 && warmable(key, &headers, &bytes).is_some() {
+        if status == 200
+            && !self.requires_fresh_authority()
+            && warmable(key, &headers, &bytes).is_some()
+        {
             remember(
                 &mut self.state.seen.lock().expect("prefetch seen poisoned"),
                 key,
@@ -547,6 +565,30 @@ mod tests {
             fetches: Mutex::new(HashMap::new()),
             total: AtomicUsize::new(0),
         })
+    }
+
+    #[tokio::test]
+    async fn fresh_authority_shares_concurrent_queries_without_speculative_fetches() {
+        struct Fresh(Arc<Dag>);
+        #[async_trait]
+        impl NarinfoSource for Fresh {
+            fn requires_fresh_authority(&self) -> bool {
+                true
+            }
+            async fn fetch(&self, h: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.0.fetch(h).await
+            }
+        }
+        let origin = dag();
+        let source = PrefetchingNarinfoSource::new(Arc::new(Fresh(origin.clone())), "/nix/store");
+        let key = StoreHash::new(A);
+        let (first, second) = tokio::join!(source.fetch(&key), source.fetch(&key));
+        assert_eq!(first.unwrap().status, 200);
+        assert_eq!(second.unwrap().status, 200);
+        assert_eq!(origin.total.load(Ordering::Relaxed), 1);
+        assert!(source.state.seen.lock().unwrap().is_empty());
+        assert_eq!(source.fetch(&key).await.unwrap().status, 200);
+        assert_eq!(origin.total.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -873,6 +915,65 @@ mod tests {
             (2..=1 + MAX_PREFETCH_TASKS).contains(&counts[0]) && counts[1] == 1,
             "request counts for a chain and malformed root: {counts:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn security_sec31_prefetch_cycle_stops_at_each_possible_back_edge() {
+        for back_edge in [A, B, C] {
+            let mut inner = dag();
+            Arc::get_mut(&mut inner)
+                .unwrap()
+                .graph
+                .insert(C, vec![back_edge]);
+            let store = tempfile_dir();
+            let source = PrefetchingNarinfoSource::new(inner.clone(), &store);
+            assert_eq!(source.fetch(&StoreHash::new(A)).await.unwrap().status, 200);
+            // A parent acquires its child's slot before returning its own.
+            // Once all slots return, there can be no deferred next iteration.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while source.state.tasks.available_permits() != MAX_PREFETCH_TASKS {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            std::fs::remove_dir(store).unwrap();
+            let counts = inner.fetches.lock().unwrap();
+            for hash in [A, B, C] {
+                assert_eq!(
+                    counts.get(hash),
+                    Some(&1),
+                    "back edge to {back_edge}: {counts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prop_perf32_prefetch_keeps_first_name_in_wire_order() {
+        use proptest::prelude::*;
+        crate::prop_support::runner()
+            .run(&prop::collection::vec(0usize..16, 0..96), |ids| {
+                let mut bytes = narinfo(A, &[]);
+                let mut all = Vec::new();
+                let mut first = Vec::new();
+                for (i, id) in ids.iter().enumerate() {
+                    let hash = store_hash(*id);
+                    let name = format!("{hash}-item-{i}");
+                    bytes.extend_from_slice(format!("References: {name}\n").as_bytes());
+                    if !ids[..i].contains(id) {
+                        first.push((hash.clone(), name.clone()));
+                    }
+                    all.push((hash, name));
+                }
+                prop_assert_eq!(references(&bytes), all);
+                let selected: Vec<_> = prefetch_candidates(&bytes)
+                    .map(|(hash, name)| (hash.to_owned(), name.to_owned()))
+                    .collect();
+                prop_assert_eq!(selected, first);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[tokio::test]

@@ -109,7 +109,7 @@ const MAX_BUFFERED_BODY: usize = MAX_NARINFO_BYTES;
 /// text at most, so it is capped far below the narinfo bound. Reading every status
 /// under the narinfo bound made the size cap fire BEFORE status discrimination and
 /// turned a large error body into a spurious 502, discarding the true status.
-const MAX_ERROR_BODY: usize = 64 * 1024;
+pub const MAX_ERROR_BODY: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // TASK-33: the COMPOSING per-hop header budget.

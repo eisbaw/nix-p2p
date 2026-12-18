@@ -1,10 +1,10 @@
 ---
 id: TASK-370
 title: Bound prefetch admission before spawning; single-flight without a disk cache
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
-updated_date: '2026-12-18T09:42:00Z'
+updated_date: '2026-12-18T11:23:00Z'
 labels:
   - performance
   - hardening
@@ -28,8 +28,8 @@ Found by the 2026-12-14 multi-model review at a48e003 (Kimi 3.1 P1, Astra 6.2 #1
 - [x] #5 If confirmed, fix with a failing regression first. Abort blocked owners in both maps. Verify empty state and fresh coalesced requests.
 - [x] #6 Re-confirm PERF-10 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [x] #7 If confirmed, fix with a failing regression first. Block a delegated 404 with simultaneous callers. Require one origin lookup, accurate status and headers, and a new lookup after completion.
-- [ ] #8 Re-confirm PERF-32 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #9 If confirmed, fix with a failing regression first. Measure duplicate-heavy metadata at two sizes, retain a distinct tail, keep allocations and shared lock work proportional to unique references, and preserve task and privacy limits.
+- [x] #8 Re-confirm PERF-32 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #9 If confirmed, fix with a failing regression first. Measure duplicate-heavy metadata at two sizes, retain a distinct tail, keep allocations and shared lock work proportional to unique references, and preserve task and privacy limits.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -48,6 +48,10 @@ Reconfirmed at HEAD 57bf89a in GitLab pipeline 1340 before remediation. Run just
 GitLab pipeline 1354 passed all 114 scheduled jobs on a9f16f1, including cargo-test 22534. Both cancellation paths and the overlapping delegated 404 with fresh retry passed.
 
 PERF-32 review at b598412. Deduplicate borrowed prefetch references before allocation and lock acquisition. Each foreground 200 response collects two strings and locks the shared seen set once per repeated valid reference. The root task cap only applies to unique references after this work.
+
+Reconfirmed at HEAD 9dd3688 before fixing. references collects two strings per item before prefetch_references checks seen under a mutex for each. MR !27 measures 32 and 4096 duplicates plus a unique tail.
+
+GitLab pipeline 1402 at c801f07 passed all 115 scheduled jobs including cargo-test 28130, listeners 28131 and routing VM 28214. Regression reproduced in 27363. Repeated reference allocation and lock-count checks and generated input order property passed.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
