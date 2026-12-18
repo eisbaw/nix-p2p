@@ -384,6 +384,37 @@ discovery-latency:
 
 # ---- vm ----
 
+# Run both revisions sequentially on one KVM runner. Keep this manual so a
+# normal MR pipeline does not compete with the benchmark for the same cores.
+vm-tournament:
+  stage: vm
+  interruptible: false
+  needs: []
+  timeout: 3h
+  resource_group: vm-tournament
+  tags:
+    - linux/nix
+    - kvm
+  rules:
+    - when: manual
+      allow_failure: true
+  variables:
+    TOURNAMENT_BASE: "6f34981f01d4d3a9318f5a3e915302d2ae4d30b1"
+  script:
+    - |
+      set -euo pipefail
+      [[ "$TOURNAMENT_BASE" =~ ^[0-9a-f]{40}$ ]]
+      git merge-base --is-ancestor "$TOURNAMENT_BASE" HEAD
+      for rev in "$TOURNAMENT_BASE" "$CI_COMMIT_SHA"; do
+        echo "mpv tournament at $rev"
+        NIX_P2P_VM_RUN="$CI_JOB_ID-$rev" nix develop -c just vm-tournament "" "git+file://$PWD?rev=$rev" "evidence/tournament/$rev"
+      done
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - evidence/tournament/
+
 upstream-routing:
   stage: vm
   needs: []

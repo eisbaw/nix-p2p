@@ -99,3 +99,77 @@ pub fn get(addr: SocketAddr, path: &str) -> io::Result<(u16, Vec<u8>)> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no status"))?;
     Ok((status, raw[split + 4..].to_vec()))
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    // Count bytes returned to this thread even when the file is in page cache.
+    fn read_bytes() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    fn assert_metadata_only(label: &str, serve: impl FnOnce(&Path, Request, TcpStream)) {
+        const SIZE: u64 = 8 * 1024 * 1024;
+        let root = std::env::temp_dir().join(format!(
+            "testproxy-perf23-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("nar")).unwrap();
+        std::fs::File::create(root.join("nar/sparse.nar"))
+            .unwrap()
+            .set_len(SIZE)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let request = Request {
+            method: "HEAD".into(),
+            target: "/nar/sparse.nar".into(),
+            headers: Vec::new(),
+        };
+        let before = read_bytes();
+        serve(&root, request, server);
+        let read = read_bytes() - before;
+        std::fs::remove_dir_all(root).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "));
+        assert!(
+            head.lines()
+                .any(|line| line == format!("Content-Length: {SIZE}"))
+        );
+        assert!(body.is_empty());
+        assert!(read < 64 * 1024, "{label} HEAD read {read} bytes");
+    }
+
+    #[test]
+    fn perf23_origin_head_does_not_read_nar() {
+        assert_metadata_only("origin", handle);
+    }
+
+    #[test]
+    fn perf23_cached_head_does_not_read_nar() {
+        assert_metadata_only("cached", |root, request, stream| {
+            let state = crate::proxy::State::new(crate::config::Config {
+                cache_dir: root.to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+            crate::proxy::handle(&state, request, stream);
+        });
+    }
+}

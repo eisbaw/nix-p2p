@@ -394,6 +394,16 @@ impl LanAliases {
             .collect()
     }
 
+    async fn existing_paths(
+        self: &Arc<Self>,
+        mut exists: impl FnMut(&std::path::Path) -> bool + Send + 'static,
+    ) -> Vec<PathBuf> {
+        self.paths_snapshot()
+            .into_iter()
+            .filter(|path| exists(path))
+            .collect()
+    }
+
     #[cfg(test)]
     /// Returns `(provisions, evicted)` where `evicted` names the evicted store hash and,
     /// if no remaining alias shared its NarHash, the unregistered orphaned key.
@@ -1751,11 +1761,15 @@ impl LocalLanMetadata {
             return Ok(());
         };
         self.prune_answers(&added);
+        self.queue_new(added);
+        Ok(())
+    }
+
+    fn queue_new(&self, added: Vec<String>) {
         self.pending_admission
             .lock()
             .expect("pending admission poisoned")
             .extend(added.into_iter().map(PendingAdmission::new));
-        Ok(())
     }
 
     fn spawn_admit_new(self: &Arc<Self>, added: Vec<PendingAdmission>) {
@@ -1797,12 +1811,7 @@ impl LocalLanMetadata {
 
     /// Pre-sign the persisted (already verified) aliases so they are servable at once.
     async fn sign_persisted_aliases(&self) {
-        let paths: Vec<PathBuf> = self
-            .aliases
-            .paths_snapshot()
-            .into_iter()
-            .filter(|path| path.exists())
-            .collect();
+        let paths = self.aliases.existing_paths(std::path::Path::exists).await;
         for chunk in paths.chunks(PATH_INFO_BATCH) {
             let texts: Vec<String> = chunk
                 .iter()
@@ -5429,6 +5438,68 @@ mod tests {
             repeated, 0,
             "an unchanged directory triggered full answer-cache scans"
         );
+    }
+
+    #[tokio::test]
+    async fn perf22_fresh_arrivals_are_bounded_before_the_store_goes_quiet() {
+        let fixture = StartupAdmissionFixture::start(
+            114,
+            "bounded-fresh-admission",
+            16,
+            StartupAdmissionPace::DEFAULT,
+            &[],
+        )
+        .await;
+        let source = &fixture.metadata;
+        // A rescan reports a replaced inode under the same name as new.
+        // Model continuous churn without a two-second quiet window.
+        let names = |count: usize| (0..count).map(|i| format!("{i:032}-output")).collect();
+        for _ in 0..17 {
+            source.queue_new(names(1024));
+        }
+        let repeated = source.pending_admission.lock().unwrap().len();
+        source.queue_new(names(MAX_ADMISSION_ATTEMPT_ENTRIES + PATH_INFO_BATCH));
+        let unique = source.pending_admission.lock().unwrap().len();
+        assert!(
+            repeated == 1024 && unique <= MAX_ADMISSION_ATTEMPT_ENTRIES,
+            "1024 paths left {repeated} pending, then an oversized rescan left {unique}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf24_persisted_path_checks_leave_the_executor_free() {
+        let fixture = AliasFixture::new();
+        let (index, aliases) = fixture.open(2);
+        aliases
+            .admit(
+                &index,
+                NarHashKey::from_raw_nar(&fixture.bytes),
+                fixture.first.clone(),
+                fixture.bytes.len() as u64,
+                &NeverCancelled,
+            )
+            .unwrap();
+        let aliases = Arc::new(aliases);
+        let executor = std::thread::current().id();
+        let (entered, observed) = tokio::sync::oneshot::channel();
+        let mut entered = Some(entered);
+        let (resume, wait) = std::sync::mpsc::channel();
+        let probes = aliases.existing_paths(move |path| {
+            let worker = std::thread::current().id();
+            entered.take().unwrap().send(worker).unwrap();
+            // Avoid hanging the red case when this runs on the sole executor.
+            if worker != executor {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            path.exists()
+        });
+        let (paths, worker) = tokio::join!(probes, async {
+            let worker = observed.await.unwrap();
+            let _ = resume.send(());
+            worker
+        });
+        assert_eq!(paths, vec![fixture.first.as_path().to_path_buf()]);
+        assert_ne!(worker, executor, "synchronous path checks ran on Tokio");
     }
 
     #[tokio::test]

@@ -750,14 +750,133 @@ mod tests {
         }).await.expect("bounded two-node lookup");
     }
 
+    async fn scripted_replies(
+        mut commands: tokio::sync::mpsc::Receiver<crate::swarm::Command>,
+        key: ContentKey,
+        expire_first: bool,
+        rounds: usize,
+    ) {
+        use crate::swarm::Command;
+        use libp2p::kad;
+        use std::time::Duration;
+        let peers: Vec<_> = (1..=8).map(|seed| peer_of(&signer(seed))).collect();
+
+        let id = PeerId::random();
+        let mut kad = kad::Behaviour::new(id, kad::store::MemoryStore::new(id));
+        let mut epoch = None;
+        for _ in 0..rounds {
+            let Some(Command::RoutingPeers { reply }) = commands.recv().await else {
+                panic!("routing")
+            };
+            reply.send(1).unwrap();
+            let Some(Command::GetProviders {
+                reply, id_reply, ..
+            }) = commands.recv().await
+            else {
+                panic!("provider index")
+            };
+            id_reply
+                .send(kad.get_providers(provider_index_key(&key)))
+                .unwrap();
+            reply
+                .send(Ok(ProviderFanOut {
+                    providers: peers.clone(),
+                    truncated: false,
+                    reach: QueryReach { answered: 1 },
+                }))
+                .unwrap();
+            for _ in &peers {
+                let Some(Command::GetRecord {
+                    reply,
+                    id_reply,
+                    key: value_key,
+                    ..
+                }) = commands.recv().await
+                else {
+                    panic!("provider value")
+                };
+                let n = peers
+                    .iter()
+                    .position(|p| provider_value_key(&key, p) == value_key)
+                    .unwrap();
+                id_reply.send(kad.get_record(value_key)).unwrap();
+                let now = *epoch.get_or_insert_with(crate::unix_now);
+                let expiry = now + if expire_first && n == 0 { 1 } else { 600 };
+                let ProviderAssertion::Provide(record) =
+                    signed_provide(&signer(u8::try_from(n + 1).unwrap()), key, 2, expiry)
+                else {
+                    unreachable!()
+                };
+                let bytes = peer_fabric::encode_provider_record(&record).unwrap();
+                if expire_first && n == 7 {
+                    // Hold the final sibling until the first signature expires.
+                    while crate::unix_now() <= now {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                reply.send(Ok(Some(bytes))).unwrap();
+            }
+        }
+    }
+
+    async fn saturated_lookup(incumbent: u8) -> (Lookup<Vec<ProviderRecord>>, usize) {
+        use crate::swarm::{Node, NodeConfig};
+        let mut handle = Node::start(NodeConfig::new([90; 32])).unwrap().handle;
+        let commands = handle.test_command_channel();
+        let key = a_key();
+        let mut store = FloorStore::with_cap(1);
+        let now = crate::unix_now();
+        let sk = signer(incumbent);
+        assert!(
+            store
+                .admit(peer_of(&sk), signed_provide(&sk, key, 1, now + 600), now)
+                .is_some()
+        );
+        let directory =
+            Libp2pProviderDirectory::with_floor(handle, Arc::new(ExposureLedger::new()), store);
+        let ((), outcome) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                scripted_replies(commands, key, false, 1),
+                directory.resolve(&key, 8)
+            )
+        })
+        .await
+        .expect("bounded saturated lookup");
+        let store = directory.store.lock().await;
+        assert!(store.replica_guard(&key, &peer_of(&sk)).is_some());
+        (outcome, store.expiry_sweeps)
+    }
+
+    #[tokio::test]
+    async fn perf25_saturated_floor_is_incomplete_not_authoritative_absence() {
+        // Providers 1..8 are valid but every one needs a new slot.
+        let (result, _) = saturated_lookup(9).await;
+        assert!(
+            result.is_unavailable(),
+            "valid providers refused for capacity yielded {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn perf25_saturated_fanout_sweeps_once_and_keeps_a_live_answer() {
+        // One provider already owns a slot and can advance it despite the cap.
+        let (result, sweeps) = saturated_lookup(8).await;
+        assert!(
+            matches!(result, Lookup::Found(records) if records.len()==1 && records[0].provider==provider_of(&signer(8)) && records[0].sequence==2)
+        );
+        assert!(
+            sweeps <= 1,
+            "one fanout swept the entire replay floor {sweeps} times"
+        );
+    }
+
     // Feed the real resolver through its command channel. Only the transport
     // is scripted, so signature validation, fanout and durable admission run.
     async fn scripted_fanout(expire_first: bool) -> (Vec<ProviderRecord>, usize, usize, usize) {
-        use crate::swarm::{Command, Node, NodeConfig};
-        use libp2p::kad;
+        use crate::swarm::{Node, NodeConfig};
         use std::time::Duration;
         let mut handle = Node::start(NodeConfig::new([90; 32])).unwrap().handle;
-        let mut commands = handle.test_command_channel();
+        let commands = handle.test_command_channel();
         let path = std::env::temp_dir().join(format!("fanout-{}", PeerId::random()));
         let directory =
             Libp2pProviderDirectory::durable(handle, Arc::new(ExposureLedger::new()), path.clone());
@@ -771,65 +890,12 @@ mod tests {
             release.send(()).unwrap();
         };
         let key = a_key();
-        let peers: Vec<_> = (1..=8).map(|seed| peer_of(&signer(seed))).collect();
-        let worker = async {
-            let id = PeerId::random();
-            let mut kad = kad::Behaviour::new(id, kad::store::MemoryStore::new(id));
-            let mut epoch = None;
-            for _ in 0..if expire_first { 1 } else { 2 } {
-                let Some(Command::RoutingPeers { reply }) = commands.recv().await else {
-                    panic!("routing")
-                };
-                reply.send(1).unwrap();
-                let Some(Command::GetProviders {
-                    reply, id_reply, ..
-                }) = commands.recv().await
-                else {
-                    panic!("provider index")
-                };
-                id_reply
-                    .send(kad.get_providers(provider_index_key(&key)))
-                    .unwrap();
-                reply
-                    .send(Ok(ProviderFanOut {
-                        providers: peers.clone(),
-                        truncated: false,
-                        reach: QueryReach { answered: 1 },
-                    }))
-                    .unwrap();
-                for _ in &peers {
-                    let Some(Command::GetRecord {
-                        reply,
-                        id_reply,
-                        key: value_key,
-                        ..
-                    }) = commands.recv().await
-                    else {
-                        panic!("provider value")
-                    };
-                    let n = peers
-                        .iter()
-                        .position(|p| provider_value_key(&key, p) == value_key)
-                        .unwrap();
-                    id_reply.send(kad.get_record(value_key)).unwrap();
-                    let now = *epoch.get_or_insert_with(crate::unix_now);
-                    let expiry = now + if expire_first && n == 0 { 1 } else { 600 };
-                    let ProviderAssertion::Provide(record) =
-                        signed_provide(&signer(u8::try_from(n + 1).unwrap()), key, 2, expiry)
-                    else {
-                        unreachable!()
-                    };
-                    let bytes = peer_fabric::encode_provider_record(&record).unwrap();
-                    if expire_first && n == 7 {
-                        // Hold the final sibling until the first signature expires.
-                        while crate::unix_now() <= now {
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    }
-                    reply.send(Ok(Some(bytes))).unwrap();
-                }
-            }
-        };
+        let worker = scripted_replies(
+            commands,
+            key,
+            expire_first,
+            if expire_first { 1 } else { 2 },
+        );
         let resolve = async {
             let Lookup::Found(records) = directory.resolve(&key, 8).await else {
                 panic!("lookup failed")

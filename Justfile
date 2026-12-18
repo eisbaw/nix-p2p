@@ -440,7 +440,26 @@ vm-tournament variant="" flake="." evidence="evidence/task-340": _headroom
     set -euo pipefail
     attr=vm-tournament{{ if variant == "" { "" } else { "-" + variant } }}
     load_before=$(cat /proc/loadavg)
-    out=$(nix build -L --no-link --print-out-paths "{{ flake }}#${attr}")
+    if [[ -n "${NIX_P2P_VM_RUN:-}" ]]; then
+        # A distinct loadNote forces fresh timing samples without removing any
+        # shared store paths. The comparison job runs the default mpv workload.
+        [[ "$attr" == vm-tournament ]]
+        export TOURNAMENT_FLAKE="{{ flake }}"
+        out=$(nix build -L --no-link --print-out-paths --impure --expr '
+            let
+              f = builtins.getFlake (builtins.getEnv "TOURNAMENT_FLAKE");
+              system = "x86_64-linux";
+            in import (f.outPath + "/nixos/vm-tournament-test.nix") {
+              pkgs = import f.inputs.nixpkgs {
+                inherit system;
+                overlays = [ (import f.inputs.rust-overlay) ];
+              };
+              daemonLibp2p = f.packages.${system}.daemon-libp2p;
+              loadNote = builtins.getEnv "NIX_P2P_VM_RUN";
+            }')
+    else
+        out=$(nix build -L --no-link --print-out-paths "{{ flake }}#${attr}")
+    fi
     dest="{{ evidence }}/$(date -u +%Y%m%dT%H%M%SZ)-${attr}"
     mkdir -p "${dest}"
     cp "${out}/results.json" "${out}/results.txt" "${dest}/"

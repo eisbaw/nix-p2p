@@ -86,6 +86,8 @@ pub struct FloorStore {
     #[cfg(test)]
     pub(crate) save_attempts: usize,
     #[cfg(test)]
+    pub(crate) expiry_sweeps: usize,
+    #[cfg(test)]
     pub(crate) pause_save: Option<(
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
@@ -116,6 +118,8 @@ impl FloorStore {
             #[cfg(test)]
             save_attempts: 0,
             #[cfg(test)]
+            expiry_sweeps: 0,
+            #[cfg(test)]
             pause_save: None,
         }
     }
@@ -142,6 +146,8 @@ impl FloorStore {
             persist_failures: 0,
             #[cfg(test)]
             save_attempts: 0,
+            #[cfg(test)]
+            expiry_sweeps: 0,
             #[cfg(test)]
             pause_save: None,
         };
@@ -295,6 +301,10 @@ impl FloorStore {
     /// Reclaim every slot whose monotonic expiry guard has elapsed (`guard_until <= now`).
     /// Never evicts a live active floor or live tombstone.
     fn sweep_expired(&mut self, now: u64) -> bool {
+        #[cfg(test)]
+        {
+            self.expiry_sweeps += 1;
+        }
         let expired: Vec<(ContentKey, NodeId)> = self
             .guard_until
             .iter()
