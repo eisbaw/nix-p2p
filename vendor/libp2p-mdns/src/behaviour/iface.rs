@@ -53,15 +53,58 @@ use crate::{
 /// Initial interval for starting probe
 const INITIAL_TIMEOUT_INTERVAL: Duration = Duration::from_millis(500);
 
+/// One shared allowance per interface, independent of spoofable sender
+/// addresses and query IDs. Refill on demand at eight packets per second.
+#[derive(Debug)]
+struct ReplyBudget {
+    credit: Duration,
+    updated: Instant,
+}
+
+impl ReplyBudget {
+    const PACKET: Duration = Duration::from_millis(125);
+    const BURST: Duration = Duration::from_secs(4);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            credit: Self::BURST,
+            updated: now,
+        }
+    }
+
+    fn available(&mut self, now: Instant) -> usize {
+        self.credit = self
+            .credit
+            .saturating_add(now.duration_since(self.updated))
+            .min(Self::BURST);
+        self.updated = now;
+        (self.credit.as_millis() / Self::PACKET.as_millis()) as usize
+    }
+
+    fn charge(&mut self, packets: usize) {
+        self.credit -= Self::PACKET * packets as u32;
+    }
+}
+
 #[cfg(feature = "test-injection")]
 pub(super) fn query_burst_replies() -> [usize; 3] {
     // Exercise the real interface poll loop without a multicast socket. Do
     // not fire the periodic local discovery probe during these bursts.
     struct Quiet;
-    thread_local! {
-        static NOW: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
-    }
-    NOW.set(Instant::now());
+    let start = Instant::now();
+    // One ordinary question may require multiple DNS packets. Check the
+    // encoder's split point against the packet accounting used below.
+    let mut budget = ReplyBudget::new(start);
+    let addr: Multiaddr = "/ip4/192.168.1.1/tcp/9000".parse().unwrap();
+    let packets = build_query_response(
+        1,
+        PeerId::random(),
+        vec![&addr; dns::MAX_RECORDS_PER_PACKET + 1],
+        Duration::from_secs(60),
+    );
+    assert_eq!(packets.len(), 2);
+    budget.charge(packets.len());
+    assert_eq!(budget.available(start), 30);
     impl Builder for Quiet {
         fn at(_: Instant) -> Self {
             Self
@@ -120,6 +163,8 @@ pub(super) fn query_burst_replies() -> [usize; 3] {
         query_response_sender,
         recv_buffer: [0; 4096],
         send_buffer: Default::default(),
+        replies: ReplyBudget::new(start),
+        fixed_now: Some(start),
         discovered: Default::default(),
         query_interval: Duration::from_secs(60),
         timeout: Quiet,
@@ -132,8 +177,8 @@ pub(super) fn query_burst_replies() -> [usize; 3] {
     let mut meta = ordinary[..12].to_vec();
     meta.extend_from_slice(b"\x09_services\x07_dns-sd\x04_udp\x05local\0\0\x0c\0\x01");
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    [(4, 0), (512, 0), (4, 60)].map(|(count, seconds)| {
-        NOW.set(NOW.get() + Duration::from_secs(seconds));
+    [(4, 0), (512, 0), (8, 500)].map(|(count, millis)| {
+        iface.fixed_now = Some(start + Duration::from_millis(millis));
         let before = iface.send_socket.replies;
         for id in 0..count {
             let mut query = if id % 2 == 0 {
@@ -264,6 +309,9 @@ pub(crate) struct InterfaceState<U, T> {
     recv_buffer: [u8; 4096],
     /// Buffers pending to send on the main socket.
     send_buffer: VecDeque<Vec<u8>>,
+    replies: ReplyBudget,
+    #[cfg(feature = "test-injection")]
+    fixed_now: Option<Instant>,
     /// Discovery interval.
     query_interval: Duration,
     /// Discovery timer.
@@ -345,6 +393,9 @@ where
             query_response_sender,
             recv_buffer: [0; 4096],
             send_buffer: Default::default(),
+            replies: ReplyBudget::new(Instant::now()),
+            #[cfg(feature = "test-injection")]
+            fixed_now: None,
             discovered: Default::default(),
             query_interval,
             timeout: T::interval_at(Instant::now(), INITIAL_TIMEOUT_INTERVAL),
@@ -363,6 +414,14 @@ where
 
     fn mdns_socket(&self) -> SocketAddr {
         SocketAddr::new(self.multicast_addr, 5353)
+    }
+
+    fn reply_allowance(&mut self) -> usize {
+        #[cfg(feature = "test-injection")]
+        if let Some(now) = self.fixed_now {
+            return self.replies.available(now);
+        }
+        self.replies.available(Instant::now())
     }
 }
 
@@ -445,6 +504,10 @@ where
                 .map_ok(|(len, from)| MdnsPacket::new_from_bytes(&this.recv_buffer[..len], from))
             {
                 Poll::Ready(Ok(Ok(Some(MdnsPacket::Query(query))))) => {
+                    let allowance = this.reply_allowance();
+                    if allowance == 0 {
+                        continue;
+                    }
                     tracing::trace!(
                         address=%this.addr,
                         remote_address=%query.remote_addr(),
@@ -462,14 +525,17 @@ where
                     let relevant_addrs = read
                         .iter()
                         .filter(|multiaddr| addr_matches_interface(multiaddr, iface_ip))
+                        .take(allowance * dns::MAX_RECORDS_PER_PACKET)
                         .collect();
 
-                    this.send_buffer.extend(build_query_response(
+                    let packets = build_query_response(
                         query.query_id(),
                         this.local_peer_id,
                         relevant_addrs,
                         this.ttl,
-                    ));
+                    );
+                    this.replies.charge(packets.len());
+                    this.send_buffer.extend(packets);
                     continue;
                 }
                 Poll::Ready(Ok(Ok(Some(MdnsPacket::Response(response))))) => {
@@ -490,6 +556,10 @@ where
                     continue;
                 }
                 Poll::Ready(Ok(Ok(Some(MdnsPacket::ServiceDiscovery(disc))))) => {
+                    if this.reply_allowance() == 0 {
+                        continue;
+                    }
+                    this.replies.charge(1);
                     tracing::trace!(
                         address=%this.addr,
                         remote_address=%disc.remote_addr(),

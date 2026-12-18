@@ -526,8 +526,10 @@ async fn serve_route(
             // imports leaves the path unmaterialised, so nothing is ever announced (fail-safe). A
             // consume-only (leech) node has `post_fetch_announce == None` and never reaches here.
             // A 302 to the upstream file (TASK-352) is the same fetch, carried by Nix itself.
-            if let (Some(hook), Some((nar_hash, store_path)), Ok(resp)) =
-                (&app.post_fetch_announce, &announce_target, &result)
+            // HEAD transfers no NAR, so it must never reserve an announce slot.
+            if !is_head
+                && let (Some(hook), Some((nar_hash, store_path)), Ok(resp)) =
+                    (&app.post_fetch_announce, &announce_target, &result)
                 && (resp.status == 200 || resp.status == 302)
             {
                 hook.on_fetched(nar_hash, store_path);
