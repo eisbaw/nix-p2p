@@ -729,7 +729,6 @@ impl NarinfoDiskCache {
             drop(pending);
             tracing::debug!(
                 target: "request_timing",
-                hash = key.as_str(),
                 install_ms = started.elapsed().as_millis() as u64,
                 "NARINFO-CACHE-INSTALL"
             );
@@ -967,12 +966,12 @@ impl Shared {
     /// accelerator.
     fn drop_index(&self, log: &mut IndexLog, err: &std::io::Error) {
         let path = self.index_path();
-        eprintln!("narinfo-cache: write sidecar {path:?}: {err}; it is rebuilt at next start");
+        eprintln!("narinfo-cache: write sidecar: {err}; it is rebuilt at next start");
         log.file = None;
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => eprintln!("narinfo-cache: remove sidecar {path:?}: {err}"),
+            Err(err) => eprintln!("narinfo-cache: remove sidecar: {err}"),
         }
     }
 
@@ -996,7 +995,7 @@ impl Shared {
                 // hostile, so discard it like any corrupt entry (the next fetch
                 // repopulates cleanly) - never read it whole.
                 eprintln!(
-                    "narinfo-cache: discarding oversized entry {path:?} (> {} B); will refetch",
+                    "narinfo-cache: discarding oversized entry (> {} B); will refetch",
                     MAX_ENTRY_FILE_BYTES
                 );
                 let _ = std::fs::remove_file(&path);
@@ -1009,7 +1008,7 @@ impl Shared {
                 // surface it (fail-verbose; this is a path task-7's crash suite
                 // exercises).
                 if err.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("narinfo-cache: read {path:?}: {err}");
+                    eprintln!("narinfo-cache: read entry: {err}; will refetch");
                 }
                 return None;
             }
@@ -1018,7 +1017,7 @@ impl Shared {
             // Corrupt entry: discard so the next fetch repopulates it cleanly.
             // Logged, not silent - a corrupt entry is a signal, not routine.
             eprintln!(
-                "narinfo-cache: discarding corrupt entry {path:?} ({} bytes); will refetch",
+                "narinfo-cache: discarding corrupt entry ({} bytes); will refetch",
                 raw.len()
             );
             let _ = std::fs::remove_file(&path);
@@ -1064,7 +1063,7 @@ impl Shared {
             .join(format!("{key}.{}.{}.tmp", std::process::id(), seq));
         let bytes = entry.encode();
         if let Err(err) = write_file(&tmp, &bytes) {
-            eprintln!("narinfo-cache: write tmp {tmp:?}: {err}");
+            eprintln!("narinfo-cache: write temporary entry: {err}");
             // A mid-write failure (e.g. ENOSPC) leaves a partial tmp; remove it
             // now rather than wait for the next startup reap (task-13 hygiene).
             let _ = std::fs::remove_file(&tmp);
@@ -1085,7 +1084,7 @@ impl Shared {
             return;
         }
         if let Err(err) = std::fs::rename(&tmp, &final_path) {
-            eprintln!("narinfo-cache: rename into {final_path:?}: {err}");
+            eprintln!("narinfo-cache: rename temporary entry: {err}");
             let _ = std::fs::remove_file(&tmp);
             return;
         }
@@ -1169,7 +1168,7 @@ impl Shared {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => eprintln!("narinfo-cache: evict {path:?}: {err}"),
+                    Err(err) => eprintln!("narinfo-cache: evict entry: {err}"),
                 }
             }
         }
@@ -1503,15 +1502,13 @@ impl NarinfoSource for NarinfoDiskCache {
             self.install_in_background(store_hash, entry);
             tracing::debug!(
                 target: "request_timing",
-                hash = store_hash.as_str(),
                 read_ms,
                 inner_ms,
                 "NARINFO-CACHE-MISS"
             );
         } else {
             eprintln!(
-                "narinfo-cache: upstream narinfo for {} not cacheable ({} bytes); not caching",
-                store_hash.as_str(),
+                "narinfo-cache: upstream narinfo not cacheable ({} bytes); not caching",
                 bytes.len()
             );
         }

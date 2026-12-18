@@ -75,7 +75,7 @@ use std::time::{Duration, Instant};
 use futures::{AsyncReadExt, AsyncWriteExt, StreamExt};
 use libp2p::swarm::ConnectionId;
 use libp2p::{PeerId, StreamProtocol};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::swarm::SwarmHandle;
 
@@ -86,7 +86,7 @@ const MAX_ITEMS: usize = MAX_HOLDINGS_MESSAGE / 8;
 /// Bloom sizing: ~1% false positives at 10 bits and 7 probes per item.
 pub const BLOOM_BITS_PER_ITEM: usize = 10;
 pub const BLOOM_HASHES: u8 = 7;
-/// Most LAN peers whose holdings are kept; a push from one more is not stored (ack 0).
+/// Most LAN peers retained. A certified full set can displace an unsigned hint.
 pub const MAX_HOLDINGS_PEERS: usize = 64;
 /// Ceiling on the holdings ONE peer may leave stored, in set-payload bytes. Sized for
 /// a desktop store of ~150k servable paths across all three sets: 150k `store` entries
@@ -1216,6 +1216,94 @@ struct PushTarget {
     in_flight: bool,
 }
 
+// Reserve an identity before reading the fixed certificate, independently
+// of the much larger body budget. Allow one header per connected identity
+// up to the swarm's connection ceiling, including across protocol versions.
+const MAX_HOLDINGS_RECEIVES: usize = 256;
+const MAX_HOLDINGS_BODIES: usize = 4;
+
+struct ReceiveSlots {
+    peers: Mutex<BTreeSet<PeerId>>,
+    checks: Arc<Semaphore>,
+    bodies: Arc<Semaphore>,
+    hints: Arc<Semaphore>,
+}
+
+struct ReceiveLease {
+    slots: Arc<ReceiveSlots>,
+    peer: PeerId,
+}
+
+impl Drop for ReceiveLease {
+    fn drop(&mut self) {
+        self.slots
+            .peers
+            .lock()
+            .expect("holdings admission poisoned")
+            .remove(&self.peer);
+    }
+}
+
+impl ReceiveSlots {
+    fn new(has_trusted_keys: bool) -> Arc<Self> {
+        Arc::new(Self {
+            peers: Mutex::default(),
+            checks: Arc::new(Semaphore::new(MAX_HOLDINGS_BODIES)),
+            bodies: Arc::new(Semaphore::new(MAX_HOLDINGS_BODIES)),
+            hints: Arc::new(Semaphore::new(
+                MAX_HOLDINGS_BODIES - usize::from(has_trusted_keys),
+            )),
+        })
+    }
+
+    fn begin(self: &Arc<Self>, peer: PeerId) -> Option<ReceiveLease> {
+        let mut peers = self.peers.lock().expect("holdings admission poisoned");
+        if peers.len() >= MAX_HOLDINGS_RECEIVES || !peers.insert(peer) {
+            return None;
+        }
+        Some(ReceiveLease {
+            slots: self.clone(),
+            peer,
+        })
+    }
+}
+
+impl ReceiveLease {
+    fn body(
+        self,
+        verified: bool,
+    ) -> Option<(Self, OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
+        let hint = if verified {
+            None
+        } else {
+            Some(self.slots.hints.clone().try_acquire_owned().ok()?)
+        };
+        let body = self.slots.bodies.clone().try_acquire_owned().ok()?;
+        Some((self, body, hint))
+    }
+
+    async fn verify(
+        self,
+        proof: [u8; 96],
+        trusted: Arc<Vec<[u8; 32]>>,
+    ) -> Result<(Self, bool), String> {
+        let check = self
+            .slots
+            .checks
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("checks never closed");
+        tokio::task::spawn_blocking(move || {
+            let _check = check;
+            let verified = certified(self.peer, &proof, &trusted);
+            (self, verified)
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+}
+
 async fn read_message(stream: &mut libp2p::Stream) -> Result<HoldingsMessage, String> {
     let mut size = [0u8; 4];
     stream
@@ -1482,7 +1570,7 @@ impl SwarmHandle {
             protocol
         };
         let handle = self.clone();
-        let slots = Arc::new(Semaphore::new(4));
+        let slots = ReceiveSlots::new(!trusted.is_empty());
         Ok(LanHoldingsTask::new(tokio::spawn(async move {
             let mut publisher = source
                 .as_ref()
@@ -1508,19 +1596,21 @@ impl SwarmHandle {
                     item = incoming.next() => {
                         let Some((signed_frame,(peer, connection, mut stream))) = item else { break };
                         if !handle.metadata_connection_permitted(peer, connection) { continue; }
-                        let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                        let Some(lease) = slots.begin(peer) else { continue };
                         let holdings = handle.lan_holdings().clone();
                         let trusted = trusted.clone();
                         receives.spawn(async move {
                             let exchange = async {
-                                let mut proof = [0;96];
-                                if signed_frame {
+                                let (lease, verified) = if signed_frame {
+                                    let mut proof = [0;96];
                                     stream.read_exact(&mut proof).await.map_err(|e|e.to_string())?;
-                                }
+                                    lease.verify(proof, trusted).await?
+                                } else { (lease, false) };
+                                let Some(permit) = lease.body(verified) else { return Ok::<(), String>(()) };
                                 let message = read_message(&mut stream).await?;
                                 let generation = message.generation();
                                 let (ack, _permit) = tokio::task::spawn_blocking(move || {
-                                    (holdings.apply_inner(peer, message, signed_frame && certified(peer,&proof,&trusted)),permit)
+                                    (holdings.apply_inner(peer, message, verified),permit)
                                 }).await.map_err(|e|e.to_string())?;
                                 tracing::debug!(%peer, generation, ack, "LAN holdings received");
                                 stream.write_all(&ack.to_be_bytes()).await.map_err(|e| e.to_string())?;
@@ -2612,6 +2702,36 @@ mod tests {
         receiver.apply(peer, decoded);
         assert_eq!(receiver.store_quiet(&peer), Some(false));
         assert_eq!(receiver.may_hold_store(&peer, HELD), Some(true));
+    }
+
+    #[test]
+    fn security_sec62_limits_headers_and_bodies_and_releases_leases() {
+        let slots = ReceiveSlots::new(true);
+        let peer = PeerId::random();
+        let first = slots.begin(peer).unwrap();
+        assert!(slots.begin(peer).is_none());
+        let headers: Vec<_> = (1..MAX_HOLDINGS_RECEIVES)
+            .map(|_| slots.begin(PeerId::random()).unwrap())
+            .collect();
+        assert!(slots.begin(PeerId::random()).is_none());
+        drop(headers);
+        let mut active = vec![first.body(false).unwrap()];
+        assert!(slots.begin(peer).is_none());
+        for _ in 1..MAX_HOLDINGS_BODIES - 1 {
+            active.push(slots.begin(PeerId::random()).unwrap().body(false).unwrap());
+        }
+        let next = PeerId::random();
+        assert!(slots.begin(next).unwrap().body(false).is_none());
+        active.push(slots.begin(next).unwrap().body(true).unwrap());
+        assert!(slots.begin(PeerId::random()).unwrap().body(true).is_none());
+        drop(active);
+        assert!(slots.begin(peer).unwrap().body(false).is_some());
+        assert_eq!(slots.bodies.available_permits(), MAX_HOLDINGS_BODIES);
+        assert_eq!(slots.hints.available_permits(), MAX_HOLDINGS_BODIES - 1);
+        assert_eq!(
+            ReceiveSlots::new(false).hints.available_permits(),
+            MAX_HOLDINGS_BODIES
+        );
     }
 
     async fn stalled_holdings_pushes(identities: u8) {

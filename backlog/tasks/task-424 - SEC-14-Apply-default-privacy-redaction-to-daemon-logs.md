@@ -4,7 +4,7 @@ title: SEC-14 Apply default privacy redaction to daemon logs
 status: In Progress
 assignee: []
 created_date: '2026-12-17T13:42:00Z'
-updated_date: '2026-12-18T09:33:00Z'
+updated_date: '2026-12-18T09:35:00Z'
 labels:
   - security
   - security-review
@@ -22,7 +22,7 @@ Static review of 6f34981. Re-confirm against current HEAD before fixing. Compare
 <!-- AC:BEGIN -->
 - [x] #1 Before any fix, re-confirm this finding against current HEAD and record the commit and reproduction evidence. If stale or disproved, close with evidence without changing code.
 - [ ] #2 If confirmed, address the root cause. Capture stdout and stderr for successful and failed operations. Verify default logs hide sensitive identifiers and explicit diagnostics retain their warning.
-- [ ] #3 Re-confirm SEC-61 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #3 Re-confirm SEC-61 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #4 If confirmed, fix with a failing regression first. Enable the disk cache in a disposable process and exercise malformed upstream metadata and cache corruption. Verify default logs omit hashes and retain useful errors.
 <!-- AC:END -->
 
@@ -32,4 +32,6 @@ Static review of 6f34981. Re-confirm against current HEAD before fixing. Compare
 Reproduced against 6f34981 before remediation. Default success and abort logs exposed the NAR hash. The capture test now passes. Review remaining startup and diagnostic output before closure.
 
 SEC-61 review at fe0571e. Redact identifiers in disk cache diagnostics. Uncacheable HTTP 200 responses and per-entry cache errors print store hashes or filenames to stderr even without diagnostics. Earlier coverage disabled disk caching.
+
+Reconfirmed at HEAD ec570ff before fixing. Disk cache stderr includes store_hash and full .nic paths. MR !25 exercises uncacheable metadata, corrupt files and read failure.
 <!-- SECTION:NOTES:END -->
