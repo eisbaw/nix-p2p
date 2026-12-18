@@ -329,11 +329,35 @@ impl Read for ChannelReader {
     }
 }
 
+/// Transport activity alone is insufficient. A sequence of empty compressed
+/// frames can deliver bytes forever without producing a single NAR byte.
+/// None suspends the decoder clock during downstream backpressure.
+struct DecodeProgress(std::sync::Mutex<Option<tokio::time::Instant>>);
+
+impl DecodeProgress {
+    async fn stalled(&self, idle: Duration) {
+        loop {
+            let last = *self.0.lock().expect("decoder progress poisoned");
+            let now = tokio::time::Instant::now();
+            let deadline = last.unwrap_or(now) + idle;
+            if deadline <= now {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+
+    fn update(&self, last: Option<tokio::time::Instant>) {
+        *self.0.lock().expect("decoder progress poisoned") = last;
+    }
+}
+
 /// Blocking `Write` of the decoded NAR: fails once it exceeds `limit` (NarSize: the
 /// decompression bound), drops the first `skip` bytes (already sent by a peer), forwards
 /// the rest.
 struct SkippingSink {
     tx: tokio::sync::mpsc::Sender<Chunk>,
+    progress: Arc<DecodeProgress>,
     written: u64,
     limit: u64,
     skip: u64,
@@ -351,9 +375,14 @@ impl Write for SkippingSink {
         let skipped = (self.skip.min(buf.len() as u64)) as usize;
         self.skip -= skipped as u64;
         if skipped < buf.len() {
+            self.progress.update(None);
             self.tx
                 .blocking_send(Ok(Bytes::copy_from_slice(&buf[skipped..])))
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client went away"))?;
+        }
+        // A continuation must decode its already-delivered prefix too.
+        if !buf.is_empty() {
+            self.progress.update(Some(tokio::time::Instant::now()));
         }
         Ok(buf.len())
     }
@@ -524,6 +553,7 @@ pub type HedgeRtt = Arc<dyn Fn(&[u8; 32]) -> Option<Duration> + Send + Sync>;
 /// upstream proxy or redirect, unchanged).
 pub struct UpstreamRawNar {
     decoders: Arc<tokio::sync::Semaphore>,
+    decoder_idle: Duration,
     /// Upstream-only narinfos, optionally cached separately from LAN metadata.
     narinfo: Arc<dyn NarinfoSource>,
     /// The upstream's files, proxied (never redirected: the bytes are decoded here).
@@ -548,6 +578,7 @@ impl UpstreamRawNar {
     ) -> Self {
         Self {
             decoders: Arc::new(tokio::sync::Semaphore::new(MAX_RAW_DECODERS)),
+            decoder_idle: Duration::from_millis(crate::upstream::BODY_IDLE_TIMEOUT_MS),
             narinfo,
             files,
             catalog,
@@ -710,13 +741,13 @@ impl UpstreamRawNar {
         // the decoder's input channel - a decoder blocked on its input ends at its next
         // read instead of waiting for a send that never comes.
         let gone = out_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                let frame = tokio::select! {
-                    _ = gone.closed() => return,
-                    frame = compressed.frame() => frame,
-                };
-                let Some(frame) = frame else { return };
+        let progress = Arc::new(DecodeProgress(std::sync::Mutex::new(Some(
+            tokio::time::Instant::now(),
+        ))));
+        let monitor = progress.clone();
+        let idle = self.decoder_idle;
+        let pump = async move {
+            while let Some(frame) = compressed.frame().await {
                 let chunk = match frame {
                     Ok(frame) => match frame.into_data() {
                         Ok(data) => Ok(data),
@@ -729,6 +760,18 @@ impl UpstreamRawNar {
                     return;
                 }
             }
+        };
+        tokio::spawn(async move {
+            // Cancel either an input read or a queued send. Dropping the
+            // pump closes the decoder input and releases the upstream body.
+            tokio::select! {
+                biased;
+                _ = gone.closed() => {}
+                _ = monitor.stalled(idle) => {
+                    let _ = gone.send(Err(io::Error::new(io::ErrorKind::TimedOut, "upstream decoder made no progress"))).await;
+                }
+                _ = pump => {}
+            }
         });
         tokio::task::spawn_blocking(move || {
             // A client hang-up signals cancellation but cannot interrupt a
@@ -736,6 +779,7 @@ impl UpstreamRawNar {
             let _permit = permit;
             let sink = SkippingSink {
                 tx: out_tx.clone(),
+                progress,
                 written: 0,
                 limit: nar_size,
                 skip,
@@ -2431,7 +2475,7 @@ mod tests {
             token: "f.nar.zst".into(),
             body: Mutex::new(None),
         });
-        let upstream = UpstreamRawNar::new(
+        let mut upstream = UpstreamRawNar::new(
             Arc::new(Narinfos {
                 body: Some(upstream_narinfo(raw, "nar/f.nar.zst", "zstd")),
                 asked: Mutex::new(Vec::new()),
@@ -2440,6 +2484,7 @@ mod tests {
             catalog_for(raw),
             Arc::new(Peer::Fails),
         );
+        upstream.decoder_idle = Duration::from_millis(300);
         (upstream, files)
     }
 
@@ -2490,6 +2535,37 @@ mod tests {
         *files.body.lock().unwrap() = Some(rx);
         let response = upstream.resolve(&key, size).await.unwrap();
         assert_eq!(body_of(response).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn security_sec58_downstream_backpressure_pauses_decoder_clock() {
+        let raw = nar();
+        let (upstream, files) = zstd_feed(&raw);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        *files.body.lock().unwrap() = Some(rx);
+        let size = SignedNarSize::from_verified_narinfo(raw.len() as u64);
+        let response = upstream
+            .resolve(&raw_key_for(&raw), Some(size))
+            .await
+            .unwrap();
+        // Fill the decoded channel before offering the final frame. The
+        // decoder cannot continue until the client starts draining the body.
+        let split = raw.len() - 1;
+        tx.send(Ok(Bytes::from(zstd_of(&raw[..split]))))
+            .await
+            .unwrap();
+        tokio::time::sleep(upstream.decoder_idle * 2).await;
+        tx.send(Ok(Bytes::from(zstd_of(&raw[split..]))))
+            .await
+            .unwrap();
+        drop(tx);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), body_of(response))
+                .await
+                .unwrap()
+                .unwrap(),
+            raw
+        );
     }
 
     #[tokio::test]

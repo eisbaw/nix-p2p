@@ -644,13 +644,42 @@ async fn maybe_run_admin_query() -> Option<ExitCode> {
     }
 }
 
-/// A minimal loopback HTTP/1.0 GET of an admin endpoint: connect, request `Connection: close`, read
-/// to EOF, return the body (everything after the blank line). HTTP/1.0 + close makes read-to-EOF
-/// unambiguous, so no chunked/length parsing is needed — and this is a client of our OWN loopback
-/// admin server, not a parser behind a trust boundary.
+/// A stopped daemon's address may now belong to another listener. Give the
+/// entire exchange one deadline, including resolution and slow-drip replies.
 async fn admin_get(addr: &str, path: &str) -> Result<String, String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        admin_exchange(addr, path),
+    )
+    .await
+    .map_err(|_| "admin query timed out after 5 seconds".to_string())?
+}
+
+async fn admin_exchange(addr: &str, path: &str) -> Result<String, String> {
+    use std::net::{SocketAddr, ToSocketAddrs};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(addr)
+    const MAX_REPLY: u64 = 1024 * 1024;
+    let addresses = if let Ok(ip) = addr.parse::<SocketAddr>() {
+        vec![ip]
+    } else {
+        // The CLI issues exactly one query. Tokio's blocking resolver can
+        // delay runtime shutdown after timeout, so keep DNS off that pool.
+        let host = addr.to_owned();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = send.send(
+                    host.to_socket_addrs()
+                        .map(|addrs| addrs.collect::<Vec<_>>()),
+                );
+            })
+            .map_err(|e| format!("start resolver: {e}"))?;
+        receive
+            .await
+            .map_err(|_| "admin resolver stopped")?
+            .map_err(|e| format!("resolve: {e}"))?
+    };
+    let mut stream = tokio::net::TcpStream::connect(addresses.as_slice())
         .await
         .map_err(|e| format!("connect: {e}"))?;
     let req = format!("GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
@@ -659,10 +688,16 @@ async fn admin_get(addr: &str, path: &str) -> Result<String, String> {
         .await
         .map_err(|e| format!("write: {e}"))?;
     let mut raw = Vec::new();
+    // HTTP/1.0 uses EOF as the delimiter here. Include the headers in the
+    // budget and read one extra byte to distinguish overflow from exact fit.
     stream
+        .take(MAX_REPLY + 1)
         .read_to_end(&mut raw)
         .await
         .map_err(|e| format!("read: {e}"))?;
+    if raw.len() as u64 > MAX_REPLY {
+        return Err("admin response too large (1 MiB including headers)".into());
+    }
     let text = String::from_utf8_lossy(&raw);
     match text.split_once("\r\n\r\n") {
         Some((head, body)) => {

@@ -690,7 +690,7 @@ impl PeerHoldings {
         let previous = {
             let peers = self.peers.lock().expect("peer holdings poisoned");
             let current = peers.get(&peer);
-            if (current.is_none() && peers.len() >= MAX_HOLDINGS_PEERS)
+            if (current.is_none() && peers.len() >= MAX_HOLDINGS_PEERS && !authenticated)
                 || current.is_some_and(|s| s.authenticated && !authenticated)
             {
                 return 0;
@@ -792,21 +792,38 @@ impl PeerHoldings {
         let ack = next.generation;
         {
             let mut peers = self.peers.lock().expect("peer holdings poisoned");
-            match (previous.as_ref(), peers.get(&peer)) {
-                (Some(old), Some(current)) if Arc::ptr_eq(old, current) => {}
-                (None, None) if peers.len() < MAX_HOLDINGS_PEERS => {}
+            let replaced = match (previous.as_ref(), peers.get(&peer)) {
+                (Some(old), Some(current)) if Arc::ptr_eq(old, current) => peer,
+                (None, None) if peers.len() < MAX_HOLDINGS_PEERS => peer,
+                // A new identity can reach commit only with a full snapshot.
+                // Preserve trusted privacy signals ahead of unsigned routing
+                // hints. Choose the largest hint so a fitting replacement is
+                // never refused just because a smaller one was chosen.
+                (None, None) if authenticated => {
+                    let Some((&victim, _)) = peers
+                        .iter()
+                        .filter(|(_, state)| !state.authenticated)
+                        .max_by_key(|(_, state)| state.bytes())
+                    else {
+                        return 0;
+                    };
+                    victim
+                }
                 // Disconnect or competing push. Never restore an obsolete
                 // snapshot or notify for it. Ask the sender to resynchronize.
                 _ => return 0,
-            }
+            };
             let others = peers
                 .iter()
-                .filter(|(id, _)| *id != &peer)
+                .filter(|(id, _)| *id != &replaced)
                 .fold(0usize, |acc, (_, state)| acc.saturating_add(state.bytes()));
             if !fits(&next.store, &next.nar, &next.custom, others) {
                 drop(peers);
                 tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
                 return 0;
+            }
+            if replaced != peer {
+                peers.remove(&replaced);
             }
             peers.insert(peer, Arc::new(next));
         }
@@ -2853,6 +2870,8 @@ mod tests {
         }
         let keyless = PeerId::random();
         assert_eq!(receiver.apply(keyless, full_with(vec![2])), 1);
+        let observer = Arc::new(RecordingObserver::default());
+        receiver.set_store_gain_observer(observer.clone());
         let producer = PeerId::random();
         let signer = SigningKey::from_bytes(&[54; 32]);
         let trusted = [signer.verifying_key().to_bytes()];
@@ -2888,6 +2907,7 @@ mod tests {
         assert_eq!(receiver.generation(&keyless), Some(1));
         assert_eq!(receiver.generation(&producer), None);
         assert_eq!(receiver.footprint(), (MAX_HOLDINGS_PEERS, total));
+        assert!(observer.gained.lock().unwrap().is_empty());
 
         assert_eq!(
             receiver.apply_certified(producer, full_with(vec![3]), &proof, &trusted),
@@ -2903,6 +2923,7 @@ mod tests {
             assert_eq!(receiver.generation(&peer), Some(1));
         }
         assert_eq!(receiver.footprint(), (MAX_HOLDINGS_PEERS, total));
+        assert_eq!(*observer.gained.lock().unwrap(), vec![vec![3]]);
     }
 
     /// Count of exact 8-byte fingerprints guaranteed to exceed

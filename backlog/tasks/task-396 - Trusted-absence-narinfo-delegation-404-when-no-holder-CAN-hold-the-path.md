@@ -4,7 +4,7 @@ title: 'Trusted-absence narinfo delegation: 404 when no holder CAN hold the path
 status: In Progress
 assignee: []
 created_date: '2026-12-16T01:41:00Z'
-updated_date: '2026-12-18T09:22:00Z'
+updated_date: '2026-12-18T09:32:00Z'
 labels:
   - performance
   - lan-share
@@ -35,4 +35,6 @@ Landed e875b6d (5e2cc4d). AC#3 partially: paired cold mpv none 104 -> 102% [102,
 PERF-31 review at 22e3bdb. Check known LAN providers before limiting metadata fanout. The first eight peers can exclude the only certified holder. Using their quiet responses as evidence of absence can delegate a custom path or force a rebuild.
 
 Reconfirmed at HEAD 74ee89a before fixing. MetadataPeers rotates and truncates before holdings filtering. MR !23 installs eight quiet peers and a ninth certified holder in the production connection registry.
+
+GitLab paired NixOS VM job 24175 on 9d3a505 versus 6f34981, median of three with concurrent jobs. Cold no-hit 23992 ms versus 23634 direct (+358 ms), warm 22919 versus 23008. AC3 remains open. Half and full warm 14167 and 18227 ms. This predates the PERF-31 change.
 <!-- SECTION:NOTES:END -->
