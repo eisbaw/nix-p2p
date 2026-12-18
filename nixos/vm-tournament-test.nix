@@ -664,11 +664,25 @@ pkgs.testers.runNixOSTest {
                 """ms to pull these NARs through the consumer daemon's peer path, in parallel."""
                 fresh_p2p_narinfo_cache()
                 assert wait_peer_reachable() is not None, "probe: peer not reachable"
-                # Prime the same eight metadata entries before each independent leg.
-                metadata = {
-                    path: consumer.succeed(f"curl -sf http://127.0.0.1:8082/{path[11:43]}.narinfo")
-                    for path in largest
-                }
+                # The canary proves reachability before the full holdings push can
+                # arrive. Require raw metadata for the same eight paths in every
+                # leg, outside the transfer timer. Never retry a timed download.
+                started = time.monotonic_ns()
+                metadata = {}
+                while len(metadata) < len(largest):
+                    for path in largest:
+                        if path in metadata:
+                            continue
+                        elapsed = (time.monotonic_ns() - started) // 1_000_000
+                        assert elapsed < 30000, f"probe: missing raw metadata for {path}"
+                        text = consumer.succeed(
+                            f"curl -sf --max-time 5 http://127.0.0.1:8082/{path[11:43]}.narinfo"
+                        )
+                        if "Compression: none" in text.splitlines():
+                            metadata[path] = text
+                    if len(metadata) < len(largest):
+                        consumer.sleep(1)
+                ready_ms = (time.monotonic_ns() - started) // 1_000_000
                 # Keep the payload streaming. Only sizes, hashes and times reach disk.
                 commands = [
                     "set -eo pipefail", "tmp=$(mktemp -d)", "trap 'rm -rf -- \"$tmp\"' EXIT",
@@ -677,7 +691,6 @@ pkgs.testers.runNixOSTest {
                 for i, p in enumerate(paths):
                     text = metadata[p]
                     url = [l for l in text.splitlines() if l.startswith("URL: ")][0][5:]
-                    assert "Compression: none" in text, f"{p}: not a raw (peer) narinfo"
                     assert url.startswith("nar/"), url
                     size, digest = by_path[p]["nar_size"], by_path[p]["nar_hash"]
                     endpoint = shlex.quote("http://127.0.0.1:8082/" + url)
@@ -714,6 +727,7 @@ pkgs.testers.runNixOSTest {
                 upstream_requests = upstream_gets_since(start)
                 served = journal_counts(peer, cursor)["nar_served_raw"]
                 return {
+                    "metadata_ready_ms": ready_ms,
                     "elapsed_ms": max(times), "per_path_ms": times,
                     "peer_raw": served, "upstream": upstream_requests,
                     "complete_peer_sizes": sizes, "fallback_observed": fallback,
