@@ -4,7 +4,7 @@ title: 'Trusted-absence narinfo delegation: 404 when no holder CAN hold the path
 status: In Progress
 assignee: []
 created_date: '2026-12-16T01:41:00Z'
-updated_date: '2026-12-18T09:32:00Z'
+updated_date: '2026-12-18T12:01:00Z'
 labels:
   - performance
   - lan-share
@@ -24,7 +24,7 @@ The last cold no-peer residual (mpv 103-105% of direct, tight rounds): Nix waits
 - [x] #2 The holdings-lag custom case still recovers (e2e libp2p-lan-custom-build 37/37)
 - [ ] #3 Paired cold mpv none at or below 100% of direct
 - [x] #4 Re-confirm PERF-31 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #5 If confirmed, fix with a failing regression first. Simulate shuffled sets larger than the fanout, ensure healthy certified holders are tried before delegation, maintain request and backoff bounds.
+- [x] #5 If confirmed, fix with a failing regression first. Simulate shuffled sets larger than the fanout, ensure healthy certified holders are tried before delegation, maintain request and backoff bounds.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -37,4 +37,6 @@ PERF-31 review at 22e3bdb. Check known LAN providers before limiting metadata fa
 Reconfirmed at HEAD 74ee89a before fixing. MetadataPeers rotates and truncates before holdings filtering. MR !23 installs eight quiet peers and a ninth certified holder in the production connection registry.
 
 GitLab paired NixOS VM job 24175 on 9d3a505 versus 6f34981, median of three with concurrent jobs. Cold no-hit 23992 ms versus 23634 direct (+358 ms), warm 22919 versus 23008. AC3 remains open. Half and full warm 14167 and 18227 ms. This predates the PERF-31 change.
+
+GitLab 1402 cargo-test 28130 at c801f07 passed the certified ninth holder case after job 27357 reproduced false absence. Paired NixOS mpv job 28213, three runs per arm. Cold no-hit 24019 ms versus direct 23922 (+97 ms), warm 23780 versus 23365 (+415 ms). AC3 remains open even though the integer percentage rounds cold to 100. Shared runner load varied.
 <!-- SECTION:NOTES:END -->

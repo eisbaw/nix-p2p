@@ -4,8 +4,8 @@
 //! `References:`, then asks for those, so a closure of depth D costs at least D serial
 //! round trips to the substituter. The daemon sees every narinfo it serves, so it can
 //! fetch the referenced narinfos in the background, through the SAME source chain (disk
-//! cache -> LAN metadata race -> upstream). When Nix asks for the next level, the answer is
-//! already in the disk cache.
+//! cache -> upstream). A source that requires fresh authority can share concurrent
+//! queries but cannot reuse a completed prefetch, so it skips speculative work.
 //!
 //! Bounds and honesty:
 //!   * Paths that already exist in the local Nix store are skipped, with their whole
@@ -349,6 +349,10 @@ async fn wait_for_answer<T: Clone>(
 
 #[async_trait]
 impl NarinfoSource for PrefetchingNarinfoSource {
+    fn requires_fresh_authority(&self) -> bool {
+        self.state.inner.requires_fresh_authority()
+    }
+
     fn lan_classifier(self: std::sync::Arc<Self>) -> Option<crate::source::LanClassifier> {
         self.state.inner.clone().lan_classifier()
     }
@@ -415,7 +419,10 @@ impl NarinfoSource for PrefetchingNarinfoSource {
                 body: bytes.clone(),
             }));
         }
-        if status == 200 && warmable(key, &headers, &bytes).is_some() {
+        if status == 200
+            && !self.requires_fresh_authority()
+            && warmable(key, &headers, &bytes).is_some()
+        {
             remember(
                 &mut self.state.seen.lock().expect("prefetch seen poisoned"),
                 key,
@@ -558,6 +565,30 @@ mod tests {
             fetches: Mutex::new(HashMap::new()),
             total: AtomicUsize::new(0),
         })
+    }
+
+    #[tokio::test]
+    async fn fresh_authority_shares_concurrent_queries_without_speculative_fetches() {
+        struct Fresh(Arc<Dag>);
+        #[async_trait]
+        impl NarinfoSource for Fresh {
+            fn requires_fresh_authority(&self) -> bool {
+                true
+            }
+            async fn fetch(&self, h: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.0.fetch(h).await
+            }
+        }
+        let origin = dag();
+        let source = PrefetchingNarinfoSource::new(Arc::new(Fresh(origin.clone())), "/nix/store");
+        let key = StoreHash::new(A);
+        let (first, second) = tokio::join!(source.fetch(&key), source.fetch(&key));
+        assert_eq!(first.unwrap().status, 200);
+        assert_eq!(second.unwrap().status, 200);
+        assert_eq!(origin.total.load(Ordering::Relaxed), 1);
+        assert!(source.state.seen.lock().unwrap().is_empty());
+        assert_eq!(source.fetch(&key).await.unwrap().status, 200);
+        assert_eq!(origin.total.load(Ordering::Relaxed), 2);
     }
 
     #[test]
