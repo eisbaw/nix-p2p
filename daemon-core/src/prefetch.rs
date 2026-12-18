@@ -360,7 +360,15 @@ impl NarinfoSource for PrefetchingNarinfoSource {
                 self.state.inner.fetch_within(store_hash, remaining).await?
             }
         };
-        if response.status != 200 {
+        // A delegated miss describes current LAN holdings and bypasses the
+        // negative cache. Publish it to this flight's waiters only. Dropping
+        // the owner removes the flight before any subsequent request.
+        let share_delegated = registered.is_some()
+            && response.status == 404
+            && response
+                .headers
+                .contains_key(crate::narinfo_cache::DELEGATED_404);
+        if response.status != 200 && !share_delegated {
             return Ok(response);
         }
         let status = response.status;
@@ -382,7 +390,7 @@ impl NarinfoSource for PrefetchingNarinfoSource {
                 body: bytes.clone(),
             }));
         }
-        if warmable(key, &headers, &bytes).is_some() {
+        if status == 200 && warmable(key, &headers, &bytes).is_some() {
             remember(
                 &mut self.state.seen.lock().expect("prefetch seen poisoned"),
                 key,

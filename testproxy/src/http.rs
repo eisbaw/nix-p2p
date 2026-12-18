@@ -595,22 +595,31 @@ fn fetch_over(
     }
 
     let mut lengths = headers.iter().filter(|(name, _)| name == "content-length");
-    if let Some((_, value)) = lengths.next()
-        && (lengths.next().is_some()
-            || !value.bytes().all(|c| c.is_ascii_digit())
-            || value.parse::<u64>().is_err())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid upstream Content-Length",
-        ));
-    }
+    let declared_len = if let Some((_, value)) = lengths.next() {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid upstream Content-Length",
+            )
+        };
+        if lengths.next().is_some() || !value.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        Some(value.parse::<u64>().map_err(|_| invalid())?)
+    } else {
+        None
+    };
     deadline.check()?;
     let inner = io::Cursor::new(leftover).chain(conn);
     // Large successful NARs retain only the transport's idle timeout.
     let body: Box<dyn Read + Send> =
         if status == 200 && crate::kind::classify(path) == crate::kind::Kind::Nar {
-            Box::new(inner)
+            // Apply the boundary to both read-ahead bytes and later reads.
+            // An early EOF still reaches serve_nar's short-body cache guard.
+            match declared_len {
+                Some(len) => Box::new(inner.take(len)),
+                None => Box::new(inner),
+            }
         } else {
             Box::new(DeadlineBody { inner, deadline })
         };

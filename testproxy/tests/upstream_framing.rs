@@ -131,6 +131,28 @@ fn security_sec36_nar_finishes_at_declared_length_before_origin_eof() {
 }
 
 #[test]
+fn security_sec36_nar_early_eof_stays_uncached_and_close_delimited_still_streams() {
+    let responses: [(&[u8], bool); 2] = [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nxy", false),
+        (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nxy", true),
+    ];
+    for (response, complete) in responses {
+        let dir = scratch_cache("nar-eof");
+        let proxy = spawn_proxy(raw_origin(response), dir.clone());
+        let received = get(proxy.addr, "/nar/test.nar").unwrap();
+        let cached = std::fs::read(dir.join("nar/test.nar"));
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(received.status, Some(200));
+        assert_eq!(received.body, b"xy");
+        if complete {
+            assert_eq!(cached.unwrap(), b"xy");
+        } else {
+            assert_eq!(cached.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+}
+
+#[test]
 fn security_sec32_passthrough_preserves_a_complete_upstream_miss() {
     let origin =
         raw_origin(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmiss");

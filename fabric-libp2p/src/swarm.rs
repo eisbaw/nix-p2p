@@ -2628,7 +2628,7 @@ impl Worker {
                 self.swarm.add_external_address(addr);
             }
             Command::AddAddress { peer, addr } => {
-                self.swarm.behaviour_mut().kad.add_address(&peer, addr);
+                add_discovered_address(&mut self.swarm.behaviour_mut().kad, &peer, addr);
             }
             Command::Dial { addr, reply } => {
                 let result = self.swarm.dial(addr).map_err(|e| e.to_string());
@@ -3081,6 +3081,25 @@ impl Worker {
                     add_discovered_address(kad, &peer_id, addr);
                 }
             }
+            // Kademlia can add outbound connection addresses internally too.
+            // Inspect the current entry because the event's snapshot may be stale.
+            SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::RoutingUpdated {
+                peer,
+                addresses,
+                ..
+            })) if addresses.len() > MAX_ROUTING_ADDRESSES => {
+                let kad = &mut self.swarm.behaviour_mut().kad;
+                if let Some(bucket) = kad.kbucket(peer) {
+                    let stale = bucket
+                        .iter()
+                        .find(|entry| entry.node.key.preimage() == &peer)
+                        .map(|entry| oldest_addresses(entry.node.value, MAX_ROUTING_ADDRESSES))
+                        .unwrap_or_default();
+                    for old in stale {
+                        kad.remove_address(&peer, &old);
+                    }
+                }
+            }
             SwarmEvent::Behaviour(BehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
                 id,
                 result,
@@ -3218,7 +3237,11 @@ impl Worker {
                         if self.liveness.ping_ok(peer, rtt) {
                             tracing::info!(%peer, ?rtt, "fabric-libp2p: LAN peer answers pings again");
                             if let Some(addr) = self.liveness.addr(&peer) {
-                                self.swarm.behaviour_mut().kad.add_address(&peer, addr);
+                                add_discovered_address(
+                                    &mut self.swarm.behaviour_mut().kad,
+                                    &peer,
+                                    addr,
+                                );
                             }
                         }
                     }
@@ -3543,13 +3566,48 @@ fn identify_admitted_addresses(
         .collect()
 }
 
-/// The common Kademlia insertion path for Identify and mDNS discoveries.
+const MAX_ROUTING_ADDRESSES: usize = 16;
+
+/// Kademlia appends each new address and clones the entire list into its
+/// RoutingUpdated event. Bound that list before inserting a discovery, keeping
+/// recent ports when a peer restarts. Pending bucket entries cannot be inspected,
+/// so leave an outstanding candidate alone until it is promoted or discarded.
 fn add_discovered_address(
     kad: &mut kad::Behaviour<ReservedStore>,
     peer: &PeerId,
     address: Multiaddr,
 ) {
+    let Ok(address) = address.with_p2p(*peer) else {
+        return;
+    };
+    let Some(bucket) = kad.kbucket(*peer) else {
+        return;
+    };
+    let existing = bucket
+        .iter()
+        .find(|entry| entry.node.key.preimage() == peer);
+    let stale = match existing {
+        Some(entry) => {
+            if entry.node.value.iter().any(|a| a == &address) {
+                return;
+            }
+            oldest_addresses(entry.node.value, MAX_ROUTING_ADDRESSES - 1)
+        }
+        None if bucket.has_pending() => return,
+        None => Vec::new(),
+    };
+    for old in stale {
+        kad.remove_address(peer, &old);
+    }
     kad.add_address(peer, address);
+}
+
+fn oldest_addresses(addresses: &kad::Addresses, keep: usize) -> Vec<Multiaddr> {
+    addresses
+        .iter()
+        .take(addresses.len().saturating_sub(keep))
+        .cloned()
+        .collect()
 }
 
 fn lan_serve_permitted(
@@ -4858,6 +4916,41 @@ mod tests {
             (1..=16).contains(&retained) && total > retained && total <= 1024,
             "first peer retained {retained} addresses, total retained {total}"
         );
+        mdns.expire_discoveries_at(expiry);
+        assert_eq!(mdns.discovered_nodes().count(), 0);
+        mdns.inject_discovery(
+            first,
+            discovered_address(4020),
+            expiry + Duration::from_secs(30),
+        );
+        assert_eq!(mdns.discovered_nodes().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn security_sec34_live_timer_releases_expired_addresses() {
+        use libp2p::swarm::{NetworkBehaviour, ToSwarm};
+        let mut mdns = mdns::tokio::Behaviour::new(Default::default(), PeerId::random()).unwrap();
+        let peer = PeerId::random();
+        let address = discovered_address(3);
+        let expires = std::time::Instant::now() + Duration::from_millis(100);
+        mdns.inject_discovery(peer, address.clone(), expires);
+        // Drive the actual timer through Ready, including unrelated interface
+        // notifications that may precede the expiry event.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = std::future::poll_fn(|cx| NetworkBehaviour::poll(&mut mdns, cx)).await;
+                if let ToSwarm::GenerateEvent(mdns::Event::Expired(entries)) = event
+                    && entries
+                        .iter()
+                        .any(|(id, addr)| *id == peer && addr == &address)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("mDNS must expire the retained address");
+        assert!(!mdns.discovered_nodes().any(|id| id == &peer));
     }
 
     #[tokio::test]
@@ -4909,6 +5002,10 @@ mod tests {
         let mut counts = HashMap::new();
         for bucket in kad.kbuckets() {
             for entry in bucket.iter() {
+                if *entry.node.key.preimage() == peer {
+                    let newest = discovered_address(128).with_p2p(peer).unwrap();
+                    assert!(entry.node.value.iter().any(|addr| addr == &newest));
+                }
                 counts.insert(*entry.node.key.preimage(), entry.node.value.iter().count());
             }
         }

@@ -100,9 +100,17 @@ let
   };
   # Reject an obvious local loop before either service starts. Hostname aliases
   # still require the operator to point upstream at the actual external cache.
-  upstreamLoops = builtins.match
-    "https?://(localhost|127[.][0-9.]+|[[]::1[]]):(${toString cfg.port}|${toString cfg.upstreamRelay.port})([/?.#].*)?"
-    cfg.upstream != null;
+  listenerPorts = [ cfg.port ] ++ lib.optional cfg.upstreamRelay.enable cfg.upstreamRelay.port;
+  upstreamLoops = lib.any (port:
+    let
+      host = "(localhost[.]?|127[.][0-9.]+|[[]::1[]])";
+      matches = scheme: suffix: builtins.match
+        "${scheme}://${host}${suffix}([/?.#].*)?" (lib.toLower cfg.upstream) != null;
+    in
+      matches "https?" ":0*${toString port}"
+      || (port == 80 && matches "http" "")
+      || (port == 443 && matches "https" "")
+  ) listenerPorts;
 in
 {
   options.services.nix-p2p = {
@@ -505,8 +513,8 @@ in
         message = "services.nix-p2p.upstreamRelay.port must differ from services.nix-p2p.port.";
       }
       {
-        assertion = !cfg.upstreamRelay.enable || !upstreamLoops;
-        message = "services.nix-p2p.upstream must point to an external cache, not either local nix-p2p listener.";
+        assertion = !upstreamLoops;
+        message = "services.nix-p2p.upstream must point to a cache outside the active nix-p2p listeners.";
       }
       {
         assertion = !lcfg.customBuilds.enable || (lcfg.enable && profile == "lan-share"

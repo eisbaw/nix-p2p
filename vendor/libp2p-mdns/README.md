@@ -7,3 +7,9 @@ MIT terms are reproduced from src/lib.rs. Cargo uses this repository's lockfile.
 
 The local `test-injection` feature lets fabric-libp2p exercise discovery admission
 without sending multicast packets. It calls the same discovery processing as poll.
+
+SEC-34 bounds the discovery cache in src/behaviour.rs to 1,024 addresses
+and 16 per peer. Remote TTLs are capped at six minutes, matching the default
+advertised lifetime. Refreshes of known addresses still work at capacity.
+The interface and behaviour both yield after 32 steps, and the interface
+stops reading new packets while waiting for the swarm to drain its queue.

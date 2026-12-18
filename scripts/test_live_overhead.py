@@ -101,7 +101,16 @@ def test_store_uri_is_explicit_local_root() -> None:
 
 
 def test_sec37_nested_symlinks_never_reach_delete() -> None:
-    for component in ("nix", "nix/store", "nix/var"):
+    for component in (
+        "nix",
+        "nix/store",
+        "nix/store/.links",
+        "nix/var",
+        "nix/var/nix",
+        "nix/var/nix/db",
+        "nix/var/nix/db/db.sqlite",
+        "nix/var/nix/temproots",
+    ):
         with (
             tempfile.TemporaryDirectory() as work,
             tempfile.TemporaryDirectory() as other,
@@ -126,6 +135,30 @@ def test_sec37_nested_symlinks_never_reach_delete() -> None:
                     raise AssertionError(f"accepted nested link {component}")
                 command.assert_not_called()
                 process.assert_not_called()
+
+
+def test_sec37_refuses_shared_benchmark_root() -> None:
+    with tempfile.TemporaryDirectory() as work:
+        Path(work).chmod(0o770)
+        try:
+            lo.private_store(work, "direct")
+        except SystemExit as exc:
+            assert "owned" in str(exc)
+        else:
+            raise AssertionError("group-writable benchmark root accepted")
+
+
+def test_sec37_rejects_writable_nested_state() -> None:
+    with tempfile.TemporaryDirectory() as work:
+        state = Path(work) / "store-direct/nix/var"
+        state.mkdir(parents=True)
+        state.chmod(0o777)
+        try:
+            lo.private_store(work, "direct")
+        except SystemExit as exc:
+            assert "owned" in str(exc)
+        else:
+            raise AssertionError("writable nested state accepted")
 
 
 def test_sec37_store_root_cannot_change_query_parameters() -> None:

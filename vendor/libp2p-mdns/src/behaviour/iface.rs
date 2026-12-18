@@ -207,9 +207,10 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        loop {
+        // Yield under continuous multicast traffic, including malformed packets.
+        for _ in 0..32 {
             // 1st priority: Low latency: Create packet ASAP after timeout.
-            if this.timeout.poll_next_unpin(cx).is_ready() {
+            if this.send_buffer.is_empty() && this.timeout.poll_next_unpin(cx).is_ready() {
                 tracing::trace!(address=%this.addr, "sending query on iface");
                 this.send_buffer.push_back(build_query());
                 tracing::trace!(address=%this.addr, probe_state=?this.probe_state, "tick");
@@ -240,6 +241,7 @@ where
                     }
                     Poll::Pending => {
                         this.send_buffer.push_front(packet);
+                        return Poll::Pending;
                     }
                 }
             }
@@ -259,6 +261,12 @@ where
                 }
 
                 continue;
+            }
+
+            // Backpressure before reading a second packet when the behaviour
+            // channel is full. poll_ready_unpin registered our waker above.
+            if !this.discovered.is_empty() {
+                return Poll::Pending;
             }
 
             // 4th priority: Remote work: Answer incoming requests.
@@ -341,6 +349,8 @@ where
 
             return Poll::Pending;
         }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 

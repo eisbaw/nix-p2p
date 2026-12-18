@@ -47,7 +47,11 @@ use libp2p_swarm::{
     ConnectionDenied, ConnectionId, ListenAddresses, NetworkBehaviour, THandler, THandlerInEvent,
     THandlerOutEvent, ToSwarm, behaviour::FromSwarm, dummy,
 };
-use smallvec::SmallVec;
+// SEC-34. These bounds apply before any swarm notifications are queued.
+const MAX_DISCOVERIES: usize = 1024;
+const MAX_PER_PEER: usize = 16;
+const MAX_REMOTE_TTL: std::time::Duration = std::time::Duration::from_secs(360);
+const MAX_BATCH: usize = 32;
 
 use self::iface::InterfaceState;
 use crate::{
@@ -139,7 +143,8 @@ where
     ///
     /// Each combination of `PeerId` and `Multiaddr` can only appear once, but the same `PeerId`
     /// can appear multiple times.
-    discovered_nodes: SmallVec<[(PeerId, Multiaddr, Instant); 8]>,
+    discovered_nodes: HashMap<(PeerId, Multiaddr), Instant>,
+    per_peer: HashMap<PeerId, usize>,
 
     /// Future that fires when the TTL of at least one node in `discovered_nodes` expires.
     ///
@@ -174,6 +179,7 @@ where
             query_response_receiver: rx,
             query_response_sender: tx,
             discovered_nodes: Default::default(),
+            per_peer: Default::default(),
             closest_expiration: Default::default(),
             listen_addresses: Default::default(),
             local_peer_id,
@@ -183,27 +189,80 @@ where
 
     fn poll_discoveries(&mut self, cx: &mut Context<'_>) -> Vec<(PeerId, Multiaddr)> {
         let mut discovered = Vec::new();
-        while let Poll::Ready(Some((peer, addr, expiration))) =
-            self.query_response_receiver.poll_next_unpin(cx)
-        {
-            if let Some((_, _, cur_expires)) = self
-                .discovered_nodes
-                .iter_mut()
-                .find(|(p, a, _)| *p == peer && *a == addr)
+        let now = Instant::now();
+        for _ in 0..MAX_BATCH {
+            let Poll::Ready(Some((peer, addr, expiration))) =
+                self.query_response_receiver.poll_next_unpin(cx)
+            else {
+                return discovered;
+            };
+            if expiration <= now {
+                continue;
+            }
+            let expiration = expiration.min(now + MAX_REMOTE_TTL);
+            let key = (peer, addr);
+            if let Some(current) = self.discovered_nodes.get_mut(&key) {
+                *current = cmp::max(*current, expiration);
+                continue;
+            }
+            if self.discovered_nodes.len() >= MAX_DISCOVERIES
+                || self.per_peer.get(&peer).copied().unwrap_or_default() >= MAX_PER_PEER
             {
-                *cur_expires = cmp::max(*cur_expires, expiration);
+                continue;
+            }
+            *self.per_peer.entry(peer).or_default() += 1;
+            self.discovered_nodes.insert(key.clone(), expiration);
+            // The new address may expire before the current timer.
+            self.closest_expiration = None;
+            discovered.push(key.clone());
+            self.pending_events
+                .push_back(ToSwarm::NewExternalAddrOfPeer {
+                    peer_id: peer,
+                    address: key.1,
+                });
+        }
+        // We may have stopped before polling the channel to Pending.
+        cx.waker().wake_by_ref();
+        discovered
+    }
+
+    fn expire_discoveries(
+        &mut self,
+        now: Instant,
+        cx: &mut Context<'_>,
+    ) -> Vec<(PeerId, Multiaddr)> {
+        let mut closest_expiration = None;
+        let mut expired = Vec::new();
+        self.discovered_nodes.retain(|(peer, addr), expiration| {
+            if *expiration <= now {
+                tracing::info!(%peer, address=%addr, "expired peer on address");
+                let count = self.per_peer.get_mut(peer).expect("retained peer counted");
+                *count -= 1;
+                if *count == 0 {
+                    self.per_peer.remove(peer);
+                }
+                expired.push((*peer, addr.clone()));
+                return false;
+            }
+            closest_expiration = Some(closest_expiration.unwrap_or(*expiration).min(*expiration));
+            true
+        });
+        if let Some(closest_expiration) = closest_expiration {
+            let mut timer = P::Timer::at(closest_expiration);
+            if Pin::new(&mut timer).poll_next(cx).is_ready() {
+                cx.waker().wake_by_ref();
             } else {
-                tracing::info!(%peer, address=%addr, "discovered peer on address");
-                self.discovered_nodes.push((peer, addr.clone(), expiration));
-                discovered.push((peer, addr.clone()));
-                self.pending_events
-                    .push_back(ToSwarm::NewExternalAddrOfPeer {
-                        peer_id: peer,
-                        address: addr,
-                    });
+                self.closest_expiration = Some(timer);
             }
         }
-        discovered
+        expired
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
+    pub fn expire_discoveries_at(&mut self, now: Instant) {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let _ = self.expire_discoveries(now, &mut cx);
     }
 
     /// Inject an already decoded record without opening multicast sockets.
@@ -221,10 +280,7 @@ where
     #[cfg(feature = "test-injection")]
     #[doc(hidden)]
     pub fn latest_expiry(&self) -> Option<Instant> {
-        self.discovered_nodes
-            .iter()
-            .map(|(_, _, expiry)| *expiry)
-            .max()
+        self.discovered_nodes.values().copied().max()
     }
 
     /// Returns true if the given `PeerId` is in the list of nodes discovered through mDNS.
@@ -235,14 +291,14 @@ where
 
     /// Returns the list of nodes that we have discovered through mDNS and that are not expired.
     pub fn discovered_nodes(&self) -> impl ExactSizeIterator<Item = &PeerId> {
-        self.discovered_nodes.iter().map(|(p, _, _)| p)
+        self.discovered_nodes.keys().map(|(p, _)| p)
     }
 
     /// Expires a node before the ttl.
     #[deprecated(note = "Unused API. Will be removed in the next release.")]
     pub fn expire_node(&mut self, peer_id: &PeerId) {
         let now = Instant::now();
-        for (peer, _addr, expires) in &mut self.discovered_nodes {
+        for ((peer, _addr), expires) in &mut self.discovered_nodes {
             if peer == peer_id {
                 *expires = now;
             }
@@ -282,8 +338,8 @@ where
         Ok(self
             .discovered_nodes
             .iter()
-            .filter(|(peer, _, _)| peer == &peer_id)
-            .map(|(_, addr, _)| addr.clone())
+            .filter(|((peer, _), expires)| peer == &peer_id && **expires > Instant::now())
+            .map(|((_, addr), _)| addr.clone())
             .collect())
     }
 
@@ -365,6 +421,20 @@ where
                     Err(err) => tracing::error!("if watch returned an error: {}", err),
                 }
             }
+            // Free expired entries before processing another batch, even under flood.
+            if self
+                .closest_expiration
+                .as_mut()
+                .is_none_or(|timer| Pin::new(timer).poll_next(cx).is_ready())
+            {
+                self.closest_expiration = None;
+                let expired = self.expire_discoveries(Instant::now(), cx);
+                if !expired.is_empty() {
+                    let event = Event::Expired(expired);
+                    self.pending_events.push_back(ToSwarm::GenerateEvent(event));
+                    continue;
+                }
+            }
             // Emit discovered event.
             let discovered = self.poll_discoveries(cx);
             if !discovered.is_empty() {
@@ -375,32 +445,6 @@ where
                     .push_front(ToSwarm::GenerateEvent(event));
                 continue;
             }
-            // Emit expired event.
-            let now = Instant::now();
-            let mut closest_expiration = None;
-            let mut expired = Vec::new();
-            self.discovered_nodes.retain(|(peer, addr, expiration)| {
-                if *expiration <= now {
-                    tracing::info!(%peer, address=%addr, "expired peer on address");
-                    expired.push((*peer, addr.clone()));
-                    return false;
-                }
-                closest_expiration =
-                    Some(closest_expiration.unwrap_or(*expiration).min(*expiration));
-                true
-            });
-            if !expired.is_empty() {
-                let event = Event::Expired(expired);
-                self.pending_events.push_back(ToSwarm::GenerateEvent(event));
-                continue;
-            }
-            if let Some(closest_expiration) = closest_expiration {
-                let mut timer = P::Timer::at(closest_expiration);
-                let _ = Pin::new(&mut timer).poll_next(cx);
-
-                self.closest_expiration = Some(timer);
-            }
-
             return Poll::Pending;
         }
     }
