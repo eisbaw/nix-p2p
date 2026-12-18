@@ -120,7 +120,7 @@ impl LanSigningKey {
 /// registry, canonical supply store, and pre-signed answer map. Sized for a desktop
 /// store (~150k paths); past the configured `path_limit` (clamped here), least-recently-used
 /// paths are deterministically evicted on new admissions.
-pub const MAX_LAN_SERVABLE_PATHS: usize = 150_000;
+pub const MAX_LAN_SERVABLE_PATHS: usize = fabric_libp2p::MAX_LAN_SERVABLE_PATHS;
 /// On-disk byte ceiling for the persisted canonical supply store and alias registry
 /// (~220-260 B per path -> ~39 MiB at 150k paths, 64 MiB with headroom).
 const MAX_LAN_STATE_BYTES: usize = 64 * 1024 * 1024;
@@ -630,7 +630,7 @@ pub struct LocalLanMetadata {
     aliases: Arc<LanAliases>,
     /// One publication lifecycle (admit, announce, renew, withdraw) per content identity
     /// at a time; different NARs proceed in parallel.
-    key_locks: KeyedLocks<NarHashKey>,
+    key_locks: Arc<KeyedLocks<NarHashKey>>,
     /// One admission per store path at a time; a second lookup waits for the first.
     path_locks: KeyedLocks<String>,
     ttl_secs: u64,
@@ -1241,7 +1241,7 @@ impl LocalLanMetadata {
             path_limit,
             store_dir: store_dir.clone(),
             aliases,
-            key_locks: KeyedLocks::new(),
+            key_locks: Arc::new(KeyedLocks::new()),
             path_locks: KeyedLocks::new(),
             ttl_secs,
             excluded,
@@ -1391,7 +1391,21 @@ impl LocalLanMetadata {
                 .remove(&evicted_hash);
             if let Some(old_key) = orphaned_key {
                 let fabric = self.fabric.clone();
+                let aliases = self.aliases.clone();
+                let locks = self.key_locks.clone();
                 tokio::spawn(async move {
+                    // Eviction and re-admission can race. Acquire the retired
+                    // key independently of the admitting key to avoid cycles.
+                    let _publication = locks.lock(&old_key).await;
+                    if aliases
+                        .state
+                        .lock()
+                        .expect("LAN aliases poisoned")
+                        .by_nar
+                        .contains_key(&old_key)
+                    {
+                        return;
+                    }
                     if let Some(announcer) = fabric.announcer() {
                         let _ = tokio::time::timeout(
                             LAN_METADATA_TIMEOUT,

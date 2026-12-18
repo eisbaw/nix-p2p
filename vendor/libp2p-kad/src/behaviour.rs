@@ -1840,6 +1840,28 @@ where
         self.put_record_job.as_ref().expect("replication enabled").skip_usage()
     }
 
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
+    pub fn run_replication_for_test(&mut self) -> Option<Record> {
+        let job = self.put_record_job.as_mut().expect("replication enabled");
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        match job.poll(&mut cx, &mut self.store, Instant::now() + Duration::from_secs(86400)) {
+            Poll::Ready(record) => Some(record),
+            Poll::Pending => None,
+        }
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
+    pub fn run_providers_for_test(&mut self) -> Option<ProviderRecord> {
+        let job = self.add_provider_job.as_mut().expect("publication enabled");
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        match job.poll(&mut cx, &mut self.store, Instant::now() + Duration::from_secs(86400)) {
+            Poll::Ready(record) => Some(record),
+            Poll::Pending => None,
+        }
+    }
+
     /// Processes a record received from a peer.
     fn record_received(
         &mut self,
@@ -1881,15 +1903,6 @@ where
         // stored "forever".
         record.expires = record.expires.or(expiration).min(expiration);
 
-        if let Some(job) = self.put_record_job.as_mut() {
-            // Ignore the record in the next run of the replication
-            // job, since we can assume the sender replicated the
-            // record to the k closest peers. Effectively, only
-            // one of the k closest peers performs a replication
-            // in the configured interval, assuming a shared interval.
-            job.skip(record.key.clone())
-        }
-
         // While records received from a publisher, as well as records that do
         // not exist locally should always (attempted to) be stored, there is a
         // choice here w.r.t. the handling of replicated records whose keys refer
@@ -1906,6 +1919,11 @@ where
             match self.record_filtering {
                 StoreInserts::Unfiltered => match self.store.put(record.clone()) {
                     Ok(()) => {
+                        // Only an admitted replica can save work next period.
+                        // A rejected PUT must never allocate persistent job state.
+                        if let Some(job) = self.put_record_job.as_mut() {
+                            job.skip(&record.key);
+                        }
                         tracing::debug!(
                             record=?record.key,
                             "Record stored: {} bytes",

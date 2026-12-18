@@ -10,7 +10,7 @@ use crate::http::{self, Request};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 
 /// A running server. Holds its bound address so callers (tests, `main`) can
@@ -77,6 +77,10 @@ where
     let addr = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
     let handler = Arc::new(handler);
+    // A held leader and its same-path waiters can only be released by a
+    // control request. Keep room for observation and fault clearing, even
+    // when a full log export occupies one worker.
+    let data_slots = Arc::new(AtomicUsize::new(limit.saturating_sub(2)));
 
     let stop_for_loop = Arc::clone(&stop);
     let accept = thread::spawn(move || {
@@ -97,9 +101,10 @@ where
                         continue;
                     }
                     let slot = workers.clone();
+                    let data_slots = Arc::clone(&data_slots);
                     if let Err(error) = thread::Builder::new().spawn(move || {
                         let _slot = slot;
-                        serve_connection(stream, &*handler)
+                        serve_connection(stream, &*handler, &data_slots)
                     }) {
                         eprintln!("testproxy worker unavailable: {error}");
                     }
@@ -116,12 +121,33 @@ where
     })
 }
 
-fn serve_connection<H>(mut stream: TcpStream, handler: &H)
+struct DataSlot<'a>(&'a AtomicUsize);
+
+impl Drop for DataSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn serve_connection<H>(mut stream: TcpStream, handler: &H, data_slots: &AtomicUsize)
 where
     H: Fn(Request, TcpStream),
 {
     match http::parse_request(&mut stream) {
-        Ok(Some(request)) => handler(request, stream),
+        Ok(Some(request)) => {
+            if request.path().starts_with("/__testproxy/") {
+                return handler(request, stream);
+            }
+            if data_slots
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_err()
+            {
+                let _ = http::write_response(&mut stream, 503, "text/plain", b"fixture busy\n");
+                return;
+            }
+            let _slot = DataSlot(data_slots);
+            handler(request, stream);
+        }
         // Cleanly closed / empty connection (e.g. the shutdown dial): ignore.
         Ok(None) => {}
         Err(e)

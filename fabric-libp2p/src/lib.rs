@@ -147,8 +147,9 @@ pub use persist::{
 };
 pub use server::Libp2pServer;
 pub use swarm::{
-    ConnPath, DEFAULT_KAD_QUERY_TIMEOUT, DEFAULT_LISTEN_READY_TIMEOUT, FetchOutcome, Node,
-    NodeConfig, NodeError, ProviderFanOut, QueryFail, QueryReach, StreamedFetch, SwarmHandle,
+    ConnPath, DEFAULT_KAD_QUERY_TIMEOUT, DEFAULT_LISTEN_READY_TIMEOUT, FetchOutcome,
+    MAX_LAN_SERVABLE_PATHS, Node, NodeConfig, NodeError, ProviderFanOut, QueryFail, QueryReach,
+    StreamedFetch, SwarmHandle,
 };
 pub use transport::Libp2pTransport;
 

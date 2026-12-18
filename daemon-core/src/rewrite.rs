@@ -243,6 +243,17 @@ pub fn raw_url_token(nar_hash: &str) -> Option<String> {
 /// (cache.nixos.org emits `URL`/`FileHash`/`FileSize` BEFORE `NarHash`), so the
 /// signed values that seed the rewrite must be read before any line is emitted.
 pub fn to_raw(body: &[u8]) -> Result<RawRewrite, RewriteError> {
+    to_raw_scoped(body, false)
+}
+
+/// Nix can retain the URL after the daemon has evicted every correlation.
+/// Reserve this namespace so a cache miss can never turn into public traffic.
+pub(crate) const LAN_RAW_PREFIX: &str = "nix-p2p-lan-";
+
+/// The returned catalog key remains the canonical raw token, shared with
+/// persisted correlation. Only the URL sent to the client carries the scope.
+pub(crate) fn to_raw_scoped(body: &[u8], lan_only: bool) -> Result<RawRewrite, RewriteError> {
+    let prefix = if lan_only { LAN_RAW_PREFIX } else { "" };
     // Pass 1: read the signed values we copy, and confirm every transport field
     // we intend to rewrite is actually present (so the output is well-formed).
     let mut nar_hash: Option<&[u8]> = None;
@@ -335,7 +346,7 @@ pub fn to_raw(body: &[u8]) -> Result<RawRewrite, RewriteError> {
             field_key(line)
                 .filter(|key| is_allowlisted(key))
                 .and_then(|key| match key {
-                    b"URL" => Some(format!("URL: nar/{url_token}")),
+                    b"URL" => Some(format!("URL: nar/{prefix}{url_token}")),
                     b"Compression" => Some("Compression: none".to_string()),
                     b"FileHash" => Some(format!("FileHash: {nar_hash}")),
                     b"FileSize" => Some(format!("FileSize: {nar_size}")),

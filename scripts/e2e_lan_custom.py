@@ -445,13 +445,13 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         expect(
             hashes[0] == hashes[1], "custom LAN: producer and consumer NarHash match"
         )
-        nar_digest = hashes[0].removeprefix("sha256:")
+        nar_token = "nix-p2p-lan-" + hashes[0].removeprefix("sha256:") + ".nar"
         nar_size = execute(
             "consumer", "nix-store", "--query", "--size", output
         ).stdout.strip()
         consumer_log = logs("consumer")
         peer_subst_re = re.compile(
-            rf"daemon: substituted path=/nar/{re.escape(nar_digest)}\.nar "
+            rf"daemon: substituted path=/nar/{re.escape(nar_token)} "
             rf"source=peer:[0-9a-f]{{64}} bytes={re.escape(nar_size)} duration_ms=\d+"
         )
         expect(
@@ -460,14 +460,12 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             consumer_log,
         )
         expect(
-            f"daemon: substitution-aborted path=/nar/{nar_digest}.nar "
-            not in consumer_log,
+            f"daemon: substitution-aborted path=/nar/{nar_token} " not in consumer_log,
             "custom LAN: consumer does not log false substitution-aborted for completed peer NAR",
             consumer_log,
         )
         expect(
-            f"path=/nar/{nar_digest}.nar source=http://127.0.0.1:8081 "
-            not in consumer_log,
+            f"path=/nar/{nar_token} source=http://127.0.0.1:8081 " not in consumer_log,
             "custom LAN: consumer does not misattribute peer NAR to configured upstream",
             consumer_log,
         )
@@ -680,7 +678,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         raw_path = next(
             line[5:] for line in warm.stdout.splitlines() if line.startswith("URL: ")
         )
-        expect(raw_path.startswith("nar/"), "custom LAN: warmed raw URL", raw_path)
+        expect(raw_path == f"nar/{nar_token}", "custom LAN: warmed raw URL", raw_path)
 
         def probe_private_url():
             before = execute("untrusted", "cat", "/tmp/upstream.log").stdout

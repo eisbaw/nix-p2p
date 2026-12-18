@@ -530,7 +530,7 @@ pub async fn build_libp2p_nar_source(
     String,
 > {
     // A pure consumer never announces, so its announcer authority is the fail-closed default.
-    let fabric = start_and_join_libp2p(&cfg, None, Arc::new(RefusePublication)).await?;
+    let fabric = start_and_join_libp2p(&cfg, None, Arc::new(RefusePublication), 0).await?;
     Ok(wrap_consumer_source(fabric, &cfg))
 }
 
@@ -564,7 +564,27 @@ pub async fn build_libp2p_provider_source(
     ),
     String,
 > {
-    let fabric = start_and_join_libp2p(&cfg, Some(supplier), publication_eligibility).await?;
+    build_libp2p_provider_source_with_lan_budget(cfg, supplier, publication_eligibility, 0).await
+}
+
+/// Size the local publication index independently of the remote record
+/// allowance and of whether LAN-only dialing is enabled.
+pub async fn build_libp2p_provider_source_with_lan_budget(
+    cfg: Libp2pSourceConfig,
+    supplier: Arc<dyn Libp2pNarSupplier>,
+    publication_eligibility: Arc<dyn PublicationEligibility>,
+    lan_paths: usize,
+) -> Result<
+    (
+        Arc<Libp2pFabric>,
+        Arc<dyn NarSource>,
+        Arc<dyn RawServeDecision>,
+        ProviderRelayReadiness,
+    ),
+    String,
+> {
+    let fabric =
+        start_and_join_libp2p(&cfg, Some(supplier), publication_eligibility, lan_paths).await?;
 
     // Unlike a CONSUMER (whose find_providers RETRIES until the routing table fills), a
     // provider's announce is a ONE-SHOT at startup and needs a non-empty kad routing table
@@ -4070,8 +4090,10 @@ async fn start_and_join_libp2p(
     cfg: &Libp2pSourceConfig,
     supplier: Option<Arc<dyn Libp2pNarSupplier>>,
     publication_eligibility: Arc<dyn PublicationEligibility>,
+    lan_paths: usize,
 ) -> Result<Arc<Libp2pFabric>, String> {
     let mut node_config = NodeConfig::new(cfg.identity_seed)
+        .with_lan_publication_budget(lan_paths)
         .with_network_scope(cfg.network_scope.clone())
         .with_relay_server(cfg.relay_server_enabled)
         // TASK-120 fix A: kad server/client mode from the participation profile.

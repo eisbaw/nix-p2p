@@ -653,6 +653,7 @@ type MetadataPeersCache = Option<(std::time::Instant, Vec<PeerId>)>;
 
 #[derive(Clone)]
 pub struct SwarmHandle {
+    pub(crate) local_value_cap: usize,
     tx: mpsc::Sender<Command>,
     /// The LOSSLESS query-cancel channel (TASK-154 B3): a dropped [`CancelOnDrop`] guard sends
     /// the abandoned query's [`kad::QueryId`] here. Unbounded + dedicated so a cancel is never
@@ -3940,36 +3941,75 @@ pub const MDNS_ADMISSION_CAP: usize = 64;
 pub const MDNS_ADMISSION_WINDOW_SECS: u64 = 30;
 
 // ---------------------------------------------------------------------------------------
+/// Maximum configured store path count for LAN publication.
+pub const MAX_LAN_SERVABLE_PATHS: usize = 150_000;
+
+#[derive(Clone, Copy)]
+struct LocalLimits {
+    providers: usize,
+    values: usize,
+}
+
+impl Default for LocalLimits {
+    fn default() -> Self {
+        Self {
+            providers: STORE_MAX_PROVIDED_KEYS,
+            values: STORE_MAX_RECORDS,
+        }
+    }
+}
+
 /// Independent budgets for provider advertisements and values keep remote
 /// traffic from consuming either half of a local publication.
 pub struct ReservedStore {
     local: PeerId,
     own: MemoryStore,
     remote: MemoryStore,
+    local_value_cap: usize,
+    // At most one expiry per admitted remote slot, even under refresh churn.
+    remote_expiries: BTreeSet<(Instant, Vec<u8>, PeerId)>,
+    remote_providers: HashMap<kad::RecordKey, HashMap<PeerId, kad::ProviderRecord>>,
 }
 impl ReservedStore {
-    fn new(local: PeerId) -> Self {
-        let mut config = content_store_config();
-
-        config.max_providers_per_key -= 1;
+    fn new(local: PeerId, limits: LocalLimits) -> Self {
         Self {
             local,
             own: MemoryStore::with_config(
                 local,
                 MemoryStoreConfig {
-                    max_provided_keys: STORE_MAX_PROVIDED_KEYS,
+                    max_provided_keys: limits.providers,
+                    max_records: limits.values,
                     max_providers_per_key: 1,
                     ..content_store_config()
                 },
             ),
-            remote: MemoryStore::with_config(local, config),
+            remote: MemoryStore::with_config(local, content_store_config()),
+            local_value_cap: limits.values,
+            remote_expiries: BTreeSet::new(),
+            remote_providers: HashMap::new(),
         }
     }
-    fn provider_store(&mut self, peer: &PeerId) -> &mut MemoryStore {
-        if *peer == self.local {
-            &mut self.own
-        } else {
-            &mut self.remote
+    fn remove_remote(&mut self, key: &kad::RecordKey, peer: &PeerId) {
+        let Some(group) = self.remote_providers.get_mut(key) else {
+            return;
+        };
+        if let Some(record) = group.remove(peer)
+            && let Some(until) = record.expires
+        {
+            self.remote_expiries.remove(&(until, key.to_vec(), *peer));
+        }
+        if group.is_empty() {
+            self.remote_providers.remove(key);
+        }
+    }
+
+    fn expire_remote(&mut self, now: Instant) {
+        while let Some((expiry, key, peer)) = self.remote_expiries.first()
+            && *expiry <= now
+        {
+            let key = kad::RecordKey::new(key);
+            let peer = *peer;
+            self.remove_remote(&key, &peer);
         }
     }
 }
@@ -3987,7 +4027,7 @@ impl kad::store::RecordStore for ReservedStore {
         // storage. record_received discards network claims of that identity.
         if r.publisher == Some(self.local) {
             let key = r.key.clone();
-            if self.own.records().len() >= STORE_MAX_RECORDS && self.own.get(&key).is_none() {
+            if self.own.records().len() >= self.local_value_cap && self.own.get(&key).is_none() {
                 let now = Instant::now();
                 self.own.retain(|_, record| !record.is_expired(now));
             }
@@ -4013,18 +4053,51 @@ impl kad::store::RecordStore for ReservedStore {
         self.own.records().chain(self.remote.records())
     }
     fn add_provider(&mut self, r: kad::ProviderRecord) -> kad::store::Result<()> {
-        self.provider_store(&r.provider).add_provider(r)
+        if r.provider == self.local {
+            return self.own.add_provider(r);
+        }
+        let now = Instant::now();
+        self.expire_remote(now);
+        // Only raw ContentKey bytes are valid index keys in this protocol.
+        if r.key.as_ref().len() > peer_fabric::CONTENT_KEY_LEN || r.is_expired(now) {
+            return Ok(());
+        }
+        if self.remote_providers.len() >= STORE_MAX_PROVIDED_KEYS
+            && !self.remote_providers.contains_key(&r.key)
+        {
+            return Err(kad::store::Error::MaxProvidedKeys);
+        }
+        let group = self.remote_providers.entry(r.key.clone()).or_default();
+        if group.len() >= STORE_MAX_PROVIDERS_PER_KEY - 1 && !group.contains_key(&r.provider) {
+            return Ok(());
+        }
+        if let Some(old) = group.get(&r.provider).and_then(|p| p.expires) {
+            self.remote_expiries
+                .remove(&(old, r.key.to_vec(), r.provider));
+        }
+        if let Some(expiry) = r.expires {
+            self.remote_expiries
+                .insert((expiry, r.key.to_vec(), r.provider));
+        }
+        group.insert(r.provider, r);
+        Ok(())
     }
     fn providers(&self, key: &kad::RecordKey) -> Vec<kad::ProviderRecord> {
         let mut records = self.own.providers(key);
-        records.extend(self.remote.providers(key));
+        if let Some(group) = self.remote_providers.get(key) {
+            records.extend(group.values().cloned());
+        }
         records
     }
     fn provided(&self) -> Self::ProvidedIter<'_> {
         self.own.provided()
     }
     fn remove_provider(&mut self, key: &kad::RecordKey, peer: &PeerId) {
-        self.provider_store(peer).remove_provider(key, peer)
+        if *peer == self.local {
+            self.own.remove_provider(key, peer)
+        } else {
+            self.remove_remote(key, peer)
+        }
     }
 }
 
@@ -4050,17 +4123,18 @@ impl kad::store::RecordStore for ReservedStore {
 //     always accepted - the store's check is `len >= max`, so the ceiling must exceed the
 //     largest legal record) yet ~32x BELOW the library's 65 KiB, so a peer cannot park 64 KiB
 //     of junk per key on us. This is the value that stops per-record amplification.
-//   * RECORD COUNT bounds each of the two value stores at 4096 records.
-//     At 2 KiB per value, payloads occupy at most 8 MiB per store, 16 MiB
-//     combined. Keys, maps, provider records and allocator overhead are extra.
+//   * RECORD COUNT bounds remote storage at 4096 values (8 MiB of payloads).
+//     Local storage has the same baseline plus the configured LAN path budget
+//     up to 150000, giving at most 154096 local values. Only the local
+//     publisher can use those slots. Keys, maps and provider records are extra.
 //   * PROVIDERS-PER-KEY is the DIRECT sybil-flood cap libp2p itself documents ("if the
 //     providers list is full, we ignore the new provider ... can mitigate Sybil attacks"). We
 //     pin it EXPLICITLY at the kad replication factor 20 (k) so the anti-sybil intent is a
 //     decision, not an inherited default. Note this caps providers ONE node stores per key;
 //     the consumer-side fan-out cap (`find_providers`, `DiscoveryBudget.max_peers`) bounds how
 //     many of the aggregated providers a lookup then chases.
-//   * PROVIDED KEYS bounds how many keys WE announce as a provider (our own store paths),
-//     kept at 1024 explicitly.
+//   * PROVIDED KEYS bounds the remote index at 1024 distinct keys.
+//     The local index reserves 1024 keys plus the LAN path budget.
 //
 // All values are integers (no-float rule).
 //
@@ -4076,10 +4150,9 @@ impl kad::store::RecordStore for ReservedStore {
 //     answer, and Nix re-verifies every fetched byte regardless. The cap's job is only to
 //     stop a poisoning FLOOD from costing unbounded memory.
 //   * AMPLIFICATION (junk parked to inflate our memory/serve cost). `STORE_MAX_VALUE_BYTES`
-//     (per record) and `STORE_MAX_RECORDS` (count) hard-bound the value-PAYLOAD memory (~16 MiB
-//     worst case - values ONLY). The provider/address store is a SEPARATE structure bounded by
-//     its OWN caps: at most `STORE_MAX_PROVIDERS_PER_KEY` * `STORE_MAX_PROVIDED_KEYS`
-//     (20 * 1024 = 20480) provider records, each itself size-limited by libp2p's internal
+//     and `STORE_MAX_RECORDS` bound remote value payloads at 8 MiB. Remote
+//     provider advertisements consume at most 19 slots per key across 1024
+//     keys, each itself size-limited by libp2p's internal
 //     per-record address-list cap. That bounds its record COUNT; we do NOT quantify its BYTE
 //     size here (a provider record's bytes derive from libp2p's address cap, not one of OUR
 //     frozen value caps) and make NO claim it is "smaller" than the value payload - only that it
@@ -4106,13 +4179,8 @@ impl kad::store::RecordStore for ReservedStore {
 // "sybil/eclipse solved"; read it as "the resource cost of attempting them is bounded, and
 // integrity never depends on these bounds".
 
-/// Max distinct records per store (local and remote each receive a separate budget).
-/// 4096, vs the library default 1024: real-network headroom, still hard-bounded. With
-/// [`STORE_MAX_VALUE_BYTES`] this caps each store’s VALUE-PAYLOAD memory at ~8 MiB (4096 * 2
-/// KiB) - the record values ONLY. Keys, index maps and the provider/address store are separate
-/// structures, each independently bounded by its own cap (the provider store by
-/// [`STORE_MAX_PROVIDERS_PER_KEY`] * [`STORE_MAX_PROVIDED_KEYS`] records); total store memory is
-/// larger than 16 MiB at capacity but still hard-bounded, and no per-structure byte figure is claimed here.
+/// Maximum remote value count and baseline local value count.
+/// Local publication can reserve additional slots for LAN paths.
 pub const STORE_MAX_RECORDS: usize = 4096;
 
 /// Hard per-value byte ceiling for the kad value store. 2 KiB (`2 * 1024`): strictly ABOVE
@@ -4126,8 +4194,7 @@ pub const STORE_MAX_VALUE_BYTES: usize = 2 * 1024;
 /// with fake provider records"); we pin it EXPLICITLY so the anti-sybil bound is a decision.
 pub const STORE_MAX_PROVIDERS_PER_KEY: usize = 20;
 
-/// Max keys for which THIS node is itself a provider (our own announced store paths). Kept at
-/// the library default 1024, set explicitly.
+/// Maximum remote index keys and baseline local publication slots.
 pub const STORE_MAX_PROVIDED_KEYS: usize = 1024;
 
 /// The EXPLICIT kad [`MemoryStoreConfig`] for a shipped node (TASK-154 AC#1): every cap is
@@ -4156,6 +4223,7 @@ const _: () = assert!(
 
 /// Configuration for one libp2p node.
 pub struct NodeConfig {
+    local_limits: LocalLimits,
     #[cfg(test)]
     admission_probe: Option<fn(&mut Behaviour)>,
     /// The 32-byte ed25519 secret that IS this node's identity and record-signing key.
@@ -4248,10 +4316,22 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
+    /// Size only this node's publication slots. Keep baseline headroom for
+    /// static seeds and for withdrawals retained after alias eviction.
+    pub fn with_lan_publication_budget(mut self, paths: usize) -> Self {
+        let paths = paths.min(MAX_LAN_SERVABLE_PATHS);
+        self.local_limits = LocalLimits {
+            providers: STORE_MAX_PROVIDED_KEYS + paths,
+            values: STORE_MAX_RECORDS + paths,
+        };
+        self
+    }
+
     /// A config for `seed` on the default network scope with the default
     /// [`DEFAULT_KAD_QUERY_TIMEOUT`].
     pub fn new(identity_seed: [u8; 32]) -> Self {
         NodeConfig {
+            local_limits: LocalLimits::default(),
             #[cfg(test)]
             admission_probe: None,
             identity_seed,
@@ -4451,11 +4531,12 @@ fn build_kad_behaviour(
     kad_protocol: StreamProtocol,
     kad_query_timeout: Duration,
     kad_server: bool,
+    limits: LocalLimits,
 ) -> kad::Behaviour<ReservedStore> {
     // EXPLICIT storage caps for a shipped home node (TASK-154 AC#1), never the library
     // defaults - a poisoning/amplification/sybil flood against the store costs only bounded
     // memory. See `content_store_config`.
-    let store = ReservedStore::new(peer_id);
+    let store = ReservedStore::new(peer_id, limits);
     let mut kad_config = kad::Config::new(kad_protocol);
     // Configurable per-query deadline (TASK-210). Was a hardcoded 10s, which TASK-209's RTT
     // sweep showed covers only up to ~250ms one-way and silently DeadlineExceeds GEO-satellite
@@ -4567,6 +4648,7 @@ impl Node {
         let kad_query_timeout = config.kad_query_timeout;
         // TASK-120 fix A: the kad server/client mode derives from the participation profile.
         let kad_server = config.kad_server;
+        let local_limits = config.local_limits;
         // The relay-server opt-out (TASK-208). `bool` is `Copy`; capture it before the
         // behaviour closure so it can decide whether to install the relay SERVER behaviour.
         let relay_server_enabled = config.relay_server_enabled;
@@ -4634,8 +4716,13 @@ impl Node {
                     // and the configurable query timeout (TASK-210). The AC#3 SEMANTIC guard test
                     // asserts `.protocol_names()` on exactly this construction, so a swap to the
                     // default `kad::Behaviour::new` (the PUBLIC IPFS DHT preset) bites (TASK-154 F2).
-                    let kad =
-                        build_kad_behaviour(peer_id, kad_protocol, kad_query_timeout, kad_server);
+                    let kad = build_kad_behaviour(
+                        peer_id,
+                        kad_protocol,
+                        kad_query_timeout,
+                        kad_server,
+                        local_limits,
+                    );
                     // TASK-280 #4 (codex fix-review BLOCKER): the identify RECEIVE-gate below only
                     // suppresses the app's explicit `kad.add_address`, but libp2p-identify 0.47
                     // INTERNALLY caches every advertised listen address (default cache 100) and emits
@@ -4799,6 +4886,7 @@ impl Node {
 
         Ok(Node {
             handle: SwarmHandle {
+                local_value_cap: local_limits.values,
                 tx,
                 cancels: cancel_tx,
                 exact_dial_cancels: exact_dial_cancel_tx,
@@ -4881,7 +4969,10 @@ mod tests {
     }
 
     fn check_admission(probe: fn(&mut Behaviour)) {
-        let mut config = NodeConfig::new([221; 32]).with_lan_confinement(true);
+        check_configured_admission(NodeConfig::new([221; 32]).with_lan_confinement(true), probe);
+    }
+
+    fn check_configured_admission(mut config: NodeConfig, probe: fn(&mut Behaviour)) {
         config.admission_probe = Some(probe);
         assert!(
             matches!(Node::start(config), Err(NodeError::Build(reason)) if reason == "admission probe finished")
@@ -5020,6 +5111,7 @@ mod tests {
             StreamProtocol::new("/test/kad"),
             Duration::from_secs(10),
             true,
+            LocalLimits::default(),
         );
         let peer = PeerId::random();
         let other = PeerId::random();
@@ -5600,6 +5692,7 @@ mod tests {
             StreamProtocol::new("/test/kad"),
             Duration::from_secs(5),
             true,
+            LocalLimits::default(),
         );
         let remote = PeerId::random();
         // Exercise the configured store boundary used by unfiltered ADD_PROVIDER.
@@ -5617,7 +5710,7 @@ mod tests {
     #[test]
     fn security_sec08_expired_unqueried_providers_release_remote_capacity() {
         use libp2p::kad::store::RecordStore;
-        let mut store = ReservedStore::new(PeerId::random());
+        let mut store = ReservedStore::new(PeerId::random(), LocalLimits::default());
         let peer = PeerId::random();
         let record = |i: usize, expires| {
             let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
@@ -5642,37 +5735,86 @@ mod tests {
         assert_eq!(store.providers(&live.key), vec![live]);
     }
 
+    #[test]
+    fn security_sec08_provider_refresh_replaces_expiry_and_only_expired_keys_are_reclaimed() {
+        use libp2p::kad::store::RecordStore;
+        let mut store = ReservedStore::new(PeerId::random(), LocalLimits::default());
+        let peer = PeerId::random();
+        let now = Instant::now();
+        let mut r = kad::ProviderRecord::new(kad::RecordKey::new(&[1; 32]), peer, Vec::new());
+        for seconds in 60..160 {
+            r.expires = Some(now + Duration::from_secs(seconds));
+            store.add_provider(r.clone()).unwrap();
+            assert_eq!(store.remote_expiries.len(), 1);
+        }
+        store.expire_remote(now + Duration::from_secs(120));
+        assert_eq!(store.providers(&r.key).len(), 1);
+        store.expire_remote(now + Duration::from_secs(160));
+        assert!(store.providers(&r.key).is_empty());
+        assert!(store.remote_expiries.is_empty());
+    }
+
+    #[test]
+    fn perf16_lan_reservations_cannot_grow_remote_budgets() {
+        use libp2p::kad::store::RecordStore;
+        let limits = NodeConfig::new([221; 32])
+            .with_lan_publication_budget(usize::MAX)
+            .local_limits;
+        assert_eq!(limits.values, STORE_MAX_RECORDS + MAX_LAN_SERVABLE_PATHS);
+        assert_eq!(
+            limits.providers,
+            STORE_MAX_PROVIDED_KEYS + MAX_LAN_SERVABLE_PATHS
+        );
+        let mut store = ReservedStore::new(PeerId::random(), limits);
+        let peer = PeerId::random();
+        for n in 0..=STORE_MAX_PROVIDED_KEYS {
+            let key = kad::RecordKey::new(blake3::hash(&n.to_le_bytes()).as_bytes());
+            let record = kad::ProviderRecord::new(key, peer, Vec::new());
+            assert_eq!(
+                store.add_provider(record).is_ok(),
+                n < STORE_MAX_PROVIDED_KEYS
+            );
+        }
+    }
+
     #[tokio::test]
     async fn perf16_lan_provider_capacity_matches_large_path_budget() {
         use libp2p::kad::store::RecordStore;
-        check_admission(|behaviour| {
-            for i in 0..4097usize {
-                let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
-                let query = behaviour
-                    .kad
-                    .start_providing(key)
-                    .unwrap_or_else(|e| panic!("LAN provider index full at path {}: {e}", i + 1));
-                behaviour.kad.query_mut(&query).unwrap().finish();
-            }
-            assert_eq!(behaviour.kad.store_mut().provided().count(), 4097);
-        });
+        check_configured_admission(
+            NodeConfig::new([221; 32])
+                .with_lan_confinement(true)
+                .with_lan_publication_budget(4097),
+            |behaviour| {
+                for i in 0..4097usize {
+                    let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
+                    let query = behaviour.kad.start_providing(key).unwrap_or_else(|e| {
+                        panic!("LAN provider index full at path {}: {e}", i + 1)
+                    });
+                    behaviour.kad.query_mut(&query).unwrap().finish();
+                }
+                assert_eq!(behaviour.kad.store_mut().provided().count(), 4097);
+            },
+        );
     }
 
     #[tokio::test]
     async fn perf16_lan_value_capacity_matches_large_path_budget() {
         use libp2p::kad::store::RecordStore;
-        check_admission(|behaviour| {
-            let store = behaviour.kad.store_mut();
-            for i in 0..4097usize {
-                let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
-                let mut value = kad::Record::new(key, vec![1]);
-                value.publisher = Some(store.local);
-                store
-                    .put(value)
-                    .unwrap_or_else(|e| panic!("LAN local values full at path {}: {e}", i + 1));
-            }
-            assert_eq!(store.records().count(), 4097);
-        });
+        check_configured_admission(
+            NodeConfig::new([221; 32]).with_lan_publication_budget(4097),
+            |behaviour| {
+                let store = behaviour.kad.store_mut();
+                for i in 0..4097usize {
+                    let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
+                    let mut value = kad::Record::new(key, vec![1]);
+                    value.publisher = Some(store.local);
+                    store
+                        .put(value)
+                        .unwrap_or_else(|e| panic!("LAN local values full at path {}: {e}", i + 1));
+                }
+                assert_eq!(store.records().count(), 4097);
+            },
+        );
     }
 
     #[test]
@@ -5685,6 +5827,7 @@ mod tests {
             StreamProtocol::new("/test/kad"),
             Duration::from_secs(5),
             true,
+            LocalLimits::default(),
         );
         let incoming = |n: usize| {
             let key = kad::RecordKey::new(blake3::hash(&n.to_le_bytes()).as_bytes());
@@ -5725,6 +5868,7 @@ mod tests {
             StreamProtocol::new("/test/kad"),
             Duration::from_secs(5),
             true,
+            LocalLimits::default(),
         );
         let key = kad::RecordKey::new(&[0x77; 32]);
         kad.put_record(kad::Record::new(key.clone(), vec![1]), kad::Quorum::One)
@@ -5743,7 +5887,7 @@ mod tests {
     fn security_sec08_local_replacement_and_expiry_keep_one_visible_value() {
         use libp2p::kad::store::RecordStore;
         let local = PeerId::random();
-        let mut store = ReservedStore::new(local);
+        let mut store = ReservedStore::new(local, LocalLimits::default());
         let key = kad::RecordKey::new(&[0x78; 32]);
         let remote = kad::Record::new(key.clone(), vec![1]);
         store.put(remote.clone()).unwrap();
@@ -5799,7 +5943,13 @@ mod tests {
         // actually advertises — not what the source says it advertises.
         let kad_protocol = StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/kad/1.0.0"))
             .expect("the scoped kad protocol name is valid");
-        let kad = build_kad_behaviour(peer, kad_protocol, DEFAULT_KAD_QUERY_TIMEOUT, true);
+        let kad = build_kad_behaviour(
+            peer,
+            kad_protocol,
+            DEFAULT_KAD_QUERY_TIMEOUT,
+            true,
+            LocalLimits::default(),
+        );
         let names: Vec<String> = kad.protocol_names().iter().map(|p| p.to_string()).collect();
 
         // The library DEFAULT preset (`kad::Behaviour::new` / `kad::Config::default()`) — the
@@ -5865,7 +6015,13 @@ mod tests {
         let scope = "prod-path-scope";
         let kad_protocol = StreamProtocol::try_from_owned(format!("/nix-p2p/{scope}/kad/1.0.0"))
             .expect("the scoped kad protocol name is valid");
-        let kad = build_kad_behaviour(peer, kad_protocol, DEFAULT_KAD_QUERY_TIMEOUT, true);
+        let kad = build_kad_behaviour(
+            peer,
+            kad_protocol,
+            DEFAULT_KAD_QUERY_TIMEOUT,
+            true,
+            LocalLimits::default(),
+        );
         assert_private_kad_isolation(kad.protocol_names(), scope, peer)
             .expect("the real private-scoped production kad must satisfy the startup invariant");
     }

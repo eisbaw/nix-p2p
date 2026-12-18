@@ -111,7 +111,11 @@ let
       number = "([0-9]+|0x[0-9a-f]+)";
       loopback = "(127|0+177|0x0*7f)([.]${number}){1,3}";
       unspecified = "(0x?0*)([.]0x?0*){1,3}";
-      host = "(localhost[.]?|${number}|${loopback}|${unspecified}|[[]::1[]])";
+      # The daemon splits on the final colon. Reject ambiguous unbracketed
+      # IPv6 on listener ports and recognize bracketed mapped loopback.
+      bareV6 = "[0-9a-f.]*:[0-9a-f.:]+";
+      mapped = "[[](0*:)+ffff:(127[.][0-9.]+|7f[0-9a-f]{2}:[0-9a-f]+)[]]";
+      host = "(localhost[.]?|${number}|${loopback}|${unspecified}|[[]::1[]]|${bareV6}|${mapped})";
       matches = prefix: suffix: builtins.match
         "${prefix}${host}${suffix}([/?.#].*)?" (lib.toLower cfg.upstream) != null;
     in

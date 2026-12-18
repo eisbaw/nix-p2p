@@ -63,6 +63,8 @@ pub struct State {
     pub cache: DiskCache,
     pub faults: Mutex<FaultConfig>,
     pub log: Mutex<Log>,
+    /// Keep a single serialized snapshot through the final downstream write.
+    log_export: Mutex<()>,
     /// nar-url -> the instant the narinfo pointing at it was served. Feeds the
     /// gap oracle (narinfo -> nar request gap, per path).
     gaps: Mutex<PendingGaps>,
@@ -104,6 +106,7 @@ impl State {
             cache,
             faults: Mutex::new(FaultConfig::default()),
             log: Mutex::new(Log::default()),
+            log_export: Mutex::new(()),
             gaps: Mutex::new(PendingGaps::default()),
             in_flight: AtomicU64::new(0),
             single_flight: Arc::new(SingleFlight::default()),
@@ -911,6 +914,10 @@ fn admin(state: &Arc<State>, request: &Request, stream: &mut impl Write) {
             let _ = http::write_response(stream, 200, "application/json", json.as_bytes());
         }
         ("GET", "/__testproxy/log") => {
+            let Ok(_export) = state.log_export.try_lock() else {
+                let _ = http::write_response(stream, 503, "text/plain", b"log export in progress");
+                return;
+            };
             let json = {
                 let gaps_complete = state.gaps.lock().unwrap().dropped == 0;
                 let log = state.log.lock().unwrap();

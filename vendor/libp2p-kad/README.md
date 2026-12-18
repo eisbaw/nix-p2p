@@ -7,3 +7,8 @@ The MIT license comes from src/lib.rs. Cargo uses the repository lockfile.
 
 The local test-injection feature lets fabric-libp2p submit rejected records to
 the regular inbound handler and measure retained replication skip entries.
+
+SEC-44 records hints after successful automatic insertion only. The job
+keeps at most 4,096 keys of up to 64 bytes until the next run. Keys outside
+that budget still replicate. Local publication and expired record removal
+are independent of remote hints.

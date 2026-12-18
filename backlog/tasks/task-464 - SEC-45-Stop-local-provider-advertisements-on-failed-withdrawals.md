@@ -1,9 +1,10 @@
 ---
 id: TASK-464
 title: SEC-45 Stop local provider advertisements on failed withdrawals
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-18T02:46:00Z'
+updated_date: '2026-12-18T03:02:00Z'
 labels:
   - security
   - review-followup
@@ -19,6 +20,16 @@ Static review at 99f5d25. Re-confirm against current HEAD before fixing. announc
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-confirm SEC-45 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #1 Re-confirm SEC-45 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Withdraw with quorum unavailable. Verify local provider removed, durable tombstone and error preserved, and a later re-admission survives.
+- [ ] #3 Re-confirm SEC-45 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #4 If confirmed, fix with a failing regression first. Remove the second provider after one poll and verify no stale announcement.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD 2dc3602 before fixing. GitLab 1353 job 22417. Failed tombstone quorum retained a permanent local advertisement.
+
+SEC-45 review at 2dc3602. Do not reannounce withdrawn providers from a queued snapshot. AddProviderJob captures all provided records before sending periodic updates. A withdrawal between polls is ignored.
+<!-- SECTION:NOTES:END -->

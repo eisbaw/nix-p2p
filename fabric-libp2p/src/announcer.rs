@@ -201,6 +201,7 @@ fn proof_security_sec42_sequence_lifetime() {
 /// map lock to snapshot, then the persist lock spans snapshot+write): the `advance`/`next`/`last`
 /// map operations never block on the slower file write.
 struct DurableSeqFloor {
+    cap: usize,
     // At most one blocking job per floor, including when a caller is cancelled.
     writer: Arc<tokio::sync::Mutex<()>>,
     pending: Arc<tokio::sync::Semaphore>,
@@ -220,6 +221,7 @@ struct DurableSeqFloor {
 impl DurableSeqFloor {
     fn empty() -> Self {
         Self {
+            cap: crate::floor_store::DEFAULT_STORE_CAP,
             writer: Arc::default(),
             pending: Arc::new(tokio::sync::Semaphore::new(
                 crate::floor_store::DEFAULT_STORE_CAP,
@@ -231,17 +233,18 @@ impl DurableSeqFloor {
         }
     }
 
-    fn from_disk(path: PathBuf, lock: Arc<crate::persist::StateDirLock>) -> std::io::Result<Self> {
-        let entries = crate::persist::load_seqs_checked(
-            &path,
-            crate::unix_now(),
-            crate::floor_store::DEFAULT_STORE_CAP,
-        )?;
+    fn from_disk(
+        path: PathBuf,
+        lock: Arc<crate::persist::StateDirLock>,
+        cap: usize,
+    ) -> std::io::Result<Self> {
+        let entries = crate::persist::load_seqs_checked(&path, crate::unix_now(), cap)?;
         let announced = entries
             .into_iter()
             .map(|(key, sequence, expiry)| (key, LastPublished { sequence, expiry }))
             .collect();
         Ok(Self {
+            cap,
             _state_lock: Some(lock),
             announced: Mutex::new(announced),
             seq_path: Some(path),
@@ -322,7 +325,7 @@ impl DurableSeqFloor {
             .announced
             .lock()
             .expect("announced-sequence mutex poisoned");
-        let cap = crate::floor_store::DEFAULT_STORE_CAP;
+        let cap = self.cap;
         if announced.len() >= cap && !announced.contains_key(key) {
             let now = crate::unix_now();
             announced.retain(|_, slot| slot.expiry > now);
@@ -392,6 +395,7 @@ impl Libp2pAvailabilityAnnouncer {
         signing_key: SigningKey,
         eligibility: Arc<dyn PublicationEligibility>,
     ) -> Self {
+        let cap = handle.local_value_cap;
         Self::build(
             handle,
             ledger,
@@ -399,7 +403,10 @@ impl Libp2pAvailabilityAnnouncer {
             peer_id,
             signing_key,
             eligibility,
-            DurableSeqFloor::empty(),
+            DurableSeqFloor {
+                cap,
+                ..DurableSeqFloor::empty()
+            },
         )
     }
 
@@ -416,6 +423,7 @@ impl Libp2pAvailabilityAnnouncer {
         eligibility: Arc<dyn PublicationEligibility>,
         state: (PathBuf, Arc<crate::persist::StateDirLock>),
     ) -> std::io::Result<Self> {
+        let cap = handle.local_value_cap;
         Ok(Self::build(
             handle,
             ledger,
@@ -423,7 +431,7 @@ impl Libp2pAvailabilityAnnouncer {
             peer_id,
             signing_key,
             eligibility,
-            DurableSeqFloor::from_disk(state.0, state.1)?,
+            DurableSeqFloor::from_disk(state.0, state.1, cap)?,
         ))
     }
 
@@ -683,16 +691,11 @@ impl AvailabilityAnnouncer for Libp2pAvailabilityAnnouncer {
             .admit(&probe)
             .map_err(AnnounceError::Ineligible)?;
 
-        // AC#1: propagate a SIGNED withdrawal tombstone, not just a local stop_providing.
-        // Two acts, in this order:
-        //   1. put_record the signed ProviderWithdrawal on the SAME composite value key the
-        //      record lives under - a resolver's get_record returns the tombstone, the
-        //      frozen record_store applies it as Withdrawn, and the provider stops being
-        //      returned (a replay of the old record is now below the tombstone floor). This
-        //      is EFFECTIVE within the same process; see the module doc for the post-restart
-        //      / long-TTL limits (Ok = "tombstone published", not "provably retracted").
-        //   2. stop_providing our multi-provider INDEX entry so get_providers stops naming
-        //      us (the index has no signed value; this is the local retraction).
+        // Stop local re-advertisement before waiting for persistence or
+        // remote quorum. The local operation discloses nothing and cannot
+        // be left pending behind a timed-out network write. The signed
+        // tombstone still requires a durable sequence before publication.
+        self.handle.stop_providing(provider_index_key(key)).await;
         let now = crate::unix_now();
         let withdrawal = self
             .mint_withdrawal(key, now)
@@ -723,7 +726,6 @@ impl AvailabilityAnnouncer for Libp2pAvailabilityAnnouncer {
             .put_record(value_key, value, expires)
             .await
             .map_err(AnnounceError::Unreachable)?;
-        self.handle.stop_providing(provider_index_key(key)).await;
         Ok(Receipt::new("libp2p-kad-withdraw"))
     }
 
@@ -832,10 +834,10 @@ mod tests {
         let until = crate::unix_now() + 600;
         let mut entries: Vec<_> = (0..=CAP).map(|i| (sequence_key(i), 7, until)).collect();
         save_seqs_checked(&path, &entries).unwrap();
-        assert!(DurableSeqFloor::from_disk(path.clone(), lock.clone()).is_err());
+        assert!(DurableSeqFloor::from_disk(path.clone(), lock.clone(), CAP).is_err());
         entries[CAP].2 = 0;
         save_seqs_checked(&path, &entries).unwrap();
-        let floor = DurableSeqFloor::from_disk(path, lock).unwrap();
+        let floor = DurableSeqFloor::from_disk(path, lock, CAP).unwrap();
         assert_eq!(floor.snapshot().len(), CAP);
         for i in 0..CAP {
             assert_eq!(floor.next_sequence(&sequence_key(i)), 8);
@@ -854,7 +856,9 @@ mod tests {
         let entries: Vec<_> = (0..4097).map(|i| (sequence_key(i), 7, until)).collect();
         crate::persist::save_seqs_checked(&dir.join(crate::ANNOUNCE_SEQ_FILENAME), &entries)
             .unwrap();
-        let config = crate::NodeConfig::new([83; 32]).with_lan_confinement(true);
+        let config = crate::NodeConfig::new([83; 32])
+            .with_lan_confinement(true)
+            .with_lan_publication_budget(4097);
         let result = crate::Libp2pFabric::start_durable(config, dir.clone());
         std::fs::remove_dir_all(dir).unwrap();
         let fabric = result.expect("large LAN budget must survive restart");

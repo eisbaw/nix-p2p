@@ -395,6 +395,12 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
             response
         }
         Route::Nar(token) => {
+            let nar_token = token.as_str().to_string();
+            let scoped = nar_token.strip_prefix(rewrite::LAN_RAW_PREFIX);
+            let token = match scoped {
+                Some(raw) => NarPathToken::new(raw),
+                None => token,
+            };
             // Correlate: if the daemon saw this NAR's narinfo, carry the SIGNED
             // NarHash (the wave-2 lookup key) across the seam, plus the EXACT
             // requested token as the wave-1 transport hint and the signed NarSize
@@ -405,7 +411,9 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
             // narinfo disk cache derives token -> (hash, size) from cached
             // narinfos, so a warm-on-disk-but-cold-in-memory daemon still carries
             // the signed hash. Only when BOTH miss do we fall back to the raw URL
-            // token - the documented cold-start degenerate (PRD risk 2).
+            // token for public URLs. Legacy unprefixed LAN URLs from older
+            // daemons are indistinguishable from public raw NARs on a double
+            // miss. Refresh client narinfo caches when upgrading a LAN pool.
             // In-memory catalog first (cheap, non-blocking); on a miss consult the
             // PERSISTED store, whose disk re-parse is `async` (TASK-28: run
             // off-worker) so it never stalls a Tokio worker on the NAR path.
@@ -422,9 +430,16 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
                     persisted
                 }
             };
-            // Capture the inbound token for the log's `path=` before it is moved
-            // into the key; it is the exact NAR locator the client asked for.
-            let nar_token = token.as_str().to_string();
+            // A private locator is never an upstream transport hint. Refuse a
+            // missing or mismatched correlation, including after a cold restart.
+            if let Some(raw) = scoped
+                && !correlated.as_ref().is_some_and(|meta| {
+                    meta.transport.compression == NarCompression::Raw
+                        && rewrite::raw_url_token(meta.nar_hash.as_str()).as_deref() == Some(raw)
+                })
+            {
+                return text_status(StatusCode::NOT_FOUND, "private NAR unavailable");
+            }
             // TASK-77 announce-after-fetch: capture (signed NarHash, signed StorePath) BEFORE
             // `meta` is moved into the key, so a successful fetch of a correlated NAR whose
             // narinfo declared a store path can make this node a discoverable holder. Only the
@@ -440,7 +455,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
                 Some(meta) => (
                     NarKey::SignedNarHash {
                         hash: meta.nar_hash,
-                        upstream_hint: token.restrict_to_lan(meta.lan_only),
+                        upstream_hint: token.restrict_to_lan(meta.lan_only || scoped.is_some()),
                         // The AUTHORITATIVE narinfo transport descriptor (TASK-25): the
                         // HTTP source bounds the on-wire body by NarSize ONLY when this
                         // says Compression: none - never by the URL suffix.
@@ -649,8 +664,10 @@ async fn respond_narinfo(
     // once for whichever record branch runs below - it is what announce-after-fetch registers.
     let correlated_store_path = correlation.as_ref().and_then(|c| c.store_path.clone());
 
-    let (out_bytes, rewrote) = if rewrite_to_raw {
-        match rewrite::to_raw(&bytes) {
+    // LAN metadata already describes a raw NAR. Even if its holder has
+    // disappeared, emit only a private locator or decline the narinfo.
+    let (out_bytes, rewrote) = if rewrite_to_raw || lan_only {
+        match rewrite::to_raw_scoped(&bytes, lan_only) {
             Ok(rw) => {
                 // Correlate the REWRITTEN URL token (what the client requests next)
                 // back to the signed NarHash, so GET /nar/<token> dispatches
@@ -674,6 +691,9 @@ async fn respond_narinfo(
                     },
                 );
                 (rw.body, true)
+            }
+            Err(_) if lan_only => {
+                return text_status(StatusCode::BAD_GATEWAY, "invalid private narinfo");
             }
             Err(err) => {
                 // Fail SAFE, never half-rewritten: a narinfo will_serve_raw accepted
@@ -1233,7 +1253,7 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("URL: "))
             .unwrap();
-        assert!(url.starts_with("nar/"));
+        assert!(url.starts_with("nar/nix-p2p-lan-"));
         let upstream = Arc::new(crate::upstream::UpstreamHttp::new("http://127.0.0.1:1").unwrap());
         let origin = Arc::new(Origin::default());
         for redirect in [true, false] {

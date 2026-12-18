@@ -168,8 +168,12 @@ impl PutRecordJob {
 
     /// Adds the key of a record that is ignored on the current or
     /// next run of the job.
-    pub(crate) fn skip(&mut self, key: record::Key) {
-        self.skipped.insert(key);
+    pub(crate) fn skip(&mut self, key: &record::Key) {
+        // A missing hint only means extra replication. Copy a bounded
+        // slice so a short key cannot pin a larger packet allocation.
+        if self.skipped.len() < 4096 && key.as_ref().len() <= 64 {
+            self.skipped.insert(record::Key::new(key));
+        }
     }
 
     #[cfg(feature = "test-injection")]
@@ -215,7 +219,13 @@ impl PutRecordJob {
                 .records()
                 .filter_map(|r| {
                     let is_publisher = r.publisher.as_ref() == Some(&self.local_id);
-                    if self.skipped.contains(&r.key) || (!publish && is_publisher) {
+                    let skip = if is_publisher {
+                        !publish
+                    } else {
+                        self.skipped.contains(&r.key)
+                    };
+                    // Expired entries still need the removal pass below.
+                    if skip && !r.is_expired(now) {
                         None
                     } else {
                         let mut record = r.into_owned();

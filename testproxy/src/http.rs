@@ -68,10 +68,8 @@ impl Request {
 
 /// Read one request (line + headers) from `stream`.
 ///
-/// Reads a byte at a time until the `\r\n\r\n` header terminator so it never
-/// over-reads into a following request's bytes - unnecessary here (one request
-/// per connection) but it keeps the parser honest and self-contained. Returns
-/// `Ok(None)` on a cleanly closed / empty connection.
+/// The fixture closes each connection after one request. Discard any bytes
+/// read past the header terminator. An empty connection yields `Ok(None)`.
 pub fn parse_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
     let result = read_request(|buf, timeout| {
         stream.set_read_timeout(Some(timeout))?;
@@ -86,38 +84,44 @@ pub fn parse_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
 fn read_request(
     mut read: impl FnMut(&mut [u8], Duration) -> io::Result<usize>,
 ) -> io::Result<Option<Request>> {
+    const LIMIT: usize = 64 * 1024;
     let mut raw = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut buf = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        match read(&mut byte, remaining)? {
-            0 => {
-                if raw.is_empty() {
-                    return Ok(None);
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed mid-request",
-                ));
+        let capacity = buf.len().min(LIMIT - raw.len());
+        let n = read(&mut buf[..capacity], remaining)?;
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if n == 0 {
+            if raw.is_empty() {
+                return Ok(None);
             }
-            _ => {
-                raw.push(byte[0]);
-                if raw.ends_with(b"\r\n\r\n") {
-                    break;
-                }
-                // A request head this large is not our client; fail fast rather
-                // than grow unboundedly on a hostile or broken peer.
-                if raw.len() > 64 * 1024 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "request head exceeds 64 KiB",
-                    ));
-                }
-            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed mid-request",
+            ));
+        }
+
+        // Include delimiter prefixes spanning the previous read.
+        let start = raw.len().saturating_sub(3);
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(i) = raw[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            raw.truncate(start + i + 4);
+            break;
+        }
+        // A request head this large is not our client; fail fast rather
+        // than grow unboundedly on a hostile or broken peer.
+        if raw.len() == LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request head exceeds 64 KiB",
+            ));
         }
     }
 

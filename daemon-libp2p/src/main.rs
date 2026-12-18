@@ -34,7 +34,7 @@ use daemon_libp2p::{
     LanInitialAnnounceConfig, LanReachability, LanShare, Libp2pAnnounceAfterFetch,
     Libp2pCatalogProbe, Libp2pSourceConfig, PublicationPlan, SeedResignAuthority, SeedResignTask,
     StoreProvision, SwarmStatusFacts, announce_lan_initial_supply, announce_public_supply,
-    build_libp2p_nar_source, build_libp2p_provider_source, effective_network_scope,
+    build_libp2p_nar_source, build_libp2p_provider_source_with_lan_budget, effective_network_scope,
     lan_isolation_or_refuse, lan_serving_disclosures, libp2p_leg_consume_capable,
     open_public_allowlist, resolve_durable_identity_seed, should_hint_lan_share_scope,
     spawn_supply_resign, verify_store_provisions, wire_disclose_serve_provider,
@@ -1889,8 +1889,14 @@ async fn install_provider(
     // ONE fabric over the union supplier, ONE serve gate under the one serve budget. The publication
     // authority is derived from the ALREADY-TAKEN plan (guard consulted once, above).
     let authority = plan.announce_authority(allowlist);
+    let lan_paths = if cfg.profile == SharingProfile::LanShare {
+        usize::try_from(cfg.libp2p_announce_budget).unwrap_or(usize::MAX)
+    } else {
+        0
+    };
     let (fabric, _source, _raw, readiness) =
-        build_libp2p_provider_source(source_cfg, supplier, authority).await?;
+        build_libp2p_provider_source_with_lan_budget(source_cfg, supplier, authority, lan_paths)
+            .await?;
 
     // TASK-297: wire the per-authenticated-PeerId regenerate AMPLIFICATION cap onto the serve path
     // BEFORE the serve gate activates. Without this a hostile peer that enables lan-share/public-share
