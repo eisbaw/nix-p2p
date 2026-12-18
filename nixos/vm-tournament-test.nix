@@ -166,7 +166,9 @@ let
     };
   };
 
-  closurePy = builtins.toJSON {
+  # Keep the closure and expected hashes out of the test driver's environment.
+  # The mpv manifest plus script exceeds Linux's single-argument size limit.
+  closureManifest = pkgs.writeText "tournament-closure.json" (builtins.toJSON {
     root = lockedRoot;
     paths = map (e: {
       inherit (e) path references;
@@ -178,7 +180,7 @@ let
         toHashFormat = "base16";
       } else null;
     }) entries;
-  };
+  });
   paramsPy = builtins.toJSON {
     closure_attr = lock.attr;
     closure_root = lockedRoot;
@@ -249,7 +251,7 @@ pkgs.testers.runNixOSTest {
     import time
 
     P = json.loads(r"""${paramsPy}""")
-    C = json.loads(r"""${closurePy}""")
+    C = json.loads(pathlib.Path("${closureManifest}").read_text())
     RUNS = P["runs"]
     UPSTREAM = "${upstreamUrl}"
     CONSUMER_WAN = "${ipWan 1}"
