@@ -471,7 +471,9 @@ vm-tournament variant="" flake="." evidence="evidence/task-340": _headroom
             let
               f = builtins.getFlake (builtins.getEnv "TOURNAMENT_FLAKE");
               system = "x86_64-linux";
-            in import (f.outPath + "/nixos/vm-tournament-test.nix") {
+            # Use one measurement harness for both revisions, including fixes
+            # to the probe that the older revision does not yet contain.
+            in import ./nixos/vm-tournament-test.nix {
               pkgs = import f.inputs.nixpkgs {
                 inherit system;
                 overlays = [ (import f.inputs.rust-overlay) ];
