@@ -4,7 +4,7 @@ title: PERF-13 Retire orphaned registrations on LAN alias replacement
 status: In Progress
 assignee: []
 created_date: '2026-12-18T00:49:00Z'
-updated_date: '2026-12-18T02:39:00Z'
+updated_date: '2026-12-18T02:49:00Z'
 labels:
   - performance
   - review-followup
@@ -28,4 +28,6 @@ Static review at 098afda. Re-confirm against current HEAD before fixing. LanAlia
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at HEAD 33e9f7a before fixing. GitLab 1349 job 22024. Replacement at capacity one failed with LAN supply path budget exhausted.
+
+Reconfirmed at HEAD 99f5d25 in GitLab 1352 job 22300. Capacity and rollback cases both hit the indexed LAN alias panic. Replacement now needs a single unlink when victim equals incoming hash.
 <!-- SECTION:NOTES:END -->
