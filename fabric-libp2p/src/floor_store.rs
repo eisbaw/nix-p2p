@@ -13,6 +13,7 @@
 //!
 //! Each slot retains `guard_until = max(observed expiry)` so a newer sequence with a shorter
 //! refresh TTL cannot be swept while an older lower-sequence record is still unexpired.
+//! A fresh assertion can reuse its slot after that guard expires, just as on reload.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -188,10 +189,21 @@ impl FloorStore {
         let provider = *assertion.provider();
         let expiry = assertion.expiry();
 
-        let is_existing = self.inner.contains_slot(&key, &provider);
         let mut swept = false;
+        // A restarted producer may have reclaimed this sequence counter.
+        // Expiry of the latest assertion alone is insufficient to reset it.
+        if expiry > now
+            && self
+                .guard_until
+                .get(&(key, provider))
+                .is_some_and(|until| *until <= now)
+        {
+            self.guard_until.remove(&(key, provider));
+            swept = self.inner.remove_slot(&key, &provider);
+        }
+        let is_existing = self.inner.contains_slot(&key, &provider);
         if !is_existing && self.inner.slot_count() >= self.cap {
-            swept = self.sweep_expired(now);
+            swept |= self.sweep_expired(now);
             if self.inner.slot_count() >= self.cap {
                 tracing::warn!(
                     %peer,
@@ -520,6 +532,50 @@ mod tests {
             1,
             "a refresh updates, never grows"
         );
+    }
+
+    #[test]
+    fn security_sec07_a_running_consumer_reclaims_only_fully_expired_guards() {
+        let sk = signer(6);
+        let peer = peer_of(&sk);
+        for withdrawn in [false, true] {
+            let mut store = FloorStore::with_cap(4);
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, 0, 40, 600), 0)
+                    .is_some()
+            );
+            let next = if withdrawn {
+                signed_withdraw(&sk, 0, 41, 60)
+            } else {
+                signed_provide(&sk, 0, 41, 60)
+            };
+            assert_eq!(store.admit(peer, next, 1).is_none(), withdrawn);
+            // Expiry of the newest assertion alone cannot release a guard.
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, 0, 40, 600), 599)
+                    .is_none()
+            );
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, 0, 40, 600), 600)
+                    .is_none()
+            );
+            // The producer sweeps expired sequence counters on startup. A
+            // still-running consumer must agree with one restarted at t=600.
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, 0, 1, 612), 600)
+                    .is_some(),
+                "a fresh provider record lost to a fully expired guard"
+            );
+            assert!(
+                store
+                    .admit(peer, signed_provide(&sk, 0, 40, 600), 601)
+                    .is_none()
+            );
+        }
     }
 
     #[test]
