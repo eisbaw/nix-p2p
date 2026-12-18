@@ -1,10 +1,10 @@
 ---
 id: TASK-370
 title: Bound prefetch admission before spawning; single-flight without a disk cache
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
-updated_date: '2026-12-18T00:16:00Z'
+updated_date: '2026-12-18T03:46:00Z'
 labels:
   - performance
   - hardening
@@ -25,9 +25,9 @@ Found by the 2026-12-14 multi-model review at a48e003 (Kimi 3.1 P1, Astra 6.2 #1
 - [x] #2 A foreground request waiting on a prefetch gets its result, not a second fetch; the wait is charged to its own deadline
 - [x] #3 Prefetch is off when no cache can be warmed
 - [x] #4 Re-confirm SEC-29 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #5 If confirmed, fix with a failing regression first. Abort blocked owners in both maps. Verify empty state and fresh coalesced requests.
+- [x] #5 If confirmed, fix with a failing regression first. Abort blocked owners in both maps. Verify empty state and fresh coalesced requests.
 - [x] #6 Re-confirm PERF-10 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #7 If confirmed, fix with a failing regression first. Block a delegated 404 with simultaneous callers. Require one origin lookup, accurate status and headers, and a new lookup after completion.
+- [x] #7 If confirmed, fix with a failing regression first. Block a delegated 404 with simultaneous callers. Require one origin lookup, accurate status and headers, and a new lookup after completion.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -42,6 +42,8 @@ Reconfirmed at HEAD 9ba5837. Run just cargo-test and inspect sec29. All new regr
 PERF-10 review at fde1e3c. Coalesce delegated foreground misses. daemon-core/src/prefetch.rs drops foreground 404 results. Concurrent waiters can all repeat deliberately uncached LAN lookups.
 
 Reconfirmed at HEAD 57bf89a in GitLab pipeline 1340 before remediation. Run just cargo-test. The perf10 regression failed in job 21015.
+
+GitLab pipeline 1354 passed all 114 scheduled jobs on a9f16f1, including cargo-test 22534. Both cancellation paths and the overlapping delegated 404 with fresh retry passed.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

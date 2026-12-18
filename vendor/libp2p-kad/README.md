@@ -16,3 +16,6 @@ are independent of remote hints.
 SEC-45 and SEC-47 queue identifiers across polls. Both jobs check the live
 store before expiring or sending a record so a withdrawal or replacement
 that occurred between polls takes effect.
+
+SEC-48 limits each received peer to eight distinct addresses and 512 bytes
+after adding peer IDs. The provider store applies the same limits on insert.

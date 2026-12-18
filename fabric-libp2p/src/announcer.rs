@@ -186,20 +186,8 @@ fn proof_security_sec42_sequence_lifetime() {
 
 /// The durable per-key SEQUENCE FLOOR + its serialized persistence (TASK-185 / TASK-285 HIGH-1).
 ///
-/// It owns the in-memory `(ContentKey -> LastPublished)` floor AND its on-disk file, and is the
-/// SINGLE writer authority for that file. The persist path is a SERIALIZED critical section: a
-/// `persist_lock` is held across BOTH the in-memory snapshot AND the atomic file write, so two
-/// concurrent savers can never interleave `snapshot` / `rename` and drop a newer key's advance
-/// (`fabric-libp2p/src/persist.rs` write_atomic is atomic per-write but NOT serialized across
-/// writers; without this lock a saver holding an OLDER snapshot could land its `rename` AFTER a
-/// newer one and clobber a durably-advanced sequence — the restart-rollback the floor exists to
-/// prevent). This is REQUIRED once more than one announce path runs concurrently: the periodic
-/// seed re-sign task (TASK-285) runs alongside the detached announce-after-fetch dispatch and the
-/// initial announce, so the "shipped loop is strictly sequential" precondition no longer holds.
-///
-/// The floor map and the persist critical section use DISTINCT locks (a saver briefly takes the
-/// map lock to snapshot, then the persist lock spans snapshot+write): the `advance`/`next`/`last`
-/// map operations never block on the slower file write.
+/// The writer serializes checkpoints and incremental saves. Minting uses
+/// a separate map lock which is never held across filesystem operations.
 struct DurableSeqFloor {
     cap: usize,
     // At most one blocking job per floor, including when a caller is cancelled.
@@ -213,7 +201,9 @@ struct DurableSeqFloor {
     announced: Mutex<HashMap<ContentKey, LastPublished>>,
     /// Serializes `snapshot + write` so concurrent savers cannot race the atomic rename and drop a
     /// key's durable advance. DISTINCT from `announced` (no lock-ordering coupling on the map path).
-    persist_lock: Mutex<()>,
+    persist_lock: Mutex<Option<crate::persist::SequenceJournal>>,
+    // Before a reclaimed key starts at one, remove all rows from its old epoch.
+    reclaimed: std::sync::atomic::AtomicBool,
     /// The durable per-key sequence file, or `None` for an in-memory-only floor (a restart loses it).
     seq_path: Option<PathBuf>,
 }
@@ -228,7 +218,8 @@ impl DurableSeqFloor {
             )),
             _state_lock: None,
             announced: Mutex::default(),
-            persist_lock: Mutex::new(()),
+            persist_lock: Mutex::new(Some(crate::persist::SequenceJournal::default())),
+            reclaimed: std::sync::atomic::AtomicBool::new(false),
             seq_path: None,
         }
     }
@@ -238,7 +229,9 @@ impl DurableSeqFloor {
         lock: Arc<crate::persist::StateDirLock>,
         cap: usize,
     ) -> std::io::Result<Self> {
+        let journal = crate::persist::SequenceJournal::existing(&path)?;
         let entries = crate::persist::load_seqs_checked(&path, crate::unix_now(), cap)?;
+        journal.validate(&path)?;
         let announced = entries
             .into_iter()
             .map(|(key, sequence, expiry)| (key, LastPublished { sequence, expiry }))
@@ -246,6 +239,7 @@ impl DurableSeqFloor {
         Ok(Self {
             cap,
             _state_lock: Some(lock),
+            persist_lock: Mutex::new(Some(journal)),
             announced: Mutex::new(announced),
             seq_path: Some(path),
             ..Self::empty()
@@ -275,11 +269,17 @@ impl DurableSeqFloor {
         tokio::task::spawn_blocking(move || {
             let _guards = (pending, writer);
             floor
-                .persist_checked()
+                .persist_checked(key)
                 .map_err(|e| AnnounceError::Persist(e.to_string()))
         })
         .await
-        .map_err(|e| AnnounceError::Persist(e.to_string()))?
+        .map_err(|e| AnnounceError::Persist(e.to_string()))??;
+        if expiry <= crate::unix_now() {
+            return Err(AnnounceError::Rejected(
+                "assertion expired during persistence".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The next durably-allocated POSITIVE sequence for `key`: `last + 1`, or 1 if never published.
@@ -329,6 +329,10 @@ impl DurableSeqFloor {
         if announced.len() >= cap && !announced.contains_key(key) {
             let now = crate::unix_now();
             announced.retain(|_, slot| slot.expiry > now);
+            if announced.len() < cap {
+                self.reclaimed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             if announced.len() >= cap {
                 return Err(AnnounceError::Rejected(
                     "all provider sequence guards are live at capacity".into(),
@@ -354,28 +358,47 @@ impl DurableSeqFloor {
             .collect()
     }
 
-    /// Flush the floor to disk, PROPAGATING any I/O error (the fail-closed announce path).
-    /// Serialized: see [`persist_checked_hooked`](Self::persist_checked_hooked).
-    fn persist_checked(&self) -> std::io::Result<()> {
-        self.persist_checked_hooked(|| {})
+    fn persist_checked(&self, key: ContentKey) -> std::io::Result<()> {
+        self.persist_checked_hooked(key, || {})
     }
 
-    /// The serialized snapshot+write. `after_snapshot` runs INSIDE the `persist_lock` critical
-    /// section, AFTER the snapshot but BEFORE the write — a no-op in production (the closure is
-    /// inlined away), a test seam that forces the concurrent-write window so the serialization can
-    /// be proven by mutation. Holding `persist_lock` across snapshot AND write ensures a second
-    /// saver cannot snapshot-and-rename in between, so no advance is lost.
-    fn persist_checked_hooked(&self, after_snapshot: impl FnOnce()) -> std::io::Result<()> {
+    fn persist_checked_hooked(
+        &self,
+        key: ContentKey,
+        after_snapshot: impl FnOnce(),
+    ) -> std::io::Result<()> {
         let Some(path) = &self.seq_path else {
             return Ok(());
         };
-        let _persist = self
+        let mut writer = self
             .persist_lock
             .lock()
             .expect("persist-serialize mutex poisoned");
-        let snapshot = self.snapshot();
-        after_snapshot();
-        crate::persist::save_seqs_checked(path, &snapshot)
+        // A failed write or sync could leave a torn suffix. Never append
+        // another line to it. Only a fresh validated reload may resume.
+        let mut journal = writer
+            .take()
+            .ok_or_else(|| std::io::Error::other("sequence writer failed previously"))?;
+        journal.validate(path)?;
+        let latest = self.last_published(&key);
+        let reclaimed = self
+            .reclaimed
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        if journal.needs_checkpoint(self.cap) || reclaimed {
+            let snapshot = self.snapshot();
+            after_snapshot();
+            journal.checkpoint(path, &snapshot)?;
+        } else if let Some(last) = latest {
+            after_snapshot();
+            journal.append(path, key, last.sequence, last.expiry)?;
+        }
+        *writer = Some(journal);
+        if latest.is_none() {
+            return Err(std::io::Error::other(
+                "sequence guard expired before persistence",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -866,6 +889,74 @@ mod tests {
     }
 
     #[test]
+    fn perf17_compaction_keeps_both_maxima_and_discards_expired_epochs() {
+        use crate::persist;
+        let dir = std::env::temp_dir().join(format!("sequence-compact-{}", PeerId::random()));
+        let lock = Arc::new(persist::StateDirLock::acquire(&dir).unwrap());
+        let path = dir.join(crate::ANNOUNCE_SEQ_FILENAME);
+        let now = crate::unix_now();
+        let k = key(3);
+        persist::save_seqs_checked(&path, &[(k, 50, now - 1)]).unwrap();
+        let floor = DurableSeqFloor::from_disk(path.clone(), lock, 2).unwrap();
+        for seq in 1..=10 {
+            floor.advance(&k, seq, now + 900 - seq).unwrap();
+            floor.persist_checked(k).unwrap();
+            assert_eq!(
+                persist::load_seqs_checked(&path, now, 2).unwrap(),
+                vec![(k, seq, now + 899)]
+            );
+            assert!(std::fs::read_to_string(&path).unwrap().lines().count() <= 4);
+        }
+        // Reclaim a slot without restarting, then start a new sequence for it.
+        let old = key(4);
+        floor.advance(&old, 30, now - 1).unwrap();
+        floor.persist_checked(old).unwrap();
+        floor.advance(&key(5), 1, now - 1).unwrap();
+        floor.advance(&old, 1, now + 600).unwrap();
+        floor.persist_checked(old).unwrap();
+        assert!(
+            persist::load_seqs_checked(&path, now, 2)
+                .unwrap()
+                .contains(&(old, 1, now + 600))
+        );
+        drop(floor);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn perf17_torn_tail_and_replaced_path_block_future_publication() {
+        use crate::persist;
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("sequence-tail-{}", PeerId::random()));
+        let lock = Arc::new(persist::StateDirLock::acquire(&dir).unwrap());
+        let path = dir.join(crate::ANNOUNCE_SEQ_FILENAME);
+        let now = crate::unix_now();
+        let k = key(1);
+        persist::save_seqs_checked(&path, &[(k, 1, now + 600)]).unwrap();
+        let floor = DurableSeqFloor::from_disk(path.clone(), lock.clone(), 2).unwrap();
+        floor.persist_checked(k).unwrap();
+        let moved = dir.join("other");
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        let original = std::fs::read(&moved).unwrap();
+        assert!(floor.persist_checked(k).is_err());
+        assert_eq!(std::fs::read(&moved).unwrap(), original);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(moved, &path).unwrap();
+        assert!(floor.persist_checked(k).is_err(), "failed writer resumed");
+        drop(floor);
+        // Missing newline after a truncated expiry still leaves a parseable integer.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        write!(file, "{} 2 123", "01".repeat(32)).unwrap();
+        drop(file);
+        assert!(DurableSeqFloor::from_disk(path, lock, 2).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn security_sec42_startup_refuses_overfull_sidecar_and_restores_all_guards() {
         use crate::floor_store::DEFAULT_STORE_CAP as CAP;
         use crate::persist::{StateDirLock, save_seqs_checked};
@@ -1095,7 +1186,7 @@ mod tests {
     /// cannot snapshot-and-rename inside the first's window and clobber it. This is DETERMINISTIC:
     /// saver A pauses (a test-only hook) after snapshotting {k1} but before writing, WHILE HOLDING
     /// the persist lock; saver B advances k2 and persists in that window. Serialized, B blocks on
-    /// the lock and writes LAST (its snapshot sees k1+k2) -> both survive. Removing the
+    /// the lock and appends k2 to the checkpoint containing k1. Removing the
     /// `persist_lock` acquisition in `persist_checked_hooked` (the mutation) lets B write during A's
     /// pause and A's stale {k1} snapshot renames LAST, DROPPING k2's durable advance -> RED (the
     /// restart-rollback hazard the floor exists to prevent).
@@ -1127,7 +1218,7 @@ mod tests {
         let floor_a = Arc::clone(&floor);
         let a = thread::spawn(move || {
             floor_a
-                .persist_checked_hooked(|| {
+                .persist_checked_hooked(k1, || {
                     let _ = snapped_tx.send(());
                     thread::sleep(Duration::from_millis(400));
                 })
@@ -1137,7 +1228,7 @@ mod tests {
         // Saver B: once A has snapshotted, advance a DIFFERENT key and persist it.
         snapped_rx.recv().expect("saver A signalled its snapshot");
         floor.advance(&k2, 3, now + 2_000).unwrap();
-        floor.persist_checked().expect("saver B persist ok");
+        floor.persist_checked(k2).expect("saver B persist ok");
 
         a.join().expect("saver A joined");
 

@@ -37,7 +37,6 @@ use libp2p_core::{
 };
 use libp2p_identity::PeerId;
 use libp2p_swarm::StreamProtocol;
-use tracing::debug;
 use web_time::Instant;
 
 use crate::{
@@ -99,6 +98,28 @@ pub struct KadPeer {
     pub connection_ty: ConnectionType,
 }
 
+const ADDRESS_BUDGET: usize = 512;
+
+impl KadPeer {
+    /// Keep a small distinct set, charging the final address including its peer ID.
+    /// Use the same policy for decoding and storing a remote provider.
+    pub fn bounded_addresses(addresses: impl IntoIterator<Item = Multiaddr>) -> Vec<Multiaddr> {
+        let mut remaining = ADDRESS_BUDGET;
+        let mut result = Vec::new();
+        for addr in addresses {
+            if addr.is_empty() || addr.len() > remaining || result.contains(&addr) {
+                continue;
+            }
+            remaining -= addr.len();
+            result.push(addr);
+            if result.len() == 8 || remaining == 0 {
+                break;
+            }
+        }
+        result
+    }
+}
+
 #[cfg(feature = "test-injection")]
 impl KadPeer {
     #[doc(hidden)]
@@ -116,16 +137,14 @@ impl TryFrom<proto::Peer> for KadPeer {
         //       as a special case here
         let node_id = PeerId::from_bytes(&peer.id).map_err(|_| invalid_data("invalid peer id"))?;
 
-        let mut addrs = Vec::with_capacity(peer.addrs.len());
-        for addr in peer.addrs.into_iter() {
-            match Multiaddr::try_from(addr).map(|addr| addr.with_p2p(node_id)) {
-                Ok(Ok(a)) => addrs.push(a),
-                Ok(Err(a)) => {
-                    debug!("Unable to parse multiaddr: {a} is not compatible with {node_id}")
-                }
-                Err(e) => debug!("Unable to parse multiaddr: {e}"),
-            };
-        }
+        // Empty wire addresses turn into peer-ID-only addresses if normalized.
+        // Drop them before allocation and do not reserve the advertised count.
+        let addrs = Self::bounded_addresses(peer.addrs.into_iter().filter_map(|raw| {
+            if raw.is_empty() || raw.len() > ADDRESS_BUDGET {
+                return None;
+            }
+            Multiaddr::try_from(raw).ok()?.with_p2p(node_id).ok()
+        }));
 
         let connection_ty = proto::ConnectionType::try_from(peer.connection)
             .map_err(|e| invalid_data(format!("unknown connection type: {e}")))?

@@ -4052,7 +4052,7 @@ impl kad::store::RecordStore for ReservedStore {
     fn records(&self) -> Self::RecordsIter<'_> {
         self.own.records().chain(self.remote.records())
     }
-    fn add_provider(&mut self, r: kad::ProviderRecord) -> kad::store::Result<()> {
+    fn add_provider(&mut self, mut r: kad::ProviderRecord) -> kad::store::Result<()> {
         if r.provider == self.local {
             return self.own.add_provider(r);
         }
@@ -4079,6 +4079,7 @@ impl kad::store::RecordStore for ReservedStore {
             self.remote_expiries
                 .insert((expiry, r.key.to_vec(), r.provider));
         }
+        r.addresses = kad::KadPeer::bounded_addresses(r.addresses);
         group.insert(r.provider, r);
         Ok(())
     }

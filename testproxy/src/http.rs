@@ -600,16 +600,16 @@ fn fetch_over(
         None
     };
     deadline.check()?;
-    let inner = io::Cursor::new(leftover).chain(conn);
+    // Apply the declared boundary to read-ahead and subsequent reads alike.
+    // Close-delimited bodies still run to EOF. Both consumers independently
+    // reject a short declared body before committing anything to cache.
+    let inner = io::Cursor::new(leftover)
+        .chain(conn)
+        .take(declared_len.unwrap_or(u64::MAX));
     // Large successful NARs retain only the transport's idle timeout.
     let body: Box<dyn Read + Send> =
         if status == 200 && crate::kind::classify(path) == crate::kind::Kind::Nar {
-            // Apply the boundary to both read-ahead bytes and later reads.
-            // An early EOF still reaches serve_nar's short-body cache guard.
-            match declared_len {
-                Some(len) => Box::new(inner.take(len)),
-                None => Box::new(inner),
-            }
+            Box::new(inner)
         } else {
             Box::new(DeadlineBody { inner, deadline })
         };
@@ -621,32 +621,32 @@ fn fetch_over(
 }
 
 fn read_response_head(conn: &mut impl Read) -> io::Result<(Vec<u8>, usize)> {
+    const LIMIT: usize = 64 * 1024;
     // Read up to and including the header terminator, keeping any body bytes
     // that arrived in the same read for the chained body reader.
     let mut head = Vec::with_capacity(512);
     let mut buf = [0u8; 4096];
-    let body_start;
-    loop {
-        let n = conn.read(&mut buf)?;
+    while head.len() < LIMIT {
+        let capacity = buf.len().min(LIMIT - head.len());
+        let n = conn.read(&mut buf[..capacity])?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "upstream closed before response headers completed",
             ));
         }
+        // A delimiter crossing the read boundary starts at most three
+        // bytes before the new chunk. All earlier positions were checked.
+        let start = head.len().saturating_sub(3);
         head.extend_from_slice(&buf[..n]);
-        if let Some(pos) = find_subslice(&head, b"\r\n\r\n") {
-            body_start = pos + 4;
-            break;
-        }
-        if head.len() > 64 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "upstream response head exceeds 64 KiB",
-            ));
+        if let Some(pos) = find_subslice(&head[start..], b"\r\n\r\n") {
+            return Ok((head, start + pos + 4));
         }
     }
-    Ok((head, body_start))
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "upstream response head exceeds 64 KiB",
+    ))
 }
 
 fn parse_status(status_line: &str) -> io::Result<u16> {

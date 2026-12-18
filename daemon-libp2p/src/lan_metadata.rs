@@ -397,9 +397,7 @@ impl LanAliases {
             .collect()
     }
 
-    /// Verify and admit one path, deterministically evicting the least-recently-used
-    /// alias when at `self.limit`. Candidate verification runs BEFORE any eviction so a
-    /// corrupt or cancelled candidate never evicts or replaces a healthy backing.
+    #[cfg(test)]
     /// Returns `(provisions, evicted)` where `evicted` names the evicted store hash and,
     /// if no remaining alias shared its NarHash, the unregistered orphaned key.
     #[allow(clippy::type_complexity)]
@@ -417,6 +415,27 @@ impl LanAliases {
         ),
         String,
     > {
+        let mut evicted = None;
+        let provisions =
+            self.admit_with_eviction(index, key, path, size, cancellation, |hash, key| {
+                evicted = Some((hash, key));
+            })?;
+        Ok((provisions, evicted))
+    }
+
+    /// Verify and admit one path, deterministically evicting the least-recently-used
+    /// alias when at `self.limit`. Candidate verification runs BEFORE any eviction so a
+    /// corrupt or cancelled candidate never evicts or replaces a healthy backing.
+    /// Hand off retirement under the commit lock before any fallible follow-up.
+    fn admit_with_eviction(
+        &self,
+        index: &AvailabilityIndex,
+        key: NarHashKey,
+        path: StorePath,
+        size: u64,
+        cancellation: &dyn daemon_core::availability::CancellationCheck,
+        on_eviction: impl FnOnce(String, Option<NarHashKey>),
+    ) -> Result<Vec<crate::StoreProvision>, String> {
         if self.limit == 0 {
             return Err("LAN alias path budget exhausted".into());
         }
@@ -426,7 +445,7 @@ impl LanAliases {
         let derived = index
             .verify_candidate(key, &path, size, cancellation)
             .map_err(|e| e.to_string())?;
-        let evicted = {
+        {
             // Commit ownership before any further cancellation check. If the
             // requester leaves now, refresh still owns this verified binding.
             let mut state = self.state.lock().expect("LAN aliases poisoned");
@@ -507,14 +526,15 @@ impl LanAliases {
                 .push(hash);
             state.paths = next;
             state.next_use = seq + 1;
-            evicted_info
-        };
+            if let Some((hash, retired)) = evicted_info {
+                on_eviction(hash, retired);
+            }
+        }
         #[cfg(test)]
         if let Some(hook) = self.after_commit.lock().unwrap().take() {
             hook();
         }
-        let provisions = verify_store_provisions_cancellable(index, &[key], cancellation)?;
-        Ok((provisions, evicted))
+        verify_store_provisions_cancellable(index, &[key], cancellation)
     }
 
     fn reconcile(
@@ -646,13 +666,14 @@ pub struct LocalLanMetadata {
     /// Keys whose signature makes a held path public in the holdings (TASK-341).
     upstream_keys: TrustedNarKeys,
     work: Arc<tokio::sync::Semaphore>,
+    retirement_slots: Arc<tokio::sync::Semaphore>,
     /// Pre-signed metadata of every servable path (admitted, or static supply), by store
     /// hash, with deterministic LRU eviction at `path_limit + excluded.len()`. A store
     /// path is immutable, so a lookup is answered from here while the path exists: no
     /// store scan, no `nix path-info`, no lock. This map is also what the LAN holdings
     /// exchange advertises. Entries leave when the store index loses the path, an alias
     /// is retired, or LRU eviction makes room for a newer admission.
-    answers: Mutex<AnswerCache>,
+    answers: Arc<Mutex<AnswerCache>>,
     /// Set once the first store index and the persisted aliases are in `answers`: before
     /// that the holdings exchange publishes nothing (an exact set would omit them).
     holdings_ready: std::sync::atomic::AtomicBool,
@@ -1255,7 +1276,8 @@ impl LocalLanMetadata {
             excluded,
             upstream_keys,
             work: Arc::new(tokio::sync::Semaphore::new(2)),
-            answers: Mutex::new(AnswerCache::new(answer_limit)),
+            answers: Arc::new(Mutex::new(AnswerCache::new(answer_limit))),
+            retirement_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             holdings_ready: std::sync::atomic::AtomicBool::new(false),
             names: StoreNames::new(store_dir.clone()),
             pending_admission: Mutex::new(Vec::new()),
@@ -1352,7 +1374,16 @@ impl LocalLanMetadata {
             self.remember_answer(hash, &path, nar_hash, &bytes);
             return Ok(bytes);
         }
-        let _publication = self.key_locks.lock(&nar_hash).await;
+        // Reserve before locking the new key. A retiring key can itself
+        // be awaiting re-admission, so waiting for a slot under the key
+        // lock would allow a cycle. Only orphan withdrawals retain slots.
+        let retirement = self
+            .retirement_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "retirement slots closed")?;
+        let publication = Arc::new(self.key_locks.lock(&nar_hash).await);
         if self.path_limit == 0 {
             return Err("LAN alias path budget exhausted");
         }
@@ -1374,17 +1405,52 @@ impl LocalLanMetadata {
         let aliases = self.aliases.clone();
         let store_path = StorePath::new(path.clone());
         let started = std::time::Instant::now();
-        // Admission commits its verified alias inside the owned worker. A dropped
-        // network waiter cannot strand a successful registration without an owner.
-        let (provisions, evicted) = tokio::task::spawn_blocking(move || {
+        let locks = self.key_locks.clone();
+        let fabric = self.fabric.clone();
+        let answers = self.answers.clone();
+        let registry = aliases.clone();
+        let worker_lock = publication.clone();
+        let provisions = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            // Keep the new key locked through commit even if the request
+            // that started this blocking job is cancelled.
+            let _worker_lock = worker_lock;
             aliases
-                .admit(
+                .admit_with_eviction(
                     &index,
                     nar_hash,
                     store_path,
                     size,
                     &VerificationDeadline(deadline),
+                    move |hash, orphan| {
+                        answers
+                            .lock()
+                            .expect("LAN answer cache poisoned")
+                            .remove(&hash);
+                        let Some(old_key) = orphan else { return };
+                        tokio::spawn(async move {
+                            let _retirement = retirement;
+                            // Never wait on the retired key in the admitting
+                            // worker. A newer admission owns any live alias.
+                            let _publication = locks.lock(&old_key).await;
+                            if registry
+                                .state
+                                .lock()
+                                .expect("LAN aliases poisoned")
+                                .by_nar
+                                .contains_key(&old_key)
+                            {
+                                return;
+                            }
+                            if let Some(announcer) = fabric.announcer() {
+                                let _ = tokio::time::timeout(
+                                    LAN_METADATA_TIMEOUT,
+                                    announcer.withdraw(&crate::provider_content_key(&old_key)),
+                                )
+                                .await;
+                            }
+                        });
+                    },
                 )
                 .map_err(|error| tracing::warn!(%error, "LAN store admission failed"))
                 .ok()
@@ -1392,38 +1458,6 @@ impl LocalLanMetadata {
         .await
         .map_err(|_| "admission worker panicked")?
         .ok_or("store admission failed")?;
-        if let Some((evicted_hash, orphaned_key)) = evicted {
-            self.answers
-                .lock()
-                .expect("LAN answer cache poisoned")
-                .remove(&evicted_hash);
-            if let Some(old_key) = orphaned_key {
-                let fabric = self.fabric.clone();
-                let aliases = self.aliases.clone();
-                let locks = self.key_locks.clone();
-                tokio::spawn(async move {
-                    // Eviction and re-admission can race. Acquire the retired
-                    // key independently of the admitting key to avoid cycles.
-                    let _publication = locks.lock(&old_key).await;
-                    if aliases
-                        .state
-                        .lock()
-                        .expect("LAN aliases poisoned")
-                        .by_nar
-                        .contains_key(&old_key)
-                    {
-                        return;
-                    }
-                    if let Some(announcer) = fabric.announcer() {
-                        let _ = tokio::time::timeout(
-                            LAN_METADATA_TIMEOUT,
-                            announcer.withdraw(&crate::provider_content_key(&old_key)),
-                        )
-                        .await;
-                    }
-                });
-            }
-        }
         let verified_ms = started.elapsed().as_millis() as u64;
         self.announce(&provisions)
             .await
@@ -1435,7 +1469,9 @@ impl LocalLanMetadata {
             announced_ms = started.elapsed().as_millis() as u64,
             "LAN custom metadata published with verified store supply"
         );
-        self.remember_answer(hash, &path, nar_hash, &bytes);
+        if !self.remember_alias_answer(hash, &path, nar_hash, &bytes) {
+            return Err("alias retired during publication");
+        }
         Ok(bytes)
     }
 
@@ -1456,6 +1492,27 @@ impl LocalLanMetadata {
                 .remove(hash);
             None
         }
+    }
+
+    // An announce or startup path-info query can finish after the alias
+    // was evicted. Publish its answer only while that same binding exists.
+    fn remember_alias_answer(
+        &self,
+        hash: &str,
+        path: &std::path::Path,
+        nar_hash: NarHashKey,
+        bytes: &[u8],
+    ) -> bool {
+        let state = self.aliases.state.lock().expect("LAN aliases poisoned");
+        if !state
+            .paths
+            .get(hash)
+            .is_some_and(|alias| alias.key == nar_hash && alias.path.as_path() == path)
+        {
+            return false;
+        }
+        self.remember_answer(hash, path, nar_hash, bytes);
+        true
     }
 
     fn remember_answer(
@@ -1768,7 +1825,12 @@ impl LocalLanMetadata {
                 let bytes =
                     self.signer
                         .sign(&path, meta.nar_hash, meta.size, &meta.refs, &meta.sigs);
-                self.remember_answer(hash, std::path::Path::new(&path), meta.nar_hash, &bytes);
+                self.remember_alias_answer(
+                    hash,
+                    std::path::Path::new(&path),
+                    meta.nar_hash,
+                    &bytes,
+                );
             }
         }
     }
@@ -4881,7 +4943,7 @@ mod tests {
             let info = fixture.path_info.entries[path.to_str().unwrap()].clone();
             async move { source.admit(&name[..32], path, &info, None).await }
         };
-        admit(old).await.expect("initial publication");
+        let original = admit(old).await.expect("initial publication");
         assert_eq!(fixture.admitted_hashes_in_order(), vec![&old[..32]]);
         let old_key = crate::provider_content_key(&NarHashKey::from_raw_nar(b"old"));
         let next = || source.fabric.next_announce_sequence(&old_key);
@@ -4922,6 +4984,15 @@ mod tests {
             fixture.admitted_hashes_in_order(),
             next()
         );
+        // A startup path-info lookup that began before the eviction must
+        // not reinstall the old answer when it completes.
+        assert!(!source.remember_alias_answer(
+            &old[..32],
+            &source.store_dir.join(old),
+            NarHashKey::from_raw_nar(b"old"),
+            &original,
+        ));
+        assert!(fixture.admitted_hashes_in_order().is_empty());
     }
 
     #[tokio::test]
