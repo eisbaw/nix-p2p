@@ -203,6 +203,10 @@ pub struct RawRewrite {
 /// serves the upstream narinfo VERBATIM rather than emit an inconsistent one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RewriteError {
+    /// Only one value can define each transport or NAR identity field.
+    DuplicateField(&'static str),
+    /// The input or its rewritten form exceeds the narinfo byte limit.
+    TooLarge,
     /// A field required to build a consistent raw narinfo was absent.
     MissingField(&'static str),
     /// `NarSize` was present but not a base-10 `u64`.
@@ -214,14 +218,16 @@ pub enum RewriteError {
 impl fmt::Display for RewriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            RewriteError::DuplicateField(name) => write!(f, "duplicate narinfo field {name}"),
+            RewriteError::TooLarge => f.write_str("narinfo exceeds the rewrite byte limit"),
             RewriteError::MissingField(name) => {
                 write!(
                     f,
                     "narinfo lacks required field {name:?}; not rewritable to raw"
                 )
             }
-            RewriteError::MalformedNarSize(v) => write!(f, "malformed NarSize {v:?}"),
-            RewriteError::MalformedNarHash(v) => write!(f, "malformed NarHash {v:?}"),
+            RewriteError::MalformedNarSize(_) => f.write_str("malformed NarSize"),
+            RewriteError::MalformedNarHash(_) => f.write_str("malformed NarHash"),
         }
     }
 }
@@ -243,31 +249,47 @@ pub fn raw_url_token(nar_hash: &str) -> Option<String> {
 /// (cache.nixos.org emits `URL`/`FileHash`/`FileSize` BEFORE `NarHash`), so the
 /// signed values that seed the rewrite must be read before any line is emitted.
 pub fn to_raw(body: &[u8]) -> Result<RawRewrite, RewriteError> {
+    to_raw_scoped(body, false)
+}
+
+/// Nix can retain the URL after the daemon has evicted every correlation.
+/// Reserve this namespace so a cache miss can never turn into public traffic.
+pub(crate) const LAN_RAW_PREFIX: &str = "nix-p2p-lan-";
+
+/// The returned catalog key remains the canonical raw token, shared with
+/// persisted correlation. Only the URL sent to the client carries the scope.
+pub(crate) fn to_raw_scoped(body: &[u8], lan_only: bool) -> Result<RawRewrite, RewriteError> {
+    if body.len() > crate::source::MAX_NARINFO_BYTES {
+        return Err(RewriteError::TooLarge);
+    }
+    let prefix = if lan_only { LAN_RAW_PREFIX } else { "" };
     // Pass 1: read the signed values we copy, and confirm every transport field
     // we intend to rewrite is actually present (so the output is well-formed).
     let mut nar_hash: Option<&[u8]> = None;
     let mut nar_size_raw: Option<&[u8]> = None;
     let mut compression: Option<&[u8]> = None;
-    let (mut have_url, mut have_filehash, mut have_filesize) = (false, false, false);
+    let (mut url, mut filehash, mut filesize) = (None, None, None);
     for line in body.split(|&b| b == b'\n') {
-        if let Some(v) = field_value(line, b"NarHash") {
-            nar_hash = Some(v);
-        } else if let Some(v) = field_value(line, b"NarSize") {
-            nar_size_raw = Some(v);
-        } else if let Some(v) = field_value(line, b"Compression") {
-            compression = Some(v);
-        } else if is_field(line, b"URL") {
-            have_url = true;
-        } else if is_field(line, b"FileHash") {
-            have_filehash = true;
-        } else if is_field(line, b"FileSize") {
-            have_filesize = true;
+        // A duplicate transport field would copy the same digest once per
+        // occurrence. Sig is deliberately repeatable and stays byte-identical.
+        let (slot, name) = match field_key(line) {
+            Some(b"NarHash") => (&mut nar_hash, "NarHash"),
+            Some(b"NarSize") => (&mut nar_size_raw, "NarSize"),
+            Some(b"Compression") => (&mut compression, "Compression"),
+            Some(b"URL") => (&mut url, "URL"),
+            Some(b"FileHash") => (&mut filehash, "FileHash"),
+            Some(b"FileSize") => (&mut filesize, "FileSize"),
+            _ => continue,
+        };
+        let value = field_value(line, name.as_bytes()).expect("matched field name");
+        if slot.replace(value).is_some() {
+            return Err(RewriteError::DuplicateField(name));
         }
     }
 
     let nar_hash = nar_hash.ok_or(RewriteError::MissingField("NarHash"))?;
     let nar_size_raw = nar_size_raw.ok_or(RewriteError::MissingField("NarSize"))?;
-    if !have_url {
+    if url.is_none() {
         return Err(RewriteError::MissingField("URL"));
     }
     let compression = compression.ok_or(RewriteError::MissingField("Compression"))?;
@@ -291,23 +313,28 @@ pub fn to_raw(body: &[u8]) -> Result<RawRewrite, RewriteError> {
     // transport). The determination is on the AUTHORITATIVE `Compression:` value,
     // never inferred from the URL suffix.
     let is_uncompressed = ascii_trim(compression) == b"none";
-    if !have_filehash && !is_uncompressed {
+    if filehash.is_none() && !is_uncompressed {
         return Err(RewriteError::MissingField("FileHash"));
     }
-    if !have_filesize && !is_uncompressed {
+    if filesize.is_none() && !is_uncompressed {
         return Err(RewriteError::MissingField("FileSize"));
     }
 
     let nar_hash = ascii_trim(nar_hash);
+    // Hashes use an ASCII encoding. Reject non-ASCII padding that a
+    // Unicode-trimming verifier could otherwise discard before checking.
+    if !nar_hash.is_ascii() || nar_hash.len() > crate::catalog::MAX_NAR_HASH_BYTES {
+        return Err(RewriteError::MalformedNarHash(
+            "<invalid encoding or length>".into(),
+        ));
+    }
     let nar_hash = std::str::from_utf8(nar_hash)
         .map_err(|_| RewriteError::MalformedNarHash("<non-utf8>".to_string()))?
         .to_string();
     let nar_size: u64 = std::str::from_utf8(ascii_trim(nar_size_raw))
         .ok()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| {
-            RewriteError::MalformedNarSize(String::from_utf8_lossy(nar_size_raw).into_owned())
-        })?;
+        .ok_or_else(|| RewriteError::MalformedNarSize("<invalid size>".into()))?;
 
     // The URL token is derived from the SIGNED NarHash: strip an `algo:` prefix
     // (`sha256:<base32>` -> `<base32>`) to get the digest, then `.nar`. This is
@@ -320,7 +347,11 @@ pub fn to_raw(body: &[u8]) -> Result<RawRewrite, RewriteError> {
     // keeps each line's terminator so a non-rewritten line is copied byte-for-byte
     // (any `\r\n`, the final missing newline, all preserved), and a rewritten line
     // reuses its own original terminator.
-    let mut out = Vec::with_capacity(body.len());
+    // Only the URL and FileHash can each add a digest. Reserve their
+    // bounded growth plus room for labels, scope, compression and u64 size.
+    let limit = (body.len() + 2 * crate::catalog::MAX_NAR_HASH_BYTES + 128)
+        .min(crate::source::MAX_NARINFO_BYTES);
+    let mut out = Vec::with_capacity(limit);
     for seg in body.split_inclusive(|&b| b == b'\n') {
         let (line, term) = split_terminator(seg);
         // The allowlist GATES the rewrite: a line is replaced ONLY if its field
@@ -335,7 +366,7 @@ pub fn to_raw(body: &[u8]) -> Result<RawRewrite, RewriteError> {
             field_key(line)
                 .filter(|key| is_allowlisted(key))
                 .and_then(|key| match key {
-                    b"URL" => Some(format!("URL: nar/{url_token}")),
+                    b"URL" => Some(format!("URL: nar/{prefix}{url_token}")),
                     b"Compression" => Some("Compression: none".to_string()),
                     b"FileHash" => Some(format!("FileHash: {nar_hash}")),
                     b"FileSize" => Some(format!("FileSize: {nar_size}")),
@@ -343,6 +374,12 @@ pub fn to_raw(body: &[u8]) -> Result<RawRewrite, RewriteError> {
                     // drop it. Unreachable while the allowlist is exactly the four above.
                     _ => None,
                 });
+        let added = replacement
+            .as_ref()
+            .map_or(seg.len(), |s| s.len() + term.len());
+        if out.len() + added > limit {
+            return Err(RewriteError::TooLarge);
+        }
         match replacement {
             Some(new_line) => {
                 out.extend_from_slice(new_line.as_bytes());
@@ -963,6 +1000,76 @@ FileHash: sha256:a\nFileSize: 1\nNarHash: sha256:abc\nNarSize: not-a-number\nRef
         let padded = b"URL:   nar/1abc.nar.xz\n";
         let out = absolute_url(padded, "http://u");
         assert!(out.starts_with(b"URL: http://u/nar/1abc.nar.xz"), "{out:?}");
+    }
+
+    #[test]
+    fn security_sec65_signed_whitespace_cannot_amplify_filehash_rewrites() {
+        use crate::public_allowlist::{prove_public, tests::trusted};
+        let fixture = std::str::from_utf8(XZ).unwrap();
+        let sig = fixture
+            .lines()
+            .find(|line| line.starts_with("Sig:"))
+            .unwrap();
+        let multi = format!("{fixture}{sig}\n");
+        let control = to_raw(multi.as_bytes()).unwrap();
+        prove_public(&control.body, &trusted()).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&control.body)
+                .unwrap()
+                .matches(sig)
+                .count(),
+            2
+        );
+
+        // 1 KiB of padding and 128 extra lines keep the old expansion small
+        // while exercising a genuine, still-valid signature.
+        let mut hostile =
+            multi.replace("\nNarSize:", &format!("{}\nNarSize:", "\u{a0}".repeat(512)));
+        hostile.push_str(&"FileHash:\n".repeat(128));
+        let bytes = hostile.as_bytes();
+        prove_public(bytes, &trusted()).unwrap();
+        let correlation = crate::catalog::parse_correlation(bytes).unwrap();
+        assert_eq!(correlation.nar_hash.as_str(), control.nar_hash);
+        if let Ok(rewritten) = to_raw(bytes) {
+            assert!(
+                rewritten.body.len() <= 4 * bytes.len(),
+                "{} bytes expanded to {}",
+                bytes.len(),
+                rewritten.body.len()
+            );
+            panic!("accepted ambiguous transport fields");
+        }
+    }
+
+    #[test]
+    fn prop_security_sec65_transport_singletons_and_linear_output() {
+        use proptest::prelude::*;
+        let fixture = std::str::from_utf8(XZ).unwrap();
+        let fields = ["URL", "Compression", "FileHash", "FileSize"];
+        let expected = crate::catalog::parse_correlation(XZ).unwrap();
+        crate::prop_support::runner()
+            .run(
+                &(0..fields.len(), 0usize..17, 0usize..129, any::<bool>()),
+                |(index, duplicates, padding, scoped)| {
+                    let mut input = fixture.replace(
+                        "\nNarSize:",
+                        &format!("{}\nNarSize:", "\u{a0}".repeat(padding)),
+                    );
+                    input.push_str(&format!("{}: x\n", fields[index]).repeat(duplicates));
+                    let result = to_raw_scoped(input.as_bytes(), scoped);
+                    if let Ok(rw) = &result {
+                        prop_assert!(rw.body.len() <= 4 * input.len());
+                        prop_assert_eq!(rw.nar_hash.as_str(), expected.nar_hash.as_str());
+                    }
+                    if duplicates > 0 {
+                        prop_assert!(result.is_err());
+                    } else if padding == 0 {
+                        prop_assert!(result.is_ok());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
     }
 
     #[test]

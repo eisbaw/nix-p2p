@@ -1,10 +1,10 @@
 ---
 id: TASK-365
 title: PERF-04 Prevent stale background 404 writes after LAN cache invalidation
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
-updated_date: '2026-12-17T23:26:00Z'
+updated_date: '2026-12-18T05:29:00Z'
 labels:
   - performance
   - lan-share
@@ -25,12 +25,12 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #10). daemon-li
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 A negative entry does not hide a path that a LAN peer lists in its holdings
-- [ ] #2 Test: miss -> provider publishes -> same hash on the same running consumer is served
+- [x] #1 A negative entry does not hide a path that a LAN peer lists in its holdings
+- [x] #2 Test: miss -> provider publishes -> same hash on the same running consumer is served
 - [x] #3 Before any fix, re-confirm PERF-04 against current HEAD and record the commit, reproduction steps and result. If stale or disproved, document the evidence and close without code changes.
-- [ ] #4 If confirmed, fix the root cause and add regression coverage. Pause the writer before installation, invalidate the negative on a holdings gain, install a fresh positive in the same second and release the old writer. Verify no stale 404 on repeat lookup or restart.
+- [x] #4 If confirmed, fix the root cause and add regression coverage. Pause the writer before installation, invalidate the negative on a holdings gain, install a fresh positive in the same second and release the old writer. Verify no stale 404 on repeat lookup or restart.
 - [x] #5 Re-confirm PERF-04 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #6 If confirmed, fix with a failing regression first. Block an old 404 during fetch, invalidate, release and settle. Next lookup must fetch again.
+- [x] #6 If confirmed, fix with a failing regression first. Block an old 404 during fetch, invalidate, release and settle. Next lookup must fetch again.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -43,6 +43,8 @@ Reconfirmed at HEAD 55c6362 in GitLab pipeline 1334. Run just cargo-test and ins
 PERF-04 review at 2a51d95. Prevent stale 404 installation across an in-flight lookup. daemon-core/src/narinfo_cache.rs invalidation during inner.fetch_within precedes queued writes.
 
 Reconfirmed at HEAD 9ba5837. Run just cargo-test and inspect perf04. All new regression cases failed in GitLab pipeline 1337 job 20665 before remediation.
+
+GitLab 1359 passed all scheduled jobs at e77163e. Job 23080 passed the running consumer holdings gain test, queued negative restart and in-flight negative settlement regressions.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

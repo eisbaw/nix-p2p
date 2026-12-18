@@ -45,7 +45,7 @@ const MAX_PACKET_SIZE: usize = 9000 - 68;
 /// A conservative maximum number of records that can be packed into
 /// a single DNS UDP packet, allowing up to 100 bytes of MDNS packet
 /// header data to be added by [`query_response_packet()`].
-const MAX_RECORDS_PER_PACKET: usize = (MAX_PACKET_SIZE - 100) / MAX_TXT_RECORD_SIZE;
+pub(super) const MAX_RECORDS_PER_PACKET: usize = (MAX_PACKET_SIZE - 100) / MAX_TXT_RECORD_SIZE;
 
 /// An encoded MDNS packet.
 pub(crate) type MdnsPacket = Vec<u8>;

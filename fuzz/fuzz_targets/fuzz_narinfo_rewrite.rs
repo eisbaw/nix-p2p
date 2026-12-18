@@ -46,6 +46,13 @@ fuzz_target!(|body: &[u8]| {
     }
 
     if let Ok(rewritten) = first {
+        // Two 120-byte digests plus the fixed transport fields.
+        assert!(rewritten.body.len() <= body.len().saturating_add(368));
+        assert!(rewritten.body.len() <= daemon_core::source::MAX_NARINFO_BYTES);
+        assert!(rewritten.nar_hash.is_ascii() && rewritten.nar_hash.len() <= 120);
+        for field in REWRITE_ALLOWLIST {
+            assert!(signed_field_lines(body, field.as_bytes()).len() <= 1);
+        }
         assert!(
             !rewritten.nar_hash.is_empty(),
             "to_raw Ok with empty NarHash"

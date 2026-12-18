@@ -171,6 +171,20 @@ cargo-test:
     - nix develop -c cargo clean --target-dir "$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID"
     - CARGO_TARGET_DIR="$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID" nix develop -c just cargo-test
 
+security-listeners:
+  stage: test
+  needs: []
+  timeout: 60m
+  # Serialize with cargo-test, which cleans this target directory.
+  resource_group: workspace-cargo-test
+  variables:
+    CARGO_PROFILE_DEV_DEBUG: "0"
+    CARGO_PROFILE_DEV_STRIP: "debuginfo"
+    CARGO_INCREMENTAL: "0"
+  script:
+    - '[[ "$CI_PROJECT_ID" =~ ^[0-9]+$ ]]'
+    - CARGO_TARGET_DIR="$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID" nix develop -c just security-listeners
+
 kani-holdings:
   stage: test
   needs: []
@@ -178,6 +192,8 @@ kani-holdings:
   script:
     - nix develop .#kani -c just kani fabric-libp2p proof_security_sec23_duplicate_delta_respects_capacity
     - nix develop .#kani -c just kani fabric-libp2p proof_security_sec42_sequence_lifetime
+    - nix develop .#kani -c just kani daemon-libp2p proof_only_origin_404_allows_lan_metadata
+    - nix develop .#kani -c just kani daemon-libp2p proof_metadata_limit_preserves_shorter_caller_deadline
 
 rewrite-realnix:
   stage: test
@@ -382,7 +398,58 @@ discovery-latency:
     - when: manual
       allow_failure: true
 
+referral-canaries:
+  stage: test
+  needs: []
+  timeout: 45m
+  rules:
+    - when: manual
+      allow_failure: true
+  script:
+    - nix develop -c just referral-canaries
+
+bench-stream:
+  stage: test
+  needs: []
+  timeout: 30m
+  rules:
+    - when: manual
+      allow_failure: true
+  script:
+    - nix develop -c just bench-stream
+
 # ---- vm ----
+
+# Run both revisions sequentially on one KVM runner. Keep this manual so a
+# normal MR pipeline does not compete with the benchmark for the same cores.
+vm-tournament:
+  stage: vm
+  interruptible: false
+  needs: []
+  timeout: 3h
+  resource_group: vm-tournament
+  tags:
+    - linux/nix
+    - kvm
+  rules:
+    - when: manual
+      allow_failure: true
+  variables:
+    TOURNAMENT_BASE: "6f34981f01d4d3a9318f5a3e915302d2ae4d30b1"
+  script:
+    - |
+      set -euo pipefail
+      [[ "$TOURNAMENT_BASE" =~ ^[0-9a-f]{40}$ ]]
+      git merge-base --is-ancestor "$TOURNAMENT_BASE" HEAD
+      for rev in "$TOURNAMENT_BASE" "$CI_COMMIT_SHA"; do
+        echo "mpv tournament at $rev"
+        NIX_P2P_VM_RUN="$CI_JOB_ID-$rev" nix develop -c just vm-tournament "" "git+file://$PWD?rev=$rev" "evidence/tournament/$rev"
+      done
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - evidence/tournament/
 
 upstream-routing:
   stage: vm
