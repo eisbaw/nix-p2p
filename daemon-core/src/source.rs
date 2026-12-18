@@ -614,6 +614,21 @@ pub trait NarinfoSource: Send + Sync {
     }
 }
 
+/// Outcome of an attempt in the primary slot of a fallback chain.
+/// An upstream hedge is already the secondary attempt, even if it failed.
+pub enum PrimaryOutcome {
+    Primary(Result<UpstreamResponse, SourceError>),
+    HedgedUpstream(Result<UpstreamResponse, SourceError>),
+}
+
+impl PrimaryOutcome {
+    pub(crate) fn into_result(self) -> Result<UpstreamResponse, SourceError> {
+        match self {
+            Self::Primary(result) | Self::HedgedUpstream(result) => result,
+        }
+    }
+}
+
 /// NAR resolution by content identity ([`NarKey`]) to a verified byte stream.
 ///
 /// `expected_size` is the signed NarSize bound on the raw NAR (`Some` on a
@@ -649,6 +664,17 @@ pub trait NarSource: Send + Sync {
     ) -> Result<UpstreamResponse, SourceError> {
         let _ = budget;
         self.resolve(key, expected_size).await
+    }
+
+    /// Primary sources which can race their own upstream must identify its
+    /// answer so the outer fallback does not repeat the same HTTP request.
+    async fn resolve_primary(
+        &self,
+        key: &NarKey,
+        expected_size: Option<SignedNarSize>,
+        budget: Option<Duration>,
+    ) -> PrimaryOutcome {
+        PrimaryOutcome::Primary(self.resolve_within(key, expected_size, budget).await)
     }
 }
 

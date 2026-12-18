@@ -1726,7 +1726,7 @@ struct ProviderSupply {
 }
 
 /// Build the additive [`ProviderSupply`] from the CLI (TASK-278 AC#1) WITHOUT touching the network:
-/// read + size-guard the seed leg, register + verify + size-guard the store leg, and UNION them.
+/// read, size-check and verify each seed, register and verify the store leg, and UNION them.
 /// `dumper` is the store-path NAR producer (production: `CommandNarDumper`; tests inject a
 /// `RegularFileNarDumper` so `verify_store_provisions` runs a real dump without a `/nix/store`).
 ///
@@ -1771,6 +1771,9 @@ fn build_provider_supply(
         seeds.push((*nar_hash, Arc::new(bytes)));
     }
     if !seeds.is_empty() {
+        // Direct requests use the actual BLAKE3 digest as soon as serving
+        // starts. Verify the declared NarHashes before indexing any bytes.
+        daemon_libp2p::verify_seed_batch(&seeds).map_err(|e| e.to_string())?;
         legs.push(Arc::new(MemoryNarSupplier::from_shared(
             seeds.iter().map(|(_, bytes)| Arc::clone(bytes)),
         )));

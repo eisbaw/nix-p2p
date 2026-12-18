@@ -51,7 +51,7 @@ use crate::catalog::NarCatalog;
 use crate::claim::NarHashKey;
 use crate::source::{
     NarBody, NarCompression, NarKey, NarPathToken, NarSource, NarinfoSource, NarinfoTransport,
-    SourceError, StoreHash, UpstreamResponse,
+    PrimaryOutcome, SourceError, StoreHash, UpstreamResponse,
 };
 
 /// How long a peer whose RTT is NOT measured may take to commit headers for a raw NAR:
@@ -660,6 +660,11 @@ impl UpstreamRawNar {
                 "custom path: no upstream copy exists (LAN holdings)".to_owned(),
             ));
         }
+        // Metadata and the file are serial HTTP requests on one grant.
+        if budget == Some(Duration::ZERO) {
+            return Ok(status_only(503));
+        }
+        let started = tokio::time::Instant::now();
         let narinfo = self.narinfo.fetch_within(store_hash, budget).await?;
         if narinfo.status != 200 {
             eprintln!(
@@ -692,14 +697,17 @@ impl UpstreamRawNar {
         };
         // Reserve before opening the file, after metadata and privacy checks.
         // A busy hedge is a non-200, leaving a working peer free to win.
-        let queued = Instant::now();
-        let wait = budget.map_or(DECODER_WAIT, |b| b.min(DECODER_WAIT));
+        let remaining = || budget.map(|b| b.saturating_sub(started.elapsed()));
+        let wait = remaining().map_or(DECODER_WAIT, |b| b.min(DECODER_WAIT));
         let Ok(Ok(permit)) =
             tokio::time::timeout(wait, self.decoders.clone().acquire_owned()).await
         else {
             return Ok(status_only(503));
         };
-        let budget = budget.map(|b| b.saturating_sub(queued.elapsed()));
+        let budget = remaining();
+        if budget == Some(Duration::ZERO) {
+            return Ok(status_only(503));
+        }
         let file_started = Instant::now();
         let response = self
             .files
@@ -898,23 +906,23 @@ impl BoundedRawPeer {
         expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
         mut peer: Pin<&mut impl Future<Output = Result<UpstreamResponse, SourceError>>>,
-    ) -> Result<UpstreamResponse, SourceError> {
+    ) -> PrimaryOutcome {
         let upstream = self.upstream.resolve_within(key, expected_size, budget);
         tokio::pin!(upstream);
         tokio::select! {
             answer = &mut peer => match answer {
                 Ok(response) if response.status == 200 => {
-                    Ok(self.continued(response, key.clone(), want, nar_size))
+                    PrimaryOutcome::Primary(Ok(self.continued(response, key.clone(), want, nar_size)))
                 }
-                _ => upstream.await,
+                _ => PrimaryOutcome::HedgedUpstream(upstream.await),
             },
             answer = &mut upstream => match answer {
-                Ok(response) if response.status == 200 => Ok(response),
+                Ok(response) if response.status == 200 => PrimaryOutcome::HedgedUpstream(Ok(response)),
                 miss => match peer.await {
                     Ok(response) if response.status == 200 => {
-                        Ok(self.continued(response, key.clone(), want, nar_size))
+                        PrimaryOutcome::Primary(Ok(self.continued(response, key.clone(), want, nar_size)))
                     }
-                    _ => miss,
+                    _ => PrimaryOutcome::HedgedUpstream(miss),
                 },
             },
         }
@@ -1101,11 +1109,47 @@ impl NarSource for BoundedRawPeer {
         expected_size: Option<SignedNarSize>,
         budget: Option<Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
+        self.resolve_primary(key, expected_size, budget)
+            .await
+            .into_result()
+    }
+
+    async fn resolve_primary(
+        &self,
+        key: &NarKey,
+        expected_size: Option<SignedNarSize>,
+        budget: Option<Duration>,
+    ) -> PrimaryOutcome {
         let (Some((hash, _)), Some(nar_size)) = (raw_key(key), expected_size) else {
-            return self.peer.resolve_within(key, expected_size, budget).await;
+            return PrimaryOutcome::Primary(
+                self.peer.resolve_within(key, expected_size, budget).await,
+            );
         };
-        let want = promised_hash(hash)?;
-        let started = Instant::now();
+        let want = match promised_hash(hash) {
+            Ok(want) => want,
+            Err(err) => return PrimaryOutcome::Primary(Err(err)),
+        };
+        let race = self.race_headers(key, want, nar_size, expected_size, budget);
+        match budget {
+            None => race.await,
+            Some(grant) => tokio::time::timeout(grant, race)
+                .await
+                .unwrap_or_else(|_| PrimaryOutcome::Primary(Ok(status_only(503)))),
+        }
+    }
+}
+
+impl BoundedRawPeer {
+    async fn race_headers(
+        &self,
+        key: &NarKey,
+        want: NarHashKey,
+        nar_size: SignedNarSize,
+        expected_size: Option<SignedNarSize>,
+        budget: Option<Duration>,
+    ) -> PrimaryOutcome {
+        let started = tokio::time::Instant::now();
+        let remaining = || budget.map(|b| b.saturating_sub(started.elapsed()));
         let headers_within = self.headers_bound(want.as_bytes(), nar_size.get());
         // A holder that died between its narinfo and this NAR request (liveness reports
         // every known holder down) gets no headers grace: the upstream is hedged at once,
@@ -1120,7 +1164,7 @@ impl NarSource for BoundedRawPeer {
         if usable == Some(0) {
             eprintln!("daemon: raw NAR: every known holder is down; asking the upstream at once");
             return self
-                .hedged(key, want, nar_size, expected_size, budget, peer)
+                .hedged(key, want, nar_size, expected_size, remaining(), peer)
                 .await;
         }
         let peer_answer = match tokio::time::timeout(headers_within, &mut peer).await {
@@ -1133,11 +1177,11 @@ impl NarSource for BoundedRawPeer {
                     "daemon: peer sent no NAR headers within {headers_within:?}; asking the upstream too"
                 );
                 return self
-                    .hedged(key, want, nar_size, expected_size, budget, peer)
+                    .hedged(key, want, nar_size, expected_size, remaining(), peer)
                     .await;
             }
         };
-        match peer_answer {
+        PrimaryOutcome::Primary(match peer_answer {
             Ok(response) if response.status == 200 => {
                 tracing::debug!(
                     target: "request_timing",
@@ -1148,7 +1192,7 @@ impl NarSource for BoundedRawPeer {
                 Ok(self.continued(response, key.clone(), want, nar_size))
             }
             other => other,
-        }
+        })
     }
 }
 
@@ -1401,7 +1445,9 @@ mod tests {
             // an immediate upstream request. Both paths share the same fallback.
             let peer = BoundedRawPeer::new(Arc::new(Peer::Fails), upstream.clone())
                 .with_usable_holders(Arc::new(move |_| Some(live)));
-            let chain = FallbackNarSource::new(Arc::new(peer), upstream);
+            let metrics = Arc::new(crate::observ::RuntimeMetrics::new());
+            let chain =
+                FallbackNarSource::new(Arc::new(peer), upstream).with_metrics(metrics.clone());
             let result = chain
                 .resolve(
                     &raw_key_for(raw),
@@ -1414,6 +1460,8 @@ mod tests {
                 "live holders {live}"
             );
             assert!(matches!(result, Err(SourceError::Upstream(_))));
+            assert_eq!(metrics.upstream_totals(), (1, 0, 0));
+            assert_eq!(metrics.serve_totals(), (0, 0));
         }
     }
 
@@ -1473,7 +1521,7 @@ mod tests {
                 .await
             }
         }
-        for grant in [None, Some(GRANT)] {
+        for grant in [None, Some(GRANT), Some(GRACE + HEADERS / 2)] {
             let grants = Arc::new(Grants::default());
             let upstream = Arc::new(UpstreamRawNar::new(
                 grants.clone(),
@@ -1483,7 +1531,9 @@ mod tests {
             ));
             let mut peer = BoundedRawPeer::new(Arc::new(Peer::Hangs), upstream.clone());
             peer.headers_within = GRACE;
-            let chain = FallbackNarSource::new(Arc::new(peer), upstream);
+            let metrics = Arc::new(crate::observ::RuntimeMetrics::new());
+            let chain =
+                FallbackNarSource::new(Arc::new(peer), upstream).with_metrics(metrics.clone());
             let response = tokio::time::timeout(
                 Duration::from_secs(2),
                 chain.resolve_within(
@@ -1495,14 +1545,21 @@ mod tests {
             .await
             .expect("hedge should complete despite the frozen peer")
             .unwrap();
+            if grant.is_some_and(|b| b < GRACE + HEADERS) {
+                assert_eq!(response.status, 503);
+                assert_eq!(grants.0.lock().unwrap().len(), 1, "no expired file request");
+                continue;
+            }
             assert_eq!(response.status, 200);
+            assert_eq!(metrics.upstream_totals(), (1, 0, 0));
+            assert_eq!(metrics.serve_totals(), (0, 1));
             let seen = grants.0.lock().unwrap();
             assert_eq!(seen.len(), 2);
-            if grant.is_some() {
+            if let Some(initial) = grant {
                 let metadata = seen[0].unwrap();
                 let file = seen[1].unwrap();
                 assert!(
-                    metadata <= GRANT - GRACE
+                    metadata <= initial - GRACE
                         && file <= metadata.saturating_sub(HEADERS)
                         && !file.is_zero(),
                     "grants {seen:?}"

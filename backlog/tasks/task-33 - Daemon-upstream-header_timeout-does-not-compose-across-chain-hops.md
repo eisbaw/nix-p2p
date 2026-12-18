@@ -1,10 +1,10 @@
 ---
 id: TASK-33
 title: Daemon upstream header_timeout does not compose across chain hops
-status: To Do
+status: In Progress
 assignee: []
 created_date: 2026-08-08 14:29
-updated_date: '2026-12-18T10:00:00Z'
+updated_date: '2026-12-18T10:01:00Z'
 labels:
   - finding
   - wave-2
@@ -29,7 +29,7 @@ Consider (wave-2 / task-13 fault x depth matrix, task-25 daemon timeouts): make 
 <!-- AC:BEGIN -->
 - [ ] #1 The header-timeout-at-depth behavior is either made depth/budget-aware or explicitly documented as a known ceiling with the upstream-latency vs chain-depth relationship stated
 - [ ] #2 A fault x depth scenario pins the depth at which a given upstream latency flips 200 -> 502 (bite: the boundary moves when the timeout or depth changes)
-- [ ] #3 Re-confirm PERF-38 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #3 Re-confirm PERF-38 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #4 If confirmed, fix with a failing regression first. Measure remaining time with controlled delays and recording sources. Preserve unbudgeted entry and skip expired work.
 <!-- AC:END -->
 
@@ -78,6 +78,8 @@ BOUNDED GATE (this session, green): cargo build -p daemon -p daemon-core OK; dae
 HONEST RESIDUAL: F3's live 2-hop chain records only at the leaf and asserts end-to-end non-increasing (final <= entry) since a live chain has one recording point; per-hop shrink is proven by the single-hop case (in=150 -> out<=150). Entry-hop own connection setup is still not pre-charged to the seeded budget (documented in F4), and request-tx/admission/body-streaming remain outside the budget (unchanged scope).
 
 PERF-38 review at d82c9e4. Charge elapsed time to each raw fallback header grant. Raw peer grace, narinfo lookup and decoder admission can each spend the original inbound grant before file resolution.
+
+Reconfirmed at HEAD f2bbb36 before fixing. Elapsed time in peer grace and narinfo lookup is omitted from file grants in raw_fallback.rs. MR !30 uses paused time to check both deductions.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

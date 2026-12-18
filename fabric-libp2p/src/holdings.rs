@@ -960,8 +960,12 @@ struct BloomChurn {
 impl BloomChurn {
     fn needs_refresh(&mut self, len: usize, removed: usize) -> bool {
         self.removed += removed;
-        let baseline = self.len_at_refresh.max(16);
-        self.removed > baseline / 4 || len > baseline * 3 / 2
+        // Even an empty receiver has one word. Use its actual item capacity
+        // for growth, keeping the small-removal tolerance independent.
+        let growth_base = self
+            .len_at_refresh
+            .max(u64::BITS as usize / BLOOM_BITS_PER_ITEM);
+        self.removed > (self.len_at_refresh / 4).max(4) || len > growth_base * 3 / 2
     }
 
     fn reset(&mut self, len: usize) {

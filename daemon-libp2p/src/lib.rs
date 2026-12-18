@@ -816,7 +816,10 @@ impl SeedBytes for Vec<u8> {}
 impl SeedBytes for Arc<Vec<u8>> {}
 impl SeedBytes for &Vec<u8> {}
 
-fn verify_seed_batch<B: SeedBytes>(seeds: &[(NarHashKey, B)]) -> Result<(), SeedNarHashMismatch> {
+/// Verify every declared NarHash against the exact buffers to be served or announced.
+pub fn verify_seed_batch<B: SeedBytes>(
+    seeds: &[(NarHashKey, B)],
+) -> Result<(), SeedNarHashMismatch> {
     for (declared, bytes) in seeds {
         let actual = NarHashKey::from_raw_nar(bytes.borrow());
         if actual != *declared {
