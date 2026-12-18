@@ -822,6 +822,40 @@ mod tests {
     }
 
     #[test]
+    fn perf51_raw_proofs_share_the_following_leaf_handoff() {
+        // Every write_owned costs a blocking worker / socket round trip.
+        // Count handoffs independently of how the socket splits each write.
+        #[derive(Default)]
+        struct Handoffs(Vec<Vec<u8>>);
+        impl OwnedWireSink for Handoffs {
+            fn write_owned(&mut self, mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+                self.0.push(bytes.clone());
+                bytes.clear();
+                Ok(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let leaf = BAO_BLOCK_SIZE.bytes();
+        for size in [1, leaf, 64 * leaf + 1, 16 * leaf, 3 * leaf + 17] {
+            let raw = deterministic_bytes(size);
+            let outboard = create_outboard(&mut io::Cursor::new(&raw), size as u64).unwrap();
+            let (sent, _, wire_bytes) =
+                encode_validated(&raw[..], &outboard, Handoffs::default(), WireCodec::Raw, 3)
+                    .unwrap();
+            assert_eq!(sent.0.len(), size.div_ceil(leaf), "size {size}");
+            for (item, payload) in sent.0.iter().zip(raw.chunks(leaf)) {
+                assert!(item.ends_with(payload));
+                assert_eq!((item.len() - payload.len()) % 64, 0);
+            }
+            assert_eq!(wire_bytes, (size + outboard.data.len()) as u64);
+        }
+    }
+
+    #[test]
     fn owned_full_range_codec_matches_bao_tree_canonical_oracles() {
         const LEAF: usize = 64 * 1024;
         let mut sizes = vec![

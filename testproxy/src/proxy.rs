@@ -1189,6 +1189,90 @@ mod tests {
         );
     }
 
+    #[test]
+    fn security_sec81_trickling_reader_cannot_pin_the_cold_fill_past_its_deadline() {
+        use std::time::Duration;
+
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let origin = crate::server::spawn(addr, |_, mut stream| {
+            // Larger than loopback socket buffers without allocating a large body.
+            let chunk = [7; STREAM_BUF];
+            let headers = [("Content-Length", (1024 * STREAM_BUF).to_string())];
+            http::write_head(&mut stream, 200, &headers).unwrap();
+            for _ in 0..1024 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "proxy-trickle-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir(&cache_dir).unwrap();
+        let mut state = State::new(Config {
+            cache_dir: cache_dir.clone(),
+            upstream: format!("http://{}", origin.addr),
+            downstream_write_idle: Duration::from_secs(10),
+            ..Config::default()
+        })
+        .unwrap();
+        Arc::get_mut(&mut state).unwrap().nar_fill_timeout = Duration::from_millis(500);
+        let listener = std::net::TcpListener::bind(addr).unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let request = Request {
+            method: "GET".into(),
+            target: "/nar/trickle.nar".into(),
+            headers: vec![],
+        };
+        let proxy = state.clone();
+        let (done, completion) = std::sync::mpsc::channel();
+        let leader = std::thread::spawn(move || {
+            handle(&proxy, request, stream);
+            done.send(()).unwrap();
+        });
+
+        // Synchronize on real body bytes, then consume too little to release
+        // a blocked bulk write. The ordinary write-idle timer is much longer.
+        let mut prefix = [0; 1024];
+        reader.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix.last(), Some(&7));
+        let end = Instant::now() + Duration::from_secs(2);
+        let finished = loop {
+            if completion.recv_timeout(Duration::from_millis(40)).is_ok() {
+                break true;
+            }
+            if Instant::now() >= end {
+                break false;
+            }
+            if reader.read_exact(&mut [0; 16]).is_err() {
+                break completion.recv_timeout(Duration::from_secs(1)).is_ok();
+            }
+        };
+        // Always release the red implementation before reporting failures.
+        drop(reader);
+        leader.join().unwrap();
+        assert!(state.single_flight.inflight.lock().unwrap().is_empty());
+        assert!(!cache_dir.join("nar/trickle.nar").exists());
+        assert!(
+            std::fs::read_dir(cache_dir.join(".tmp"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        std::fs::remove_dir_all(cache_dir).unwrap();
+        assert!(
+            finished,
+            "downstream retained the cold fill beyond the fill deadline"
+        );
+    }
+
     /// HEAD leaves no downstream body consumer. Exercise a cold fill with a
     /// tiny budget, checking the lease and staging directory after completion.
     fn sec80_head_fill(tag: &str, body: &'static [u8], stall: bool) -> Option<Vec<u8>> {
