@@ -4185,6 +4185,60 @@ mod tests {
     }
 
     #[test]
+    fn perf27_static_and_dynamic_supply_survive_lru_replacement_and_reopen() {
+        use daemon_core::IndexStore;
+        let fixture = AliasFixture::new();
+        let fixed = NarHashKey::from_raw_nar(&fixture.bytes);
+        let excluded = HashSet::from([fixed]);
+        let open = || {
+            let store = Arc::new(BoundedLanStore::new(fixture.dir.join("index.json"), 2));
+            let index = AvailabilityIndex::open(
+                NodeId::from_bytes([3; 32]),
+                Arc::new(daemon_core::RegularFileNarDumper),
+                store.clone(),
+                Arc::new(daemon_core::NullAnnounce),
+            )
+            .unwrap();
+            index
+                .verify_and_register(
+                    fixed,
+                    fixture.first.clone(),
+                    fixture.bytes.len() as u64,
+                    &NeverCancelled,
+                )
+                .unwrap();
+            let aliases = LanAliases::open(
+                fixture.dir.join("index.aliases.json"),
+                2,
+                &store.load().unwrap(),
+                &excluded,
+            )
+            .unwrap();
+            (index, aliases)
+        };
+        let (index, aliases) = open();
+        let key = |n: u8| NarHashKey::from_raw_nar(&[n]);
+        for n in 1..=3 {
+            let path = fixture.dir.join(format!("{n:032}-dynamic"));
+            std::fs::write(&path, [n]).unwrap();
+            let (_, retired) = aliases
+                .admit(&index, key(n), StorePath::new(path), 1, &NeverCancelled)
+                .expect("static supply consumed dynamic capacity");
+            assert_eq!(retired.map(|(_, k)| k), (n == 3).then_some(Some(key(1))));
+        }
+        drop((index, aliases));
+        let (index, aliases) = open();
+        assert_eq!(aliases.keys(), HashSet::from([key(2), key(3)]));
+        assert_eq!(
+            index
+                .registered_nar_hashes()
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            HashSet::from([fixed, key(2), key(3)])
+        );
+    }
+
+    #[test]
     fn perf20_full_budget_replacement_avoids_scanning_aliases() {
         const N: usize = 24;
         let mut counts = Vec::new();
@@ -5496,6 +5550,43 @@ mod tests {
         assert_eq!(batch[0].name, name);
         assert_eq!(batch[0].remaining, 1);
         assert!(queue.take_if_quiet().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf26_contended_alias_touch_does_not_stall_unrelated_work() {
+        let name = "00000000000000000000000000000000-hot";
+        let fixture = StartupAdmissionFixture::start(
+            140,
+            "contended-alias",
+            2,
+            StartupAdmissionPace::DEFAULT,
+            &[(name, b"hot", Duration::ZERO, true)],
+        )
+        .await;
+        let source = &fixture.metadata;
+        let hash = &name[..32];
+        let path = source.store_dir.join(name);
+        let info = &fixture.path_info.entries[path.to_str().unwrap()];
+        let original = source.admit(hash, path, info, None).await.unwrap();
+        let aliases = source.aliases.clone();
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            // Simulate a delayed fsync inside the blocking commit worker.
+            let _guard = aliases.state.lock().unwrap();
+            locked.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).is_ok()
+        });
+        ready.await.unwrap();
+        let (answer, ()) = tokio::join!(source.cached_answer(hash), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = release.send(());
+        });
+        assert!(
+            writer.join().unwrap(),
+            "alias lock stalled the Tokio heartbeat"
+        );
+        assert_eq!(answer, Some(original));
     }
 
     #[tokio::test]

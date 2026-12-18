@@ -166,6 +166,83 @@ impl Drop for CacheWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    struct PrivateTree(PathBuf);
+
+    impl PrivateTree {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "testproxy-sec53-{}-{}-{}",
+                process::id(),
+                TMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for PrivateTree {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn security_sec53_staging_symlink_cannot_redirect_orphan_cleanup() {
+        let tree = PrivateTree::new();
+        let root = tree.0.join("cache");
+        let victim = tree.0.join("victim");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&victim).unwrap();
+        fs::write(victim.join("sentinel"), b"keep").unwrap();
+        symlink(&victim, root.join(".tmp")).unwrap();
+        let refused = DiskCache::new(root).is_err();
+        assert_eq!(
+            fs::read(victim.join("sentinel")).ok().as_deref(),
+            Some(&b"keep"[..])
+        );
+        assert!(refused);
+    }
+
+    #[test]
+    fn security_sec53_root_symlink_cannot_redirect_orphan_cleanup() {
+        let tree = PrivateTree::new();
+        let victim = tree.0.join("victim");
+        fs::create_dir_all(victim.join(".tmp")).unwrap();
+        let sentinel = victim.join(".tmp/sentinel");
+        fs::write(&sentinel, b"keep").unwrap();
+        let root = tree.0.join("cache");
+        symlink(&victim, &root).unwrap();
+        let refused = DiskCache::new(root).is_err();
+        assert_eq!(fs::read(sentinel).ok().as_deref(), Some(&b"keep"[..]));
+        assert!(refused);
+    }
+
+    #[test]
+    fn security_sec53_cache_hits_and_commits_cannot_follow_links() {
+        let tree = PrivateTree::new();
+        let root = tree.0.join("cache");
+        let victim = tree.0.join("victim");
+        fs::create_dir(&victim).unwrap();
+        let sentinel = victim.join("private.nar");
+        fs::write(&sentinel, b"keep").unwrap();
+        let cache = DiskCache::new(root.clone()).unwrap();
+        let nested = cache.resolve("/nar/private.nar").unwrap();
+        let direct = cache.resolve("/private.narinfo").unwrap();
+        // A path may have been resolved before a link appeared.
+        symlink(&victim, root.join("nar")).unwrap();
+        symlink(&sentinel, &direct).unwrap();
+        let nar_hit = cache.open(&nested).is_some();
+        let metadata_hit = cache.read_small(&direct).is_some();
+        let published = cache.store_small(&nested, b"overwrite").is_ok();
+        assert_eq!(fs::read(sentinel).unwrap(), b"keep");
+        assert!(!nar_hit && !metadata_hit && !published);
+    }
 
     fn scratch() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

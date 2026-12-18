@@ -5838,6 +5838,56 @@ mod tests {
     }
 
     #[test]
+    fn security_sec52_remote_put_bounds_record_keys_before_storage_and_replication() {
+        use libp2p::kad::store::RecordStore;
+        let remote = PeerId::random();
+        let mut kad = build_kad_behaviour(
+            PeerId::random(),
+            StreamProtocol::new("/test/kad"),
+            Duration::from_secs(5),
+            true,
+            LocalLimits::default(),
+        );
+        // PUT_VALUE decodes the nested record key even if the outer key
+        // is omitted. A single 15 KiB key fits in the 16 KiB wire frame.
+        for size in [15 * 1024, peer_fabric::CONTENT_KEY_LEN + 1] {
+            let key = kad::RecordKey::from(vec![9; size]);
+            kad.inject_remote_value(remote, kad::Record::new(key.clone(), vec![1]));
+            assert!(
+                kad.store_mut().get(&key).is_none(),
+                "remote PUT retained a {size}-byte key with a one-byte value"
+            );
+            assert_eq!(kad.replication_skip_usage(), (0, 0));
+        }
+        assert_eq!(kad.store_mut().records().count(), 0);
+        assert!(kad.run_replication_for_test().is_none());
+        let content = peer_fabric::ContentKey::from_bytes([7; 32]);
+        let valid = crate::keys::provider_value_key(&content, &remote);
+        kad.inject_remote_value(remote, kad::Record::new(valid.clone(), vec![1]));
+        assert_eq!(kad.store_mut().get(&valid).unwrap().value, vec![1]);
+        assert_eq!(kad.replication_skip_usage(), (1, 32));
+    }
+
+    #[test]
+    fn security_sec52_remote_provider_index_also_rejects_long_keys() {
+        use libp2p::kad::store::RecordStore;
+        let remote = PeerId::random();
+        let mut store = ReservedStore::new(PeerId::random(), LocalLimits::default());
+        let content = peer_fabric::ContentKey::from_bytes([7; 32]);
+        let valid = crate::keys::provider_index_key(&content);
+        for size in [peer_fabric::CONTENT_KEY_LEN + 1, 15 * 1024] {
+            let key = kad::RecordKey::from(vec![9; size]);
+            let _ = store.add_provider(kad::ProviderRecord::new(key.clone(), remote, Vec::new()));
+            assert!(store.providers(&key).is_empty());
+        }
+        store
+            .add_provider(kad::ProviderRecord::new(valid.clone(), remote, Vec::new()))
+            .unwrap();
+        assert_eq!(store.providers(&valid).len(), 1);
+        assert_eq!(store.remote_providers.len(), 1);
+    }
+
+    #[test]
     fn security_sec08_remote_value_flood_leaves_local_publish_and_withdraw_capacity() {
         use libp2p::kad::store::{Error, RecordStore};
         let local = PeerId::random();

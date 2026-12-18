@@ -5400,6 +5400,60 @@ mod additive_supply_tests {
     }
 
     #[test]
+    fn perf27_static_provision_leaves_room_for_dynamic_growth_on_restart() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = unique_temp("perf27");
+        std::fs::create_dir(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let static_path = dir.join("00000000000000000000000000000000-static");
+        std::fs::write(&static_path, b"static").unwrap();
+        let fixed = NarHashKey::from_raw_nar(b"static");
+        let mut cfg = supply_cfg(
+            Vec::new(),
+            vec![(fixed, static_path.to_string_lossy().into_owned())],
+            true,
+        );
+        cfg.lan_share_custom_builds = true;
+        cfg.libp2p_state_dir = Some(dir.clone());
+        cfg.libp2p_announce_budget = 2;
+        let open = || {
+            build_provider_supply(
+                &cfg,
+                &provider_serve_budget(),
+                Arc::new(RegularFileNarDumper),
+                NodeId::from_bytes([1; 32]),
+            )
+            .unwrap()
+            .index
+            .unwrap()
+        };
+        let index = open();
+        for n in 1..=2 {
+            let bytes = [n];
+            let path = dir.join(format!("{n:032}-dynamic"));
+            std::fs::write(&path, bytes).unwrap();
+            index
+                .verify_and_register(
+                    NarHashKey::from_raw_nar(&bytes),
+                    daemon_core::StorePath::new(path),
+                    1,
+                    &super::NeverCancel,
+                )
+                .expect("static provision used dynamic growth capacity");
+        }
+        drop(index);
+        let reopened = open();
+        let keys = reopened.registered_nar_hashes();
+        assert_eq!(keys.len(), 3);
+        assert!(keys.contains(&fixed));
+    }
+
+    #[test]
     fn security_sec50_overlapping_provider_cannot_mutate_live_lan_supply() {
         let dir = unique_temp("sec50");
         std::fs::create_dir(&dir).unwrap();
