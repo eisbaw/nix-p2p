@@ -271,6 +271,29 @@ fn fsync_dir(dir: &Path) -> std::io::Result<()> {
     fs::File::open(target)?.sync_all()
 }
 
+// Measure only explicitly registered files, including writes from blocking
+// workers. Parallel tests use independent paths and never share counts.
+#[cfg(test)]
+static WRITE_BYTES: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn start_counting_writes(path: &Path) {
+    WRITE_BYTES.lock().unwrap().insert(path.to_owned(), 0);
+}
+
+#[cfg(test)]
+pub(crate) fn finish_counting_writes(path: &Path) -> usize {
+    WRITE_BYTES.lock().unwrap().remove(path).unwrap()
+}
+
+#[cfg(test)]
+fn count_write(path: &Path, bytes: usize) {
+    if let Some(total) = WRITE_BYTES.lock().unwrap().get_mut(path) {
+        *total += bytes;
+    }
+}
+
 /// Atomically replace `path`'s contents with `text` (write a unique sibling temp, fsync it,
 /// rename into place, then fsync the containing directory). A rename within a directory is
 /// atomic on POSIX, so a reader/crash sees either the whole old file or the whole new file,
@@ -290,6 +313,8 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
             .create_new(true)
             .open(&tmp)?;
         f.write_all(text.as_bytes())?;
+        #[cfg(test)]
+        count_write(path, text.len());
         f.sync_all()?;
         Ok(())
     })();

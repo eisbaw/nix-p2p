@@ -5708,6 +5708,25 @@ mod tests {
     }
 
     #[test]
+    fn security_sec48_provider_store_bounds_address_capacity() {
+        use libp2p::kad::store::RecordStore;
+        let mut store = ReservedStore::new(PeerId::random(), LocalLimits::default());
+        let key = kad::RecordKey::new(&[5; 32]);
+        let peer = PeerId::random();
+        let addr: Multiaddr = "/ip4/192.0.2.1/tcp/9000".parse().unwrap();
+        store
+            .add_provider(kad::ProviderRecord::new(
+                key.clone(),
+                peer,
+                vec![addr.clone(); 5000],
+            ))
+            .unwrap();
+        let saved = &store.remote_providers[&key][&peer].addresses;
+        assert!(saved.capacity() <= 8);
+        assert_eq!(saved, &[addr]);
+    }
+
+    #[test]
     fn security_sec08_expired_unqueried_providers_release_remote_capacity() {
         use libp2p::kad::store::RecordStore;
         let mut store = ReservedStore::new(PeerId::random(), LocalLimits::default());

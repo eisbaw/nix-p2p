@@ -4,7 +4,7 @@ title: SEC-36 Respect successful NAR Content-Length in testproxy streams
 status: In Progress
 assignee: []
 created_date: '2026-12-17T23:33:00Z'
-updated_date: '2026-12-18T00:16:00Z'
+updated_date: '2026-12-18T03:43:00Z'
 labels:
   - security
   - review-followup
@@ -22,10 +22,14 @@ Static review at 2a51d95. Re-confirm against current HEAD before fixing. testpro
 <!-- AC:BEGIN -->
 - [x] #1 Re-confirm SEC-36 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Return a one-byte NAR with excess data and keep the socket open. Require prompt completion at the declared length, correct cache contents and no commit on truncation.
+- [ ] #3 Re-confirm SEC-36 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #4 If confirmed, fix with a failing regression first. Exercise complete and truncated responses and close-delimited controls, preserving the byte cap and absolute deadline.
 <!-- AC:END -->
 
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at HEAD 57bf89a in GitLab pipeline 1340 before remediation. Run just cargo-test. The sec36 regression failed in job 21015.
+
+SEC-36 review at 2491e75. Respect Content-Length on buffered testproxy responses. Buffered responses still wait for EOF after a complete Content-Length on metadata, errors and passthrough. An open socket can tie up a worker and yield 502.
 <!-- SECTION:NOTES:END -->

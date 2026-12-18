@@ -77,8 +77,7 @@ const CHUNKED_NARINFO: &[u8] = b"HTTP/1.1 200 OK\r\n\
      0\r\n\
      \r\n";
 
-#[test]
-fn security_sec36_nar_finishes_at_declared_length_before_origin_eof() {
+fn check_before_origin_eof(path: &'static str, status: u16, cached_body: bool) {
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -88,7 +87,7 @@ fn security_sec36_nar_finishes_at_declared_length_before_origin_eof() {
     let addr = proxy.addr;
     let (tx, rx) = mpsc::channel();
     let client = std::thread::spawn(move || {
-        let _ = tx.send(get(addr, "/nar/test.nar"));
+        let _ = tx.send(get(addr, path));
     });
     let timeout = Duration::from_secs(5);
     let deadline = std::time::Instant::now() + timeout;
@@ -113,21 +112,49 @@ fn security_sec36_nar_finishes_at_declared_length_before_origin_eof() {
         origin.read_exact(&mut byte).unwrap();
         head.push(byte[0]);
     }
-    origin
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nXexcess")
-        .unwrap();
+    write!(
+        origin,
+        "HTTP/1.1 {status} response\r\nContent-Length: 1\r\n\r\nXexcess"
+    )
+    .unwrap();
     // A one-byte response is complete even if the origin keeps writing.
     // The test client collects every forwarded byte through downstream EOF.
     let response = rx.recv_timeout(Duration::from_secs(3));
     drop(origin);
     drop(listener);
     client.join().unwrap();
-    let cached = std::fs::read(dir.join("nar/test.nar"));
+    let cached = std::fs::read(dir.join(path.trim_start_matches('/')));
     let _ = std::fs::remove_dir_all(dir);
-    let response = response.expect("NAR fill waited for upstream EOF").unwrap();
-    assert_eq!(response.status, Some(200));
+    let response = response
+        .expect("complete body waited for upstream EOF")
+        .unwrap();
+    assert_eq!(response.status, Some(status));
     assert_eq!(response.body, b"X");
-    assert_eq!(cached.unwrap(), b"X");
+    if cached_body {
+        assert_eq!(cached.unwrap(), b"X");
+    } else {
+        assert_eq!(cached.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+}
+
+#[test]
+fn security_sec36_nar_finishes_at_declared_length_before_origin_eof() {
+    check_before_origin_eof("/nar/test.nar", 200, true);
+}
+
+#[test]
+fn security_sec36_metadata_finishes_before_origin_eof() {
+    check_before_origin_eof("/test.narinfo", 200, true);
+}
+
+#[test]
+fn security_sec36_error_finishes_before_origin_eof() {
+    check_before_origin_eof("/nar/test.nar", 404, false);
+}
+
+#[test]
+fn security_sec36_passthrough_finishes_before_origin_eof() {
+    check_before_origin_eof("/unknown", 200, false);
 }
 
 #[test]
@@ -170,9 +197,11 @@ fn security_sec32_refuses_short_error_and_passthrough_bodies() {
         raw_origin(b"HTTP/1.1 404 Not Found\r\nContent-Length: 8\r\nConnection: close\r\n\r\nmiss");
     let dir = scratch_cache("short-errors");
     let proxy = spawn_proxy(origin, dir.clone());
-    let statuses = ["/unknown", "/x.narinfo"].map(|path| get(proxy.addr, path).unwrap().status);
+    let statuses = ["/unknown", "/x.narinfo", "/nar/test.nar"]
+        .map(|path| get(proxy.addr, path).unwrap().status);
+    assert!(!dir.join("nar/test.nar").exists());
     let _ = std::fs::remove_dir_all(dir);
-    assert_eq!(statuses, [Some(502); 2]);
+    assert_eq!(statuses, [Some(502); 3]);
 }
 
 #[test]

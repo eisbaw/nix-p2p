@@ -99,6 +99,14 @@ pub struct KadPeer {
     pub connection_ty: ConnectionType,
 }
 
+#[cfg(feature = "test-injection")]
+impl KadPeer {
+    #[doc(hidden)]
+    pub fn from_wire_addresses(node_id: PeerId, addrs: Vec<Vec<u8>>) -> io::Result<Self> {
+        Self::try_from(proto::Peer { id: node_id.to_bytes(), addrs, connection: 0 })
+    }
+}
+
 // Builds a `KadPeer` from a corresponding protobuf message.
 impl TryFrom<proto::Peer> for KadPeer {
     type Error = io::Error;

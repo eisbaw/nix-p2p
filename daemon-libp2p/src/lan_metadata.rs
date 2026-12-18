@@ -206,6 +206,8 @@ struct LanAliases {
     file: PathBuf,
     limit: usize,
     state: Mutex<AliasMap>,
+    #[cfg(test)]
+    after_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl LanAliases {
@@ -301,6 +303,8 @@ impl LanAliases {
             file,
             limit,
             state: Mutex::new(AliasMap::new(next_use, paths)),
+            #[cfg(test)]
+            after_commit: Mutex::default(),
         };
         // Migration records only already-verified bindings. Later boots load the
         // alias set, not merely the index's most recently selected backing.
@@ -505,6 +509,10 @@ impl LanAliases {
             state.next_use = seq + 1;
             evicted_info
         };
+        #[cfg(test)]
+        if let Some(hook) = self.after_commit.lock().unwrap().take() {
+            hook();
+        }
         let provisions = verify_store_provisions_cancellable(index, &[key], cancellation)?;
         Ok((provisions, evicted))
     }
@@ -4846,6 +4854,84 @@ mod tests {
                 .expect("answers poisoned")
                 .ordered_hashes()
         }
+    }
+
+    async fn committed_eviction_retires_old_answer(cancel: bool) {
+        let old = "00000000000000000000000000000000-old";
+        let new = "11111111111111111111111111111111-new";
+        let fixture = StartupAdmissionFixture::start(
+            if cancel { 125 } else { 127 },
+            if cancel {
+                "cancel-eviction"
+            } else {
+                "fail-eviction"
+            },
+            1,
+            StartupAdmissionPace::DEFAULT,
+            &[
+                (old, b"old", Duration::ZERO, true),
+                (new, b"new", Duration::ZERO, true),
+            ],
+        )
+        .await;
+        let source = &fixture.metadata;
+        let admit = |name: &'static str| {
+            let source = source.clone();
+            let path = source.store_dir.join(name);
+            let info = fixture.path_info.entries[path.to_str().unwrap()].clone();
+            async move { source.admit(&name[..32], path, &info, None).await }
+        };
+        admit(old).await.expect("initial publication");
+        assert_eq!(fixture.admitted_hashes_in_order(), vec![&old[..32]]);
+        let old_key = crate::provider_content_key(&NarHashKey::from_raw_nar(b"old"));
+        let next = || source.fabric.next_announce_sequence(&old_key);
+        let before = next();
+        assert!(before > 1);
+        let (committed, wait_commit) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        *source.aliases.after_commit.lock().unwrap() = Some(Box::new(move || {
+            committed.send(()).unwrap();
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        let waiter = tokio::spawn(admit(new));
+        tokio::time::timeout(Duration::from_secs(5), wait_commit)
+            .await
+            .unwrap()
+            .unwrap();
+        let replacement = NarHashKey::from_raw_nar(b"new");
+        assert_eq!(source.aliases.keys(), HashSet::from([replacement]));
+        if cancel {
+            waiter.abort();
+            assert!(waiter.await.unwrap_err().is_cancelled());
+            resume.send(()).unwrap();
+        } else {
+            // A concurrent unregister makes the final provision check fail.
+            source.index.unregister(&replacement).unwrap();
+            resume.send(()).unwrap();
+            assert_eq!(waiter.await.unwrap(), Err("store admission failed"));
+        }
+        let retired = tokio::time::timeout(Duration::from_secs(3), async {
+            while !fixture.admitted_hashes_in_order().is_empty() || next() <= before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            retired.is_ok(),
+            "committed eviction retained answers {:?} or skipped withdrawal (sequence {before} -> {})",
+            fixture.admitted_hashes_in_order(),
+            next()
+        );
+    }
+
+    #[tokio::test]
+    async fn security_sec45_cancelled_waiter_cannot_strand_committed_eviction() {
+        committed_eviction_retires_old_answer(true).await;
+    }
+
+    #[tokio::test]
+    async fn security_sec45_postcommit_error_cannot_strand_committed_eviction() {
+        committed_eviction_retires_old_answer(false).await;
     }
 
     #[tokio::test]

@@ -555,32 +555,7 @@ fn fetch_over(
     )?;
     conn.flush()?;
 
-    // Read up to and including the header terminator, keeping any body bytes
-    // that arrived in the same read for the chained body reader.
-    let mut head = Vec::with_capacity(512);
-    let mut buf = [0u8; 4096];
-    let body_start;
-    loop {
-        let n = conn.read(&mut buf)?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "upstream closed before response headers completed",
-            ));
-        }
-        head.extend_from_slice(&buf[..n]);
-        if let Some(pos) = find_subslice(&head, b"\r\n\r\n") {
-            body_start = pos + 4;
-            break;
-        }
-        if head.len() > 64 * 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "upstream response head exceeds 64 KiB",
-            ));
-        }
-    }
-
+    let (head, body_start) = read_response_head(&mut conn)?;
     let leftover = head[body_start..].to_vec();
     let head_text = String::from_utf8_lossy(&head[..body_start]);
     let mut lines = head_text.split("\r\n");
@@ -645,6 +620,35 @@ fn fetch_over(
     })
 }
 
+fn read_response_head(conn: &mut impl Read) -> io::Result<(Vec<u8>, usize)> {
+    // Read up to and including the header terminator, keeping any body bytes
+    // that arrived in the same read for the chained body reader.
+    let mut head = Vec::with_capacity(512);
+    let mut buf = [0u8; 4096];
+    let body_start;
+    loop {
+        let n = conn.read(&mut buf)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "upstream closed before response headers completed",
+            ));
+        }
+        head.extend_from_slice(&buf[..n]);
+        if let Some(pos) = find_subslice(&head, b"\r\n\r\n") {
+            body_start = pos + 4;
+            break;
+        }
+        if head.len() > 64 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "upstream response head exceeds 64 KiB",
+            ));
+        }
+    }
+    Ok((head, body_start))
+}
+
 fn parse_status(status_line: &str) -> io::Result<u16> {
     // "HTTP/1.1 200 OK"
     status_line
@@ -681,7 +685,14 @@ fn parse_authority(base: &str) -> io::Result<(Scheme, String, u16)> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RESPONSE_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    #[cfg(test)]
+    RESPONSE_SCAN_BYTES.with(|n| n.set(n.get() + haystack.len()));
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
@@ -690,6 +701,56 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf15_fragmented_response_scans_linear_bytes() {
+        struct Fragments<'a>(&'a [u8]);
+        impl Read for Fragments<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(31);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let wire = format!("HTTP/1.1 200 OK\r\nX: {}\r\n\r\n", "x".repeat(16 * 1024));
+        RESPONSE_SCAN_BYTES.with(|n| n.set(0));
+        let (_, start) = read_response_head(&mut Fragments(wire.as_bytes())).unwrap();
+        let scanned = RESPONSE_SCAN_BYTES.with(|n| n.get());
+        assert_eq!(start, wire.len());
+        assert!(
+            (wire.len()..=wire.len() * 2).contains(&scanned),
+            "scanned {scanned} bytes for a {} byte head",
+            wire.len()
+        );
+    }
+
+    #[test]
+    fn perf15_response_limit_counts_split_terminator_but_preserves_body() {
+        for extra in [0, 1] {
+            let prefix = "HTTP/1.1 200 OK\r\nX: ";
+            let head = format!(
+                "{prefix}{}\r\n\r\n",
+                "x".repeat(65536 + extra - prefix.len() - 4)
+            );
+            for split in 1..=3 {
+                let (first, rest) = head.as_bytes().split_at(head.len() - split);
+                let last = [rest, b"body"].concat();
+                let mut stream = first.chain(last.as_slice());
+                let parsed = read_response_head(&mut stream);
+                if extra == 0 {
+                    let (received, start) = parsed.unwrap();
+                    assert_eq!(&received[..start], head.as_bytes());
+                    let mut body = received[start..].to_vec();
+                    stream.read_to_end(&mut body).unwrap();
+                    assert_eq!(body, b"body");
+                } else {
+                    assert!(
+                        matches!(parsed, Err(e) if e.kind() == io::ErrorKind::InvalidData),
+                        "accepted response head above 64 KiB with split {split}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn perf15_large_request_head_uses_chunked_reads_and_one_deadline() {

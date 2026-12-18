@@ -3,6 +3,32 @@ use libp2p_kad::store::{MemoryStore, MemoryStoreConfig, RecordStore};
 use libp2p_kad::{Behaviour, Record, RecordKey};
 
 #[test]
+fn security_sec48_normalization_bounds_empty_repeated_and_long_addresses() {
+    use libp2p::Multiaddr;
+    let peer = PeerId::random();
+    let real: Multiaddr = "/ip4/192.0.2.1/tcp/9000".parse().unwrap();
+    let mut raw = vec![vec![]; 5000];
+    raw.extend(vec![real.to_vec(); 200]);
+    let decoded = libp2p_kad::KadPeer::from_wire_addresses(peer, raw).unwrap();
+    assert_eq!(decoded.multiaddrs.len(), 1);
+    assert!(decoded.multiaddrs.capacity() <= 8);
+    assert_eq!(decoded.multiaddrs[0], real.with_p2p(peer).unwrap());
+
+    let raw = (0..64)
+        .map(|id| {
+            format!("/dns4/{id}.{}.test/tcp/9000", "a".repeat(55))
+                .parse::<Multiaddr>()
+                .unwrap()
+                .to_vec()
+        })
+        .collect();
+    let decoded = libp2p_kad::KadPeer::from_wire_addresses(peer, raw).unwrap();
+    assert!(!decoded.multiaddrs.is_empty());
+    assert!(decoded.multiaddrs.capacity() <= 8);
+    assert!(decoded.multiaddrs.iter().map(Multiaddr::len).sum::<usize>() <= 512);
+}
+
+#[test]
 fn security_sec45_queued_provider_is_not_sent_after_withdrawal() {
     let local = PeerId::random();
     let mut kad = Behaviour::new(local, MemoryStore::new(local));

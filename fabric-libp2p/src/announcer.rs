@@ -824,6 +824,47 @@ mod tests {
         ContentKey::from_bytes(*blake3::hash(&index.to_le_bytes()).as_bytes())
     }
 
+    #[tokio::test]
+    async fn perf17_warm_publication_bytes_grow_linearly() {
+        async fn renewal_bytes(n: usize) -> usize {
+            use crate::persist;
+            let dir = std::env::temp_dir().join(format!("perf17-{}", PeerId::random()));
+            let lock = Arc::new(persist::StateDirLock::acquire(&dir).unwrap());
+            let path = dir.join(crate::ANNOUNCE_SEQ_FILENAME);
+            let now = crate::unix_now();
+            let entries: Vec<_> = (0..n).map(|i| (sequence_key(i), 7, now + 600)).collect();
+            persist::save_seqs_checked(&path, &entries).unwrap();
+            let floor = Arc::new(DurableSeqFloor::from_disk(path.clone(), lock, n).unwrap());
+            persist::start_counting_writes(&path);
+            for i in 0..n {
+                floor
+                    .save_before_publish(sequence_key(i), 8, now + 900)
+                    .await
+                    .unwrap();
+                // Every return authorizes publication. A crash here must
+                // preserve all renewed and all still-pending counters.
+                let disk = persist::load_seqs_checked(&path, now, n).unwrap();
+                assert_eq!(disk.len(), n);
+                for j in 0..n {
+                    let (seq, ttl) = if j <= i { (8, 900) } else { (7, 600) };
+                    assert!(disk.contains(&(sequence_key(j), seq, now + ttl)));
+                }
+            }
+            let bytes = persist::finish_counting_writes(&path);
+            drop(floor);
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(bytes > 0, "renewal wrote no measured sequence bytes");
+            bytes
+        }
+
+        let small = renewal_bytes(16).await;
+        let large = renewal_bytes(32).await;
+        assert!(
+            large * 2 <= small * 5,
+            "durable renewal wrote {small} bytes for 16 keys and {large} bytes for 32 keys"
+        );
+    }
+
     #[test]
     fn security_sec42_startup_refuses_overfull_sidecar_and_restores_all_guards() {
         use crate::floor_store::DEFAULT_STORE_CAP as CAP;
