@@ -19,6 +19,7 @@
 // DEALINGS IN THE SOFTWARE.
 
 use std::{
+    collections::HashMap,
     fmt,
     net::SocketAddr,
     str,
@@ -153,20 +154,28 @@ pub(crate) struct MdnsResponse {
 impl MdnsResponse {
     /// Creates a new `MdnsResponse` based on the provided `Packet`.
     pub(crate) fn new(packet: &Message, from: SocketAddr) -> MdnsResponse {
-        let peers = packet
-            .answers
-            .iter()
-            .filter_map(|record| {
-                if record.name.to_string() != SERVICE_NAME_FQDN {
-                    return None;
-                }
-
-                let RData::PTR(record_value) = &record.data else {
-                    return None;
-                };
-
-                MdnsPeer::new(packet, record_value, record.ttl)
-            })
+        // A repeated PTR refers to the same TXT records. Parse those once,
+        // in first-seen order, with the longest expiry as in discovery admission.
+        let mut targets = Vec::new();
+        let mut ttls = HashMap::<&Name, u32>::new();
+        for record in &packet.answers {
+            let RData::PTR(target) = &record.data else {
+                continue;
+            };
+            if record.name.to_string() != SERVICE_NAME_FQDN {
+                continue;
+            }
+            let target: &Name = target;
+            ttls.entry(target)
+                .and_modify(|ttl| *ttl = (*ttl).max(record.ttl))
+                .or_insert_with(|| {
+                    targets.push(target);
+                    record.ttl
+                });
+        }
+        let peers = targets
+            .into_iter()
+            .filter_map(|target| MdnsPeer::new(packet, target, ttls[target]))
             .collect();
 
         MdnsResponse { peers, from }

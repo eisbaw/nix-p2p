@@ -2596,11 +2596,15 @@ impl NarinfoSource for LanNarinfoSource {
         //     cost the peer hit and made will_serve_raw miss;
         //   * an upstream non-200 (e.g. 404 for a LAN-only custom build) or error waits for the
         //     LAN answer, which is then the only possible source, up to the LAN limit.
-        let limit = budget
-            .unwrap_or(LAN_METADATA_TIMEOUT)
-            .min(LAN_METADATA_TIMEOUT);
-        let started = std::time::Instant::now();
-        let (candidates, skipped) = self.candidates(hash).await;
+        let started = tokio::time::Instant::now();
+        let remaining = || budget.map(|grant| grant.saturating_sub(started.elapsed()));
+        let (candidates, skipped) = match budget {
+            None => self.candidates(hash).await,
+            Some(Duration::ZERO) => return Err(metadata_deadline_expired()),
+            Some(grant) => tokio::time::timeout(grant, self.candidates(hash))
+                .await
+                .map_err(|_| metadata_deadline_expired())?,
+        };
         let candidates_ms = started.elapsed().as_millis() as u64;
         let holders = candidates.len();
         // A certified holder may be temporarily backed off. A page of
@@ -2639,6 +2643,10 @@ impl NarinfoSource for LanNarinfoSource {
             let asked = skipped.clone();
             let validate = move |bytes: &[u8]| self.validate(bytes, hash);
             let verdict = move |bytes: &[u8]| self.verdict(&asked, bytes);
+            let limit = lan_limit(remaining());
+            if limit.is_zero() {
+                return Err(metadata_deadline_expired());
+            }
             return delegate_absent_probe(limit, self.ask_peers(hash, skipped), validate, verdict)
                 .await;
         }
@@ -2668,6 +2676,10 @@ impl NarinfoSource for LanNarinfoSource {
         let holders_asked = candidates.clone();
         let me = self.clone();
         let wanted = hash.clone();
+        let limit = lan_limit(remaining());
+        if limit.is_zero() {
+            return Err(metadata_deadline_expired());
+        }
         let task = spawn_lan_lookup(limit, async move { me.lookup(&wanted, candidates).await });
         // Dropping this future drops the JoinHandle, which detaches (does not abort) the task.
         // Saturation is a LAN miss. The ordinary known-custom branch still
@@ -2682,10 +2694,11 @@ impl NarinfoSource for LanNarinfoSource {
         // already-warm upstream pool (1 RTT, ~46 ms), while the detached `task` still
         // finishes admitting the path on the peer.
         if fast_local_lan {
-            let answer = fast_lan_public_delegate(FAST_LAN_PUBLIC_WINDOW, lan, |bytes| {
-                self.verdict(&holders_asked, bytes)
-            })
-            .await;
+            let answer =
+                fast_lan_public_delegate(FAST_LAN_PUBLIC_WINDOW.min(limit), lan, |bytes| {
+                    self.verdict(&holders_asked, bytes)
+                })
+                .await;
             tracing::debug!(
                 target: "narinfo_race",
                 hash = hash.as_str(),
@@ -2709,9 +2722,16 @@ impl NarinfoSource for LanNarinfoSource {
         };
         let mut answer = narinfo_race(
             known_custom,
-            limit,
+            remaining(),
             lan,
-            self.upstream.fetch_within(hash, budget),
+            // Take the remaining grant at first poll, after the LAN head start.
+            async {
+                let grant = remaining();
+                if grant == Some(Duration::ZERO) {
+                    return Err(metadata_deadline_expired());
+                }
+                self.upstream.fetch_within(hash, grant).await
+            },
             head_start,
             prefer_lan,
         )
@@ -2725,17 +2745,22 @@ impl NarinfoSource for LanNarinfoSource {
             .filter(|peer| !self.handle.peer_not_answering(peer))
             .cloned()
             .collect::<Vec<_>>();
-        if !still_askable.is_empty() && !matches!(&answer, Ok(r) if r.status == 200) {
+        let retry_limit = lan_limit(remaining());
+        if !retry_limit.is_zero()
+            && !still_askable.is_empty()
+            && !matches!(&answer, Ok(r) if r.status == 200)
+        {
             // Judged over the peers THIS retry asks: they are the holders now (the holdings
             // just lag), and the candidates were ruled out by the race itself.
             let holders = still_askable.clone();
-            answer =
-                lagged_holdings_retry(limit, self.ask_peers(hash, still_askable), move |bytes| {
-                    self.verdict(&holders, bytes)
-                })
-                .await
-                .map(Ok)
-                .unwrap_or(answer);
+            answer = lagged_holdings_retry(
+                retry_limit,
+                self.ask_peers(hash, still_askable),
+                move |bytes| self.verdict(&holders, bytes),
+            )
+            .await
+            .map(Ok)
+            .unwrap_or(answer);
         }
         // Every race outcome, under its own target so measurement runs can enable just
         // this line: RUST_LOG=info,narinfo_race=debug.
@@ -2886,13 +2911,23 @@ async fn fast_lan_public_delegate(
     }
 }
 
+fn metadata_deadline_expired() -> SourceError {
+    SourceError::Upstream("narinfo deadline expired".into())
+}
+
+fn lan_limit(remaining: Option<Duration>) -> Duration {
+    remaining
+        .unwrap_or(LAN_METADATA_TIMEOUT)
+        .min(LAN_METADATA_TIMEOUT)
+}
+
 /// The narinfo race dispatch: a path KNOWN CUSTOM from holdings takes the LAN-only
 /// branch ([`lan_only_lookup`]) - the `upstream` future is dropped unpolled, so no
 /// upstream request is made - and every other path races as before. Over
 /// plain futures so the privacy rule is testable without a swarm.
 async fn narinfo_race(
     known_custom: bool,
-    limit: Duration,
+    budget: Option<Duration>,
     lan: impl std::future::Future<Output = Option<Vec<u8>>>,
     upstream: impl std::future::Future<Output = Result<UpstreamResponse, SourceError>>,
     head_start: Duration,
@@ -2900,9 +2935,17 @@ async fn narinfo_race(
 ) -> Result<UpstreamResponse, SourceError> {
     if known_custom {
         drop(upstream);
-        lan_only_lookup(limit, lan, verdict).await
+        lan_only_lookup(lan_limit(budget), lan, verdict).await
     } else {
-        race_lan_upstream(lan, upstream, head_start, verdict).await
+        let race = race_lan_upstream(lan, upstream, head_start, verdict);
+        match budget {
+            // The LAN timeout only limits the LAN lookup at chain entry.
+            None => race.await,
+            Some(Duration::ZERO) => Err(metadata_deadline_expired()),
+            Some(grant) => tokio::time::timeout(grant, race)
+                .await
+                .map_err(|_| metadata_deadline_expired())?,
+        }
     }
 }
 
@@ -3718,10 +3761,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn perf41_chain_entry_does_not_apply_the_lan_timeout_to_upstream() {
+        let answer = narinfo_race(
+            false,
+            None,
+            async { None },
+            async {
+                tokio::time::sleep(LAN_METADATA_TIMEOUT + Duration::from_secs(1)).await;
+                upstream_status(200)
+            },
+            Duration::ZERO,
+            |_| LanVerdict::Use,
+        )
+        .await;
+        assert_eq!(answer.unwrap().status, 200);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn perf41_expired_narinfo_grant_does_not_open_an_upstream_request() {
         let answer = narinfo_race(
             false,
-            Duration::ZERO,
+            Some(Duration::ZERO),
             async { None },
             async { panic!("expired race opened the upstream") },
             Duration::ZERO,
@@ -3738,7 +3798,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let answer = narinfo_race(
             false,
-            grant,
+            Some(grant),
             async {
                 tokio::time::sleep(grant).await;
                 None
@@ -3799,7 +3859,7 @@ mod tests {
         };
         let answer = narinfo_race(
             true,
-            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
             lan,
             upstream,
             LAN_HEAD_START,
@@ -3823,7 +3883,7 @@ mod tests {
         };
         let answer = narinfo_race(
             true,
-            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
             async { Some(b"lan".to_vec()) },
             upstream,
             LAN_HEAD_START,
@@ -3846,7 +3906,7 @@ mod tests {
             Duration::from_secs(30),
             narinfo_race(
                 true,
-                Duration::from_millis(250),
+                Some(Duration::from_millis(250)),
                 std::future::pending(),
                 async { unreachable!("the upstream is never polled on a known-custom path") },
                 LAN_HEAD_START,
@@ -3872,7 +3932,7 @@ mod tests {
     async fn a_custom_holder_slower_than_the_deadline_is_refused() {
         let answer = narinfo_race(
             true,
-            Duration::from_millis(250),
+            Some(Duration::from_millis(250)),
             async {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 Some(b"lan".to_vec())
@@ -5203,7 +5263,7 @@ mod tests {
         let requested = StoreHash::new(hash);
         let race = narinfo_race(
             consumer.known_custom_store(hash),
-            Duration::from_secs(1),
+            Some(Duration::from_secs(1)),
             std::future::pending(),
             NarinfoSource::fetch(&origin, &requested),
             LAN_HEAD_START,
@@ -5290,7 +5350,7 @@ mod tests {
         };
         let response = narinfo_race(
             consumer.known_custom_store(hash),
-            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
             lan,
             origin,
             LAN_HEAD_START,

@@ -1396,12 +1396,29 @@ impl NarinfoSource for NarinfoDiskCache {
         store_hash: &StoreHash,
         budget: Option<std::time::Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
-        // 1. Disk hit (fresh, valid): serve verbatim, upstream untouched. A HIT
-        // issues NO upstream request, so the chain budget does not apply here.
+        // A downstream caller waits for cache IO and metadata buffering too.
+        // Bound its wait even if a blocking read or body cannot be interrupted.
+        let lookup = self.lookup(store_hash, budget);
+        match budget {
+            None => lookup.await,
+            Some(grant) => tokio::time::timeout(grant, lookup)
+                .await
+                .map_err(|_| SourceError::Upstream("narinfo cache deadline expired".into()))?,
+        }
+    }
+}
+
+impl NarinfoDiskCache {
+    async fn lookup(
+        &self,
+        store_hash: &StoreHash,
+        budget: Option<Duration>,
+    ) -> Result<UpstreamResponse, SourceError> {
+        // 1. Disk hit (fresh, valid): serve verbatim, upstream untouched.
         // The read + frame-decode + TTL check is blocking `std::fs`, so it runs
         // OFF the Tokio worker on a `spawn_blocking` thread (TASK-28) - the worker
         // stays free to poll other connections while a slow disk answers.
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let pending = self
             .shared
             .pending
@@ -1432,6 +1449,12 @@ impl NarinfoSource for NarinfoDiskCache {
         // than starting a fresh per-hop timeout behind the cache.
         let read_ms = started.elapsed().as_millis() as u64;
         let miss = Miss::start(&self.shared, store_hash.as_str());
+        let budget = budget.map(|grant| grant.saturating_sub(started.elapsed()));
+        if budget == Some(Duration::ZERO) {
+            return Err(SourceError::Upstream(
+                "narinfo cache deadline expired".into(),
+            ));
+        }
         let resp = self.inner.fetch_within(store_hash, budget).await?;
         let status = resp.status;
         let delegated = resp.headers.contains_key(DELEGATED_404);
@@ -2691,7 +2714,12 @@ NarSize: 40";
                     () = std::future::ready(()) => {}
                 }
                 tokio::time::advance(queued).await;
+                // Drain the single-worker queue before yielding back to the
+                // timer driver so paused time cannot advance to the deadline.
+                let (done, drained) = std::sync::mpsc::channel();
+                tokio::task::spawn_blocking(move || done.send(()).unwrap());
                 release.send(()).unwrap();
+                drained.recv_timeout(Duration::from_secs(5)).unwrap();
                 owner.await.unwrap();
                 assert!(fetch.await.is_err());
             }

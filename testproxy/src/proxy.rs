@@ -72,7 +72,7 @@ pub struct State {
     /// completion record. Admin observation never contributes to this count.
     in_flight: AtomicU64,
     /// Per-cold-path single-flight coordinator: collapses N concurrent misses
-    /// for the SAME NAR path into ONE upstream fetch (task-23). Distinct from
+    /// for the SAME path into ONE upstream fetch (task-23). Distinct from
     /// `in_flight` above, which is a request COUNTER, not a coalescer.
     single_flight: Arc<SingleFlight>,
     /// Mode 9 bookkeeping, reset whenever the faults are replaced.
@@ -195,7 +195,7 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-/// Per-cold-path single-flight coordinator for NAR misses (task-23).
+/// Per-cold-path single-flight coordinator for NAR and metadata misses (task-23).
 ///
 /// The FIRST concurrent miss for a given resolved disk path becomes the LEADER
 /// and performs the one upstream fetch; every other concurrent miss for the
@@ -214,7 +214,7 @@ impl Drop for InFlightGuard<'_> {
 /// truncate/corrupt/throttle fault, and the cache still receives only
 /// upstream-correct bytes from the single leader (AC#3 integrity unchanged).
 ///
-/// Known limit (blast radius): same-path waiters block on the SINGLE leader's
+/// Known NAR limit (blast radius): same-path waiters block on the SINGLE leader's
 /// liveness with no independent deadline, so a slow leader stalls its whole
 /// same-path herd for as long as it runs. It is bounded, not unbounded - the
 /// leader's upstream read is capped by the 60 s idle timeout in
@@ -234,6 +234,9 @@ struct SingleFlight {
 /// once, when the leader's [`LeaseGuard`] is dropped (after commit OR failure).
 struct Flight {
     done: Mutex<bool>,
+    // Bounded metadata replies are shared even on failure. Only overlapping
+    // callers see errors; the next independent miss retries immediately.
+    metadata: std::sync::OnceLock<Arc<MetadataReply>>,
     ready: Condvar,
 }
 
@@ -243,10 +246,11 @@ enum Lease {
     /// wakes every waiter (and clears the map entry) when dropped, so it MUST be
     /// held until AFTER the cache commit.
     Lead(LeaseGuard),
-    /// Another request led and has now finished; the caller re-checks the cache
+    /// Another request led and has now finished. Metadata callers share its
+    /// buffered response. NAR callers re-check the cache
     /// (a committed leader makes it a hit; a failed leader leaves it a miss to
     /// retry as a fresh leader).
-    Waited,
+    Waited(Arc<Flight>),
 }
 
 /// Held by the leader across the whole fetch + commit. Dropping it removes the
@@ -271,10 +275,12 @@ impl SingleFlight {
             while !*done {
                 done = flight.ready.wait(done).unwrap();
             }
-            Lease::Waited
+            drop(done);
+            Lease::Waited(flight)
         } else {
             let flight = Arc::new(Flight {
                 done: Mutex::new(false),
+                metadata: std::sync::OnceLock::new(),
                 ready: Condvar::new(),
             });
             map.insert(path.to_path_buf(), Arc::clone(&flight));
@@ -464,6 +470,62 @@ fn read_metadata_body(body: &mut dyn Read, declared_len: Option<u64>) -> std::io
     Ok(bytes)
 }
 
+enum MetadataReply {
+    Body(Vec<u8>),
+    Forward(u16, Vec<u8>),
+    Error(u16, &'static [u8]),
+}
+
+fn fetch_metadata(state: &State, path: &str, disk: &Path) -> MetadataReply {
+    let mut resp = match http::upstream_get(&state.config.upstream, path) {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("testproxy: upstream fetch failed for {path}: {err}");
+            return MetadataReply::Error(502, b"upstream error\n");
+        }
+    };
+    let declared_len = resp.content_length();
+    let bytes = match read_metadata_body(&mut resp.body, declared_len) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("testproxy: upstream metadata rejected for {path}: {err}");
+            return MetadataReply::Error(502, b"upstream read error\n");
+        }
+    };
+    if resp.status != 200 {
+        return MetadataReply::Forward(resp.status, bytes);
+    }
+    if let Err(err) = state.cache.store_small(disk, &bytes) {
+        eprintln!("testproxy: cache write failed for {path}: {err}");
+        return MetadataReply::Error(500, b"cache write error\n");
+    }
+    MetadataReply::Body(bytes)
+}
+
+/// Release the lease before applying faults or writing to any downstream.
+fn metadata_reply(state: &State, path: &str, disk: &Path) -> (Arc<MetadataReply>, bool) {
+    if let Some(bytes) = state.cache.read_small(disk) {
+        return (Arc::new(MetadataReply::Body(bytes)), false);
+    }
+    match state.single_flight.lease(disk) {
+        Lease::Lead(guard) => {
+            // A previous leader may have committed between miss and lease.
+            let (reply, upstream) = match state.cache.read_small(disk) {
+                Some(bytes) => (MetadataReply::Body(bytes), false),
+                None => (fetch_metadata(state, path, disk), true),
+            };
+            let reply = guard.flight.metadata.get_or_init(|| Arc::new(reply));
+            (Arc::clone(reply), upstream)
+        }
+        Lease::Waited(flight) => {
+            let reply = flight.metadata.get().cloned().unwrap_or_else(|| {
+                Arc::new(MetadataReply::Error(502, b"metadata fetch abandoned\n"))
+            });
+            (reply, false)
+        }
+    }
+}
+
 /// Serve small metadata (cache-info / narinfo): buffered, cached, gap-tracked.
 /// The cache-info body is passed through verbatim - Priority/WantMassQuery are
 /// never rewritten (substituter-ordering scenarios depend on them).
@@ -482,75 +544,38 @@ fn serve_metadata(
         }
     };
 
-    let (body, upstream) = if let Some(bytes) = state.cache.read_small(&disk) {
-        (bytes, false)
-    } else {
-        match http::upstream_get(&state.config.upstream, request.path()) {
-            Ok(mut resp) if resp.status == 200 => {
-                let declared_len = resp.content_length();
-                let bytes = match read_metadata_body(&mut resp.body, declared_len) {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        eprintln!(
-                            "testproxy: upstream metadata rejected for {}: {err}",
-                            request.path()
-                        );
-                        let _ = http::write_response(
-                            stream,
-                            502,
-                            "text/plain",
-                            b"upstream read error\n",
-                        );
-                        return Outcome::served(502, 0, true);
-                    }
-                };
-                if let Err(err) = state.cache.store_small(&disk, &bytes) {
-                    let _ = http::write_response(stream, 500, "text/plain", b"cache write error\n");
-                    eprintln!(
-                        "testproxy: cache write failed for {}: {err}",
-                        request.path()
-                    );
-                    return Outcome::served(500, 0, true);
-                }
-                (bytes, true)
-            }
-            Ok(resp) => {
-                // Forward a non-200 (e.g. a 404 for an absent path) faithfully.
-                return forward_status(stream, request, resp);
-            }
-            Err(err) => {
-                eprintln!(
-                    "testproxy: upstream fetch failed for {}: {err}",
-                    request.path()
-                );
-                let _ = http::write_response(stream, 502, "text/plain", b"upstream error\n");
-                return Outcome::served(502, 0, true);
-            }
+    let (reply, upstream) = metadata_reply(state, request.path(), &disk);
+    let body = match reply.as_ref() {
+        MetadataReply::Body(bytes) => bytes.as_slice(),
+        MetadataReply::Forward(status, bytes) => {
+            let sent = write_body(stream, request, *status, "application/octet-stream", bytes);
+            return Outcome::served(*status, sent, upstream);
+        }
+        MetadataReply::Error(status, bytes) => {
+            write_body(stream, request, *status, "text/plain", bytes);
+            return Outcome::served(*status, 0, upstream);
         }
     };
 
     // Gap oracle: remember when this narinfo (which points at a nar) was served.
     if kind == Kind::Narinfo
-        && let Some(nar_url) = nar_url_from_narinfo(&body)
+        && let Some(nar_url) = nar_url_from_narinfo(body)
     {
         state.gaps.lock().unwrap().record(nar_url);
     }
 
     // Mode 6: wrong/stale narinfo (client-facing only; the cache keeps the
     // correct bytes so a later fault-off request still hits a clean entry).
-    let (client_body, fault) = if kind == Kind::Narinfo && faults.wrong_narinfo {
-        (
-            fault::wrong_narinfo(&body),
-            Some("wrong-narinfo".to_string()),
-        )
-    } else {
-        (body, None)
-    };
-
-    let content_type = content_type_for(kind);
-    let bytes_sent = write_body(stream, request, 200, content_type, &client_body);
+    let wrong = (kind == Kind::Narinfo && faults.wrong_narinfo).then(|| fault::wrong_narinfo(body));
+    let bytes_sent = write_body(
+        stream,
+        request,
+        200,
+        content_type_for(kind),
+        wrong.as_deref().unwrap_or(body),
+    );
     let mut outcome = Outcome::served(200, bytes_sent, upstream);
-    outcome.fault = fault;
+    outcome.fault = wrong.map(|_| "wrong-narinfo".to_string());
     outcome
 }
 
@@ -604,7 +629,7 @@ fn serve_nar(
             // tries to lead the retry itself (bounded: each request leads at
             // most once, so a persistently-failing upstream costs at most N
             // sequential attempts, never an unbounded storm).
-            Lease::Waited => continue,
+            Lease::Waited(_) => continue,
             Lease::Lead(guard) => {
                 // Double-check under leadership: a prior leader may have
                 // committed between our miss above and acquiring this lease.

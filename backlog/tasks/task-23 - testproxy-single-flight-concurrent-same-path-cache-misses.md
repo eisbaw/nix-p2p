@@ -1,11 +1,11 @@
 ---
 id: TASK-23
 title: 'testproxy: single-flight concurrent same-path cache misses'
-status: To Do
+status: In Progress
 assignee:
   - '@claude'
 created_date: 2026-08-08 07:31
-updated_date: '2026-12-18T10:07:00Z'
+updated_date: '2026-12-18T10:08:00Z'
 labels:
   - testproxy
   - follow-up
@@ -23,7 +23,7 @@ task-2's cache is integrity-safe under concurrency (atomic tmp+rename; every rea
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [x] #1 concurrent misses for one cold path cause exactly one upstream fetch
-- [ ] #2 Re-confirm PERF-43 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #2 Re-confirm PERF-43 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #3 If confirmed, fix with a failing regression first. Gate a successful metadata origin, count one upstream request, verify failure cleanup, per-client faults and independent paths.
 <!-- AC:END -->
 
@@ -39,4 +39,6 @@ TASK-23 implemented: per-path single-flight coalescer in testproxy/src/proxy.rs 
 DONE (LIGHT scoped gate). Commit bbd5083. Per-path single-flight coalescer: exactly ONE upstream fetch for N concurrent same-path misses (leader/waiter + Condvar + RAII lease, keyed by disk path); egress/fault-injection untouched; failed-leader retry bounded. 5 mutation-proven bites incl fault-reaches-every-coalesced-waiter (uncatchable by the single-request test) + failure-path. mped concurrency-reviewed (no deadlock/lost-wakeup/livelock). Scoped gate (testproxy only).
 
 PERF-43 review at 886d6b8. Coalesce identical cold metadata misses in testproxy. Only cold NAR requests currently share work. Concurrent identical metadata requests each fetch and write a separate copy.
+
+Reconfirmed at HEAD 8f07c18 before fixing. The metadata miss path calls upstream_get without a single-flight lease. The gated test overlaps eight cold requests each for two distinct metadata paths.
 <!-- SECTION:NOTES:END -->
