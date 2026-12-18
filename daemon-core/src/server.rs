@@ -1160,6 +1160,124 @@ fn text_status(status: StatusCode, message: &str) -> Response<NarBody> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn security_sec19_private_raw_url_survives_loss_of_both_correlations() {
+        use crate::public_allowlist::tests::{LIB_NARINFO, lib_hash};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Default)]
+        struct Origin(AtomicUsize);
+        #[async_trait::async_trait]
+        impl NarSource for Origin {
+            async fn resolve(
+                &self,
+                _: &NarKey,
+                _: Option<SignedNarSize>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(SourceError::Unreachable("origin contacted".into()))
+            }
+        }
+
+        async fn get(app: Arc<App>, path: &str) -> String {
+            let (mut client, stream) = tokio::io::duplex(8192);
+            let service = service_fn(move |req| {
+                let app = app.clone();
+                async move { Ok::<_, Infallible>(handle(req, app, false).await) }
+            });
+            let server = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+            let request = async {
+                client
+                    .write_all(
+                        format!("GET /{path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).await.unwrap();
+                response
+            };
+            let (served, response) = tokio::join!(server, request);
+            served.unwrap();
+            response
+        }
+
+        // The client keeps the actual URL returned by a LAN-only narinfo.
+        // The next daemon has neither the previous catalog nor a disk cache.
+        let public = Arc::new(crate::public_allowlist::PublicNarAllowlist::disabled());
+        let catalog = NarCatalog::new();
+        let response = respond_narinfo(
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: HeaderMap::new(),
+                body: full(Bytes::from_static(LIB_NARINFO)),
+                source: None,
+            }),
+            &lib_hash(),
+            NarinfoRouting {
+                catalog: &catalog,
+                raw_serve: &rewrite::NoRawServe,
+                classifier: Some(Arc::new(|_| true)),
+            },
+            &public,
+            Some("http://up.example"),
+            false,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let url = std::str::from_utf8(&body)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("URL: "))
+            .unwrap();
+        assert!(url.starts_with("nar/"));
+        let upstream = Arc::new(crate::upstream::UpstreamHttp::new("http://127.0.0.1:1").unwrap());
+        let origin = Arc::new(Origin::default());
+        for redirect in [true, false] {
+            let nar: Arc<dyn NarSource> = if redirect {
+                Arc::new(crate::nar_redirect::UpstreamNarRedirect::new(
+                    "http://up.example",
+                    origin.clone(),
+                ))
+            } else {
+                origin.clone()
+            };
+            let cold = Arc::new(App {
+                narinfo: upstream.clone(),
+                nar,
+                passthrough: upstream.clone(),
+                cache_info: CacheInfo::default(),
+                catalog: Arc::new(NarCatalog::new()),
+                upstream_label: "unused".into(),
+                nar_url_base: None,
+                correlation: Arc::new(crate::NullCorrelation),
+                raw_serve: Arc::new(rewrite::NoRawServe),
+                public_allowlist: public.clone(),
+                post_fetch_announce: None,
+            });
+            if redirect {
+                let control = get(cold.clone(), "nar/public.nar.xz").await;
+                assert!(control.starts_with("HTTP/1.1 302"));
+                assert!(control.contains("http://up.example/nar/public.nar.xz"));
+            }
+            let response = get(cold, url).await;
+            assert_eq!(origin.0.load(Ordering::SeqCst), 0);
+            assert!(
+                !response.to_ascii_lowercase().contains("location:"),
+                "{response}"
+            );
+            assert!(
+                ["404", "502", "503"]
+                    .iter()
+                    .any(|status| response.starts_with(&format!("HTTP/1.1 {status}"))),
+                "{response}"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn security_sec21_stalled_response_releases_http_slot() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -844,6 +844,70 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn perf16_lan_sequence_capacity_matches_large_path_budget() {
+        let dir = std::env::temp_dir().join(format!("large-lan-{}", PeerId::random()));
+        std::fs::create_dir(&dir).unwrap();
+        crate::init_empty_floor_sidecars(&dir).unwrap();
+        crate::write_state_initialized_marker(&dir).unwrap();
+        let until = crate::unix_now() + 600;
+        let entries: Vec<_> = (0..4097).map(|i| (sequence_key(i), 7, until)).collect();
+        crate::persist::save_seqs_checked(&dir.join(crate::ANNOUNCE_SEQ_FILENAME), &entries)
+            .unwrap();
+        let config = crate::NodeConfig::new([83; 32]).with_lan_confinement(true);
+        let result = crate::Libp2pFabric::start_durable(config, dir.clone());
+        std::fs::remove_dir_all(dir).unwrap();
+        let fabric = result.expect("large LAN budget must survive restart");
+        for (key, _, _) in entries {
+            assert_eq!(fabric.next_announce_sequence(&key), 8);
+        }
+    }
+
+    #[tokio::test]
+    async fn security_sec45_withdrawal_quorum_failure_stops_local_advertising() {
+        use crate::swarm::{Node, NodeConfig};
+        let node = Node::start(NodeConfig::new([7; 32]).with_kad_server(true)).unwrap();
+        let announcer = Libp2pAvailabilityAnnouncer::new(
+            node.handle.clone(),
+            Arc::new(ExposureLedger::new()),
+            node.node_id,
+            node.peer_id,
+            signer(7),
+            Arc::new(peer_fabric::AdmitAllPublication),
+        );
+        let k = key(3);
+        let index = provider_index_key(&k);
+        announcer
+            .floor
+            .advance(&k, 2, crate::unix_now() + 600)
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            // No other peers exist. Local start_providing registers even
+            // when the network cannot replicate the advertisement.
+            let _ = node.handle.start_providing(index.clone()).await;
+            let local = || async {
+                node.handle
+                    .get_providers(index.clone(), 1)
+                    .await
+                    .unwrap()
+                    .providers
+                    .contains(&node.peer_id)
+            };
+            assert!(local().await);
+            let result = announcer.withdraw(&k).await;
+            assert!(matches!(result, Err(AnnounceError::Unreachable(_))));
+            assert_eq!(announcer.floor.next_sequence(&k), 4);
+            assert!(
+                !local().await,
+                "failed tombstone quorum left a permanent local advertisement"
+            );
+            let _ = node.handle.start_providing(index.clone()).await;
+            assert!(local().await, "later re-admission must survive");
+        })
+        .await
+        .expect("bounded isolated withdrawal");
+    }
+
     #[test]
     fn security_sec42_live_sequence_overflow_preserves_every_guard() {
         use crate::floor_store::DEFAULT_STORE_CAP as CAP;

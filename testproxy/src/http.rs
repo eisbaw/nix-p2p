@@ -73,6 +73,19 @@ impl Request {
 /// per connection) but it keeps the parser honest and self-contained. Returns
 /// `Ok(None)` on a cleanly closed / empty connection.
 pub fn parse_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
+    let result = read_request(|buf, timeout| {
+        stream.set_read_timeout(Some(timeout))?;
+        stream.read(buf)
+    })?;
+    if result.is_some() {
+        stream.set_read_timeout(None)?;
+    }
+    Ok(result)
+}
+
+fn read_request(
+    mut read: impl FnMut(&mut [u8], Duration) -> io::Result<usize>,
+) -> io::Result<Option<Request>> {
     let mut raw = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -81,8 +94,7 @@ pub fn parse_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        stream.set_read_timeout(Some(remaining))?;
-        match stream.read(&mut byte)? {
+        match read(&mut byte, remaining)? {
             0 => {
                 if raw.is_empty() {
                     return Ok(None);
@@ -95,7 +107,6 @@ pub fn parse_request(stream: &mut TcpStream) -> io::Result<Option<Request>> {
             _ => {
                 raw.push(byte[0]);
                 if raw.ends_with(b"\r\n\r\n") {
-                    stream.set_read_timeout(None)?;
                     break;
                 }
                 // A request head this large is not our client; fail fast rather
@@ -675,6 +686,59 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf15_large_request_head_uses_chunked_reads_and_one_deadline() {
+        let wire = format!(
+            "GET /one HTTP/1.1\r\nX: {}\r\n\r\nignored",
+            "x".repeat(60 * 1024)
+        );
+        let mut input = wire.as_bytes();
+        let mut previous = Duration::from_secs(30);
+        let mut calls = 0;
+        let request = read_request(|buf, remaining| {
+            assert!(remaining <= previous);
+            previous = remaining;
+            calls += 1;
+            input.read(buf)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(request.path(), "/one");
+        assert_eq!(request.headers[0].1.len(), 60 * 1024);
+        assert!(
+            calls <= 32,
+            "{calls} reads and timeout changes for a ready 60 KiB head"
+        );
+    }
+
+    #[test]
+    fn perf15_limit_counts_terminator_but_never_trailing_bytes() {
+        for extra in [0, 1] {
+            let prefix = "GET /one HTTP/1.1\r\nX: ";
+            let head = format!(
+                "{prefix}{}\r\n\r\n",
+                "x".repeat(65536 + extra - prefix.len() - 4)
+            );
+            for split in 1..=3 {
+                let (mut first, rest) = head.as_bytes().split_at(head.len() - split);
+                let last = [rest, b"body"].concat();
+                let mut second = last.as_slice();
+                let parsed = read_request(|buf, _| {
+                    if first.is_empty() {
+                        second.read(buf)
+                    } else {
+                        first.read(buf)
+                    }
+                });
+                if extra == 0 {
+                    assert_eq!(parsed.unwrap().unwrap().path(), "/one");
+                } else {
+                    assert_eq!(parsed.unwrap_err().kind(), io::ErrorKind::InvalidData);
+                }
+            }
+        }
+    }
 
     #[test]
     fn security_sec32_stalled_body_deadline_is_an_error_even_for_close_delimited_reads() {

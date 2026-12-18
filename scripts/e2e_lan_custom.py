@@ -73,7 +73,9 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             detail = "\n".join(f"{role}: {logs(role)}" for role in sorted(pending))
             raise RuntimeError(f"mDNS discovery did not become ready: {detail}")
 
-    def start(role, key, share=True, record_ttl=12, trace_publication=False):
+    def start(
+        role, key, share=True, record_ttl=12, trace_publication=False, no_cache=False
+    ):
         argv = [
             "/bin/daemon-libp2p",
             "--diagnostics",  # Match the exact NAR and source in this isolated fixture.
@@ -91,6 +93,8 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             "--libp2p-record-ttl-secs",
             str(record_ttl),
         ]
+        if no_cache:
+            argv.append("--no-narinfo-cache")
         if private_bootstrap:
             argv += [
                 "--libp2p-no-mdns",
@@ -710,6 +714,14 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             ),
             "custom LAN: private raw requests fail without contacting origin after disconnect and restart",
             repr((disconnected, restarted)),
+        )
+        stop_daemon("untrusted")
+        start("untrusted", key, no_cache=True)
+        cold_status, cold_leak = probe_private_url()
+        expect(
+            cold_status in {"404", "502", "503"} and not cold_leak,
+            "custom LAN: client-retained private NAR URL stays private without either cache",
+            repr((cold_status, cold_leak)),
         )
         expect(
             execute("consumer", "cat", output).stdout == expected_content,

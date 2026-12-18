@@ -901,7 +901,7 @@ fn now_unix_ms() -> u128 {
 
 // ---- admin surface (control + observability for the e2e harness, task-5) ----
 
-fn admin(state: &Arc<State>, request: &Request, stream: &mut TcpStream) {
+fn admin(state: &Arc<State>, request: &Request, stream: &mut impl Write) {
     let path = request.path();
     match (request.method.as_str(), path) {
         ("GET", "/__testproxy/stats") => {
@@ -1047,6 +1047,147 @@ fn truthy(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_sec33_one_log_export_until_write_finishes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        struct BlockedWriter(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Write for BlockedWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let cache_dir = std::env::temp_dir().join(format!(
+            "proxy-export-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir(&cache_dir).unwrap();
+        let state = State::new(Config {
+            cache_dir: cache_dir.clone(),
+            ..Config::default()
+        })
+        .unwrap();
+        let request = |target: &str| Request {
+            method: "GET".into(),
+            target: target.into(),
+            headers: vec![],
+        };
+        let get = |target: &str| {
+            let mut response = Vec::new();
+            admin(&state, &request(target), &mut response);
+            response
+        };
+        // Block exactly after serialization, regardless of TCP buffer sizes.
+        let (entered, waiting) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let export = state.clone();
+        let worker = std::thread::spawn(move || {
+            admin(
+                &export,
+                &request("/__testproxy/log"),
+                &mut BlockedWriter(entered, stalled),
+            );
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let overlap = get("/__testproxy/log");
+        let stats = get("/__testproxy/stats");
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        let retry = get("/__testproxy/log");
+        std::fs::remove_dir_all(cache_dir).unwrap();
+        assert!(stats.starts_with(b"HTTP/1.1 200"));
+        assert!(retry.starts_with(b"HTTP/1.1 200"));
+        assert!(
+            overlap.starts_with(b"HTTP/1.1 503"),
+            "second complete log serialized while first stalled"
+        );
+    }
+
+    #[test]
+    fn security_sec46_held_leader_and_followers_leave_control_capacity() {
+        use std::time::Duration;
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let origin = crate::server::spawn(addr, |_, mut stream| {
+            http::write_response(&mut stream, 200, "application/octet-stream", b"nar data")
+                .unwrap();
+        })
+        .unwrap();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "proxy-clear-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir(&cache_dir).unwrap();
+        let state = State::new(Config {
+            cache_dir: cache_dir.clone(),
+            upstream: format!("http://{}", origin.addr),
+            ..Config::default()
+        })
+        .unwrap();
+        state.set_faults(FaultConfig {
+            hold_nar_at_bytes: Some(1),
+            ..FaultConfig::default()
+        });
+        let proxy = state.clone();
+        const LIMIT: usize = 4;
+        let server = crate::server::spawn_limited(addr, LIMIT, move |req, stream| {
+            handle(&proxy, req, stream)
+        })
+        .unwrap();
+        let wait_until = |f: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if f() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+        let mut clients = Vec::new();
+        for n in 1..=LIMIT {
+            let mut client = TcpStream::connect(server.addr).unwrap();
+            client
+                .write_all(b"GET /nar/x.nar HTTP/1.1\r\n\r\n")
+                .unwrap();
+            client.set_nonblocking(true).unwrap();
+            clients.push(client);
+            if n == 1 {
+                assert!(wait_until(&|| state.held_at().is_some()));
+            } else {
+                // A follower either waits on the lease or is rejected for overload.
+                assert!(wait_until(
+                    &|| state.in_flight() >= n as u64 || clients[n - 1].peek(&mut [0]).is_ok()
+                ));
+            }
+        }
+        let cleared = wait_until(&|| {
+            let mut control = TcpStream::connect(server.addr).unwrap();
+            control
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut response = String::new();
+            control
+                .write_all(b"POST /__testproxy/faults/clear HTTP/1.1\r\n\r\n")
+                .is_ok()
+                && control.read_to_string(&mut response).is_ok()
+                && response.starts_with("HTTP/1.1 200")
+        });
+        state.set_faults(FaultConfig::default());
+        assert!(wait_until(&|| state.in_flight() == 0));
+        std::fs::remove_dir_all(cache_dir).unwrap();
+        assert!(
+            cleared,
+            "the only request able to release the held NAR was refused"
+        );
+    }
 
     #[test]
     fn security_sec33_unmatched_gap_keys_have_a_byte_budget() {

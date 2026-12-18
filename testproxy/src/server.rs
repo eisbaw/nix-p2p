@@ -66,6 +66,13 @@ pub fn spawn<H>(addr: SocketAddr, handler: H) -> io::Result<Server>
 where
     H: Fn(Request, TcpStream) + Send + Sync + 'static,
 {
+    spawn_limited(addr, 128, handler)
+}
+
+pub(crate) fn spawn_limited<H>(addr: SocketAddr, limit: usize, handler: H) -> io::Result<Server>
+where
+    H: Fn(Request, TcpStream) + Send + Sync + 'static,
+{
     let listener = TcpListener::bind(addr)?;
     let addr = listener.local_addr()?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -86,7 +93,7 @@ where
                     // Detached: the connection outlives the accept iteration and
                     // is bounded by the request it serves. A fixture does not
                     // need graceful in-flight drain on shutdown.
-                    if Arc::strong_count(&workers) > 128 {
+                    if Arc::strong_count(&workers) > limit {
                         continue;
                     }
                     let slot = workers.clone();

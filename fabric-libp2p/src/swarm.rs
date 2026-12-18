@@ -5615,6 +5615,67 @@ mod tests {
     }
 
     #[test]
+    fn security_sec08_expired_unqueried_providers_release_remote_capacity() {
+        use libp2p::kad::store::RecordStore;
+        let mut store = ReservedStore::new(PeerId::random());
+        let peer = PeerId::random();
+        let record = |i: usize, expires| {
+            let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
+            let mut r = kad::ProviderRecord::new(key, peer, Vec::new());
+            r.expires = Some(expires);
+            r
+        };
+        let now = Instant::now();
+        let later = now + Duration::from_secs(3600);
+        let live = record(0, later);
+        store.add_provider(live.clone()).unwrap();
+        for i in 1..STORE_MAX_PROVIDED_KEYS {
+            store.add_provider(record(i, now)).unwrap();
+        }
+        // No lookup for any of the expired keys. A fresh, unrelated key
+        // must still fit and the live record must survive the reclamation.
+        let fresh = record(STORE_MAX_PROVIDED_KEYS, later);
+        store
+            .add_provider(fresh.clone())
+            .expect("expired remote keys exhausted provider capacity");
+        assert_eq!(store.providers(&fresh.key), vec![fresh]);
+        assert_eq!(store.providers(&live.key), vec![live]);
+    }
+
+    #[tokio::test]
+    async fn perf16_lan_provider_capacity_matches_large_path_budget() {
+        use libp2p::kad::store::RecordStore;
+        check_admission(|behaviour| {
+            for i in 0..4097usize {
+                let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
+                let query = behaviour
+                    .kad
+                    .start_providing(key)
+                    .unwrap_or_else(|e| panic!("LAN provider index full at path {}: {e}", i + 1));
+                behaviour.kad.query_mut(&query).unwrap().finish();
+            }
+            assert_eq!(behaviour.kad.store_mut().provided().count(), 4097);
+        });
+    }
+
+    #[tokio::test]
+    async fn perf16_lan_value_capacity_matches_large_path_budget() {
+        use libp2p::kad::store::RecordStore;
+        check_admission(|behaviour| {
+            let store = behaviour.kad.store_mut();
+            for i in 0..4097usize {
+                let key = kad::RecordKey::new(blake3::hash(&i.to_le_bytes()).as_bytes());
+                let mut value = kad::Record::new(key, vec![1]);
+                value.publisher = Some(store.local);
+                store
+                    .put(value)
+                    .unwrap_or_else(|e| panic!("LAN local values full at path {}: {e}", i + 1));
+            }
+            assert_eq!(store.records().count(), 4097);
+        });
+    }
+
+    #[test]
     fn security_sec08_remote_value_flood_leaves_local_publish_and_withdraw_capacity() {
         use libp2p::kad::store::{Error, RecordStore};
         let local = PeerId::random();
