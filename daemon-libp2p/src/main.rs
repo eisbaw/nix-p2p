@@ -1809,7 +1809,8 @@ fn build_provider_supply(
         };
         let store_index =
             AvailabilityIndex::open(node_id, dumper, index_store, Arc::new(NullAnnounce))
-                .map_err(|e| format!("opening the availability index for store supply: {e}"))?;
+                .map_err(|e| format!("opening the availability index for store supply: {e}"))?
+                .with_dump_limit(serve_budget.max_nar_bytes_uncompressed_nar);
         let mut nar_hashes = Vec::with_capacity(cfg.libp2p_provide_store.len());
         for (nar_hash, path) in &cfg.libp2p_provide_store {
             store_index
@@ -1835,8 +1836,8 @@ fn build_provider_supply(
         // AC#2 gate: verify EVERY provided store path (dump + sha256==NarHash + quarantine) before
         // any announce; a quarantined/absent path fails the whole batch here.
         provisions = verify_store_provisions(&store_index, &nar_hashes)?;
-        // Store analogue of the seed-size guard: refuse to announce a path whose verified NarSize is
-        // over the per-NAR serve bound (it would publish a claim this node then declines TooLarge).
+        // Cold verifications enforce the limit during production. A warm binding
+        // may have been verified under a different serve limit and skips the dump.
         for provision in &provisions {
             if provision.declared_size() > serve_budget.max_nar_bytes_uncompressed_nar {
                 return Err(format!(

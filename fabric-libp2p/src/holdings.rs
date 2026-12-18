@@ -1547,6 +1547,15 @@ impl PushSchedule {
 }
 
 impl SwarmHandle {
+    fn accept_holdings(
+        &self,
+        protocol: StreamProtocol,
+    ) -> Result<libp2p_stream::IncomingStreams, String> {
+        self.metadata_control()
+            .accept(protocol)
+            .map_err(|e| e.to_string())
+    }
+
     /// Run the LAN holdings exchange: accept pushes from LAN peers into
     /// [`SwarmHandle::lan_holdings`] and, with a `source`, push this node's holdings to
     /// every LAN-connected peer. Refused without LAN confinement.
@@ -1574,18 +1583,9 @@ impl SwarmHandle {
         // old peer is never trusted for absence (the ask still runs).
         let legacy = self.lan_holdings_protocol_v2()?;
         let mut incoming = {
-            let current = self
-                .metadata_control()
-                .accept(protocol.clone())
-                .map_err(|e| e.to_string())?;
-            let old = self
-                .metadata_control()
-                .accept(legacy)
-                .map_err(|e| e.to_string())?;
-            let auth = self
-                .metadata_control()
-                .accept(signed.clone())
-                .map_err(|e| e.to_string())?;
+            let current = self.accept_holdings(protocol.clone())?;
+            let old = self.accept_holdings(legacy)?;
+            let auth = self.accept_holdings(signed.clone())?;
             futures::stream::select(
                 futures::stream::select(current, old).map(|s| (false, s)),
                 auth.map(|s| (true, s)),
@@ -2355,6 +2355,77 @@ mod tests {
         })
         .await
         .expect("condition within 10 s");
+    }
+
+    #[tokio::test]
+    async fn concurrent_holdings_pushes_survive_a_paused_accept_loop() {
+        let receiver = node(155, true);
+        let protocol = receiver.handle.lan_holdings_protocol().unwrap();
+        let mut incoming = receiver.handle.accept_holdings(protocol.clone()).unwrap();
+        receiver
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = receiver.handle.listen_addrs().await.remove(0);
+        let publishers = [node(156, true), node(157, true)];
+        for publisher in &publishers {
+            publisher.handle.dial(address.clone()).await.unwrap();
+            wait_until(|| !publisher.handle.lan_connected_peers().is_empty()).await;
+        }
+        wait_until(|| receiver.handle.lan_connected_peers().len() == publishers.len()).await;
+
+        let mut sends = Vec::new();
+        for (publisher, hash) in publishers.iter().zip([HELD, LATER]) {
+            let (peer, connection) = publisher.handle.lan_connected_peers()[0];
+            sends.push(tokio::spawn(push_once(
+                publisher.handle.metadata_control(),
+                peer,
+                connection,
+                protocol.clone(),
+                exact_store(vec![store_fingerprint(hash)]).encode(),
+                None,
+            )));
+        }
+        // Do not poll the receiver until both real streams have arrived. Neither
+        // sender can finish successfully until the receiver writes its ACK.
+        wait_until(|| {
+            futures::Stream::size_hint(&incoming).0 >= 2
+                || sends.iter().any(|send| send.is_finished())
+        })
+        .await;
+        assert_eq!(
+            futures::Stream::size_hint(&incoming).0,
+            2,
+            "a concurrent holdings push was dropped before the listener was polled"
+        );
+
+        let holdings = receiver.handle.lan_holdings();
+        tokio::time::timeout(PUSH_TIMEOUT, async {
+            for _ in &publishers {
+                let (peer, connection, mut stream) = incoming.next().await.unwrap();
+                assert!(
+                    receiver
+                        .handle
+                        .metadata_connection_permitted(peer, connection)
+                );
+                let message = read_message(&mut stream).await.unwrap();
+                let ack = holdings.apply(peer, message);
+                stream.write_all(&ack.to_be_bytes()).await.unwrap();
+                stream.close().await.unwrap();
+            }
+            for send in sends {
+                assert_eq!(send.await.unwrap().unwrap(), 1);
+            }
+        })
+        .await
+        .expect("both publishers receive the first ACK");
+        for (publisher, hash) in publishers.iter().zip([HELD, LATER]) {
+            assert_eq!(
+                holdings.may_hold_store(&publisher.peer_id, hash),
+                Some(true)
+            );
+        }
     }
 
     const HELD: &str = "0123456789abcdfghijklmnpqrsvwxyz";

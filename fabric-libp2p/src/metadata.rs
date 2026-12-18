@@ -82,17 +82,20 @@ impl Drop for MetadataPermit {
 }
 
 impl SwarmHandle {
+    fn accept_lan_metadata(&self) -> Result<libp2p_stream::IncomingStreams, String> {
+        let protocol = self.lan_metadata_protocol()?;
+        self.metadata_control()
+            .accept(protocol)
+            .map_err(|e| e.to_string())
+    }
+
     /// Install only on a LAN-confined node. Each accepted stream is authorized
     /// by its actual connection, before spending a bounded concurrency slot.
     pub fn serve_lan_metadata(
         &self,
         source: Arc<dyn LanMetadataSource>,
     ) -> Result<LanMetadataServer, String> {
-        let protocol = self.lan_metadata_protocol()?;
-        let mut incoming = self
-            .metadata_control()
-            .accept(protocol)
-            .map_err(|e| e.to_string())?;
+        let mut incoming = self.accept_lan_metadata()?;
         let handle = self.clone();
         // A cold closure's narinfo burst asks one metadata question per path (the
         // holdings-lag probe), so a single-digit slot count makes the peers queue
@@ -218,8 +221,8 @@ impl SwarmHandle {
         let rtt_timeout = self
             .lan_rtt_timeout(&peer)
             .unwrap_or(LAN_SUSPECT_AFTER_UNMEASURED);
+        let watch = self.liveness().watch_metadata(peer);
         let exchange = async {
-            let watch = self.liveness().watch_metadata(peer);
             tokio::pin!(exchange);
             tokio::select! {
                 done = &mut exchange => done,
@@ -231,15 +234,16 @@ impl SwarmHandle {
                 }
             }
         };
-        match tokio::time::timeout(LAN_METADATA_TIMEOUT, exchange).await {
+        let outcome = tokio::time::timeout(LAN_METADATA_TIMEOUT, exchange).await;
+        match outcome {
             Ok(Ok(answer)) => {
+                // Only overlapping requests need a new epoch allocation.
+                drop(watch);
                 self.clear_metadata_backoff(peer);
-                self.liveness().answered(peer);
                 answer
             }
             Ok(Err(())) | Err(_) => {
-                tracing::debug!(%peer, "LAN metadata peer did not answer; backing off");
-                self.back_off_metadata_peer(peer);
+                self.back_off_metadata_peer(watch);
                 None
             }
         }
@@ -407,6 +411,70 @@ mod tests {
         assert!(slots.admit(peer).is_some());
         drop(others);
         assert!(slots.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn perf54_metadata_burst_survives_a_paused_accept_loop() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let provider = confined_node(143);
+            let consumer = confined_node(144);
+            let mut incoming = provider.handle.accept_lan_metadata().unwrap();
+            provider
+                .handle
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = provider.handle.listen_addrs().await.remove(0);
+            let peer = provider.peer_id;
+            consumer.handle.add_address(peer, address.clone()).await;
+            consumer
+                .handle
+                .connect_lan_metadata(peer, vec![address], Duration::from_secs(5))
+                .await
+                .unwrap();
+
+            // Hold the real listener unpolled while separate queries open
+            // on the same connection. No answer is possible until we drain it.
+            let mut requests = Vec::new();
+            for i in 0..METADATA_SLOTS_PER_PEER {
+                let handle = consumer.handle.clone();
+                let hash = format!("{i:032}");
+                requests.push(tokio::spawn(async move {
+                    let answer = handle.fetch_lan_metadata(peer, &hash).await;
+                    (hash, answer)
+                }));
+            }
+            while futures::Stream::size_hint(&incoming).0 < requests.len()
+                && !requests.iter().any(|request| request.is_finished())
+            {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                futures::Stream::size_hint(&incoming).0,
+                requests.len(),
+                "metadata opens dropped before the per-peer admission gate"
+            );
+            for _ in &requests {
+                let (client, connection, mut stream) = incoming.next().await.unwrap();
+                assert_eq!(client, consumer.peer_id);
+                assert!(
+                    provider
+                        .handle
+                        .metadata_connection_permitted(client, connection)
+                );
+                let mut hash = [0; 32];
+                stream.read_exact(&mut hash).await.unwrap();
+                stream.write_all(&32u32.to_be_bytes()).await.unwrap();
+                stream.write_all(&hash).await.unwrap();
+                stream.close().await.unwrap();
+            }
+            for request in requests {
+                let (hash, answer) = request.await.unwrap();
+                assert_eq!(answer.as_deref(), Some(hash.as_bytes()));
+            }
+        })
+        .await
+        .expect("bounded concurrent metadata opens");
     }
 
     #[tokio::test]

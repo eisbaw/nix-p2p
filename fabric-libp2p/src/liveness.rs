@@ -89,7 +89,7 @@ pub struct PeerLiveness {
     peers: Mutex<HashMap<PeerId, State>>,
 }
 
-/// One outstanding metadata exchange, from dispatch to its RTT timer.
+/// One outstanding metadata exchange, from dispatch through its final outcome.
 pub(crate) struct MetadataWatch<'a> {
     live: &'a PeerLiveness,
     peer: PeerId,
@@ -97,7 +97,15 @@ pub(crate) struct MetadataWatch<'a> {
 }
 
 impl MetadataWatch<'_> {
-    pub(crate) fn timed_out(self) -> bool {
+    /// Only a still-current exchange can penalize its peer. The caller
+    /// serializes this check with successful replies under the backoff lock.
+    pub(crate) fn current_peer(&self) -> Option<PeerId> {
+        let peers = self.live.peers.lock().expect("peer liveness poisoned");
+        let state = peers.get(&self.peer)?;
+        Arc::ptr_eq(&state.metadata_epoch, &self.epoch).then_some(self.peer)
+    }
+
+    pub(crate) fn timed_out(&self) -> bool {
         let mut peers = self.live.peers.lock().expect("peer liveness poisoned");
         let Some(state) = peers.get_mut(&self.peer) else {
             return false;

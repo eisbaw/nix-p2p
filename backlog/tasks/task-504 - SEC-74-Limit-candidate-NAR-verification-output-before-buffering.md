@@ -4,7 +4,7 @@ title: SEC-74 Limit candidate NAR verification output before buffering
 status: In Progress
 assignee: []
 created_date: '2026-12-18T12:51:00Z'
-updated_date: '2026-12-18T15:24:00Z'
+updated_date: '2026-12-18T16:15:00Z'
 labels:
   - security
   - performance
@@ -35,4 +35,6 @@ GitLab job 28904 a1357bc passed the 4 KiB control but the oversized producer com
 GitLab job 29026 at 17c3c73 passed the exact-size and early producer-stop regression. This bounds candidate verification, not every unrelated dump caller.
 
 Reopened at 7812125. The announce candidate fix is green but explicit startup still calls unbounded hold before checking the per-NAR serve limit. Operator-selected paths only.
+
+GitLab job 29955 at 69996c3 showed the 4 MiB producer completed before the 4 KiB explicit startup bound rejected it.
 <!-- SECTION:NOTES:END -->

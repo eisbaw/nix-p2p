@@ -8,6 +8,9 @@ This directory contains the source of `libp2p-stream` 0.4.0-alpha from the
 - upstream path: `protocols/stream`
 - license: MIT; the upstream license text is preserved in `LICENSE`
 
+TASK-517 forwards the receiver's `size_hint` through `IncomingStreams` so
+concurrent delivery tests can observe queued streams before polling them.
+
 TASK-280 carries one further local production-source delta:
 
 - Inbound streams carry the exact `ConnectionId` they arrived on. `IncomingStreams` yields

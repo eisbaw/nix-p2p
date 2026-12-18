@@ -969,7 +969,7 @@ impl SwarmHandle {
     }
 
     /// Skip `peer` as a LAN metadata candidate for [`crate::metadata::LAN_METADATA_BACKOFF`].
-    pub(crate) fn back_off_metadata_peer(&self, peer: PeerId) {
+    pub(crate) fn back_off_metadata_peer(&self, watch: crate::liveness::MetadataWatch<'_>) {
         // An identity need never return. Reclaim its expired entry on the
         // next insertion and cap even a burst of distinct failures.
         const MAX_BACKOFF_PEERS: usize = 1024;
@@ -977,6 +977,11 @@ impl SwarmHandle {
             .metadata_backoff
             .lock()
             .expect("metadata backoff poisoned");
+        // Check under the same lock as clear_metadata_backoff. A newer
+        // reply either invalidates this watch first or clears this entry.
+        let Some(peer) = watch.current_peer() else {
+            return;
+        };
         let now = std::time::Instant::now();
         backoff.retain(|_, until| *until > now);
         if backoff.len() >= MAX_BACKOFF_PEERS
@@ -989,13 +994,17 @@ impl SwarmHandle {
             backoff.remove(&oldest);
         }
         backoff.insert(peer, now + crate::metadata::LAN_METADATA_BACKOFF);
+        drop(backoff);
+        tracing::debug!(%peer, "LAN metadata peer did not answer; backing off");
     }
 
     pub(crate) fn clear_metadata_backoff(&self, peer: PeerId) {
-        self.metadata_backoff
+        let mut backoff = self
+            .metadata_backoff
             .lock()
-            .expect("metadata backoff poisoned")
-            .remove(&peer);
+            .expect("metadata backoff poisoned");
+        self.liveness.answered(peer);
+        backoff.remove(&peer);
     }
 
     /// Is `peer` known DOWN (it stopped answering LAN pings, TASK-337)?
@@ -5097,7 +5106,7 @@ mod tests {
             [holder],
             "a partial page of quiet peers cannot prove absence"
         );
-        handle.back_off_metadata_peer(holder);
+        handle.back_off_metadata_peer(handle.liveness().watch_metadata(holder));
         assert!(handle.lan_metadata_candidates_for(hash).await.0.is_empty());
         assert!(handle.lan_holdings().known_custom_store(hash));
         handle.clear_metadata_backoff(holder);
@@ -5114,7 +5123,7 @@ mod tests {
         .unwrap();
         let handle = &node.handle;
         for _ in 0..1536 {
-            handle.back_off_metadata_peer(PeerId::random());
+            handle.back_off_metadata_peer(handle.liveness().watch_metadata(PeerId::random()));
         }
         assert_eq!(handle.metadata_backoff.lock().unwrap().len(), 1024);
         // Expire the whole previous generation without sleeping for 30 seconds.
@@ -5122,7 +5131,7 @@ mod tests {
             *deadline = std::time::Instant::now() - Duration::from_secs(1);
         }
         let recent = PeerId::random();
-        handle.back_off_metadata_peer(recent);
+        handle.back_off_metadata_peer(handle.liveness().watch_metadata(recent));
         assert!(!handle.metadata_peer_backed_off(PeerId::random()));
         assert!(handle.metadata_peer_backed_off(recent));
         assert_eq!(

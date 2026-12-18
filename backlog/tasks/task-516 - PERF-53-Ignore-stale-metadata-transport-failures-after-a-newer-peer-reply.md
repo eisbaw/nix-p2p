@@ -4,7 +4,7 @@ title: PERF-53 Ignore stale metadata transport failures after a newer peer reply
 status: In Progress
 assignee: []
 created_date: '2026-12-18T15:14:00Z'
-updated_date: '2026-12-18T15:24:00Z'
+updated_date: '2026-12-18T16:15:00Z'
 labels:
   - performance
 dependencies: []
@@ -27,4 +27,6 @@ PERF-52 covers RTT suspicion. A later error or full deadline uses the separate m
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at 7812125. The independent backoff map still permits an older transport failure to suppress a peer after a newer metadata reply.
+
+GitLab job 29955 at 69996c3 showed that an older failed stream erased a newer successful reply.
 <!-- SECTION:NOTES:END -->
