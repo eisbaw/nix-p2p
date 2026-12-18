@@ -2505,6 +2505,13 @@ impl ReplayableProcessSource {
 }
 
 impl NarSupplyPlan {
+    /// Check whether an inline plan reuses a caller's entire seed allocation
+    /// without exposing the stored bytes or triggering production.
+    #[doc(hidden)]
+    pub fn shares_seed_storage(&self, seed: &[u8]) -> bool {
+        matches!(&self.source, NarSource::Memory(bytes) if std::ptr::eq(bytes.as_slice(), seed))
+    }
+
     /// The uncompressed NAR size, for admission BEFORE any bytes are produced.
     ///
     /// DECLARED-SIZE-BEFORE-PRODUCE (AC#1): for a real node this value comes from the

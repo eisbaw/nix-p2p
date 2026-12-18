@@ -2186,6 +2186,56 @@ mod tests {
         }
     }
 
+    fn check_nar_refresh(before: u64, after: u64) {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        let mut inventory = holdings(0..1000);
+        inventory.custom.clear();
+        inventory.nar = holdings(0..before).nar;
+        publisher.update(inventory.clone());
+        let stale = publisher.full().generation();
+        inventory.nar = holdings(0..after).nar;
+        let expected = HoldingsSet::build(HoldingsEncoding::Bloom, &inventory.nar);
+        publisher.update(inventory);
+        for _ in 0..2 {
+            let Some(HoldingsMessage::Full { nar, .. }) = publisher.message_for(stale) else {
+                panic!("a fixed store hid NAR churn from {before} to {after}");
+            };
+            assert_eq!(nar, expected);
+        }
+        assert!(publisher.message_for(publisher.generation()).is_none());
+    }
+
+    #[test]
+    fn perf34_nar_growth_resizes_bloom_despite_unchanged_store() {
+        check_nar_refresh(0, 128);
+    }
+
+    #[test]
+    fn perf34_nar_removals_rebuild_bloom_despite_unchanged_store() {
+        check_nar_refresh(128, 64);
+    }
+
+    #[test]
+    fn perf34_exact_custom_changes_do_not_refresh_unchanged_bloom_filters() {
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        let mut inventory = holdings(0..1000);
+        inventory.custom.clear();
+        publisher.update(inventory.clone());
+        let mut ack = publisher.full().generation();
+        for count in [300, 0] {
+            inventory.custom = items(0..count);
+            publisher.update(inventory.clone());
+            let Some(HoldingsMessage::Delta {
+                generation, delta, ..
+            }) = publisher.message_for(ack)
+            else {
+                panic!("exact custom churn triggered an unnecessary full refresh");
+            };
+            assert_eq!(delta.custom_added.len() + delta.custom_removed.len(), 300);
+            ack = generation;
+        }
+    }
+
     struct FixedSource(Mutex<LocalHoldings>);
     impl HoldingsSource for FixedSource {
         fn holdings(&self) -> Option<LocalHoldings> {

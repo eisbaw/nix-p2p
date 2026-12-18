@@ -4805,6 +4805,18 @@ Sig: nix-p2p-test-1:Xqf1bjNJ1ReFahm86zY+hv80+7QeJer5V/HjlEAvP39yJEK8w8jHG9WH5lM7
     }
 
     #[test]
+    fn perf35_public_authorization_shares_seed_storage() {
+        let list = allowlist_with_app();
+        let seeds = [seed(APP_NAR_HASH, 408)];
+        let (approved, _) = super::authorize_public_supply(&seeds, &[], &list).unwrap();
+        assert_eq!(approved[0].claim().nar_size(), 408);
+        assert!(std::ptr::eq(
+            approved[0].bytes.as_slice(),
+            seeds[0].1.as_slice()
+        ));
+    }
+
+    #[test]
     fn allowlisted_seed_is_approved() {
         let list = allowlist_with_app();
         let approved =

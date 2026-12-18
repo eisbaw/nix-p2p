@@ -5641,6 +5641,77 @@ mod additive_supply_tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn perf35_oversized_seed_is_rejected_without_reading_the_whole_file() {
+        // Per-thread read accounting excludes other tests and includes page cache hits.
+        fn read_bytes() -> u64 {
+            std::fs::read_to_string("/proc/thread-self/io")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("rchar: "))
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+        let path = unique_temp("oversized-seed.nar");
+        let bytes = vec![42; 1024 * 1024];
+        std::fs::write(&path, &bytes).unwrap();
+        let cfg = supply_cfg(
+            vec![(
+                NarHashKey::from_raw_nar(&bytes),
+                path.to_string_lossy().into_owned(),
+            )],
+            vec![],
+            false,
+        );
+        let mut budget = provider_serve_budget();
+        budget.max_nar_bytes_uncompressed_nar = 1024;
+        let before = read_bytes();
+        let result = build_provider_supply(
+            &cfg,
+            &budget,
+            Arc::new(RegularFileNarDumper),
+            NodeId::from_bytes([0; 32]),
+        );
+        let read = read_bytes() - before;
+        std::fs::remove_file(path).unwrap();
+        assert!(result.is_err());
+        // Allow buffering and procfs accounting overhead beyond the 1 KiB bound.
+        assert!(
+            read < 64 * 1024,
+            "read {read} bytes before rejecting oversized seed"
+        );
+    }
+
+    #[test]
+    fn perf35_serving_and_resigning_share_seed_storage() {
+        let path = unique_temp("shared-seed.nar");
+        let bytes = b"nix-archive-1 shared seed";
+        std::fs::write(&path, bytes).unwrap();
+        let cfg = supply_cfg(
+            vec![(
+                NarHashKey::from_raw_nar(bytes),
+                path.to_string_lossy().into_owned(),
+            )],
+            vec![],
+            false,
+        );
+        let result = build_provider_supply(
+            &cfg,
+            &provider_serve_budget(),
+            Arc::new(RegularFileNarDumper),
+            NodeId::from_bytes([0; 32]),
+        );
+        std::fs::remove_file(path).unwrap();
+        let supply = result.unwrap();
+        let plan = supply
+            .supplier
+            .plan(&Blake3Digest::from_raw_nar(bytes))
+            .unwrap();
+        assert!(plan.shares_seed_storage(&supply.seeds[0].1));
+    }
+
     /// AC#1/AC#3: seed S + provide-store P + announce-after-fetch builds a UNION whose `plan` answers
     /// for BOTH content digests, the store index exists (so the growth hook can register), and the
     /// report counts both legs.

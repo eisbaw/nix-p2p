@@ -4,7 +4,7 @@ title: PERF-33 Refresh all stale Bloom receivers after churn
 status: In Progress
 assignee: []
 created_date: '2026-12-18T09:46:00Z'
-updated_date: '2026-12-18T09:47:00Z'
+updated_date: '2026-12-18T09:51:00Z'
 labels:
   - performance
   - review-followup
@@ -22,10 +22,14 @@ Static review at 5edd9d3. Re-confirm against current HEAD before fixing. A full 
 <!-- AC:BEGIN -->
 - [x] #1 Re-confirm PERF-33 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Test two stale receivers across growth and removals, unrelated full requests, delayed acknowledgements and history fallback. Keep current clients and exact encoding efficient.
+- [ ] #3 Re-confirm PERF-34 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #4 If confirmed, fix with a failing regression first. Hold store constant and grow or shrink NARs. Check stale receivers, exact mode and custom-only changes.
 <!-- AC:END -->
 
 ## Implementation Notes
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at HEAD 6883336 before fixing. full resets cumulative churn for every peer despite reaching only one receiver. MR !28 checks delayed acknowledgements, growth, removals and exact-mode controls.
+
+PERF-34 review at 15d13cd. Track independent store and NAR Bloom refresh thresholds. LocalHoldings len only reports store entries. A growing NAR set with a fixed store never triggers a full refresh and can saturate the original tiny filter.
 <!-- SECTION:NOTES:END -->
