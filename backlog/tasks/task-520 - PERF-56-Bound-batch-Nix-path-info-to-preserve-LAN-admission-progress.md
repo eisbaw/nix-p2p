@@ -4,7 +4,7 @@ title: PERF-56 Bound batch Nix path-info to preserve LAN admission progress
 status: In Progress
 assignee: []
 created_date: '2026-12-18T16:56:00Z'
-updated_date: '2026-12-18T16:57:00Z'
+updated_date: '2026-12-18T17:36:00Z'
 labels:
   - performance
 dependencies: []
@@ -27,4 +27,6 @@ A stalled batch path-info query blocks startup readiness and later admissions.
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at 5842914. Startup alias signing and admission await an unbounded batch.
+
+Red at 4ed4b38, GitLab job 30320. startup readiness and the second fresh chunk both timed out.
 <!-- SECTION:NOTES:END -->

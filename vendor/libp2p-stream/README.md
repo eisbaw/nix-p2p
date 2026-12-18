@@ -8,6 +8,13 @@ This directory contains the source of `libp2p-stream` 0.4.0-alpha from the
 - upstream path: `protocols/stream`
 - license: MIT; the upstream license text is preserved in `LICENSE`
 
+TASK-519 caps outbound requests at 64 queued opens per connection or
+pending peer dial across all control clones. The handler skips cancelled
+opens before negotiating and processes at most one queue of stale requests
+per poll. Both open APIs return `io::ErrorKind::WouldBlock` when the queue
+is full. A new peer dial also fails immediately if the swarm cannot queue
+it. Exact-connection opens never trigger a dial.
+
 TASK-517 forwards the receiver's `size_hint` through `IncomingStreams` so
 concurrent delivery tests can observe queued streams before polling them.
 The local `Control::accept_with_backlog` API also lets a listener absorb a

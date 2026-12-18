@@ -74,22 +74,28 @@ impl ConnectionHandler for Handler {
             return Poll::Pending;
         }
 
-        match self.receiver.poll_next_unpin(cx) {
-            Poll::Ready(Some(new_stream)) => {
-                self.pending_upgrade = Some((new_stream.protocol.clone(), new_stream.sender));
-                return Poll::Ready(swarm::ConnectionHandlerEvent::OutboundSubstreamRequest {
-                    protocol: swarm::SubstreamProtocol::new(
-                        Upgrade {
-                            supported_protocols: vec![new_stream.protocol],
-                        },
-                        (),
-                    ),
-                });
+        // A caller can time out while an earlier negotiation is in flight.
+        // Skip abandoned requests before asking the swarm for a substream.
+        // Bound each poll even when producers keep refilling the queue.
+        for _ in 0..crate::shared::MAX_QUEUED_OPENS {
+            let Poll::Ready(Some(new_stream)) = self.receiver.poll_next_unpin(cx) else {
+                return Poll::Pending;
+            };
+            if new_stream.sender.is_canceled() {
+                continue;
             }
-            Poll::Ready(None) => {}
-            Poll::Pending => {}
+            self.pending_upgrade = Some((new_stream.protocol.clone(), new_stream.sender));
+            return Poll::Ready(swarm::ConnectionHandlerEvent::OutboundSubstreamRequest {
+                protocol: swarm::SubstreamProtocol::new(
+                    Upgrade {
+                        supported_protocols: vec![new_stream.protocol],
+                    },
+                    (),
+                ),
+            });
         }
-
+        // No Pending poll registered a waker when the whole batch was stale.
+        cx.waker().wake_by_ref();
         Poll::Pending
     }
 

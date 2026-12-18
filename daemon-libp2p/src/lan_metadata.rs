@@ -1718,6 +1718,19 @@ impl LocalLanMetadata {
         .unwrap_or_default()
     }
 
+    /// Share one deadline across the batch process and every single-path
+    /// fallback. Dropping the lookup kills the active Nix child via kill_on_drop.
+    /// Missing answers follow the same bounded retry policy as invalid paths.
+    async fn lookup_batch(&self, paths: &[String]) -> Vec<(String, serde_json::Value)> {
+        match tokio::time::timeout(LAN_METADATA_TIMEOUT, self.path_info.query_many(paths)).await {
+            Ok(infos) => infos,
+            Err(_) => {
+                tracing::warn!(paths = paths.len(), "LAN path-info batch timed out");
+                Vec::new()
+            }
+        }
+    }
+
     /// Rate-limited background admission of store paths that already existed before the
     /// daemon started. Admits newest-mtime first, one path at a time (never using both
     /// work slots so live LAN requests stay unstarved), yields to fresh store arrivals,
@@ -1748,12 +1761,8 @@ impl LocalLanMetadata {
                 .iter()
                 .map(|name| self.store_dir.join(name).to_string_lossy().into_owned())
                 .collect();
-            let info_map: HashMap<String, serde_json::Value> = self
-                .path_info
-                .query_many(&paths)
-                .await
-                .into_iter()
-                .collect();
+            let info_map: HashMap<String, serde_json::Value> =
+                self.lookup_batch(&paths).await.into_iter().collect();
             // Iterate in `paths` order (newest-mtime first), not `info_map`'s hash order.
             for path in paths {
                 if self.aliases.len() >= self.path_limit {
@@ -1886,7 +1895,7 @@ impl LocalLanMetadata {
                 .iter()
                 .filter_map(|p| p.to_str().map(str::to_owned))
                 .collect();
-            for (path, info) in self.path_info.query_many(&texts).await {
+            for (path, info) in self.lookup_batch(&texts).await {
                 let Some(meta) = parse_path_info(&info) else {
                     continue;
                 };
@@ -1934,7 +1943,7 @@ impl LocalLanMetadata {
                         .into_owned()
                 })
                 .collect();
-            let infos = self.path_info.query_many(&paths).await;
+            let infos = self.lookup_batch(&paths).await;
             // A path still being written is not valid yet (Nix registers it after its
             // directory appears): queue it again for the next quiet window, a bounded
             // number of times.
@@ -2687,12 +2696,9 @@ impl NarinfoSource for LanNarinfoSource {
         let lan = async move { task?.await.ok().flatten() };
         // On a fast local LAN (srtt <= 5 ms) when Nix's own upstream substituter is
         // configured beside this daemon (`delegate_absent`), a public path whose peer
-        // already admitted it answers in 1-5 ms. If the peer has not admitted it yet
-        // (e.g. a shared OS dep in `/nix/store` that needs an on-demand dump), racing
-        // upstream inside the daemon opens a cold TCP connection (2 RTTs, ~100 ms)
-        // whereas delegating 404 after a brief 15 ms LAN window lets Nix use its
-        // already-warm upstream pool (1 RTT, ~46 ms), while the detached `task` still
-        // finishes admitting the path on the peer.
+        // already admitted it answers in 1-5 ms. Give on-demand admission up to
+        // FAST_LAN_PUBLIC_WINDOW (60 ms), then delegate with a 404 so Nix can
+        // use its warm upstream pool while the detached task finishes admission.
         if fast_local_lan {
             let answer =
                 fast_lan_public_delegate(FAST_LAN_PUBLIC_WINDOW.min(limit), lan, |bytes| {
@@ -2888,9 +2894,7 @@ async fn lan_only_lookup(
     }
 }
 
-/// Maximum measured LAN srtt for the fast local-LAN public delegation window: an
-/// admitted narinfo answers in 1-5 ms, so waiting 15 ms and delegating 404 beats
-/// opening a cold upstream TCP connection in the daemon.
+/// Maximum measured LAN srtt for the fast local-LAN public delegation window.
 const FAST_LAN_SRTT_MAX: Duration = Duration::from_millis(5);
 /// Brief local-LAN window for public paths when `delegate_absent` is active:
 /// long enough for a fast LAN peer holding a path in `/nix/store` to finish
@@ -3610,8 +3614,7 @@ mod tests {
                 .contains_key(daemon_core::narinfo_cache::DELEGATED_404)
         );
 
-        // Slow/unadmitted peer past the 15 ms window -> delegated 404 (never waits out
-        // a cold upstream TCP handshake in the daemon).
+        // A peer that misses FAST_LAN_PUBLIC_WINDOW yields a delegated 404.
         let slow = fast_lan_public_delegate(
             FAST_LAN_PUBLIC_WINDOW,
             async {

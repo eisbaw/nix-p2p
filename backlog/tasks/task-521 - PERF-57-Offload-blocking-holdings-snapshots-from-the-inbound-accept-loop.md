@@ -4,7 +4,7 @@ title: PERF-57 Offload blocking holdings snapshots from the inbound accept loop
 status: In Progress
 assignee: []
 created_date: '2026-12-18T16:56:00Z'
-updated_date: '2026-12-18T16:57:00Z'
+updated_date: '2026-12-18T17:36:00Z'
 labels:
   - performance
 dependencies: []
@@ -27,4 +27,6 @@ Store stat or snapshot rebuild can block new inbound holdings pushes.
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at 5842914. The inbound select loop synchronously invokes a snapshot that can block in store metadata.
+
+Red at 4ed4b38, GitLab job 30320. the watchdog expired before the inbound acknowledgement.
 <!-- SECTION:NOTES:END -->

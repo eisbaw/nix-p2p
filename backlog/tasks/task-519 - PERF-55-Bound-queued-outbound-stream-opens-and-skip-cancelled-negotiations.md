@@ -4,7 +4,7 @@ title: PERF-55 Bound queued outbound stream opens and skip cancelled negotiation
 status: In Progress
 assignee: []
 created_date: '2026-12-18T16:46:00Z'
-updated_date: '2026-12-18T16:57:00Z'
+updated_date: '2026-12-18T17:36:00Z'
 labels:
   - performance
 dependencies: []
@@ -27,4 +27,6 @@ Inbound burst handling in TASK-517 and PERF-54 is separate. Each cloned outbound
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at 5842914. Cloned senders bypass the intended queue bound and cancelled opens still negotiate.
+
+Red at 4ed4b38, GitLab job 30320. 256 queued instead of 64, expired request negotiated first.
 <!-- SECTION:NOTES:END -->

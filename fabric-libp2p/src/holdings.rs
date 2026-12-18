@@ -1144,8 +1144,8 @@ impl HoldingsPublisher {
 
 // ---- IO: the push protocol over libp2p streams ----------------------------------------
 
-/// Implemented by the composition root: what this node can serve right now. Called once
-/// per [`PUSH_TICK`]; must be cheap (an in-memory snapshot). `None` while the node does
+/// Implemented by the composition root: what this node can serve right now. Called at
+/// most once per [`PUSH_TICK`] on a blocking worker. `None` while the node does
 /// not know its holdings yet (startup): nothing is pushed, so peers ask the directory
 /// instead of trusting an exact set that is still missing paths.
 pub trait HoldingsSource: Send + Sync {
@@ -1608,6 +1608,7 @@ impl SwarmHandle {
                 .as_ref()
                 .map(|(encoding, _)| HoldingsPublisher::new(*encoding));
             let mut schedule = PushSchedule::default();
+            let mut snapshots = tokio::task::JoinSet::new();
             let mut receives = tokio::task::JoinSet::new();
             let mut pushes = tokio::task::JoinSet::new();
             // The peer must be recoverable even when a push task panics.
@@ -1662,20 +1663,34 @@ impl SwarmHandle {
                         // pushes a full set again on its next connection.
                         handle.lan_holdings().retain(|peer| live.contains_key(peer));
                         schedule.retain(&live, Instant::now());
-                        let (Some(publisher), Some((_, source))) = (publisher.as_mut(), source.as_ref()) else {
-                            continue;
-                        };
                         if connected.is_empty() { continue; }
-                        let Some(snapshot) = source.snapshot() else {
+                        let (Some(mut state), Some((_, source))) = (publisher.take(), source.as_ref()) else {
                             continue;
                         };
-                        if publisher.update_snapshot(snapshot) {
-                            tracing::debug!(
-                                generation = publisher.generation(),
-                                encoding = ?publisher.encoding(),
-                                "LAN holdings changed"
-                            );
-                        }
+                        // Transfer the only publisher to the worker. A slow store
+                        // stat or set diff cannot queue more work on later ticks,
+                        // or cause a keepalive to repeat stale quiet information.
+                        let source = source.clone();
+                        snapshots.spawn_blocking(move || {
+                            let Some(snapshot) = source.snapshot() else {
+                                return (state, false);
+                            };
+                            if state.update_snapshot(snapshot) {
+                                tracing::debug!(
+                                    generation = state.generation(),
+                                    encoding = ?state.encoding(),
+                                    "LAN holdings changed"
+                                );
+                            }
+                            (state, true)
+                        });
+                    }
+                    Some(done) = snapshots.join_next(), if !snapshots.is_empty() => {
+                        let (state, ready) = done.expect("LAN holdings snapshot worker failed");
+                        let publisher = publisher.insert(state);
+                        if !ready { continue; }
+                        // Connections and acknowledgments can change during a refresh.
+                        let connected = handle.lan_connected_peers();
                         let now = Instant::now();
                         for (peer, connection, message) in schedule.pending(publisher,connected,pushes.len(),now) {
                             let bytes = message.encode();
