@@ -886,6 +886,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn security_sec31_prefetch_cycle_stops_at_each_possible_back_edge() {
+        for back_edge in [A, B, C] {
+            let mut inner = dag();
+            Arc::get_mut(&mut inner)
+                .unwrap()
+                .graph
+                .insert(C, vec![back_edge]);
+            let store = tempfile_dir();
+            let source = PrefetchingNarinfoSource::new(inner.clone(), &store);
+            assert_eq!(source.fetch(&StoreHash::new(A)).await.unwrap().status, 200);
+            // A parent acquires its child's slot before returning its own.
+            // Once all slots return, there can be no deferred next iteration.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while source.state.tasks.available_permits() != MAX_PREFETCH_TASKS {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            std::fs::remove_dir(store).unwrap();
+            let counts = inner.fetches.lock().unwrap();
+            for hash in [A, B, C] {
+                assert_eq!(
+                    counts.get(hash),
+                    Some(&1),
+                    "back edge to {back_edge}: {counts:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn prop_perf32_prefetch_keeps_first_name_in_wire_order() {
         use proptest::prelude::*;
