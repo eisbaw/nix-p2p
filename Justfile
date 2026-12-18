@@ -478,6 +478,7 @@ vm-tournament variant="" flake="." evidence="evidence/task-340": _headroom
               };
               daemonLibp2p = f.packages.${system}.daemon-libp2p;
               loadNote = builtins.getEnv "NIX_P2P_VM_RUN";
+              probeLinks = true;
             }')
     else
         out=$(nix build -L --no-link --print-out-paths "{{ flake }}#${attr}")
