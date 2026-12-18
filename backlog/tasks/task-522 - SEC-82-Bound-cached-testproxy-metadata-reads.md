@@ -1,10 +1,10 @@
 ---
 id: TASK-522
 title: SEC-82 Bound cached testproxy metadata reads
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-18T17:49:00Z'
-updated_date: '2026-12-18T17:55:00Z'
+updated_date: '2026-12-18T18:03:00Z'
 labels:
   - security
 dependencies: []
@@ -20,7 +20,7 @@ A stale oversized fixture metadata file bypasses the upstream cap on GET and HEA
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [x] #1 Re-confirm on current HEAD before fixing
-- [ ] #2 Cap actual reads at the upstream metadata limit, allow exact boundary and treat oversized cache entries as misses.
+- [x] #2 Cap actual reads at the upstream metadata limit, allow exact boundary and treat oversized cache entries as misses.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -29,4 +29,6 @@ A stale oversized fixture metadata file bypasses the upstream cap on GET and HEA
 Reconfirmed at 0f49865. DiskCache read_small reads to EOF without checking the file length.
 
 GitLab 30806 red on 26ff50e. An oversized cached metadata file was returned.
+
+GitLab 31049 at 8f89401. Exact boundary and oversized cache checks passed.
 <!-- SECTION:NOTES:END -->

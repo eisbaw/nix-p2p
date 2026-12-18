@@ -4,7 +4,7 @@ title: SEC-83 Retain private LAN aliases across transient metadata failures
 status: In Progress
 assignee: []
 created_date: '2026-12-18T17:56:00Z'
-updated_date: '2026-12-18T17:56:00Z'
+updated_date: '2026-12-18T18:03:00Z'
 labels:
   - security
 dependencies: []
@@ -27,4 +27,6 @@ Renewal and cached answers mistake stat errors for garbage collection. TASK-520 
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at 50e5098. Alias reconciliation uses exists and cached_answer removes a signed entry on any stat error.
+
+GitLab 31049 at 8f89401. Both transient errors lost state as predicted.
 <!-- SECTION:NOTES:END -->

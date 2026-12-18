@@ -1243,6 +1243,7 @@ struct PushTarget {
     startup_retry_used: bool,
     last_push: Option<Instant>,
     in_flight: bool,
+    full_refresh: bool,
 }
 
 // Reserve an identity before reading the fixed certificate, independently
@@ -1452,7 +1453,7 @@ impl PushSchedule {
             Err(PushError::LocalQueueFull) => {
                 // Preserve the last ACK. Avoid rebuilding a full set or a
                 // large delta every tick while the local queue is saturated.
-                let delay = if target.acked == 0 || sent > 64 * 1024 {
+                let delay = if target.full_refresh || sent > 64 * 1024 {
                     KEEPALIVE
                 } else {
                     PUSH_TICK
@@ -1500,6 +1501,7 @@ impl PushSchedule {
                     startup_retry_used: false,
                     last_push: None,
                     in_flight: false,
+                    full_refresh: false,
                 }
             });
         }
@@ -1540,6 +1542,7 @@ impl PushSchedule {
                 self.next_turn += 1;
                 target.turn = self.next_turn;
                 target.in_flight = true;
+                target.full_refresh = matches!(message, HoldingsMessage::Full { .. });
                 target.last_push = Some(now);
                 Some((peer, connection, message))
             })

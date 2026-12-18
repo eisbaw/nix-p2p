@@ -4,7 +4,7 @@ title: PERF-55 Bound queued outbound stream opens and skip cancelled negotiation
 status: In Progress
 assignee: []
 created_date: '2026-12-18T16:46:00Z'
-updated_date: '2026-12-18T17:56:00Z'
+updated_date: '2026-12-18T18:03:00Z'
 labels:
   - performance
 dependencies: []
@@ -40,4 +40,6 @@ Reconfirmed at 0f49865. Apply the existing full-push cooldown after local queue 
 GitLab 30806 red on 26ff50e. Both healthy peer controls passed but unacknowledged full sets retried every tick.
 
 Reconfirmed at 50e5098. A full Bloom refresh can have a nonzero previous ACK and still be smaller than 64 KiB.
+
+GitLab 31049 at 8f89401. Full Bloom refresh retried on next tick.
 <!-- SECTION:NOTES:END -->

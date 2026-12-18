@@ -593,7 +593,19 @@ impl LanAliases {
                 .collect()
         };
         let original_len = live.len();
-        live.retain(|alias| alias.path.exists());
+        // A probe error gives no evidence of GC. Leave the registration
+        // intact and retry renewal on the next pass.
+        let mut probe_error = None;
+        live.retain(|alias| match alias.path.try_exists() {
+            Ok(exists) => exists,
+            Err(error) => {
+                probe_error = Some(error);
+                false
+            }
+        });
+        if let Some(error) = probe_error {
+            return Err(format!("LAN alias probe failed: {error}"));
+        }
         let Some(first) = live
             .iter()
             .min_by(|a, b| a.path.as_path().cmp(b.path.as_path()))
@@ -641,7 +653,7 @@ impl LanAliases {
             .filter(|hash| {
                 #[cfg(test)]
                 ALIAS_VISITS.with(|n| n.set(n.get() + 1));
-                !state.paths[*hash].path.exists()
+                matches!(state.paths[*hash].path.try_exists(), Ok(false))
             })
             .cloned()
             .collect();
@@ -1563,7 +1575,12 @@ impl LocalLanMetadata {
             .expect("LAN answer cache poisoned")
             .get_and_touch(hash)?;
         // Garbage collection can remove the path before the store index notices.
-        let exists = tokio::fs::symlink_metadata(&signed.path).await.is_ok();
+        let exists = match tokio::fs::symlink_metadata(&signed.path).await {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            // Decline this lookup without losing the private classification.
+            Err(_) => return None,
+        };
         // Recheck the exact answer after waiting for a writer. Eviction or
         // replacement during the stat must neither serve a retired binding
         // nor remove a newer one. Keep the same alias -> answer lock order
