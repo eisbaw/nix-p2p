@@ -206,6 +206,7 @@ pub struct UpstreamResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Box<dyn Read + Send>,
+    pub(crate) nar_deadline: Option<ResponseDeadline>,
 }
 
 impl UpstreamResponse {
@@ -545,29 +546,59 @@ fn resolve_and_connect<I: Iterator<Item = SocketAddr>>(
 /// inside native TLS. Interrupt the socket at one absolute deadline.
 /// Dropping the sender cancels the watchdog. A shutdown-induced EOF must
 /// never be interpreted as a complete close-delimited response.
-struct ResponseDeadline {
-    _cancel: mpsc::Sender<()>,
+pub(crate) struct ResponseDeadline {
+    update: mpsc::SyncSender<Option<Instant>>,
     expires: Instant,
 }
 impl ResponseDeadline {
     fn start(socket: TcpStream, budget: Duration) -> io::Result<Self> {
         let expires = Instant::now() + budget;
-        let (cancel, receiver) = mpsc::channel();
+        // A reset must be accepted by the live watchdog. A buffered send
+        // could otherwise succeed after timeout but before socket shutdown.
+        let (update, receiver) = mpsc::sync_channel(0);
         thread::Builder::new().spawn(move || {
-            if matches!(
-                receiver.recv_timeout(expires.saturating_duration_since(Instant::now())),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
-                let _ = socket.shutdown(std::net::Shutdown::Both);
+            let mut end = Some(expires);
+            loop {
+                let Some(at) = end else {
+                    // Only an explicit fixture fault can pause the watchdog.
+                    let Ok(next) = receiver.recv() else { return };
+                    end = next;
+                    continue;
+                };
+                match receiver.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                    Ok(next) => end = next,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = socket.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                }
             }
         })?;
-        Ok(Self {
-            _cancel: cancel,
-            expires,
-        })
+        Ok(Self { update, expires })
     }
 
-    fn check(&self) -> io::Result<()> {
+    pub(crate) fn reset(&mut self, budget: Duration) -> io::Result<()> {
+        self.check()?;
+        self.expires = Instant::now() + budget;
+        self.update
+            .send(Some(self.expires))
+            .map_err(|_| io::ErrorKind::TimedOut.into())
+    }
+
+    pub(crate) fn during_fault(&mut self, fault: impl FnOnce()) {
+        let remaining = self.expires.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || self.update.send(None).is_err() {
+            return;
+        }
+        fault();
+        self.expires = Instant::now() + remaining;
+        if self.update.send(Some(self.expires)).is_err() {
+            self.expires = Instant::now();
+        }
+    }
+
+    pub(crate) fn check(&self) -> io::Result<()> {
         if Instant::now() >= self.expires {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -661,9 +692,12 @@ fn fetch_over(
     let inner = io::Cursor::new(leftover)
         .chain(conn)
         .take(declared_len.unwrap_or(u64::MAX));
-    // Large successful NARs retain only the transport's idle timeout.
+    // The streaming caller owns the NAR watchdog so intentional fixture
+    // delays can pause it without renewing the remaining upstream budget.
+    let mut nar_deadline = None;
     let body: Box<dyn Read + Send> =
         if status == 200 && crate::kind::classify(path) == crate::kind::Kind::Nar {
+            nar_deadline = Some(deadline);
             Box::new(inner)
         } else {
             Box::new(DeadlineBody { inner, deadline })
@@ -672,6 +706,7 @@ fn fetch_over(
         status,
         headers,
         body,
+        nar_deadline,
     })
 }
 
@@ -978,6 +1013,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn security_sec80_fault_pause_preserves_remaining_fill_budget() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut origin = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut deadline =
+            ResponseDeadline::start(stream.try_clone().unwrap(), Duration::from_millis(500))
+                .unwrap();
+        let remaining = deadline.expires.saturating_duration_since(Instant::now());
+        deadline.during_fault(|| thread::sleep(Duration::from_millis(600)));
+        deadline.check().unwrap();
+        assert!(deadline.expires.saturating_duration_since(Instant::now()) <= remaining);
+        origin.write_all(b"x").unwrap();
+        let mut data = [0];
+        stream.read_exact(&mut data).unwrap();
+        assert_eq!(data, *b"x");
+        assert_eq!(stream.read(&mut data).unwrap(), 0, "watchdog must resume");
+        assert!(deadline.check().is_err());
     }
 
     #[test]

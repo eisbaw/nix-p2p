@@ -4,7 +4,7 @@ title: PERF-50 Avoid repeated full derive ledger sweeps at high peer counts
 status: In Progress
 assignee: []
 created_date: '2026-12-18T13:36:00Z'
-updated_date: '2026-12-18T13:42:00Z'
+updated_date: '2026-12-18T14:14:00Z'
 labels:
   - performance
 dependencies: []
@@ -27,4 +27,6 @@ Above 1024 peers all live entries are scanned on each charge and refusal. Existi
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at c5e48f0. Every admission and global refusal scans all live windows above the threshold.
+
+Red at 11044d7 in GitLab workspace tests 29269. 140352 eviction visits on 1152 identities and 65536 on 64 refusals.
 <!-- SECTION:NOTES:END -->

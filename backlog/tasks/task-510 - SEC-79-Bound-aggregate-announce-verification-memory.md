@@ -4,7 +4,7 @@ title: SEC-79 Bound aggregate announce verification memory
 status: In Progress
 assignee: []
 created_date: '2026-12-18T13:36:00Z'
-updated_date: '2026-12-18T13:42:00Z'
+updated_date: '2026-12-18T14:14:00Z'
 labels:
   - security
 dependencies: []
@@ -27,4 +27,6 @@ SEC-74 limits each dump. Concurrent materialised announce candidates can still e
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at c5e48f0. Each candidate independently enters spawn_blocking after materialisation.
+
+Red at 11044d7 in GitLab workspace tests 29269. A third candidate started even though two cancelled dumps still held their buffers.
 <!-- SECTION:NOTES:END -->

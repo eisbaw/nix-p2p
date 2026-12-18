@@ -59,9 +59,8 @@ impl PendingGaps {
 
 /// Shared, thread-safe proxy state.
 pub struct State {
-    #[cfg(test)]
+    /// Per cold fill, measured on the compressed wire, including HEAD misses.
     nar_fill_bytes: u64,
-    #[cfg(test)]
     nar_fill_timeout: std::time::Duration,
     pub config: Config,
     pub cache: DiskCache,
@@ -106,10 +105,10 @@ impl State {
         }
         let cache = DiskCache::new(config.cache_dir.clone())?;
         Ok(Arc::new(State {
-            #[cfg(test)]
-            nar_fill_bytes: u64::MAX,
-            #[cfg(test)]
-            nar_fill_timeout: std::time::Duration::from_secs(60),
+            // Leave headroom for large real-cache fixtures. Fault-injected
+            // holds and throttling are excluded from the five-minute budget.
+            nar_fill_bytes: 1 << 30,
+            nar_fill_timeout: std::time::Duration::from_secs(300),
             config,
             cache,
             faults: Mutex::new(FaultConfig::default()),
@@ -620,6 +619,7 @@ fn serve_nar(
     // lease; it is dropped only AFTER the commit below so a woken waiter always
     // finds a committed (not half-written) file.
     let mut lease_guard: Option<LeaseGuard> = None;
+    let mut fill_deadline = None;
     let (mut source, total_len, upstream, mut writer): (
         Box<dyn Read + Send>,
         Option<u64>,
@@ -645,8 +645,19 @@ fn serve_nar(
                     break (Box::new(file), Some(len), false, None);
                 }
                 match http::upstream_get(&state.config.upstream, request.path()) {
-                    Ok(resp) if resp.status == 200 => {
+                    Ok(mut resp) if resp.status == 200 => {
                         let len = resp.content_length();
+                        let mut deadline =
+                            resp.nar_deadline.take().expect("successful NAR watchdog");
+                        if len.is_some_and(|n| n > state.nar_fill_bytes)
+                            || deadline.reset(state.nar_fill_timeout).is_err()
+                        {
+                            drop(guard);
+                            let _ =
+                                http::write_head(stream, 502, &[("Content-Length", "0".into())]);
+                            return Outcome::served(502, 0, true);
+                        }
+                        fill_deadline = Some(deadline);
                         let writer = match state.cache.begin_write() {
                             Ok(writer) => writer,
                             Err(err) => {
@@ -719,7 +730,23 @@ fn serve_nar(
     // HEAD, a truncated response or a lost client leaves no consumer on
     // cache hits. On misses the writer still needs every upstream byte.
     while client_open || writer.is_some() {
-        let n = match source.read(&mut buf) {
+        // A close-delimited response needs one lookahead byte to distinguish
+        // exact EOF from overflow. Never write that byte to disk or egress.
+        let read = if let Some(deadline) = &fill_deadline {
+            let remaining = state.nar_fill_bytes - received;
+            let count = remaining.saturating_add(1).min(buf.len() as u64) as usize;
+            deadline.check().and_then(|()| {
+                let n = source.read(&mut buf[..count])?;
+                deadline.check()?;
+                if n as u64 > remaining {
+                    return Err(std::io::Error::other("NAR exceeds wire byte limit"));
+                }
+                Ok(n)
+            })
+        } else {
+            source.read(&mut buf)
+        };
+        let n = match read {
             Ok(0) => break,
             Ok(n) => n,
             Err(err) => {
@@ -777,7 +804,11 @@ fn serve_nar(
             && state.claim_hold(client_sent)
         {
             held = true;
-            state.wait_hold_released();
+            if let Some(deadline) = &mut fill_deadline {
+                deadline.during_fault(|| state.wait_hold_released());
+            } else {
+                state.wait_hold_released();
+            }
         }
 
         // Mode 8: bandwidth throttle - pace the stream so a mid-transfer crash
@@ -792,7 +823,13 @@ fn serve_nar(
             && bps > 0
             && n > 0
         {
-            std::thread::sleep(std::time::Duration::from_secs_f64(n as f64 / bps as f64));
+            let throttle =
+                || std::thread::sleep(std::time::Duration::from_secs_f64(n as f64 / bps as f64));
+            if let Some(deadline) = &mut fill_deadline {
+                deadline.during_fault(throttle);
+            } else {
+                throttle();
+            }
         }
     }
 

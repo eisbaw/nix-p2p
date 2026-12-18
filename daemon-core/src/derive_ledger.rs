@@ -52,7 +52,7 @@
 //! bound WARM answers - a key already derived costs no dump, so it draws no budget,
 //! exactly as the serve gate only charges bytes actually served.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use peer_fabric::DeriveBudget;
@@ -178,27 +178,43 @@ const EVICT_SWEEP_THRESHOLD: usize = 1024;
 struct LedgerState {
     global: Option<Window>,
     per_peer: HashMap<NodeId, Window>,
+    /// One entry per resident peer. All windows have the same duration, so
+    /// ordering by start avoids overflowing an absolute expiry deadline.
+    by_start: BTreeSet<(u64, NodeId)>,
     #[cfg(test)]
     eviction_visits: usize,
 }
 
 impl LedgerState {
-    /// Reclaim per-peer entries whose window has fully elapsed (MED-7b). Only sweeps once the map
-    /// crosses [`EVICT_SWEEP_THRESHOLD`], so the common case pays nothing; under a rotating-PeerId
-    /// flood it amortizes an O(n) `retain` to keep the resident identity set bounded across window
-    /// rolls. Removing an expired entry is decision-neutral: a fresh window would reset it to zero
-    /// anyway.
+    /// Inspect only expired windows and at most one live window. Requests can
+    /// sample the clock before taking the lock, so insertion order alone does
+    /// not establish which window expires first.
     fn evict_expired(&mut self, now: u64, window_millis: u64) {
         if self.per_peer.len() < EVICT_SWEEP_THRESHOLD {
             return;
         }
-        // retain visits each resident window exactly once.
-        #[cfg(test)]
-        {
-            self.eviction_visits += self.per_peer.len();
+        while let Some(&(start, peer)) = self.by_start.first() {
+            #[cfg(test)]
+            {
+                self.eviction_visits += 1;
+            }
+            if !window_expired(start, now, window_millis) {
+                break;
+            }
+            self.by_start.pop_first();
+            self.per_peer.remove(&peer);
         }
-        self.per_peer
-            .retain(|_, window| now.saturating_sub(window.start_millis) < window_millis);
+    }
+
+    fn commit_peer(&mut self, peer: NodeId, window: Window) {
+        if let Some(old) = self.per_peer.insert(peer, window) {
+            if old.start_millis == window.start_millis {
+                return;
+            }
+            // A peer may roll its own window below the reclamation threshold.
+            self.by_start.remove(&(old.start_millis, peer));
+        }
+        self.by_start.insert((window.start_millis, peer));
     }
 }
 
@@ -349,7 +365,7 @@ impl PeerDeriveLedger {
             bytes,
             dumps,
         )?;
-        state.per_peer.insert(*peer, peer_window);
+        state.commit_peer(*peer, peer_window);
         Ok(())
     }
 
@@ -630,6 +646,35 @@ mod tests {
         assert_eq!(ledger.per_peer_len(), EVICT_SWEEP_THRESHOLD);
         let visits = ledger.state.lock().unwrap().eviction_visits - before;
         assert!(visits <= 64, "{visits} eviction visits on 64 refusals");
+    }
+
+    #[test]
+    fn perf50_staggered_expiry_preserves_rolled_windows_under_clock_skew() {
+        let clock = ManualClock::default();
+        let ledger =
+            PeerDeriveLedger::with_clock(budget(u64::MAX, 1, u64::MAX), Box::new(clock.clone()));
+        let active = peer(255);
+        assert!(ledger.try_admit(&active, 1).is_admitted());
+        clock.advance(60_000);
+        assert!(ledger.try_admit(&active, 1).is_admitted());
+
+        // Simulate older clock samples reaching the mutex after the rollover.
+        clock.0.store(30_000, Ordering::SeqCst);
+        for i in 0..EVICT_SWEEP_THRESHOLD {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            assert!(ledger.try_admit(&NodeId::from_bytes(id), 1).is_admitted());
+        }
+        clock.advance(60_000);
+        assert_eq!(
+            ledger.try_admit(&active, 1),
+            DeriveAdmission::RefusedPerPeer
+        );
+        assert_eq!(ledger.per_peer_len(), 1);
+        assert_eq!(ledger.state.lock().unwrap().by_start.len(), 1);
+        clock.advance(30_000);
+        assert!(ledger.try_admit(&active, 1).is_admitted());
+        assert_eq!(ledger.state.lock().unwrap().by_start.len(), 1);
     }
 
     #[test]

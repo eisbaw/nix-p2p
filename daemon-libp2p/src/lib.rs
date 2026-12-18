@@ -2835,20 +2835,39 @@ impl MaterialiseWait {
     }
 }
 
-/// Dispatch blocking candidate verification for the announce-after-fetch hook.
+/// Share verification capacity across all candidates of this announce hook.
+/// At the default 256 MiB per NAR, two concurrent dumps retain at most
+/// 512 MiB of payload, apart from allocator overhead and the proof byte.
 #[derive(Clone)]
-struct VerificationWorkers;
+struct VerificationWorkers {
+    slots: Arc<tokio::sync::Semaphore>,
+}
 
 impl VerificationWorkers {
     fn new() -> Self {
-        Self
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
     }
 
     async fn run<T: Send + 'static>(
         &self,
         verify: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, tokio::task::JoinError> {
-        tokio::task::spawn_blocking(verify).await
+        // Wait before dispatch so pending candidates occupy no blocking
+        // threads. Cancelling the waiter cannot stop a running dump, so the
+        // blocking closure owns the slot through verification and cleanup.
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("verification semaphore is never closed");
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            verify()
+        })
+        .await
     }
 }
 
