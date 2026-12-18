@@ -219,12 +219,14 @@ impl SwarmHandle {
             .lan_rtt_timeout(&peer)
             .unwrap_or(LAN_SUSPECT_AFTER_UNMEASURED);
         let exchange = async {
+            let watch = self.liveness().watch_metadata(peer);
             tokio::pin!(exchange);
             tokio::select! {
                 done = &mut exchange => done,
                 () = tokio::time::sleep(rtt_timeout) => {
-                    tracing::debug!(%peer, ?rtt_timeout, "LAN metadata peer slower than its RTT timeout; suspect");
-                    self.liveness().mark_suspect(peer);
+                    if watch.timed_out() {
+                        tracing::debug!(%peer, ?rtt_timeout, "LAN metadata peer slower than its RTT timeout; suspect");
+                    }
                     exchange.await
                 }
             }

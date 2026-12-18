@@ -6,7 +6,7 @@ title: >-
 status: In Progress
 assignee: []
 created_date: '2026-12-18T14:15:00Z'
-updated_date: '2026-12-18T14:23:00Z'
+updated_date: '2026-12-18T14:59:00Z'
 labels:
   - security
 dependencies: []
@@ -29,4 +29,6 @@ Fixture only. TASK-306 handles idle writers and SEC-80 caps upstream reads. A re
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at b491117. The upstream watchdog cannot interrupt downstream write_all.
+
+Red at bcf3428 in GitLab workspace tests 29512. Trickling downstream kept a shared fill beyond its deadline.
 <!-- SECTION:NOTES:END -->

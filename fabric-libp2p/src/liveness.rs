@@ -86,7 +86,24 @@ pub struct PeerLiveness {
     peers: Mutex<HashMap<PeerId, State>>,
 }
 
+/// One outstanding metadata exchange, from dispatch to its RTT timer.
+pub(crate) struct MetadataWatch<'a> {
+    live: &'a PeerLiveness,
+    peer: PeerId,
+}
+
+impl MetadataWatch<'_> {
+    pub(crate) fn timed_out(self) -> bool {
+        self.live.mark_suspect(self.peer);
+        true
+    }
+}
+
 impl PeerLiveness {
+    pub(crate) fn watch_metadata(&self, peer: PeerId) -> MetadataWatch<'_> {
+        MetadataWatch { live: self, peer }
+    }
+
     fn with<R>(&self, peer: PeerId, f: impl FnOnce(&mut State) -> R) -> R {
         let mut peers = self.peers.lock().expect("peer liveness poisoned");
         if peers.len() >= MAX_PEERS && !peers.contains_key(&peer) {
@@ -404,6 +421,43 @@ mod tests {
             live.ping_ok(p, Duration::from_millis(1)),
             "only a ping: back up"
         );
+    }
+
+    #[test]
+    fn perf52_overlapping_timeouts_cannot_undo_a_newer_metadata_answer() {
+        let live = PeerLiveness::default();
+        let peer = PeerId::random();
+        live.ping_ok(peer, Duration::from_millis(1));
+        // A parallel closure lookup succeeds after the slow requests start,
+        // but before their RTT timers run. No sleeps or scheduler assumptions.
+        let slow: Vec<_> = (0..24).map(|_| live.watch_metadata(peer)).collect();
+        live.answered(peer);
+        for request in slow {
+            assert!(
+                !request.timed_out(),
+                "stale timeout suppressed a responding peer"
+            );
+            assert!(!live.is_suspect(&peer));
+        }
+    }
+
+    #[test]
+    fn perf52_frozen_metadata_peer_is_still_suspect_on_a_fresh_timeout() {
+        let live = PeerLiveness::default();
+        let peer = PeerId::random();
+        live.ping_ok(peer, Duration::from_millis(1));
+        live.answered(peer);
+        let request = live.watch_metadata(peer);
+        // Neither another peer's reply nor unrelated NAR data is a reply
+        // from the frozen metadata service.
+        let other = PeerId::random();
+        live.ping_ok(other, Duration::from_millis(1));
+        live.answered(other);
+        live.data_received(peer);
+        assert!(request.timed_out());
+        assert!(live.is_suspect(&peer));
+        live.answered(peer);
+        assert!(!live.is_suspect(&peer));
     }
 
     #[test]
