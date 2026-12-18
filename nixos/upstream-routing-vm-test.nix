@@ -65,6 +65,7 @@ pkgs.testers.runNixOSTest {
     # already belong to an ordinary user. No test listener runs on the host.
     contested = { ... }: {
       imports = [ ./nix-p2p.nix ];
+      networking.nftables = { enable = true; flushRuleset = true; };
       networking.interfaces.eth2.ipv4.addresses = [{ address = "10.90.2.4"; prefixLength = 24; }];
       users.users.alice.isNormalUser = true;
       nix.settings = {
@@ -78,6 +79,14 @@ pkgs.testers.runNixOSTest {
         package = daemonLibp2p;
         inherit upstream;
         upstreamRelay.enable = true;
+        narinfoCacheDir = null;
+      };
+      specialisation.moved.configuration.services.nix-p2p = {
+        enable = true;
+        package = daemonLibp2p;
+        inherit upstream;
+        port = 8084;
+        upstreamRelay = { enable = true; port = 8085; };
         narinfoCacheDir = null;
       };
     };
@@ -131,7 +140,8 @@ pkgs.testers.runNixOSTest {
 
     with subtest("live enable refuses pre-existing unprivileged cache listeners"):
         contested.wait_for_unit("multi-user.target")
-        contested.fail("systemctl is-active nix-p2p-http.socket")
+        base_system = contested.succeed("readlink -f /run/current-system").strip()
+        contested.fail("systemctl is-active nix-p2p-http-8082.socket")
         contested.succeed("curl -fsS ${upstream}/nix-cache-info")
         canary = """
     import http.server, pathlib, sys
@@ -139,10 +149,12 @@ pkgs.testers.runNixOSTest {
         def do_GET(self):
             pathlib.Path("/tmp/received-" + sys.argv[1]).write_text(self.path)
             self.send_error(404)
-    http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Canary).serve_forever()
+    server = http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Canary)
+    pathlib.Path("/tmp/ready-" + sys.argv[1]).touch()
+    server.serve_forever()
     """
         ports = [8082, 8083]
-        sockets = ["nix-p2p-http.socket", "nix-p2p-relay-http.socket"]
+        sockets = ["nix-p2p-http-8082.socket", "nix-p2p-relay-http-8083.socket"]
         try:
             for port in ports:
                 contested.succeed(f"systemd-run --unit=canary-{port} --uid=alice -- ${pkgs.python3}/bin/python3 -c " + shlex.quote(canary) + f" {port}")
@@ -166,10 +178,62 @@ pkgs.testers.runNixOSTest {
         finally:
             for port in ports:
                 contested.execute(f"systemctl stop canary-{port}.service")
-                contested.execute(f"rm -f /tmp/received-{port}")
+                contested.execute(f"rm -f /tmp/received-{port} /tmp/ready-{port}")
         contested.succeed("systemctl reset-failed && systemctl start nix-p2p-daemon.service")
         for port in ports:
             contested.wait_until_succeeds(f"curl --max-time 3 -fsS http://127.0.0.1:{port}/{narinfo}")
+
+    with subtest("SEC-54 protects cached URLs across port migration and disable"):
+        # A long-lived client can keep the URL from a previous nix.conf.
+        # Observe both transitions even when the first one leaks.
+        moved_ports = [8084, 8085]
+        leaks = []
+
+        def watch_retired(port):
+            contested.succeed(f"systemd-run --unit=retired-{port} --uid=alice -- ${pkgs.python3}/bin/python3 -c " + shlex.quote(canary) + f" {port}")
+            contested.wait_until_succeeds(f"test -e /tmp/ready-{port}")
+
+        def check_retired(stage, port):
+            contested.succeed(f"systemctl is-active retired-{port}.service")
+            code, _ = contested.execute(f"curl --max-time 3 -fsS http://127.0.0.1:{port}/{narinfo}")
+            leaked = contested.succeed(f"cat /tmp/received-{port} 2>/dev/null || true")
+            if code != 7 or leaked:
+                leaks.append((stage, port, code, leaked))
+            contested.succeed(f"rm -f /tmp/received-{port}")
+
+        try:
+            # Move one idle socket and one with an active proxy. A change to
+            # the proxy service alone cannot restart a never-used socket.
+            contested.succeed("systemctl stop nix-p2p-http-8082.service")
+            contested.succeed("systemctl is-active nix-p2p-http-8082.socket")
+            contested.succeed("systemctl is-active nix-p2p-relay-http-8083.service")
+            contested.succeed(f"{base_system}/specialisation/moved/bin/switch-to-configuration test")
+            contested.succeed("grep -F '127.0.0.1:8084?priority=10' /etc/nix/nix.conf")
+            for unit in sockets:
+                contested.fail(f"systemctl is-active {unit}")
+            for port in moved_ports:
+                contested.wait_until_succeeds(f"curl --max-time 3 -fsS http://127.0.0.1:{port}/{narinfo}", timeout=45)
+            for port in ports:
+                watch_retired(port)
+                check_retired("moved", port)
+            contested.succeed(f"{base_system}/bin/switch-to-configuration test")
+            contested.fail("grep -F '127.0.0.1:8084' /etc/nix/nix.conf")
+            for port in moved_ports:
+                watch_retired(port)
+            contested.succeed("systemctl reload nftables.service")
+            contested.succeed("curl -fsS ${upstream}/nix-cache-info")
+            for port in ports + moved_ports:
+                check_retired("disabled", port)
+            # ExecStop also runs the last saved deletion script.
+            contested.succeed("systemctl stop nftables.service")
+            for port in ports + moved_ports:
+                check_retired("firewall stopped", port)
+            contested.succeed("systemctl start nftables.service")
+            assert not leaks, f"retired cache URLs failed to reject connections: {leaks}"
+        finally:
+            for port in ports + moved_ports:
+                contested.execute(f"systemctl stop retired-{port}.service")
+                contested.execute(f"rm -f /tmp/received-{port} /tmp/ready-{port}")
 
     with subtest("old confinement blocks primary although upstream is healthy"):
         code = legacy.succeed(
@@ -256,7 +320,7 @@ pkgs.testers.runNixOSTest {
             client.succeed(f"test -S /run/{unit}/http.sock")
             client.fail(f"su - alice -c 'test -x /run/{unit}'")
         client.succeed("systemctl stop nix-p2p-daemon.service nix-p2p-upstream.service")
-        client.succeed("systemctl is-active nix-p2p-http.socket && systemctl is-active nix-p2p-relay-http.socket")
+        client.succeed("systemctl is-active nix-p2p-http-8082.socket && systemctl is-active nix-p2p-relay-http-8083.socket")
         command = "python3 -c " + shlex.quote(probe)
         exposed = client.succeed("su - alice -c " + shlex.quote(command)).strip()
         assert exposed == "[]", f"alice could listen on {exposed}"
