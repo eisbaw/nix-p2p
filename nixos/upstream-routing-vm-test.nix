@@ -141,7 +141,7 @@ pkgs.testers.runNixOSTest {
     with subtest("live enable refuses pre-existing unprivileged cache listeners"):
         contested.wait_for_unit("multi-user.target")
         base_system = contested.succeed("readlink -f /run/current-system").strip()
-        contested.fail("systemctl is-active nix-p2p-http.socket")
+        contested.fail("systemctl is-active nix-p2p-http-8082.socket")
         contested.succeed("curl -fsS ${upstream}/nix-cache-info")
         canary = """
     import http.server, pathlib, sys
@@ -154,7 +154,7 @@ pkgs.testers.runNixOSTest {
     server.serve_forever()
     """
         ports = [8082, 8083]
-        sockets = ["nix-p2p-http.socket", "nix-p2p-relay-http.socket"]
+        sockets = ["nix-p2p-http-8082.socket", "nix-p2p-relay-http-8083.socket"]
         try:
             for port in ports:
                 contested.succeed(f"systemd-run --unit=canary-{port} --uid=alice -- ${pkgs.python3}/bin/python3 -c " + shlex.quote(canary) + f" {port}")
@@ -202,10 +202,17 @@ pkgs.testers.runNixOSTest {
             contested.succeed(f"rm -f /tmp/received-{port}")
 
         try:
+            # Move one idle socket and one with an active proxy. A change to
+            # the proxy service alone cannot restart a never-used socket.
+            contested.succeed("systemctl stop nix-p2p-http-8082.service")
+            contested.succeed("systemctl is-active nix-p2p-http-8082.socket")
+            contested.succeed("systemctl is-active nix-p2p-relay-http-8083.service")
             contested.succeed(f"{base_system}/specialisation/moved/bin/switch-to-configuration test")
             contested.succeed("grep -F '127.0.0.1:8084?priority=10' /etc/nix/nix.conf")
+            for unit in sockets:
+                contested.fail(f"systemctl is-active {unit}")
             for port in moved_ports:
-                contested.wait_until_succeeds(f"curl --max-time 3 -fsS http://127.0.0.1:{port}/{narinfo}")
+                contested.wait_until_succeeds(f"curl --max-time 3 -fsS http://127.0.0.1:{port}/{narinfo}", timeout=45)
             for port in ports:
                 watch_retired(port)
                 check_retired("moved", port)
@@ -313,7 +320,7 @@ pkgs.testers.runNixOSTest {
             client.succeed(f"test -S /run/{unit}/http.sock")
             client.fail(f"su - alice -c 'test -x /run/{unit}'")
         client.succeed("systemctl stop nix-p2p-daemon.service nix-p2p-upstream.service")
-        client.succeed("systemctl is-active nix-p2p-http.socket && systemctl is-active nix-p2p-relay-http.socket")
+        client.succeed("systemctl is-active nix-p2p-http-8082.socket && systemctl is-active nix-p2p-relay-http-8083.socket")
         command = "python3 -c " + shlex.quote(probe)
         exposed = client.succeed("su - alice -c " + shlex.quote(command)).strip()
         assert exposed == "[]", f"alice could listen on {exposed}"

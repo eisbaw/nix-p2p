@@ -4,8 +4,8 @@
 //! `References:`, then asks for those, so a closure of depth D costs at least D serial
 //! round trips to the substituter. The daemon sees every narinfo it serves, so it can
 //! fetch the referenced narinfos in the background, through the SAME source chain (disk
-//! cache -> LAN metadata race -> upstream). When Nix asks for the next level, the answer is
-//! already in the disk cache.
+//! cache -> upstream). A source that requires fresh authority can share concurrent
+//! queries but cannot reuse a completed prefetch, so it skips speculative work.
 //!
 //! Bounds and honesty:
 //!   * Paths that already exist in the local Nix store are skipped, with their whole
@@ -349,6 +349,10 @@ async fn wait_for_answer<T: Clone>(
 
 #[async_trait]
 impl NarinfoSource for PrefetchingNarinfoSource {
+    fn requires_fresh_authority(&self) -> bool {
+        self.state.inner.requires_fresh_authority()
+    }
+
     fn lan_classifier(self: std::sync::Arc<Self>) -> Option<crate::source::LanClassifier> {
         self.state.inner.clone().lan_classifier()
     }
@@ -415,7 +419,10 @@ impl NarinfoSource for PrefetchingNarinfoSource {
                 body: bytes.clone(),
             }));
         }
-        if status == 200 && warmable(key, &headers, &bytes).is_some() {
+        if status == 200
+            && !self.requires_fresh_authority()
+            && warmable(key, &headers, &bytes).is_some()
+        {
             remember(
                 &mut self.state.seen.lock().expect("prefetch seen poisoned"),
                 key,
@@ -558,6 +565,30 @@ mod tests {
             fetches: Mutex::new(HashMap::new()),
             total: AtomicUsize::new(0),
         })
+    }
+
+    #[tokio::test]
+    async fn fresh_authority_shares_concurrent_queries_without_speculative_fetches() {
+        struct Fresh(Arc<Dag>);
+        #[async_trait]
+        impl NarinfoSource for Fresh {
+            fn requires_fresh_authority(&self) -> bool {
+                true
+            }
+            async fn fetch(&self, h: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.0.fetch(h).await
+            }
+        }
+        let origin = dag();
+        let source = PrefetchingNarinfoSource::new(Arc::new(Fresh(origin.clone())), "/nix/store");
+        let key = StoreHash::new(A);
+        let (first, second) = tokio::join!(source.fetch(&key), source.fetch(&key));
+        assert_eq!(first.unwrap().status, 200);
+        assert_eq!(second.unwrap().status, 200);
+        assert_eq!(origin.total.load(Ordering::Relaxed), 1);
+        assert!(source.state.seen.lock().unwrap().is_empty());
+        assert_eq!(source.fetch(&key).await.unwrap().status, 200);
+        assert_eq!(origin.total.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -884,6 +915,38 @@ mod tests {
             (2..=1 + MAX_PREFETCH_TASKS).contains(&counts[0]) && counts[1] == 1,
             "request counts for a chain and malformed root: {counts:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn security_sec31_prefetch_cycle_stops_at_each_possible_back_edge() {
+        for back_edge in [A, B, C] {
+            let mut inner = dag();
+            Arc::get_mut(&mut inner)
+                .unwrap()
+                .graph
+                .insert(C, vec![back_edge]);
+            let store = tempfile_dir();
+            let source = PrefetchingNarinfoSource::new(inner.clone(), &store);
+            assert_eq!(source.fetch(&StoreHash::new(A)).await.unwrap().status, 200);
+            // A parent acquires its child's slot before returning its own.
+            // Once all slots return, there can be no deferred next iteration.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while source.state.tasks.available_permits() != MAX_PREFETCH_TASKS {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            std::fs::remove_dir(store).unwrap();
+            let counts = inner.fetches.lock().unwrap();
+            for hash in [A, B, C] {
+                assert_eq!(
+                    counts.get(hash),
+                    Some(&1),
+                    "back edge to {back_edge}: {counts:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -19,6 +19,7 @@
 // DEALINGS IN THE SOFTWARE.
 
 use std::{
+    collections::HashMap,
     fmt,
     net::SocketAddr,
     str,
@@ -35,6 +36,22 @@ use libp2p_swarm::_address_translation;
 
 use super::dns;
 use crate::{META_QUERY_SERVICE_FQDN, SERVICE_NAME_FQDN};
+
+#[cfg(feature = "test-injection")]
+thread_local! {
+    static ADDITIONAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "test-injection")]
+pub(crate) fn additional_visits(wire: &[u8]) -> usize {
+    let from = "192.168.1.2:5353".parse().unwrap();
+    ADDITIONAL_VISITS.set(0);
+    assert!(matches!(
+        MdnsPacket::new_from_bytes(wire, from).unwrap(),
+        Some(MdnsPacket::Response(_))
+    ));
+    ADDITIONAL_VISITS.get()
+}
 
 /// A valid mDNS packet received by the service.
 #[derive(Debug)]
@@ -153,20 +170,42 @@ pub(crate) struct MdnsResponse {
 impl MdnsResponse {
     /// Creates a new `MdnsResponse` based on the provided `Packet`.
     pub(crate) fn new(packet: &Message, from: SocketAddr) -> MdnsResponse {
-        let peers = packet
-            .answers
-            .iter()
-            .filter_map(|record| {
-                if record.name.to_string() != SERVICE_NAME_FQDN {
-                    return None;
+        // A repeated PTR refers to the same TXT records. Parse those once,
+        // in first-seen order, with the longest expiry as in discovery admission.
+        let mut targets: Vec<(u32, Vec<&[u8]>)> = Vec::new();
+        let mut indices = HashMap::<&Name, usize>::new();
+        for record in &packet.answers {
+            let RData::PTR(target) = &record.data else {
+                continue;
+            };
+            if record.name.to_string() != SERVICE_NAME_FQDN {
+                continue;
+            }
+            let target: &Name = target;
+            let index = *indices.entry(target).or_insert_with(|| {
+                targets.push((0, Vec::new()));
+                targets.len() - 1
+            });
+            targets[index].0 = targets[index].0.max(record.ttl);
+        }
+        // Compressed DNS names can have a long common suffix. Match each
+        // additional once, preserving TXT order within each PTR target.
+        if !targets.is_empty() {
+            for record in &packet.additionals {
+                #[cfg(feature = "test-injection")]
+                ADDITIONAL_VISITS.set(ADDITIONAL_VISITS.get() + 1);
+                if let RData::TXT(txt) = &record.data
+                    && let Some(&index) = indices.get(&record.name)
+                {
+                    targets[index]
+                        .1
+                        .extend(txt.txt_data.iter().map(|s| s.as_ref()));
                 }
-
-                let RData::PTR(record_value) = &record.data else {
-                    return None;
-                };
-
-                MdnsPeer::new(packet, record_value, record.ttl)
-            })
+            }
+        }
+        let peers = targets
+            .into_iter()
+            .filter_map(|(ttl, strings)| MdnsPeer::from_txt(strings, ttl))
             .collect();
 
         MdnsResponse { peers, from }
@@ -239,24 +278,10 @@ pub(crate) struct MdnsPeer {
 }
 
 impl MdnsPeer {
-    /// Creates a new `MdnsPeer` based on the provided `Packet`.
-    pub(crate) fn new(packet: &Message, record_value: &Name, ttl: u32) -> Option<MdnsPeer> {
+    fn from_txt(strings: Vec<&[u8]>, ttl: u32) -> Option<MdnsPeer> {
         let mut my_peer_id: Option<PeerId> = None;
-        let addrs = packet
-            .additionals
-            .iter()
-            .filter_map(|add_record| {
-                if &add_record.name != record_value {
-                    return None;
-                }
-
-                if let RData::TXT(txt) = &add_record.data {
-                    Some(txt)
-                } else {
-                    None
-                }
-            })
-            .flat_map(|txt| txt.txt_data.iter())
+        let addrs = strings
+            .into_iter()
             .filter_map(|txt| {
                 // TODO: wrong, txt can be multiple character strings
                 let addr = dns::decode_character_string(txt).ok()?;
@@ -333,7 +358,6 @@ mod tests {
 
     #[test]
     fn test_create_mdns_peer() {
-        let ttl = 300;
         let peer_id = PeerId::random();
 
         let mut addr1: Multiaddr = "/ip4/1.2.3.4/tcp/5000".parse().expect("bad multiaddress");
@@ -350,22 +374,11 @@ mod tests {
 
         for bytes in packets {
             let packet = Message::from_vec(&bytes).expect("unable to parse packet");
-            let record_value = packet
-                .answers
-                .iter()
-                .filter_map(|record| {
-                    if record.name.to_utf8() != SERVICE_NAME_FQDN {
-                        return None;
-                    }
-                    let RData::PTR(record_value) = &record.data else {
-                        return None;
-                    };
-                    Some(record_value)
-                })
+            let response = MdnsResponse::new(&packet, "192.168.1.2:5353".parse().unwrap());
+            let peer = response
+                .discovered_peers()
                 .next()
-                .expect("empty record value");
-
-            let peer = MdnsPeer::new(&packet, record_value, ttl).expect("fail to create peer");
+                .expect("fail to create peer");
             assert_eq!(peer.peer_id, peer_id);
         }
     }

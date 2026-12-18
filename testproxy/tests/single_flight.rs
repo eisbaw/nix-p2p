@@ -408,6 +408,33 @@ fn progressing_reader_can_run_longer_than_the_write_idle_bound() {
 }
 
 #[test]
+fn perf43_metadata_waiters_apply_their_own_faults_and_errors_do_not_stick() {
+    let path = "/abc.narinfo";
+    let bytes = b"URL: nar/abc.nar\n";
+    let h = harness(
+        HashMap::from([(path.to_owned(), bytes.to_vec())]),
+        HashSet::from([path.to_owned()]),
+    );
+    let addr = h.proxy_addr();
+    let original = thread::spawn(move || get(addr, path).unwrap());
+    assert!(await_until(Duration::from_secs(60), || h.hits(path) == 1));
+    h.arm_fault("wrong_narinfo=1");
+    let faulty = thread::spawn(move || get(addr, path).unwrap());
+    assert!(await_until(Duration::from_secs(60), || h.in_flight() == 2));
+    h.gate.release();
+    assert_eq!(original.join().unwrap().body.as_slice(), bytes);
+    let altered = faulty.join().unwrap();
+    assert_eq!(altered.status, Some(200));
+    assert_ne!(altered.body.as_slice(), bytes);
+    assert_eq!(h.cached("abc.narinfo").as_deref(), Some(bytes.as_slice()));
+    assert_eq!(h.hits(path), 1);
+    for _ in 0..2 {
+        assert_eq!(get(addr, "/missing.narinfo").unwrap().status, Some(404));
+    }
+    assert_eq!(h.hits("/missing.narinfo"), 2);
+}
+
+#[test]
 fn perf43_concurrent_metadata_misses_fetch_once_per_distinct_path() {
     const CLIENTS: usize = 8;
     let paths = [

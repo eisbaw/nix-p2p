@@ -260,6 +260,26 @@ where
 
     #[cfg(feature = "test-injection")]
     #[doc(hidden)]
+    pub fn query_burst_replies() -> [usize; 3] {
+        iface::query_burst_replies()
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
+    pub fn additional_visits(wire: &[u8]) -> usize {
+        iface::additional_visits(wire)
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
+    pub fn mixed_ptr_response(
+        peers: [(PeerId, Multiaddr); 2],
+    ) -> Vec<(Multiaddr, std::time::Duration)> {
+        iface::mixed_ptr_response(peers)
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
     pub fn repeated_ptr_response(
         peer: PeerId,
         addresses: &[Multiaddr],
