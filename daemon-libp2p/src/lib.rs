@@ -26,7 +26,7 @@
 //! A discovery miss / exhausted offer set folds to a fast fallback to HTTP upstream (S2); a
 //! deliberate size abort propagates (every offer addresses the same oversized content).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -795,8 +795,33 @@ impl std::error::Error for SeedNarHashMismatch {}
 /// mismatch (fail-fast), so a mis-specified seed fails the provider loudly at startup
 /// rather than announcing a false claim.
 pub fn verify_provider_seeds(seeds: &[(NarHashKey, Vec<u8>)]) -> Result<(), SeedNarHashMismatch> {
+    verify_seed_batch(seeds)
+}
+
+// Verification and signing must see the same immutable bytes, even after a
+// deferred retry clones the handle. Restrict storage to these representations.
+mod seed_storage {
+    pub trait Sealed {}
+    impl Sealed for Vec<u8> {}
+    impl Sealed for std::sync::Arc<Vec<u8>> {}
+    impl Sealed for &Vec<u8> {}
+}
+
+/// Seed storage accepted by the provider's verification and announcement paths.
+pub trait SeedBytes:
+    seed_storage::Sealed + std::borrow::Borrow<Vec<u8>> + Send + Sync + Clone
+{
+}
+impl SeedBytes for Vec<u8> {}
+impl SeedBytes for Arc<Vec<u8>> {}
+impl SeedBytes for &Vec<u8> {}
+
+/// Verify every declared NarHash against the exact buffers to be served or announced.
+pub fn verify_seed_batch<B: SeedBytes>(
+    seeds: &[(NarHashKey, B)],
+) -> Result<(), SeedNarHashMismatch> {
     for (declared, bytes) in seeds {
-        let actual = NarHashKey::from_raw_nar(bytes);
+        let actual = NarHashKey::from_raw_nar(bytes.borrow());
         if actual != *declared {
             return Err(SeedNarHashMismatch {
                 declared: *declared,
@@ -957,7 +982,18 @@ pub fn resolve_durable_identity_seed(
         PROVIDER_FLOOR_FILENAME,
     ];
     let path = dir.join(IDENTITY_SEED_FILENAME);
-    match check_state_dir_trichotomy(dir, &required)? {
+    // Re-signers can read an initialized identity while the fabric owns
+    // the lock. A first boot must recheck under that same lock before
+    // creating anything, since another boot may have finished meanwhile.
+    let mut state = check_state_dir_trichotomy(dir, &required)?;
+    let _initialization_lock = if state == StateDirInit::Fresh {
+        let lock = fabric_libp2p::StateDirLock::acquire(dir)?;
+        state = check_state_dir_trichotomy(dir, &required)?;
+        Some(lock)
+    } else {
+        None
+    };
+    match state {
         StateDirInit::Fresh => {
             let seed = match explicit {
                 Some(seed) => seed,
@@ -1108,11 +1144,11 @@ async fn announce_with_quorum_retry(
     }
 }
 
-async fn announce_seed_records(
+async fn announce_seed_records<B: SeedBytes>(
     fabric: &Libp2pFabric,
     readiness: &ProviderRelayReadiness,
     config: InitialAnnounceConfig<'_>,
-    seeds: &[(NarHashKey, Vec<u8>)],
+    seeds: &[(NarHashKey, B)],
     witness_authority: &dyn PublicationEligibility,
 ) -> Result<Vec<ProviderRecord>, String> {
     // TASK-56: verify every seed's bytes hash to its declared NarHash BEFORE signing or
@@ -1121,7 +1157,7 @@ async fn announce_seed_records(
     // mis-specified `--libp2p-seed-nar <X>=/path/to/Y.nar` is refused here instead of
     // advertising a false claim. Refusing the whole batch up front means no partial
     // announce leaves a false record behind a later mismatch.
-    verify_provider_seeds(seeds).map_err(|e| e.to_string())?;
+    verify_seed_batch(seeds).map_err(|e| e.to_string())?;
     let announcer = fabric
         .announcer()
         .ok_or_else(|| "internal: libp2p provider fabric exposes no announcer".to_string())?;
@@ -1141,7 +1177,7 @@ async fn announce_seed_records(
                 relay_hints,
                 &config,
                 nar_hash,
-                bytes,
+                bytes.borrow(),
                 witness_authority,
             )
             .await?,
@@ -1939,11 +1975,11 @@ pub struct InitialLanAnnounce {
 /// only with `AnnounceError::Unreachable` (for example, a lone LAN provider whose only peers are
 /// consume-only kad clients), the remaining records are deferred to a background retry task so the
 /// provider stays up and continues serving HTTP, `/nar`, and LAN holdings until a kad server joins.
-pub async fn announce_lan_initial_supply<F>(
+pub async fn announce_lan_initial_supply<F, B: SeedBytes + 'static>(
     fabric: Arc<Libp2pFabric>,
     readiness: ProviderRelayReadiness,
     config: LanInitialAnnounceConfig,
-    seeds: &[(NarHashKey, Vec<u8>)],
+    seeds: &[(NarHashKey, B)],
     provisions: &[StoreProvision],
     _lan: LanShare,
     on_announced: F,
@@ -1951,7 +1987,7 @@ pub async fn announce_lan_initial_supply<F>(
 where
     F: Fn(LanAnnounced) + Send + Sync + 'static,
 {
-    verify_provider_seeds(seeds).map_err(|e| e.to_string())?;
+    verify_seed_batch(seeds).map_err(|e| e.to_string())?;
     let announcer = fabric
         .announcer()
         .ok_or_else(|| "internal: libp2p provider fabric exposes no announcer".to_string())?;
@@ -1967,7 +2003,7 @@ where
     let handle = fabric.handle();
     let mut seed_records = Vec::with_capacity(seeds.len());
     let mut provision_records = Vec::with_capacity(provisions.len());
-    let mut pending_seeds: Vec<(NarHashKey, Vec<u8>)> = Vec::new();
+    let mut pending_seeds: Vec<(NarHashKey, B)> = Vec::new();
     let mut pending_provisions: Vec<StoreProvision> = Vec::new();
     let mut unreachable_reason: Option<String> = None;
 
@@ -1983,7 +2019,7 @@ where
             relay_hints,
             &initial_cfg,
             nar_hash,
-            bytes,
+            bytes.borrow(),
             &AdmitAllPublication,
         )?;
         match retry_announce_on_unreachable(
@@ -1999,7 +2035,7 @@ where
             Ok(()) => {
                 on_announced(LanAnnounced::Seed {
                     nar_hash: *nar_hash,
-                    bytes: bytes.len(),
+                    bytes: bytes.borrow().len(),
                     record: record.clone(),
                 });
                 seed_records.push(record);
@@ -2098,11 +2134,11 @@ where
     })
 }
 
-async fn run_deferred_lan_announce<F>(
+async fn run_deferred_lan_announce<F, B: SeedBytes>(
     fabric: Arc<Libp2pFabric>,
     readiness: ProviderRelayReadiness,
     config: LanInitialAnnounceConfig,
-    mut pending_seeds: Vec<(NarHashKey, Vec<u8>)>,
+    mut pending_seeds: Vec<(NarHashKey, B)>,
     mut pending_provisions: Vec<StoreProvision>,
     on_announced: F,
 ) where
@@ -2137,7 +2173,7 @@ async fn run_deferred_lan_announce<F>(
                 relay_hints,
                 &initial_cfg,
                 nar_hash,
-                bytes,
+                bytes.borrow(),
                 &AdmitAllPublication,
             ) {
                 Ok(pair) => pair,
@@ -2152,7 +2188,7 @@ async fn run_deferred_lan_announce<F>(
                     let (nar_hash, bytes) = pending_seeds.remove(0);
                     on_announced(LanAnnounced::Seed {
                         nar_hash,
-                        bytes: bytes.len(),
+                        bytes: bytes.borrow().len(),
                         record,
                     });
                 }
@@ -2388,11 +2424,14 @@ struct AnnounceLedger {
     /// node self-heals a record it can no longer serve. This is EVENTUALLY consistent, not
     /// instantaneous: between a GC (or an ambiguous announce) and the next successful reconcile, the
     /// node CAN transiently keep advertising a record it cannot serve - bounded by reconcile-on-
-    /// dispatch and the record's kad TTL (a stale record costs a querier one clean-declined retry,
+    /// dispatch batches and the record's kad TTL (a stale record costs a querier one clean-declined retry,
     /// within the TCB; see the module doc's eventually-consistent residual). A withdrawn holding is
     /// dropped from here ONLY on a SUCCESSFUL withdraw (a failed one is KEPT for retry); it stays in
     /// `announced` for dedup, so its one budget unit is not re-spent.
-    held: HashMap<NarHashKey, (ContentKey, String)>,
+    held: BTreeMap<NarHashKey, (ContentKey, String)>,
+    /// Continue after the last inspected key, even if it has since been retired.
+    cursor: Option<NarHashKey>,
+    reconciling: bool,
     /// The NarHashes owned by the DURABLE, memory-resident `--libp2p-seed-nar` leg (TASK-279 AC#1).
     /// This hook is a strict NO-OP for any key in here: it never reserves a budget unit, never
     /// announces, and — the load-bearing part — never TRACKS it in `held`, so [`reconcile`] can never
@@ -2510,7 +2549,7 @@ impl Withdrawer for FabricWithdrawer {
             Err(_) => {
                 eprintln!(
                     "LIBP2P-ANNOUNCE-AFTER-FETCH withdraw failed (retained; retried \
-                     on the next fetch, and it expires by TTL regardless)"
+                     on a later sweep, and it expires by TTL regardless)"
                 );
                 false
             }
@@ -2547,46 +2586,67 @@ impl SupplyPruner for IndexSupplyPruner {
     }
 }
 
-/// GC-serveability reconcile (TASK-77 FIX 3b, AC#3 / TASK-72): WITHDRAW every held record whose
-/// store path is no longer materialised (GC'd since the announce), self-healing toward
-/// index==provider coverage. This is EVENTUALLY consistent, not instantaneous: it runs
-/// OPPORTUNISTICALLY (on the next dispatch), so between a GC and the next successful reconcile the
-/// node CAN transiently keep advertising a record it cannot serve - bounded by that reconcile and
-/// the record's kad TTL. Self-correcting, no disk growth, reuses the existing TASK-231 withdraw.
-/// `path.exists()` is the GC signal (the store GC unlinks the path); the serve side ALSO fails
-/// cleanly on a vanished path (fabric-libp2p re-dumps + BLAKE3-re-verifies before emitting a byte,
-/// so a stale holding costs a peer a clean Declined retry, never a wrong byte - the transient
-/// window is within the TCB), so this is the ACTIVE self-heal on top of that passive safety. A
-/// holding is dropped from `held` ONLY on a SUCCESSFUL withdraw (FIX B): a failed withdraw is KEPT
-/// so the next dispatch retries it. Removing the `withdraw` call - the mutation the production GC
-/// bite catches - leaves a lasting false holding on the DHT.
-async fn reconcile(
-    ledger: &Mutex<AnnounceLedger>,
-    withdrawer: &dyn Withdrawer,
-    pruner: &dyn SupplyPruner,
-) {
-    // Snapshot the GC'd holdings under the lock (do not hold it across the async withdraw).
-    let gone: Vec<(NarHashKey, ContentKey)> = {
-        let led = ledger.lock().expect("announce ledger poisoned");
-        led.held
-            .iter()
-            .filter(|(_, (_, store_path))| {
-                matches!(StorePath::try_exists_at(Path::new(store_path)), Ok(false))
-            })
-            .map(|(key, (content_key, _))| (*key, *content_key))
-            .collect()
-    };
-    for (key, content_key) in gone {
-        // TASK-297 HIGH-B: retire the SERVABLE supply record too, not just the DHT announcement.
-        // Identity-safe and independent of the withdraw below (a re-materialised path survives the
-        // prune; a failed withdraw retries but the prune is idempotent), so the provider's index
-        // heals toward index==provider even on a pure-direct-serve node.
-        pruner.prune(&key);
-        if withdrawer.withdraw(&content_key).await {
-            // Drop it from `held` (stop tracking) ONLY on success; it stays in `announced` so its
-            // budget unit is not re-spent by a later re-fetch of the same path. A FAILED withdraw is
-            // KEPT in `held` so the next dispatch retries it (FIX B).
-            ledger
+/// A single in-flight sweep per ledger. The guard follows the blocking probes
+/// and then the network withdrawals, including if the caller is cancelled.
+struct Sweep(Arc<Mutex<AnnounceLedger>>);
+
+impl Sweep {
+    fn reserve(ledger: &Arc<Mutex<AnnounceLedger>>) -> Option<Self> {
+        let mut led = ledger.lock().expect("announce ledger poisoned");
+        if led.reconciling || led.held.is_empty() {
+            return None;
+        }
+        led.reconciling = true;
+        Some(Self(ledger.clone()))
+    }
+
+    fn batch(&self) -> Vec<(NarHashKey, ContentKey, String)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        const BATCH: usize = 16;
+        let mut led = self.0.lock().expect("announce ledger poisoned");
+        let start = led.cursor.map_or(Unbounded, Excluded);
+        // Wrap once. The length bound prevents duplicates when fewer than
+        // BATCH holdings remain. Only the snapshot needs the ledger lock.
+        let batch: Vec<_> = led
+            .held
+            .range((start, Unbounded))
+            .chain(led.held.iter())
+            .take(BATCH.min(led.held.len()))
+            .map(|(key, (content, path))| (*key, *content, path.clone()))
+            .collect();
+        led.cursor = batch.last().map(|(key, _, _)| *key);
+        batch
+    }
+}
+
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        self.0.lock().expect("announce ledger poisoned").reconciling = false;
+    }
+}
+
+/// Each available fetch checks a bounded batch, including after growth stops.
+/// An idle node still relies on clean serve failure and record TTL. A successful
+/// withdrawal retires only the tracking entry. Its announcement budget stays
+/// spent, and a failed withdrawal stays eligible for the next sweep past this key.
+async fn reconcile(sweep: Sweep, withdrawer: &dyn Withdrawer, pruner: Arc<dyn SupplyPruner>) {
+    let (sweep, gone) = tokio::task::spawn_blocking(move || {
+        let mut gone = Vec::new();
+        for (key, content, path) in sweep.batch() {
+            if matches!(StorePath::try_exists_at(Path::new(&path)), Ok(false)) {
+                // Pruning may persist the index and rechecks disappearance.
+                pruner.prune(&key);
+                gone.push((key, content));
+            }
+        }
+        (sweep, gone)
+    })
+    .await
+    .expect("reconcile worker panicked");
+    for (key, content) in gone {
+        if withdrawer.withdraw(&content).await {
+            sweep
+                .0
                 .lock()
                 .expect("announce ledger poisoned")
                 .held
@@ -2633,18 +2693,19 @@ fn validate_store_path(store_path: &str, store_dir: &str) -> Result<(), String> 
     }
     // The immediate parent must be EXACTLY the node's real store dir, so a store-shaped path
     // outside `/nix/store` (a decoy `/tmp/store/<hash>-x`) is refused rather than dumped (FIX C).
-    match path.parent() {
-        Some(parent) if parent == Path::new(store_dir) => Ok(()),
-        _ => Err(format!(
+    // Compare the raw spelling: Path equality normalises trailing / and /.
+    // which can make symlink_metadata follow a symlink at the store entry.
+    if path.as_os_str() != Path::new(store_dir).join(name).as_os_str() || name.contains('\0') {
+        return Err(format!(
             "store path {store_path:?} is not directly under the store dir {store_dir:?}"
-        )),
+        ));
     }
+    Ok(())
 }
 
-/// The pure AC#3 core: STRUCTURALLY validate `store_path` (FIX 3a), register `key -> store_path`
-/// in `index` and VERIFY it is servable (TASK-56 `sha256(--dump)==NarHash`, quarantine on
-/// mismatch), enforce the per-NAR serve-size guard, and - for a PUBLIC door - approve it against
-/// the allowlist before registration (a hold publishes to the live supplier). Returns the verified
+/// The pure AC#3 core: structurally validate `store_path`, verify the dump's NarHash and
+/// serve-size bound, and require allowlist approval for a public door before registration.
+/// A refused candidate must leave the existing holdings and supplier intact. Returns the verified
 /// provisions ready to announce, or a typed refusal. This is where "never announce what you cannot
 /// serve" is enforced independently of the announcer's own TASK-231 re-check; removing the allowlist
 /// approval (the mutation the eligibility bite catches) lets an unallowlisted fetched path become a
@@ -2673,12 +2734,24 @@ fn eligible_provisions(
                 .verify_and_register(*key, path, claim.nar_size(), &NoVerificationCancellation)
                 .map_err(|e| format!("verifying public supply: {e}"))?;
         }
-        AnnounceAfterFetchDoor::Lan(_) => index.register(*key, path).map_err(|e| {
-            format!("registering fetched store path {store_path:?} under {key}: {e}")
-        })?,
+        AnnounceAfterFetchDoor::Lan(_) => {
+            // A plain registration would advertise the key to LAN holdings
+            // and retire any previous backing even if the dump later failed.
+            let derived = index
+                .verify_candidate_up_to(
+                    *key,
+                    &path,
+                    serve_budget.max_nar_bytes_uncompressed_nar,
+                    &NoVerificationCancellation,
+                )
+                .map_err(|e| format!("verifying LAN supply: {e}"))?;
+            index
+                .register_verified(*key, path, derived)
+                .map_err(|e| format!("registering verified LAN supply: {e}"))?;
+        }
     }
-    // verify_store_provisions runs the index's TASK-56 dump+sha256==NarHash gate and refuses (Err)
-    // an Absent/quarantined/undumpable path - so index-coverage == provider-coverage.
+    // Both arms cached the verified derivation. The hold rechecks materialisation
+    // and publishes the reverse-map entry without a second dump.
     let provisions = verify_store_provisions(index, std::slice::from_ref(key))?;
     // Size guard: never announce a NAR the serve gate would then decline (TooLarge).
     for provision in &provisions {
@@ -2731,6 +2804,73 @@ impl Default for MaterialiseWait {
     }
 }
 
+impl MaterialiseWait {
+    async fn wait_for(
+        self,
+        store_dir: &str,
+        store_path: &str,
+        probe: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> bool {
+        // Correlation alone does not establish that the upstream StorePath is safe
+        // to probe. Keep the independent eligibility check at registration as well.
+        if validate_store_path(store_path, store_dir).is_err() {
+            eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=invalid-store-path");
+            return false;
+        }
+        let path = PathBuf::from(store_path);
+        let check = Arc::new(move || probe(&path));
+        for _ in 0..self.max_polls {
+            let check = Arc::clone(&check);
+            match tokio::task::spawn_blocking(move || check()).await {
+                Ok(true) => return true,
+                Ok(false) => tokio::time::sleep(self.poll_interval).await,
+                Err(_) => {
+                    eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=probe-task-failed");
+                    return false;
+                }
+            }
+        }
+        eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=not-materialised");
+        false
+    }
+}
+
+/// Share verification capacity across all candidates of this announce hook.
+/// At the default 256 MiB per NAR, two concurrent dumps retain at most
+/// 512 MiB of payload, apart from allocator overhead and the proof byte.
+#[derive(Clone)]
+struct VerificationWorkers {
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl VerificationWorkers {
+    fn new() -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        verify: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        // Wait before dispatch so pending candidates occupy no blocking
+        // threads. Cancelling the waiter cannot stop a running dump, so the
+        // blocking closure owns the slot through verification and cleanup.
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("verification semaphore is never closed");
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            verify()
+        })
+        .await
+    }
+}
+
 /// The clonable WORKER that does the actual grow (verify + announce) for one fetched path. It
 /// holds only cheap-to-clone handles (Arcs + Copy budgets), so [`PostFetchAnnounce::on_fetched`]
 /// can clone it into a detached task without needing `Arc<Self>`. The stateful ledger stays on
@@ -2758,6 +2898,7 @@ struct GrowWorker {
     /// be DIRECTLY under it or it is refused before any dump (FIX C).
     store_dir: String,
     materialise: MaterialiseWait,
+    verification: VerificationWorkers,
 }
 
 impl GrowWorker {
@@ -2928,7 +3069,7 @@ fn announce_error_is_ambiguous(err: &AnnounceError) -> bool {
 }
 
 /// The announce side-effect for one fetched path, DECOUPLED from the ledger/spawn wiring so the
-/// production-wired GC/retry bites can drive the real dispatch body ([`WorkerSpawner::run`]) with a
+/// production-wired GC/retry bites can drive the real dispatch body ([`WorkerSpawner::prepare`]) with a
 /// fake. The production impl is [`GrowWorker`].
 #[async_trait]
 trait Grower: Send + Sync {
@@ -2946,19 +3087,11 @@ impl Grower for GrowWorker {
     async fn grow(&self, key: &NarHashKey, store_path: &str) -> Option<ContentKey> {
         // Bounded wait for the local store to materialise the path (the daemon relayed the bytes;
         // nix imports them a moment later). A never-materialising path times out -> CLEAN failure.
-        let mut materialised = false;
-        for _ in 0..self.materialise.max_polls {
-            if StorePath::path_exists(Path::new(store_path)) {
-                materialised = true;
-                break;
-            }
-            tokio::time::sleep(self.materialise.poll_interval).await;
-        }
+        let materialised = self
+            .materialise
+            .wait_for(&self.store_dir, store_path, StorePath::path_exists)
+            .await;
         if !materialised {
-            eprintln!(
-                "LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=not-materialised \
-                 (store path did not appear within the wait bound; not announced)"
-            );
             return None; // clean pre-publication failure -> refund
         }
 
@@ -2967,8 +3100,10 @@ impl Grower for GrowWorker {
         let worker = self.clone();
         let k = *key;
         let sp = store_path.to_string();
-        let verified =
-            tokio::task::spawn_blocking(move || worker.eligible_provisions(&k, &sp)).await;
+        let verified = self
+            .verification
+            .run(move || worker.eligible_provisions(&k, &sp))
+            .await;
         let provisions = match verified {
             Ok(Ok(p)) => p,
             Ok(Err(why)) => {
@@ -3016,15 +3151,13 @@ impl Grower for GrowWorker {
 trait GrowSpawner: Send + Sync {
     /// On EVERY fetch: reconcile GC'd holdings (FIX 3b), and - iff `grow` is `Some` (the fetch was
     /// admitted by the budget gate) - run the grow for that reserved key, committing the outcome
-    /// back to `ledger`. Running reconcile on every fetch (not only on a grow) means a
+    /// back to `ledger`. Offering a sweep on every fetch, including duplicates, means a
     /// budget-exhausted node still self-heals its stale holdings.
     fn dispatch(&self, ledger: Arc<Mutex<AnnounceLedger>>, grow: Option<(NarHashKey, String)>);
 }
 
-/// The production [`GrowSpawner`]. Its [`run`](WorkerSpawner::run) body - self-heal GC'd holdings,
-/// then (if admitted) grow + commit - is async over its `Arc<dyn>` deps, so the production-wired
-/// GC/retry bites drive `run` DIRECTLY with fakes (removing the `reconcile` call in `run` reddens
-/// the GC bite). `dispatch` is the thin `tokio::spawn(run(..))` fire-and-forget wrapper.
+/// Reserve a sweep before spawning so duplicate requests cost no extra task.
+/// Independently admitted growth still proceeds while a sweep is busy.
 struct WorkerSpawner {
     grower: Arc<dyn Grower>,
     withdrawer: Arc<dyn Withdrawer>,
@@ -3032,9 +3165,33 @@ struct WorkerSpawner {
 }
 
 impl WorkerSpawner {
-    /// The production dispatch BODY (what `dispatch` spawns): reconcile GC'd holdings, then (if
-    /// admitted) grow + commit its outcome. `commit_success` on a published/ambiguous grow (track +
-    /// keep budget spent); `commit_failure` (REFUND) on a clean pre-publication failure.
+    fn prepare(
+        &self,
+        ledger: Arc<Mutex<AnnounceLedger>>,
+        grow: Option<(NarHashKey, String)>,
+    ) -> Option<impl Future<Output = ()> + use<>> {
+        let sweep = Sweep::reserve(&ledger);
+        if sweep.is_none() && grow.is_none() {
+            return None;
+        }
+        let grower = self.grower.clone();
+        let withdrawer = self.withdrawer.clone();
+        let pruner = self.pruner.clone();
+        Some(async move {
+            if let Some(sweep) = sweep {
+                reconcile(sweep, &*withdrawer, pruner).await;
+            }
+            if let Some((key, store_path)) = grow {
+                match grower.grow(&key, &store_path).await {
+                    Some(content_key) => commit_success(&ledger, &key, content_key, store_path),
+                    None => commit_failure(&ledger, &key),
+                }
+            }
+        })
+    }
+
+    /// Drive exactly the task dispatch would spawn, with deterministic completion.
+    #[cfg(test)]
     async fn run(
         ledger: Arc<Mutex<AnnounceLedger>>,
         grower: Arc<dyn Grower>,
@@ -3042,29 +3199,22 @@ impl WorkerSpawner {
         pruner: Arc<dyn SupplyPruner>,
         grow: Option<(NarHashKey, String)>,
     ) {
-        // FIX 3b + TASK-297 HIGH-B: WITHDRAW the DHT record AND retire the supply record for any
-        // holding whose store path was GC'd since we announced it. Runs on EVERY fetch, so an
-        // exhausted-budget node still reconciles. Timer-free; an IDLE node relies on the clean
-        // serve-fail + record TTL (the documented eventually-consistent residual - see the module doc).
-        reconcile(&ledger, &*withdrawer, &*pruner).await;
-        if let Some((key, store_path)) = grow {
-            match grower.grow(&key, &store_path).await {
-                Some(content_key) => commit_success(&ledger, &key, content_key, store_path),
-                None => commit_failure(&ledger, &key),
-            }
+        let worker = Self {
+            grower,
+            withdrawer,
+            pruner,
+        };
+        if let Some(task) = worker.prepare(ledger, grow) {
+            task.await;
         }
     }
 }
 
 impl GrowSpawner for WorkerSpawner {
     fn dispatch(&self, ledger: Arc<Mutex<AnnounceLedger>>, grow: Option<(NarHashKey, String)>) {
-        let grower = Arc::clone(&self.grower);
-        let withdrawer = Arc::clone(&self.withdrawer);
-        let pruner = Arc::clone(&self.pruner);
-        // Fire-and-forget: never blocks the serve path. Honest limit: a detached task is not tied to
-        // a shutdown supervisor, so an in-flight announce is dropped on process exit - acceptable
-        // for a best-effort growth announce (kad republish / TTL cover it).
-        tokio::spawn(WorkerSpawner::run(ledger, grower, withdrawer, pruner, grow));
+        if let Some(task) = self.prepare(ledger, grow) {
+            tokio::spawn(task);
+        }
     }
 }
 
@@ -3123,6 +3273,7 @@ impl Libp2pAnnounceAfterFetch {
             ttl_secs,
             store_dir,
             materialise: MaterialiseWait::default(),
+            verification: VerificationWorkers::new(),
         };
         let grower: Arc<dyn Grower> = Arc::new(worker);
         let withdrawer: Arc<dyn Withdrawer> = Arc::new(FabricWithdrawer { fabric });
@@ -3131,7 +3282,9 @@ impl Libp2pAnnounceAfterFetch {
                 remaining: announce_budget_count,
                 inflight: HashSet::new(),
                 announced: HashSet::new(),
-                held: HashMap::new(),
+                held: BTreeMap::new(),
+                cursor: None,
+                reconciling: false,
                 seed_owned,
             })),
             spawner: Arc::new(WorkerSpawner {
@@ -3163,7 +3316,7 @@ impl PostFetchAnnounce for Libp2pAnnounceAfterFetch {
         // AC#2 (FIX 1): the budget gate the PRODUCTION path consults. Only a `Proceed` carries a
         // grow; removing this `begin` CALL - or the `remaining == 0` guard inside it - makes the
         // grow/announce count grow unbounded, which the production budget bite (drive on_fetched,
-        // count grows) catches. `dispatch` ALSO reconciles GC'd holdings on every fetch (FIX 3b),
+        // count grows) catches. `dispatch` ALSO offers a GC sweep on every fetch (FIX 3b),
         // so it is called regardless of the budget outcome.
         let grow = match begin(&self.ledger, &key) {
             Begin::Proceed => Some((key, store_path.to_string())),
@@ -3202,20 +3355,20 @@ impl PostFetchAnnounce for Libp2pAnnounceAfterFetch {
 // `StoreProvision` from a byte string.
 // -------------------------------------------------------------------------
 
-/// A TASK-56-verified raw seed PAIRED with the allowlist [`PublicNarClaim`] that authorises
-/// announcing it PUBLICLY. Private fields, minted ONLY by [`approve_seeds_for_public`], so a
+/// An allowlist claim paired with the seed for public announcement. The standalone
+/// approval API returns only claim metadata. Private fields ensure that a
 /// public seed announce CANNOT be represented without an allowlist-minted claim - the claim is
 /// LOAD-BEARING (held through the announce), the seed analogue of [`ApprovedPublicProvision`].
 #[derive(Debug, Clone)]
-pub struct ApprovedPublicSeed {
+pub struct ApprovedPublicSeed<B = ()> {
     nar_hash: NarHashKey,
-    bytes: Vec<u8>,
+    bytes: B,
     /// The unforgeable proof the allowlist approved this NAR for public announce. Held (never
     /// discarded) so this capability cannot exist without it.
     claim: PublicNarClaim,
 }
 
-impl ApprovedPublicSeed {
+impl<B> ApprovedPublicSeed<B> {
     /// The NAR identity this seed will announce.
     pub fn nar_hash(&self) -> &NarHashKey {
         &self.nar_hash
@@ -3242,15 +3395,32 @@ pub fn approve_seeds_for_public(
     seeds: &[(NarHashKey, Vec<u8>)],
     allowlist: &PublicNarAllowlist,
 ) -> Result<Vec<ApprovedPublicSeed>, PublicationRejected> {
+    // Standalone callers can keep the proof after dropping their seed buffers.
+    approve_seed_refs(seeds, allowlist).map(|refs| {
+        refs.into_iter()
+            .map(|seed| ApprovedPublicSeed {
+                nar_hash: seed.nar_hash,
+                claim: seed.claim,
+                bytes: (),
+            })
+            .collect()
+    })
+}
+
+fn approve_seed_refs<'a, B: SeedBytes>(
+    seeds: &'a [(NarHashKey, B)],
+    allowlist: &PublicNarAllowlist,
+) -> Result<Vec<ApprovedPublicSeed<&'a Vec<u8>>>, PublicationRejected> {
     let mut approved = Vec::with_capacity(seeds.len());
     for (nar_hash, bytes) in seeds {
+        let bytes = bytes.borrow();
         // `approve` mints an UNFORGEABLE PublicNarClaim iff the NarHash is allowlisted AND its
         // approved size equals this seed's byte length. Absence -> fail-closed. The claim is
         // PAIRED with the seed and HELD through the announce.
         let claim = allowlist.approve(nar_hash, Some(bytes.len() as u64))?;
         approved.push(ApprovedPublicSeed {
             nar_hash: *nar_hash,
-            bytes: bytes.clone(),
+            bytes,
             claim,
         });
     }
@@ -3274,7 +3444,7 @@ pub async fn announce_public_seeds(
 ) -> Result<Vec<ProviderRecord>, String> {
     // THE GATE (fail-closed, before any record is signed or announced): every seed must be
     // allowlisted, minting a claim-bearing capability, or the whole public announce is refused.
-    let approved = approve_seeds_for_public(seeds, allowlist)
+    let approved = approve_seed_refs(seeds, allowlist)
         .map_err(|rejected| format!("public announce refused by the allowlist gate: {rejected}"))?;
     announce_approved_seeds(fabric, readiness, config, &approved, allowlist).await
 }
@@ -3289,15 +3459,15 @@ async fn announce_approved_seeds(
     fabric: &Libp2pFabric,
     readiness: &ProviderRelayReadiness,
     config: InitialAnnounceConfig<'_>,
-    approved: &[ApprovedPublicSeed],
+    approved: &[ApprovedPublicSeed<&Vec<u8>>],
     allowlist: &PublicNarAllowlist,
 ) -> Result<Vec<ProviderRecord>, String> {
     // Reconstruct the (already-verified) seeds for the shared loop.
-    let approved_seeds: Vec<(NarHashKey, Vec<u8>)> = approved
+    let approved_seeds: Vec<(NarHashKey, &Vec<u8>)> = approved
         .iter()
         .map(|a| {
             debug_assert_eq!(a.claim().nar_hash(), &a.nar_hash);
-            (a.nar_hash, a.bytes.clone())
+            (a.nar_hash, a.bytes)
         })
         .collect();
     announce_seed_records(
@@ -3310,6 +3480,12 @@ async fn announce_approved_seeds(
     .await
 }
 
+/// Approved seed references and store claims for one atomic authorization.
+pub type ApprovedPublicSupply<'a> = (
+    Vec<ApprovedPublicSeed<&'a Vec<u8>>>,
+    Vec<ApprovedPublicProvision>,
+);
+
 /// TASK-279 AC#2 (TRANSACTION — authorize-all-first): authorize EVERY public leg (seeds AND
 /// provisions) against the allowlist BEFORE any record is announced. ALL-OR-NOTHING: `?` short-
 /// circuits on the FIRST refusal from EITHER leg, so a refusal returns `Err` with NO partial
@@ -3320,12 +3496,12 @@ async fn announce_approved_seeds(
 /// `announce_public_provisions` (which authorizes the provision leg). An un-allowlisted provision
 /// would `Err` the whole startup AFTER the seed records were already on the wire, leaving them to
 /// linger to their TTL. Authorizing both legs up front means one refused leg publishes zero records.
-pub fn authorize_public_supply(
-    seeds: &[(NarHashKey, Vec<u8>)],
+pub fn authorize_public_supply<'a, B: SeedBytes>(
+    seeds: &'a [(NarHashKey, B)],
     provisions: &[StoreProvision],
     allowlist: &PublicNarAllowlist,
-) -> Result<(Vec<ApprovedPublicSeed>, Vec<ApprovedPublicProvision>), PublicationRejected> {
-    let approved_seeds = approve_seeds_for_public(seeds, allowlist)?;
+) -> Result<ApprovedPublicSupply<'a>, PublicationRejected> {
+    let approved_seeds = approve_seed_refs(seeds, allowlist)?;
     let approved_provisions = approve_provisions_for_public(provisions, allowlist)?;
     Ok((approved_seeds, approved_provisions))
 }
@@ -3352,6 +3528,18 @@ pub async fn announce_public_supply(
     readiness: &ProviderRelayReadiness,
     config: InitialAnnounceConfig<'_>,
     seeds: &[(NarHashKey, Vec<u8>)],
+    provisions: &[StoreProvision],
+    allowlist: &PublicNarAllowlist,
+) -> Result<(Vec<ProviderRecord>, Vec<ProviderRecord>), String> {
+    announce_shared_public_supply(fabric, readiness, config, seeds, provisions, allowlist).await
+}
+
+/// Public supply announcement with borrowed or shared seed storage.
+pub async fn announce_shared_public_supply<B: SeedBytes>(
+    fabric: &Libp2pFabric,
+    readiness: &ProviderRelayReadiness,
+    config: InitialAnnounceConfig<'_>,
+    seeds: &[(NarHashKey, B)],
     provisions: &[StoreProvision],
     allowlist: &PublicNarAllowlist,
 ) -> Result<(Vec<ProviderRecord>, Vec<ProviderRecord>), String> {
@@ -3501,11 +3689,11 @@ pub struct SeedResignOutcome {
 /// healthy siblings; node-level faults (missing announcer or relay-readiness capture) return `Err`
 /// so the whole cycle retries on the next interval.
 #[allow(clippy::too_many_arguments)]
-pub async fn resign_supply_records_once(
+pub async fn resign_supply_records_once<B: SeedBytes>(
     fabric: &Libp2pFabric,
     readiness: &ProviderRelayReadiness,
     identity_seed: [u8; 32],
-    seeds: &[(NarHashKey, Vec<u8>)],
+    seeds: &[(NarHashKey, B)],
     provisions: &[StoreProvision],
     ttl_secs: u64,
     budget: &AnnounceBudget,
@@ -3533,8 +3721,9 @@ pub async fn resign_supply_records_once(
     let mut outcome = SeedResignOutcome::default();
     for seed in seeds {
         let (nar_hash, bytes) = seed;
+        let bytes = bytes.borrow();
         // Per-seed re-verify (isolated): a corrupted seed is refused without blocking siblings.
-        if let Err(e) = verify_provider_seeds(std::slice::from_ref(seed)) {
+        if let Err(e) = verify_seed_batch(std::slice::from_ref(seed)) {
             outcome.failed.push((*nar_hash, e.to_string()));
             continue;
         }
@@ -3709,6 +3898,34 @@ pub fn spawn_supply_resign(
     readiness: ProviderRelayReadiness,
     identity_seed: [u8; 32],
     seeds: Vec<(NarHashKey, Vec<u8>)>,
+    provisions: Vec<StoreProvision>,
+    ttl_secs: u64,
+    budget: AnnounceBudget,
+    authority: SeedResignAuthority,
+) -> Option<SeedResignTask> {
+    let seeds = seeds
+        .into_iter()
+        .map(|(key, bytes)| (key, Arc::new(bytes)))
+        .collect();
+    spawn_shared_supply_resign(
+        fabric,
+        readiness,
+        identity_seed,
+        seeds,
+        provisions,
+        ttl_secs,
+        budget,
+        authority,
+    )
+}
+
+/// Renew records using the same immutable seed allocations as the serving path.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_shared_supply_resign(
+    fabric: Arc<Libp2pFabric>,
+    readiness: ProviderRelayReadiness,
+    identity_seed: [u8; 32],
+    seeds: Vec<(NarHashKey, Arc<Vec<u8>>)>,
     provisions: Vec<StoreProvision>,
     ttl_secs: u64,
     budget: AnnounceBudget,
@@ -4764,6 +4981,18 @@ Sig: nix-p2p-test-1:Xqf1bjNJ1ReFahm86zY+hv80+7QeJer5V/HjlEAvP39yJEK8w8jHG9WH5lM7
     }
 
     #[test]
+    fn perf35_public_authorization_shares_seed_storage() {
+        let list = allowlist_with_app();
+        let seeds = [seed(APP_NAR_HASH, 408)];
+        let (approved, _) = super::authorize_public_supply(&seeds, &[], &list).unwrap();
+        assert_eq!(approved[0].claim().nar_size(), 408);
+        assert!(std::ptr::eq(
+            approved[0].bytes.as_slice(),
+            seeds[0].1.as_slice()
+        ));
+    }
+
+    #[test]
     fn allowlisted_seed_is_approved() {
         let list = allowlist_with_app();
         let approved =
@@ -4859,12 +5088,10 @@ Sig: nix-p2p-test-1:Xqf1bjNJ1ReFahm86zY+hv80+7QeJer5V/HjlEAvP39yJEK8w8jHG9WH5lM7
 
         // NON-VACUOUS: a fully-allowlisted supply authorizes BOTH legs (both use the APP proof here),
         // so the refusal above is the allowlist decision, not an always-Err primitive.
-        let (approved_seeds, approved_provisions) = authorize_public_supply(
-            &[seed(APP_NAR_HASH, 408)],
-            &[provision(APP_NAR_HASH, 408)],
-            &list,
-        )
-        .expect("a fully-allowlisted supply authorizes both legs");
+        let seeds = [seed(APP_NAR_HASH, 408)];
+        let (approved_seeds, approved_provisions) =
+            authorize_public_supply(&seeds, &[provision(APP_NAR_HASH, 408)], &list)
+                .expect("a fully-allowlisted supply authorizes both legs");
         assert_eq!(approved_seeds.len(), 1, "the seed leg is approved");
         assert_eq!(
             approved_provisions.len(),
@@ -5474,7 +5701,7 @@ mod announce_after_fetch_tests {
         classify_announce, eligible_provisions, validate_store_path,
     };
     use async_trait::async_trait;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -5521,7 +5748,9 @@ mod announce_after_fetch_tests {
             remaining: budget,
             inflight: HashSet::new(),
             announced: HashSet::new(),
-            held: HashMap::new(),
+            held: BTreeMap::new(),
+            cursor: None,
+            reconciling: false,
             seed_owned,
         }))
     }
@@ -5793,6 +6022,28 @@ mod announce_after_fetch_tests {
         ledger
     }
 
+    #[test]
+    fn perf30_cancelled_dispatch_frees_its_slot_and_live_paths_rotate() {
+        let ledger = missing_holdings(65);
+        let worker = WorkerSpawner {
+            grower: Arc::new(NoopGrower),
+            withdrawer: noop_withdrawer(),
+            pruner: noop_pruner(),
+        };
+        let pending = worker.prepare(ledger.clone(), None).unwrap();
+        assert!(worker.prepare(ledger.clone(), None).is_none());
+        drop(pending);
+        let mut visited = HashSet::new();
+        // Keep all the holdings in place as if every path were present.
+        for _ in 0..5 {
+            let sweep = super::Sweep::reserve(&ledger).unwrap();
+            let batch = sweep.batch();
+            assert!(batch.len() <= 16);
+            visited.extend(batch.into_iter().map(|(key, _, _)| key));
+        }
+        assert_eq!(visited.len(), 65);
+    }
+
     #[tokio::test]
     async fn perf30_repeated_fetches_share_one_withdrawal_and_failure_retries() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5993,7 +6244,7 @@ mod announce_after_fetch_tests {
         std::fs::write(&present_path, b"here").unwrap();
         let gone_path = format!("/nix/store/{HASH32}-gc-d");
 
-        let mut held = HashMap::new();
+        let mut held = BTreeMap::new();
         held.insert(key(1), (content_key(1), present_path));
         held.insert(key(2), (content_key(2), gone_path));
         let ledger = Arc::new(Mutex::new(AnnounceLedger {
@@ -6001,6 +6252,8 @@ mod announce_after_fetch_tests {
             inflight: HashSet::new(),
             announced: [key(1), key(2)].into_iter().collect(),
             held,
+            cursor: None,
+            reconciling: false,
             seed_owned: HashSet::new(),
         }));
         let withdrawn = Arc::new(Mutex::new(Vec::new()));
@@ -6040,13 +6293,15 @@ mod announce_after_fetch_tests {
     #[tokio::test]
     async fn a_failed_withdraw_is_retained_and_retried() {
         let gone_path = format!("/nix/store/{HASH32}-gc-d");
-        let mut held = HashMap::new();
+        let mut held = BTreeMap::new();
         held.insert(key(5), (content_key(5), gone_path));
         let ledger = Arc::new(Mutex::new(AnnounceLedger {
             remaining: 0,
             inflight: HashSet::new(),
             announced: [key(5)].into_iter().collect(),
             held,
+            cursor: None,
+            reconciling: false,
             seed_owned: HashSet::new(),
         }));
         let result = Arc::new(Mutex::new(false)); // fail the first withdraw
@@ -6123,6 +6378,51 @@ mod announce_after_fetch_tests {
     }
 
     #[test]
+    fn security_sec05_concurrent_direct_probes_require_public_grant() {
+        use base64::Engine;
+        use daemon_core::{StoreHash, TrustedNarKeys};
+        use ed25519_dalek::{Signer, SigningKey};
+        use fabric_libp2p::CatalogProbe;
+
+        let (index, key, dir, path) = verified_index();
+        let body = std::fs::read(&path).unwrap();
+        let size = body.len();
+        let digest = peer_fabric::Blake3Digest::from_raw_nar(&body);
+        let probe = crate::store_probe::Libp2pCatalogProbe::new(index.supply_catalog());
+        let signer = SigningKey::from_bytes(&[37; 32]);
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let public = b64.encode(signer.verifying_key().to_bytes());
+        let trusted = TrustedNarKeys::from_lines([format!("fixture:{public}")]).unwrap();
+        let list = Arc::new(PublicNarAllowlist::in_memory(trusted));
+        let door = AnnounceAfterFetchDoor::Public(list.clone());
+        let attempt = || eligible_provisions(&index, &big_serve_budget(), &door, &dir, &key, &path);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..128 {
+                    assert!(attempt().unwrap_err().contains("allowlist"));
+                }
+            });
+            start.wait();
+            for _ in 0..128 {
+                assert!(probe.probe(&digest).is_none());
+            }
+        });
+        assert!(probe.probe(&digest).is_none());
+        let fingerprint = format!("1;{path};{key};{size};");
+        let signature = b64.encode(signer.sign(fingerprint.as_bytes()).to_bytes());
+        let info = format!(
+            "StorePath: {path}\nURL: nar/test.nar\nNarHash: {key}\nNarSize: {size}\nReferences: \nSig: fixture:{signature}\n"
+        );
+        list.learn(&StoreHash::new(HASH32), info.as_bytes());
+        attempt().unwrap();
+        assert_eq!(probe.probe(&digest).unwrap().declared_size, size as u64);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn security_sec05_refused_fetch_is_invisible_to_direct_serve_probe() {
         use fabric_libp2p::CatalogProbe;
         let (index, key, dir, path) = verified_index();
@@ -6178,6 +6478,157 @@ mod announce_after_fetch_tests {
     }
 
     #[test]
+    fn security_sec79_cancelled_verifications_hold_capacity_until_the_dump_exits() {
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(3)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let workers = super::VerificationWorkers::new();
+            let mut releases = Vec::new();
+            let watchdog = Duration::from_secs(5);
+            for _ in 0..2 {
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, stalled) = std::sync::mpsc::channel::<()>();
+                releases.push(release);
+                let clone = workers.clone();
+                let task = tokio::spawn(async move {
+                    clone
+                        .run(move || {
+                            started.send(()).unwrap();
+                            let _ = stalled.recv();
+                        })
+                        .await
+                });
+                tokio::time::timeout(watchdog, ready)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+
+            // Both blocking calls are still alive. Poll the next request once,
+            // then run a sentinel on the sole free blocking thread. Any third
+            // dump dispatched before the sentinel would already have run.
+            let (started, mut observed) = tokio::sync::oneshot::channel();
+            let mut next = Box::pin(workers.run(move || started.send(()).unwrap()));
+            let _ = next.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            tokio::time::timeout(watchdog, tokio::task::spawn_blocking(|| ()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                observed.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+                "third candidate started while two cancelled dumps still held their buffers"
+            );
+            drop(releases);
+            tokio::time::timeout(watchdog, next).await.unwrap().unwrap();
+            observed.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn security_sec73_rejected_lan_candidates_do_not_accumulate_holdings() {
+        let (index, true_key, dir, path) = verified_index();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let budget = big_serve_budget();
+        let before = index.registration_revision();
+        for seed in 0..64 {
+            let wrong = key(seed);
+            assert_ne!(wrong, true_key);
+            assert!(eligible_provisions(&index, &budget, &door, &dir, &wrong, &path).is_err());
+        }
+        // A failed attempt refunds its announce budget. None of those keys
+        // may remain in the set the holdings publisher enumerates.
+        let retained = index.registered_nar_hashes().len();
+        let revision = index.registration_revision();
+        eligible_provisions(&index, &budget, &door, &dir, &true_key, &path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert_eq!(retained, 0);
+        assert_eq!(revision, before);
+        assert_eq!(index.registered_nar_hashes(), vec![true_key]);
+    }
+
+    #[test]
+    fn security_sec73_mismatch_preserves_verified_lan_backing() {
+        let (index, key, dir, path) = verified_index();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let budget = big_serve_budget();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let digest = peer_fabric::Blake3Digest::from_raw_nar(&bytes);
+        eligible_provisions(&index, &budget, &door, &dir, &key, &path).unwrap();
+        let catalog = index.supply_catalog();
+        let original = PathBuf::from(&path);
+        assert_eq!(catalog.probe_record(&digest).unwrap().store_path, original);
+        let before = index.registration_revision();
+
+        bytes[0] ^= 1;
+        let other = format!("{dir}/{HASH32}-other");
+        std::fs::write(&other, bytes).unwrap();
+        let result = eligible_provisions(&index, &budget, &door, &dir, &key, &other);
+        let backing = catalog.probe_record(&digest).map(|r| r.store_path);
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert!(result.is_err());
+        assert_eq!(backing, Some(original));
+        assert_eq!(index.registration_revision(), before);
+    }
+
+    #[test]
+    fn security_sec73_lan_registration_at_size_limit_dumps_once() {
+        let (_, key, dir, path) = verified_index();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut budget = big_serve_budget();
+        budget.max_nar_bytes_uncompressed_nar = bytes.len() as u64;
+        let dumper = Arc::new(daemon_core::MemoryNarDumper::new(bytes));
+        let index = AvailabilityIndex::open(
+            NodeId::from_bytes([0; 32]),
+            dumper.clone(),
+            Arc::new(NullStore),
+            Arc::new(NullAnnounce),
+        )
+        .unwrap();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let provisions = eligible_provisions(&index, &budget, &door, &dir, &key, &path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert_eq!(
+            provisions[0].declared_size(),
+            budget.max_nar_bytes_uncompressed_nar
+        );
+        assert_eq!(dumper.calls(), 1);
+    }
+
+    #[test]
+    fn security_sec73_oversized_lan_candidate_is_not_indexed() {
+        let (index, key, dir, path) = verified_index();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let mut budget = big_serve_budget();
+        let bytes = std::fs::read(&path).unwrap();
+        budget.max_nar_bytes_uncompressed_nar = bytes.len() as u64 - 1;
+        let digest = peer_fabric::Blake3Digest::from_raw_nar(&bytes);
+        let result = eligible_provisions(&index, &budget, &door, &dir, &key, &path);
+        let visible = index.supply_catalog().probe_record(&digest).is_some();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert!(result.is_err());
+        assert!(!visible);
+        assert!(index.registered_nar_hashes().is_empty());
+    }
+
+    #[test]
     fn a_mis_registered_fetched_path_is_never_announced() {
         let (index, _true_key, store_dir, store_path) = verified_index();
         let refused = eligible_provisions(
@@ -6193,6 +6644,59 @@ mod announce_after_fetch_tests {
             "a fetched path whose bytes do not hash to the registered NarHash must never be \
              announced; got {refused:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn security_sec71_invalid_correlations_never_reach_materialisation_probes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let valid = store_path_str(1);
+        // A trailing slash or /. can cause even symlink_metadata to traverse
+        // a symlink at the store entry. Path::parent normalises both suffixes.
+        for invalid in [
+            format!("/tmp/store/{HASH32}-decoy"),
+            format!("relative/{HASH32}-pkg"),
+            format!("{STORE_DIR}/../{HASH32}-pkg"),
+            format!("{STORE_DIR}/bad-pkg"),
+            format!("{valid}/"),
+            format!("{valid}/."),
+            format!("{valid}/nested"),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            let start = tokio::time::Instant::now();
+            let found = super::MaterialiseWait::default()
+                .wait_for(STORE_DIR, &invalid, move |_| {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    false
+                })
+                .await;
+            assert!(!found);
+            assert_eq!(calls.load(Ordering::Relaxed), 0, "probed {invalid}");
+            assert_eq!(tokio::time::Instant::now(), start, "waited on {invalid}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn security_sec71_valid_materialisation_polls_off_the_async_worker() {
+        let executor = std::thread::current().id();
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&probes);
+        let valid = store_path_str(2);
+        let found = super::MaterialiseWait::default()
+            .wait_for(STORE_DIR, &valid, move |path| {
+                let mut calls = observed.lock().unwrap();
+                calls.push((std::thread::current().id(), path.to_owned()));
+                calls.len() == 2
+            })
+            .await;
+        assert!(found);
+        let calls = probes.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (thread, path) in calls.iter() {
+            assert_eq!(path, &PathBuf::from(&valid));
+            assert_ne!(*thread, executor, "metadata probe ran on the async worker");
+        }
     }
 
     /// AC#3 FIX C BITE: `validate_store_path` requires the path DIRECTLY under the real store dir -
