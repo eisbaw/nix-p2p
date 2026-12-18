@@ -133,6 +133,24 @@ fn served_narinfo(
     )
 }
 
+fn transfer_stats_lines(
+    stats: &peer_fabric::transfer_stats::TransferStats,
+    diagnostics_opt_in: bool,
+) -> impl Iterator<Item = String> {
+    use peer_fabric::transfer_stats::{UPSTREAM, summary_line};
+
+    let privacy = crate::operator::PrivacyPolicy { diagnostics_opt_in };
+    stats.summaries().into_iter().map(move |(source, summary)| {
+        // Keep full peer keys for transfer estimates. Only redact their log labels.
+        let label = if source == UPSTREAM {
+            source
+        } else {
+            privacy.node_id(&source)
+        };
+        summary_line(&label, &summary)
+    })
+}
+
 /// Serve the Nix binary-cache frontend over `fabric` until the listener errors (or the
 /// returned future is dropped, which tears the serve tasks down via the owned supervisor).
 /// Returns `Err` on a fail-fast startup problem (a missing required axis) or a serve error.
@@ -243,16 +261,13 @@ pub async fn run(
 
     // TASK-337: log the per-source transfer stats (min / median / avg / max of TTFB and
     // bandwidth) that decide whether a LAN peer is worth asking instead of the upstream.
-    let registration = supervisor.handle().spawn("transfer-stats-log", async {
+    let registration = supervisor.handle().spawn("transfer-stats-log", async move {
         let mut tick = tokio::time::interval(TRANSFER_STATS_LOG_INTERVAL);
         tick.tick().await;
         loop {
             tick.tick().await;
-            for (source, summary) in peer_fabric::transfer_stats::global().summaries() {
-                eprintln!(
-                    "daemon: {}",
-                    peer_fabric::transfer_stats::summary_line(&source, &summary)
-                );
+            for line in transfer_stats_lines(peer_fabric::transfer_stats::global(), diagnostics) {
+                eprintln!("daemon: {line}");
             }
         }
     });
@@ -281,6 +296,44 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn periodic_transfer_stats_reveal_full_peer_only_with_diagnostics() {
+        use peer_fabric::transfer_stats::{Sample, TransferStats, UPSTREAM};
+        use proptest::prelude::*;
+
+        crate::prop_support::runner()
+            .run(&any::<[u8; 32]>(), |bytes| {
+                let peer = peer_fabric::NodeId::from_bytes(bytes).to_hex();
+                let stats = TransferStats::new();
+                for source in [peer.as_str(), UPSTREAM] {
+                    stats.record(
+                        source,
+                        Sample {
+                            ttfb_ms: 2,
+                            bytes: 1024,
+                            total_ms: 10,
+                        },
+                    );
+                }
+                for diagnostics in [true, false] {
+                    let lines = super::transfer_stats_lines(&stats, diagnostics)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    prop_assert_eq!(lines.contains(&peer), diagnostics);
+                    let label = if diagnostics {
+                        peer.clone()
+                    } else {
+                        format!("{}…", &peer[..8])
+                    };
+                    let expected = format!("TRANSFER-STATS source={label} samples=1 ");
+                    prop_assert!(lines.contains(&expected));
+                    prop_assert!(lines.contains("TRANSFER-STATS source=upstream samples=1 "));
+                }
+                prop_assert!(stats.summary(&peer).is_some());
+                Ok(())
+            })
+            .unwrap();
+    }
 
     /// A fake fabric reporting exactly the holders it is given, with a fixed usability
     /// predicate - enough to pin the three-way distinction the hedge depends on.
