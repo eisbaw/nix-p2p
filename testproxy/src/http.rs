@@ -314,6 +314,14 @@ impl<T: Read + Write> ReadWrite for T {}
 /// through to the client and the disk cache without ever holding a whole NAR in
 /// memory - the same for TLS, since native-tls is a byte transport.
 pub fn upstream_get(base: &str, path: &str) -> io::Result<UpstreamResponse> {
+    upstream_get_with_budget(base, path, TlsBudget::default())
+}
+
+fn upstream_get_with_budget(
+    base: &str,
+    path: &str,
+    budget: TlsBudget,
+) -> io::Result<UpstreamResponse> {
     let (scheme, host, port) = parse_authority(base)?;
     match scheme {
         Scheme::Http => {
@@ -337,7 +345,7 @@ pub fn upstream_get(base: &str, path: &str) -> io::Result<UpstreamResponse> {
             // `#[cfg(test)]` to prove the negatives bite.
             let connector = TlsConnector::new()
                 .map_err(|e| io::Error::other(format!("build tls connector: {e}")))?;
-            fetch_https(&host, port, &connector, &host, TlsBudget::default(), path)
+            fetch_https(&host, port, &connector, &host, budget, path)
         }
     }
 }
@@ -748,6 +756,30 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf21_plain_http_respects_exhausted_connect_budget() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests = hits.clone();
+        let origin = crate::server::spawn("127.0.0.1:0".parse().unwrap(), move |_, mut stream| {
+            requests.fetch_add(1, Ordering::SeqCst);
+            write_response(&mut stream, 200, "text/plain", b"ok").unwrap();
+        })
+        .unwrap();
+        let base = format!("http://{}", origin.addr);
+        assert_eq!(upstream_get(&base, "/").unwrap().status, 200);
+        let budget = TlsBudget {
+            connect: Duration::ZERO,
+            ..TlsBudget::default()
+        };
+        let result = upstream_get_with_budget(&base, "/", budget);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "dialed after the connect deadline"
+        );
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+    }
 
     #[test]
     fn perf19_timed_out_resolver_still_occupies_its_slot() {

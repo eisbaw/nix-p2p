@@ -332,6 +332,24 @@ pub enum KadRequestMsg {
     PutValue { record: Record },
 }
 
+#[cfg(feature = "test-injection")]
+impl KadResponseMsg {
+    #[doc(hidden)]
+    pub fn roundtrip_for_test(self) -> Self {
+        let mut frame = BytesMut::new();
+        Codec::<KadResponseMsg, KadRequestMsg>::new(DEFAULT_MAX_PACKET_SIZE)
+            .encode(self, &mut frame)
+            .expect("encode reply within the default Kademlia wire limit");
+        let size = frame.len();
+        let reply = Codec::<KadRequestMsg, KadResponseMsg>::new(DEFAULT_MAX_PACKET_SIZE)
+            .decode(&mut frame)
+            .unwrap_or_else(|e| panic!("cannot read {size}-byte Kademlia frame: {e}"))
+            .expect("complete response");
+        assert!(frame.is_empty());
+        reply
+    }
+}
+
 /// Response that we can send to a peer or that we received from a peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KadResponseMsg {

@@ -155,3 +155,87 @@ fn security_sec49_self_and_duplicate_referrals_do_not_consume_slots() {
         assert_eq!(work, (k + limit, k + limit));
     }
 }
+
+mod security_sec51 {
+    use libp2p::{Multiaddr, identity::Keypair};
+    use libp2p_kad::{ConnectionType, K_VALUE, KadPeer, KadResponseMsg, Record, RecordKey};
+
+    // Simulate ordinary routing entries accumulated over successive port changes.
+    fn peers(start: u8, ports: u16) -> Vec<KadPeer> {
+        (start..start + K_VALUE.get() as u8)
+            .map(|id| {
+                let node_id = Keypair::ed25519_from_bytes([id; 32])
+                    .unwrap()
+                    .public()
+                    .to_peer_id();
+                let multiaddrs = (9000..9000 + ports)
+                    .map(|port| {
+                        format!("/ip4/192.0.2.{id}/tcp/{port}")
+                            .parse::<Multiaddr>()
+                            .unwrap()
+                            .with_p2p(node_id)
+                            .unwrap()
+                    })
+                    .collect();
+                KadPeer {
+                    node_id,
+                    multiaddrs,
+                    connection_ty: ConnectionType::Connected,
+                }
+            })
+            .collect()
+    }
+
+    fn assert_usable(expected: &[KadPeer], actual: &[KadPeer]) {
+        assert_eq!(expected.len(), actual.len());
+        for (original, received) in expected.iter().zip(actual) {
+            assert_eq!(original.node_id, received.node_id);
+            assert!(!received.multiaddrs.is_empty());
+            assert!(
+                received
+                    .multiaddrs
+                    .iter()
+                    .all(|a| original.multiaddrs.contains(a))
+            );
+        }
+    }
+
+    #[test]
+    fn find_node_reply_fits_after_port_churn() {
+        let expected = peers(1, 16);
+        let response = KadResponseMsg::FindNode {
+            closer_peers: expected.clone(),
+        };
+        let KadResponseMsg::FindNode { closer_peers } = response.roundtrip_for_test() else {
+            panic!("wrong reply");
+        };
+        assert_usable(&expected, &closer_peers);
+    }
+
+    #[test]
+    fn provider_reply_fits_without_losing_providers() {
+        let expected = peers(40, 8);
+        let response = KadResponseMsg::GetProviders {
+            closer_peers: peers(1, 16),
+            provider_peers: expected.clone(),
+        };
+        let KadResponseMsg::GetProviders { provider_peers, .. } = response.roundtrip_for_test()
+        else {
+            panic!("wrong reply");
+        };
+        assert_usable(&expected, &provider_peers);
+    }
+
+    #[test]
+    fn get_value_reply_fits_without_losing_record() {
+        let expected = Record::new(RecordKey::new(&[1; 32]), vec![7; 256]);
+        let response = KadResponseMsg::GetValue {
+            closer_peers: peers(1, 16),
+            record: Some(expected.clone()),
+        };
+        let KadResponseMsg::GetValue { record, .. } = response.roundtrip_for_test() else {
+            panic!("wrong reply");
+        };
+        assert_eq!(record, Some(expected));
+    }
+}

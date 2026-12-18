@@ -198,7 +198,11 @@ impl AliasMap {
 
     fn unlink(&mut self, hash: &str) {
         if let Some(old) = self.paths.get(hash) {
-            self.retain_group(old.key, |h| h != hash);
+            self.retain_group(old.key, |h| {
+                #[cfg(test)]
+                ALIAS_VISITS.with(|n| n.set(n.get() + 1));
+                h != hash
+            });
         }
     }
 }
@@ -456,6 +460,8 @@ impl LanAliases {
                     .paths
                     .iter()
                     .min_by(|(h_a, a), (h_b, b)| {
+                        #[cfg(test)]
+                        ALIAS_VISITS.with(|n| n.set(n.get() + 1));
                         (a.last_used, h_a.as_str()).cmp(&(b.last_used, h_b.as_str()))
                     })
                     .map(|(h, a)| (h.clone(), a.clone()))
@@ -4096,6 +4102,58 @@ mod tests {
             .write_all(b"invalid\n")
             .unwrap();
         assert!(LanAliases::open(alias_file, 2, &[], &HashSet::new()).is_err());
+    }
+
+    #[test]
+    fn perf20_full_budget_replacement_avoids_scanning_aliases() {
+        const N: usize = 24;
+        let mut counts = Vec::new();
+        for shared in [false, true] {
+            let fixture = AliasFixture::new();
+            let (index, aliases) = fixture.open(N);
+            for i in 0..2 * N {
+                if i == N {
+                    aliases.touch(&format!("{:032}", 0));
+                    ALIAS_VISITS.with(|n| n.set(0));
+                }
+                let bytes = format!("fixture {}", if shared { 0 } else { i });
+                let key = NarHashKey::from_raw_nar(bytes.as_bytes());
+                let path = fixture.dir.join(format!("{i:032}-output"));
+                std::fs::write(&path, bytes.as_bytes()).unwrap();
+                let (_, victim) = aliases
+                    .admit(
+                        &index,
+                        key,
+                        StorePath::new(path),
+                        bytes.len() as u64,
+                        &NeverCancelled,
+                    )
+                    .unwrap();
+                if i < N {
+                    assert!(victim.is_none());
+                } else {
+                    let (hash, orphan) = victim.unwrap();
+                    assert_eq!(hash, format!("{:032}", (i + 1) % N));
+                    assert_eq!(orphan.is_some(), !shared);
+                }
+            }
+            counts.push(ALIAS_VISITS.with(|n| n.get()));
+            drop((index, aliases));
+            let (index, aliases) = fixture.open(N);
+            assert_eq!(
+                index.registered_nar_hashes().len(),
+                if shared { 1 } else { N }
+            );
+            let state = aliases.state.lock().unwrap();
+            assert_eq!(state.paths.len(), N);
+            for i in N..2 * N {
+                assert!(state.paths.contains_key(&format!("{i:032}")));
+            }
+        }
+        assert!(
+            counts.iter().all(|&visits| visits <= 8 * N),
+            "{N} replacements visited {counts:?} aliases for distinct and shared NARs"
+        );
     }
 
     #[test]

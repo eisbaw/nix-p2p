@@ -5399,6 +5399,45 @@ mod additive_supply_tests {
         }
     }
 
+    #[test]
+    fn security_sec50_overlapping_provider_cannot_mutate_live_lan_supply() {
+        let dir = unique_temp("sec50");
+        std::fs::create_dir(&dir).unwrap();
+        let journal = dir.join("lan-custom-supply.json");
+        let start = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, name.as_bytes()).unwrap();
+            let key = NarHashKey::from_raw_nar(name.as_bytes());
+            let mut cfg = supply_cfg(
+                Vec::new(),
+                vec![(key, path.to_string_lossy().into_owned())],
+                false,
+            );
+            cfg.lan_share_custom_builds = true;
+            cfg.libp2p_state_dir = Some(dir.clone());
+            build_provider_supply(
+                &cfg,
+                &provider_serve_budget(),
+                Arc::new(RegularFileNarDumper),
+                NodeId::from_bytes([1; 32]),
+            )
+        };
+        // Static registrations commit before the network fabric starts.
+        // Keep only a worker's index handle alive across a restart attempt.
+        let live = start("first").unwrap().index.unwrap();
+        let before = std::fs::read(&journal).unwrap();
+        let refused = start("second").is_err();
+        let unchanged = std::fs::read(&journal).unwrap() == before;
+        let continued = live.unregister(&NarHashKey::from_raw_nar(b"first"));
+        drop(live);
+        let restarted = start("second").is_ok();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            refused && unchanged && continued.is_ok() && restarted,
+            "refused={refused}, unchanged={unchanged}, live removal={continued:?}, restarted={restarted}"
+        );
+    }
+
     /// AC#1/AC#3: seed S + provide-store P + announce-after-fetch builds a UNION whose `plan` answers
     /// for BOTH content digests, the store index exists (so the growth hook can register), and the
     /// report counts both legs.
