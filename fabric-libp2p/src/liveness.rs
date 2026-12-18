@@ -8,7 +8,7 @@
 //! ping makes it UP again and its last known address goes back into kad.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use libp2p::{Multiaddr, PeerId};
@@ -43,6 +43,9 @@ struct State {
     /// A LAN metadata request to it went unanswered past its RTT timeout; cleared by the
     /// next answer of any kind (metadata or ping).
     suspect: bool,
+    /// Outstanding requests share this token until a metadata reply arrives.
+    /// A forgotten peer also gets a fresh token when it rejoins.
+    metadata_epoch: Arc<()>,
 }
 
 impl State {
@@ -86,7 +89,44 @@ pub struct PeerLiveness {
     peers: Mutex<HashMap<PeerId, State>>,
 }
 
+/// One outstanding metadata exchange, from dispatch through its final outcome.
+pub(crate) struct MetadataWatch<'a> {
+    live: &'a PeerLiveness,
+    peer: PeerId,
+    epoch: Arc<()>,
+}
+
+impl MetadataWatch<'_> {
+    /// Only a still-current exchange can penalize its peer. The caller
+    /// serializes this check with successful replies under the backoff lock.
+    pub(crate) fn current_peer(&self) -> Option<PeerId> {
+        let peers = self.live.peers.lock().expect("peer liveness poisoned");
+        let state = peers.get(&self.peer)?;
+        Arc::ptr_eq(&state.metadata_epoch, &self.epoch).then_some(self.peer)
+    }
+
+    pub(crate) fn timed_out(&self) -> bool {
+        let mut peers = self.live.peers.lock().expect("peer liveness poisoned");
+        let Some(state) = peers.get_mut(&self.peer) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&state.metadata_epoch, &self.epoch) {
+            return false;
+        }
+        state.suspect = true;
+        true
+    }
+}
+
 impl PeerLiveness {
+    pub(crate) fn watch_metadata(&self, peer: PeerId) -> MetadataWatch<'_> {
+        MetadataWatch {
+            live: self,
+            peer,
+            epoch: self.with(peer, |state| Arc::clone(&state.metadata_epoch)),
+        }
+    }
+
     fn with<R>(&self, peer: PeerId, f: impl FnOnce(&mut State) -> R) -> R {
         let mut peers = self.peers.lock().expect("peer liveness poisoned");
         if peers.len() >= MAX_PEERS && !peers.contains_key(&peer) {
@@ -183,6 +223,11 @@ impl PeerLiveness {
         let mut peers = self.peers.lock().expect("peer liveness poisoned");
         if let Some(s) = peers.get_mut(&peer) {
             s.suspect = false;
+            // Only metadata replies invalidate timers. A ping or unrelated
+            // body transfer cannot prove the metadata service is responding.
+            if Arc::get_mut(&mut s.metadata_epoch).is_none() {
+                s.metadata_epoch = Arc::new(());
+            }
         }
     }
 
@@ -404,6 +449,54 @@ mod tests {
             live.ping_ok(p, Duration::from_millis(1)),
             "only a ping: back up"
         );
+    }
+
+    #[test]
+    fn perf52_overlapping_timeouts_cannot_undo_a_newer_metadata_answer() {
+        let live = PeerLiveness::default();
+        let peer = PeerId::random();
+        live.ping_ok(peer, Duration::from_millis(1));
+        // A parallel closure lookup succeeds after the slow requests start,
+        // but before their RTT timers run. No sleeps or scheduler assumptions.
+        let slow: Vec<_> = (0..24).map(|_| live.watch_metadata(peer)).collect();
+        live.answered(peer);
+        for request in slow {
+            assert!(
+                !request.timed_out(),
+                "stale timeout suppressed a responding peer"
+            );
+            assert!(!live.is_suspect(&peer));
+        }
+    }
+
+    #[test]
+    fn perf52_old_timeout_cannot_mark_a_reinserted_peer_suspect() {
+        let live = PeerLiveness::default();
+        let peer = PeerId::random();
+        let old = live.watch_metadata(peer);
+        live.peers.lock().unwrap().clear();
+        live.ping_ok(peer, Duration::from_millis(1));
+        assert!(!old.timed_out());
+        assert!(!live.is_suspect(&peer));
+    }
+
+    #[test]
+    fn perf52_frozen_metadata_peer_is_still_suspect_on_a_fresh_timeout() {
+        let live = PeerLiveness::default();
+        let peer = PeerId::random();
+        live.ping_ok(peer, Duration::from_millis(1));
+        live.answered(peer);
+        let request = live.watch_metadata(peer);
+        // Neither another peer's reply nor unrelated NAR data is a reply
+        // from the frozen metadata service.
+        let other = PeerId::random();
+        live.ping_ok(other, Duration::from_millis(1));
+        live.answered(other);
+        live.data_received(peer);
+        assert!(request.timed_out());
+        assert!(live.is_suspect(&peer));
+        live.answered(peer);
+        assert!(!live.is_suspect(&peer));
     }
 
     #[test]
