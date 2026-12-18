@@ -209,6 +209,11 @@ check-commit-msg range="HEAD~1..HEAD":
 cargo-test: _headroom _toolchain
     cargo test --locked --workspace --no-fail-fast
 
+# Exercise real loopback listeners and lower only the disposable child's limits.
+security-listeners: _headroom _toolchain _python
+    cargo build --locked --bin daemon-libp2p --bin testproxy
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/test_security_listeners.py -v
+
 # Test Mainline referrals in a private namespace with no external network.
 referral-canaries: _toolchain _headroom
     #!/usr/bin/env bash

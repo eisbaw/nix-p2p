@@ -1241,6 +1241,108 @@ enum PushError {
     Failed(String),
 }
 
+#[derive(Default)]
+struct PushSchedule {
+    targets: HashMap<PeerId, PushTarget>,
+}
+
+impl PushSchedule {
+    fn retain(&mut self, live: &HashMap<PeerId, ConnectionId>) {
+        self.targets.retain(|peer, _| live.contains_key(peer));
+    }
+
+    fn complete(
+        &mut self,
+        peer: PeerId,
+        connection: ConnectionId,
+        sent: usize,
+        generation_sent: u64,
+        result: Result<u64, PushError>,
+        now: Instant,
+    ) {
+        let Some(target) = self.targets.get_mut(&peer) else {
+            return;
+        };
+        if target.connection != connection {
+            return;
+        }
+        target.in_flight = false;
+        match result {
+            Ok(ack) => {
+                tracing::debug!(%peer, sent, ack, "LAN holdings pushed");
+                target.acked = if ack == generation_sent { ack } else { 0 };
+                if target.acked == 0 {
+                    target.retry_after = now + KEEPALIVE;
+                }
+            }
+            Err(PushError::Unsupported) => {
+                tracing::info!(%peer, "LAN peer does not speak the holdings protocol");
+                // The remote can finish its bootstrap handshake before
+                // registering the receive loop. Retry once during startup.
+                let delay = if target.startup_retry_used {
+                    UNSUPPORTED_RETRY
+                } else {
+                    Duration::from_secs(2)
+                };
+                target.startup_retry_used = true;
+                target.retry_after = now + delay;
+            }
+            Err(PushError::Failed(why)) => {
+                tracing::debug!(%peer, %why, "LAN holdings push failed; will retry");
+                target.acked = 0;
+                target.retry_after = now + KEEPALIVE;
+            }
+        }
+    }
+
+    fn batch(
+        &mut self,
+        publisher: &mut HoldingsPublisher,
+        connected: Vec<(PeerId, ConnectionId)>,
+        in_flight: usize,
+        now: Instant,
+    ) -> Vec<(PeerId, ConnectionId, HoldingsMessage)> {
+        let mut batch = Vec::new();
+        for (peer, connection) in connected {
+            let target = self.targets.entry(peer).or_insert(PushTarget {
+                connection,
+                acked: 0,
+                retry_after: now,
+                startup_retry_used: false,
+                last_push: now,
+                in_flight: false,
+            });
+            if target.connection != connection {
+                // A new connection: the receiver may have restarted.
+                *target = PushTarget {
+                    connection,
+                    acked: 0,
+                    retry_after: now,
+                    startup_retry_used: false,
+                    last_push: now,
+                    in_flight: false,
+                };
+            }
+            if target.in_flight || now < target.retry_after {
+                continue;
+            }
+            if in_flight + batch.len() >= 4 {
+                break;
+            }
+            let message = match publisher.message_for(target.acked) {
+                Some(message) => message,
+                None if now.duration_since(target.last_push) >= KEEPALIVE => publisher.keepalive(),
+                None => continue,
+            };
+
+            target.in_flight = true;
+            target.last_push = now;
+            batch.push((peer, connection, message));
+        }
+        batch
+    }
+}
+
 impl SwarmHandle {
     /// Run the LAN holdings exchange: accept pushes from LAN peers into
     /// [`SwarmHandle::lan_holdings`] and, with a `source`, push this node's holdings to
@@ -1299,7 +1401,7 @@ impl SwarmHandle {
             let mut publisher = source
                 .as_ref()
                 .map(|(encoding, _)| HoldingsPublisher::new(*encoding));
-            let mut targets: HashMap<PeerId, PushTarget> = HashMap::new();
+            let mut schedule = PushSchedule::default();
             let mut receives = tokio::task::JoinSet::new();
             let mut pushes = tokio::task::JoinSet::new();
             let mut tick = tokio::time::interval(PUSH_TICK);
@@ -1309,30 +1411,7 @@ impl SwarmHandle {
                     Some(_) = receives.join_next(), if !receives.is_empty() => {}
                     Some(done) = pushes.join_next(), if !pushes.is_empty() => {
                         let Ok((peer, connection, sent, generation_sent, result)) = done else { continue };
-                        let Some(target) = targets.get_mut(&peer) else { continue };
-                        if target.connection != connection { continue; }
-                        target.in_flight = false;
-                        match result {
-                            Ok(ack) => {
-                                tracing::debug!(%peer, sent, ack, "LAN holdings pushed");
-                                target.acked = if ack == generation_sent { ack } else { 0 };
-                                if target.acked == 0 {target.retry_after = Instant::now()+KEEPALIVE;}
-                            }
-                            Err(PushError::Unsupported) => {
-                                tracing::info!(%peer, "LAN peer does not speak the holdings protocol");
-                                // The remote can finish its bootstrap handshake before
-                                // registering the receive loop. Retry once during startup.
-                                let delay = if target.startup_retry_used { UNSUPPORTED_RETRY }
-                                    else { Duration::from_secs(2) };
-                                target.startup_retry_used = true;
-                                target.retry_after = Instant::now() + delay;
-                            }
-                            Err(PushError::Failed(why)) => {
-                                tracing::debug!(%peer, %why, "LAN holdings push failed; will retry");
-                                target.acked = 0;
-                                target.retry_after = Instant::now()+KEEPALIVE;
-                            }
-                        }
+                        schedule.complete(peer,connection,sent,generation_sent,result,Instant::now());
                     }
                     item = incoming.next() => {
                         let Some((signed_frame,(peer, connection, mut stream))) = item else { break };
@@ -1368,7 +1447,7 @@ impl SwarmHandle {
                         // Holdings of a peer we are no longer LAN-connected to are dropped; it
                         // pushes a full set again on its next connection.
                         handle.lan_holdings().retain(|peer| live.contains_key(peer));
-                        targets.retain(|peer, _| live.contains_key(peer));
+                        schedule.retain(&live);
                         let (Some(publisher), Some((_, source))) = (publisher.as_mut(), source.as_ref()) else {
                             continue;
                         };
@@ -1384,32 +1463,13 @@ impl SwarmHandle {
                             );
                         }
                         let now = Instant::now();
-                        for (peer, connection) in connected {
-                            let target = targets.entry(peer).or_insert(PushTarget {
-                                connection,
-                                acked: 0,
-                                retry_after: now, startup_retry_used: false, last_push: now,
-                                in_flight: false,
-                            });
-                            if target.connection != connection {
-                                // A new connection: the receiver may have restarted.
-                                *target = PushTarget { connection, acked: 0, retry_after: now, startup_retry_used: false, last_push: now, in_flight: false };
-                            }
-                            if target.in_flight || now < target.retry_after { continue; }
-                            if pushes.len() >= 4 {break;}
-                            let message = match publisher.message_for(target.acked) {
-                                Some(message) => message,
-                                None if now.duration_since(target.last_push) >= KEEPALIVE => publisher.keepalive(),
-                                None => continue,
-                            };
+                        for (peer, connection, message) in schedule.batch(publisher,connected,pushes.len(),now) {
                             let bytes = message.encode();
                             let generation_sent=message.generation();
                             let sent = bytes.len();
                             if matches!(message, HoldingsMessage::Full { .. }) {
                                 tracing::info!(%peer, bytes = sent, generation = message.generation(), "LAN holdings full set pushed");
                             }
-                            target.in_flight = true;
-                            target.last_push = now;
                             let control = handle.metadata_control();
                             let protocol = protocol.clone();
                             pushes.spawn(async move {
@@ -1426,6 +1486,69 @@ impl SwarmHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_sec55_zero_ack_cooldown_survives_connection_replacement_and_disconnect() {
+        for disconnect in [false, true] {
+            let mut schedule = PushSchedule::default();
+            let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+            publisher.update(holdings(0..128));
+            let peer = PeerId::random();
+            let start = Instant::now();
+            let old = ConnectionId::new_unchecked(1);
+            let new = ConnectionId::new_unchecked(2);
+            let initial = schedule.batch(&mut publisher, vec![(peer, old)], 0, start);
+            assert_eq!(initial.len(), 1);
+            let bytes = initial[0].2.encode().len();
+            schedule.complete(peer, old, bytes, initial[0].2.generation(), Ok(0), start);
+            if disconnect {
+                schedule.retain(&HashMap::new());
+            }
+            schedule.retain(&HashMap::from([(peer, new)]));
+            let early = schedule.batch(&mut publisher, vec![(peer, new)], 0, start + PUSH_TICK);
+            assert!(
+                early.is_empty(),
+                "zero ack caused another {bytes}-byte full set within one tick, disconnect={disconnect}"
+            );
+            let retry = schedule.batch(&mut publisher, vec![(peer, new)], 0, start + KEEPALIVE);
+            assert!(
+                matches!(retry.as_slice(), [(_, c, HoldingsMessage::Full { .. })] if *c == new)
+            );
+        }
+    }
+
+    #[test]
+    fn security_sec55_two_silent_groups_cannot_starve_the_ninth_peer() {
+        // Keep a stable connection order. Eight peers hold their streams
+        // until timeout, so each group cools down while the other is busy.
+        let connected: Vec<_> = (0..9)
+            .map(|id| (PeerId::random(), ConnectionId::new_unchecked(id)))
+            .collect();
+        let healthy = connected[8].0;
+        let mut schedule = PushSchedule::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..128));
+        let mut now = Instant::now();
+        for _ in 0..3 {
+            let batch = schedule.batch(&mut publisher, connected.clone(), 0, now);
+            assert!(batch.len() <= 4);
+            if batch.iter().any(|(peer, _, _)| *peer == healthy) {
+                return;
+            }
+            now += PUSH_TIMEOUT;
+            for (peer, connection, message) in batch {
+                schedule.complete(
+                    peer,
+                    connection,
+                    message.encode().len(),
+                    message.generation(),
+                    Err(PushError::Failed("timeout".into())),
+                    now,
+                );
+            }
+        }
+        panic!("healthy peer did not receive a slot in three rounds");
+    }
 
     fn items(range: std::ops::Range<u64>) -> BTreeSet<u64> {
         range.map(|i| fingerprint(b'x', &i.to_be_bytes())).collect()

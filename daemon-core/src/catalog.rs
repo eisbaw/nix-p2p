@@ -369,6 +369,26 @@ References: \n\
 Sig: k:AAAA==\n";
 
     #[test]
+    fn security_sec56_correlation_rejects_oversized_retained_fields() {
+        let valid = std::str::from_utf8(NARINFO).unwrap();
+        assert!(parse_correlation(NARINFO).is_some());
+        let mut accepted = Vec::new();
+        for size in [4096, 65536] {
+            for field in ["1abc.nar.xz", "1b2c3d", "aaaa-x"] {
+                let body = valid.replace(field, &"a".repeat(size));
+                assert!(body.len() < crate::source::MAX_NARINFO_BYTES);
+                if parse_correlation(body.as_bytes()).is_some() {
+                    accepted.push((field, size));
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "retained oversized fields {accepted:?}"
+        );
+    }
+
+    #[test]
     fn file_size_is_first_and_unambiguous() {
         assert_eq!(
             file_size(b"URL: nar/x.nar.xz\nFileSize: 42\nNarSize: 100\n"),

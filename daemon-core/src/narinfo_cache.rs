@@ -2951,6 +2951,55 @@ NarSize: 40";
         cache.shared.compact_index(true);
     }
 
+    #[test]
+    fn security_sec56_oversized_tokens_cannot_force_repeated_rebuilds() {
+        let root = unique_tmp("oversized-correlation");
+        let cache = cache_with_cap(&root, 4);
+        cache.shared.install(VALID_KEY, &positive(1000));
+        let oversized = "a".repeat(65536);
+        for (i, field) in ["1abc.nar.xz", "1b2c3d"].iter().enumerate() {
+            let mut entry = positive(1001 + i as u64);
+            entry.body = std::str::from_utf8(GOOD)
+                .unwrap()
+                .replace(*field, &oversized)
+                .replace("1b2c3d", "9abc")
+                .replace("1abc.nar.xz", "9abc.nar.xz")
+                .into_bytes();
+            cache.shared.install(&key_n(i), &entry);
+        }
+        let longest = || {
+            std::fs::read_to_string(root.join(INDEX_FILE))
+                .unwrap()
+                .split_inclusive('\n')
+                .map(str::len)
+                .max()
+                .unwrap()
+        };
+        let written = longest();
+        let readable = cache.shared.read_sidecar().is_some();
+        drop(cache);
+        let reopened = cache_with_cap(&root, 4);
+        let compacted = longest();
+        let classifier: crate::source::LanClassifier = std::sync::Arc::new(|_| true);
+        let lookup = |token: &str| reopened.shared.meta_for_token(token, Some(&classifier));
+        assert!(lookup("1b2c3d.nar").unwrap().lan_only);
+        let retained =
+            lookup(&oversized).is_some() || lookup(&format!("{oversized}.nar")).is_some();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            written.max(compacted) <= MAX_INDEX_RECORD_BYTES && readable && !retained,
+            "written={written}, compacted={compacted}, replayable={readable}, oversized correlation retained={retained}"
+        );
+    }
+
+    #[test]
+    fn security_sec56_replay_rejects_legacy_oversized_records() {
+        // A single oversized line can fit within the total file budget.
+        let mut log = format!("{INDEX_MAGIC}\n");
+        push_install_record(&mut log, VALID_KEY, 1, Some(&"a".repeat(4096)), None, 200);
+        assert!(replay_index(log.as_bytes()).is_none());
+    }
+
     fn index_records(root: &Path) -> usize {
         std::fs::read_to_string(root.join(INDEX_FILE))
             .unwrap()

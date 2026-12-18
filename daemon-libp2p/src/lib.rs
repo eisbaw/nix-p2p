@@ -6192,6 +6192,51 @@ mod announce_after_fetch_tests {
     }
 
     #[test]
+    fn security_sec05_concurrent_direct_probes_require_public_grant() {
+        use base64::Engine;
+        use daemon_core::{StoreHash, TrustedNarKeys};
+        use ed25519_dalek::{Signer, SigningKey};
+        use fabric_libp2p::CatalogProbe;
+
+        let (index, key, dir, path) = verified_index();
+        let body = std::fs::read(&path).unwrap();
+        let size = body.len();
+        let digest = peer_fabric::Blake3Digest::from_raw_nar(&body);
+        let probe = crate::store_probe::Libp2pCatalogProbe::new(index.supply_catalog());
+        let signer = SigningKey::from_bytes(&[37; 32]);
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let public = b64.encode(signer.verifying_key().to_bytes());
+        let trusted = TrustedNarKeys::from_lines([format!("fixture:{public}")]).unwrap();
+        let list = Arc::new(PublicNarAllowlist::in_memory(trusted));
+        let door = AnnounceAfterFetchDoor::Public(list.clone());
+        let attempt = || eligible_provisions(&index, &big_serve_budget(), &door, &dir, &key, &path);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..128 {
+                    assert!(attempt().unwrap_err().contains("allowlist"));
+                }
+            });
+            start.wait();
+            for _ in 0..128 {
+                assert!(probe.probe(&digest).is_none());
+            }
+        });
+        assert!(probe.probe(&digest).is_none());
+        let fingerprint = format!("1;{path};{key};{size};");
+        let signature = b64.encode(signer.sign(fingerprint.as_bytes()).to_bytes());
+        let info = format!(
+            "StorePath: {path}\nURL: nar/test.nar\nNarHash: {key}\nNarSize: {size}\nReferences: \nSig: fixture:{signature}\n"
+        );
+        list.learn(&StoreHash::new(HASH32), info.as_bytes());
+        attempt().unwrap();
+        assert_eq!(probe.probe(&digest).unwrap().declared_size, size as u64);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn security_sec05_refused_fetch_is_invisible_to_direct_serve_probe() {
         use fabric_libp2p::CatalogProbe;
         let (index, key, dir, path) = verified_index();
