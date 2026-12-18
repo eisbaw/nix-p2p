@@ -11,6 +11,10 @@ use rand::seq::IteratorRandom as _;
 
 use crate::{handler::NewStream, AlreadyRegistered, IncomingStreams};
 
+// futures mpsc gives each sender a guaranteed slot. Both open APIs borrow
+// the same sender under the Shared lock, so the queue has one such slot.
+pub(crate) const MAX_QUEUED_OPENS: usize = 64;
+
 pub(crate) struct Shared {
     /// Tracks the supported inbound protocols created via
     /// [`Control::accept`](crate::Control::accept).
@@ -134,42 +138,41 @@ impl Shared {
         }
     }
 
-    pub(crate) fn sender(&mut self, peer: PeerId) -> mpsc::Sender<NewStream> {
-        let maybe_sender = self
+    pub(crate) fn sender(&mut self, peer: PeerId) -> io::Result<&mut mpsc::Sender<NewStream>> {
+        let connection = self
             .connections
             .iter()
-            .filter_map(|(c, p)| (p == &peer).then_some(c))
-            .choose(&mut rand::thread_rng())
-            .and_then(|c| self.senders.get(c));
+            .filter_map(|(c, p)| (p == &peer).then_some(*c))
+            .choose(&mut rand::thread_rng());
 
-        match maybe_sender {
-            Some(sender) => {
-                tracing::debug!("Returning sender to existing connection");
-
-                sender.clone()
-            }
-            None => {
-                tracing::debug!(%peer, "Not connected to peer, initiating dial");
-
-                let (sender, _) = self
-                    .pending_channels
-                    .entry(peer)
-                    .or_insert_with(|| mpsc::channel(0));
-
-                let _ = self.dial_sender.try_send(peer);
-
-                sender.clone()
-            }
+        if let Some(connection) = connection {
+            return self.sender_on_connection(peer, connection);
         }
+
+        // Only install a new pending queue if the swarm accepts the dial.
+        // Retain the original redial behavior for a pending queue: an
+        // aborted attempt may never produce a terminal dial failure here.
+        // The swarm suppresses duplicate dials while already dialing.
+        let pending = match self.pending_channels.entry(peer) {
+            Entry::Occupied(entry) => {
+                let _ = self.dial_sender.try_send(peer);
+                entry.into_mut()
+            }
+            Entry::Vacant(entry) => {
+                self.dial_sender.try_send(peer).map_err(send_error)?;
+                entry.insert(mpsc::channel(MAX_QUEUED_OPENS - 1))
+            }
+        };
+        Ok(&mut pending.0)
     }
 
     /// Return only the sender owned by `connection`, after atomically verifying the ID is live
     /// and belongs to `peer`. There is deliberately no peer-wide selection or dial fallback.
     pub(crate) fn sender_on_connection(
-        &self,
+        &mut self,
         peer: PeerId,
         connection: ConnectionId,
-    ) -> io::Result<mpsc::Sender<NewStream>> {
+    ) -> io::Result<&mut mpsc::Sender<NewStream>> {
         match self.connections.get(&connection) {
             None => Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -181,7 +184,7 @@ impl Shared {
                     "connection {connection} belongs to peer {actual_peer}, not requested peer {peer}"
                 ),
             )),
-            Some(_) => self.senders.get(&connection).cloned().ok_or_else(|| {
+            Some(_) => self.senders.get_mut(&connection).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotConnected,
                     format!(
@@ -206,10 +209,18 @@ impl Shared {
 
         tracing::debug!(%peer, %connection, "Creating new channel pair");
 
-        let (sender, receiver) = mpsc::channel(0);
+        let (sender, receiver) = mpsc::channel(MAX_QUEUED_OPENS - 1);
         self.senders.insert(connection, sender);
 
         receiver
+    }
+}
+
+pub(crate) fn send_error<T>(error: mpsc::TrySendError<T>) -> io::Error {
+    if error.is_full() {
+        io::ErrorKind::WouldBlock.into()
+    } else {
+        io::ErrorKind::ConnectionReset.into()
     }
 }
 
@@ -260,7 +271,7 @@ mod tests {
             shared.on_connection_established(first, peer);
             shared.on_connection_established(second, peer);
 
-            let mut selected = shared
+            let selected = shared
                 .sender_on_connection(peer, second)
                 .expect("the exact second connection is live");
             let (stream_reply, _stream_result) = futures::channel::oneshot::channel();
@@ -280,6 +291,24 @@ mod tests {
                 "the other connection must receive nothing; random peer-wide selection is forbidden"
             );
         });
+    }
+
+    #[test]
+    fn perf55_failed_dial_admission_does_not_leave_an_orphan_queue() {
+        let (dial_sender, mut receiver) = mpsc::channel(0);
+        let mut shared = Shared::new(dial_sender);
+        let first = peer("12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN");
+        let second = peer("12D3KooWBr7cTGxmMhdiGNcbesEusWMR1VG26jEQQgFr6wwZkNNf");
+        assert!(shared.sender(first).is_ok());
+        assert!(shared.sender(first).is_ok());
+        assert_eq!(
+            shared.sender(second).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!shared.pending_channels.contains_key(&second));
+        assert_eq!(receiver.try_recv().unwrap(), first);
+        assert!(shared.sender(second).is_ok());
+        assert_eq!(receiver.try_recv().unwrap(), second);
     }
 
     #[test]

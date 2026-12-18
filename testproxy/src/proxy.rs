@@ -11,7 +11,7 @@
 //! cache entry, even under concurrency or an active fault) holds by
 //! construction.
 
-use crate::cache::DiskCache;
+use crate::cache::{DiskCache, METADATA_BODY_LIMIT};
 use crate::config::Config;
 use crate::fault::{self, FaultConfig, Scope};
 use crate::http::{self, Request};
@@ -441,11 +441,6 @@ fn serve(
     }
     outcome
 }
-
-/// The bound on an upstream metadata body held in memory. A narinfo is a few
-/// hundred bytes; 1 MiB is generous and keeps a misbehaving upstream from
-/// ballooning the proxy's memory.
-const METADATA_BODY_LIMIT: usize = 1024 * 1024;
 
 /// Ingest an upstream metadata body, BOUNDED at [`METADATA_BODY_LIMIT`] and -
 /// where the upstream declared a Content-Length - required to match it

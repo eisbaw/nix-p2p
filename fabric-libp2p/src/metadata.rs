@@ -183,10 +183,20 @@ impl SwarmHandle {
             return None;
         }
         let protocol: StreamProtocol = self.lan_metadata_protocol().ok()?;
-        // `Err(())`: the peer did not answer properly (no connection, no stream, I/O error,
-        // oversized or trailing data). `Ok(None)`: it answered "not held".
+        // Local overload is neither evidence of a failed peer nor a reply
+        // that should clear a previous failure.
+        enum Reply {
+            LocalQueueFull,
+            Answer(Option<Vec<u8>>),
+        }
+        let deadline = tokio::time::Instant::now() + LAN_METADATA_TIMEOUT;
+        let watch = self.liveness().watch_metadata(peer);
+        // Waiting for our own swarm worker is not peer latency. Keep it
+        // inside the total deadline but outside the suspect timer.
+        let (live, addresses) = tokio::time::timeout_at(deadline, self.metadata_peer_route(peer))
+            .await
+            .ok()?;
         let exchange = async {
-            let (live, addresses) = self.metadata_peer_route(peer).await;
             let connection = match live {
                 Some(connection) => connection,
                 None => self
@@ -194,18 +204,24 @@ impl SwarmHandle {
                     .await
                     .map_err(drop)?,
             };
-            let mut stream = self
+            let mut stream = match self
                 .metadata_control()
                 .open_stream_on_connection(peer, connection, protocol)
                 .await
-                .map_err(drop)?;
+            {
+                Ok(stream) => stream,
+                Err(error) if crate::swarm::open_queue_full(&error) => {
+                    return Ok(Reply::LocalQueueFull);
+                }
+                Err(_) => return Err(()),
+            };
             let mut size = [0u8; 4];
             stream.write_all(hash.as_bytes()).await.map_err(drop)?;
             stream.flush().await.map_err(drop)?;
             stream.read_exact(&mut size).await.map_err(drop)?;
             let size = u32::from_be_bytes(size) as usize;
             if size == 0 {
-                return Ok(None);
+                return Ok(Reply::Answer(None));
             }
             if size > MAX_LAN_NARINFO {
                 return Err(());
@@ -216,7 +232,7 @@ impl SwarmHandle {
             if stream.read(&mut tail).await.map_err(drop)? != 0 {
                 return Err(());
             }
-            Ok(Some(bytes))
+            Ok(Reply::Answer(Some(bytes)))
         };
         // TASK-335: past the peer's RTT timeout an unanswered request marks it suspect (not
         // a candidate, not worth a raw rewrite) while the request keeps running; any answer
@@ -224,10 +240,10 @@ impl SwarmHandle {
         let rtt_timeout = self
             .lan_rtt_timeout(&peer)
             .unwrap_or(LAN_SUSPECT_AFTER_UNMEASURED);
-        let watch = self.liveness().watch_metadata(peer);
         let exchange = async {
             tokio::pin!(exchange);
             tokio::select! {
+                biased;
                 done = &mut exchange => done,
                 () = tokio::time::sleep(rtt_timeout) => {
                     if watch.timed_out() {
@@ -237,9 +253,10 @@ impl SwarmHandle {
                 }
             }
         };
-        let outcome = tokio::time::timeout(LAN_METADATA_TIMEOUT, exchange).await;
+        let outcome = tokio::time::timeout_at(deadline, exchange).await;
         match outcome {
-            Ok(Ok(answer)) => {
+            Ok(Ok(Reply::LocalQueueFull)) => None,
+            Ok(Ok(Reply::Answer(answer))) => {
                 // Only overlapping requests need a new epoch allocation.
                 drop(watch);
                 self.clear_metadata_backoff(peer);
@@ -329,6 +346,118 @@ mod tests {
                 .with_relay_server(false),
         )
         .expect("confined test node")
+    }
+
+    async fn connected_pair() -> (Node, Node, libp2p::swarm::ConnectionId) {
+        let provider = confined_node(151);
+        let consumer = confined_node(152);
+        provider
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = provider.handle.listen_addrs().await.remove(0);
+        consumer
+            .handle
+            .add_address(provider.peer_id, address.clone())
+            .await;
+        consumer
+            .handle
+            .connect_lan_metadata(provider.peer_id, vec![address], Duration::from_secs(5))
+            .await
+            .unwrap();
+        let connection = consumer
+            .handle
+            .metadata_peer_route(provider.peer_id)
+            .await
+            .0
+            .unwrap();
+        (provider, consumer, connection)
+    }
+
+    fn fill_open_queue(
+        handle: &SwarmHandle,
+        peer: PeerId,
+        connection: libp2p::swarm::ConnectionId,
+    ) {
+        use futures::FutureExt;
+        // Poll and cancel without yielding to the handler. These requests
+        // remain queued until its next poll on this current-thread runtime.
+        let protocol = handle.lan_metadata_protocol().unwrap();
+        let mut control = handle.metadata_control();
+        for _ in 0..64 {
+            assert!(
+                control
+                    .open_stream_on_connection(peer, connection, protocol.clone())
+                    .now_or_never()
+                    .is_none()
+            );
+        }
+        assert!(matches!(
+            control.open_stream_on_connection(peer, connection, protocol).now_or_never(),
+            Some(Err(libp2p_stream::OpenStreamError::Io(error)))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf55_full_local_queue_does_not_back_off_metadata_peer() {
+        use futures::FutureExt;
+        let (provider, consumer, connection) = connected_pair().await;
+        let peer = provider.peer_id;
+        let handle = &consumer.handle;
+        let lookup = handle.fetch_lan_metadata(peer, "00000000000000000000000000000000");
+        tokio::pin!(lookup);
+        assert!(futures::poll!(&mut lookup).is_pending());
+        // The worker answers commands in FIFO order. Complete route discovery
+        // before filling the queue so the lookup's next poll attempts the open.
+        assert_eq!(handle.metadata_peer_route(peer).await.0, Some(connection));
+        fill_open_queue(handle, peer, connection);
+        assert_eq!(lookup.now_or_never(), Some(None));
+        assert!(!handle.liveness().is_suspect(&peer));
+        assert!(
+            !handle.metadata_peer_backed_off(peer),
+            "local saturation penalized a remote peer"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf55_full_local_queue_does_not_trigger_nar_redial() {
+        use crate::swarm::{NarFetchRequest, NarStreamOutcome};
+        use futures::FutureExt;
+        let (provider, consumer, connection) = connected_pair().await;
+        let peer = provider.peer_id;
+        let timeout = Duration::from_secs(5);
+        let open = |id| {
+            consumer
+                .handle
+                .open_nar_stream_attributed_on_connection(
+                    peer,
+                    id,
+                    NarFetchRequest::new(
+                        peer_fabric::Blake3Digest::from_raw_nar(b"test"),
+                        None,
+                        timeout,
+                        timeout,
+                        false,
+                    ),
+                    Arc::new(peer_fabric::InflightMeter::new()),
+                    tokio::time::Instant::now() + timeout,
+                )
+                .now_or_never()
+                .expect("queue rejection should be immediate")
+        };
+        // A genuine stale route still needs the fresh-dial retry.
+        assert!(matches!(
+            open(libp2p::swarm::ConnectionId::new_unchecked(usize::MAX)),
+            NarStreamOutcome::NotOpened(_)
+        ));
+        fill_open_queue(&consumer.handle, peer, connection);
+        // Transport maps NotOpened to NotReached, triggering a fresh dial.
+        assert!(
+            matches!(open(connection), NarStreamOutcome::LocalQueueFull(_)),
+            "local queue saturation triggered the unreachable-provider retry"
+        );
     }
 
     #[tokio::test]

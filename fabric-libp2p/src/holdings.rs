@@ -1144,8 +1144,8 @@ impl HoldingsPublisher {
 
 // ---- IO: the push protocol over libp2p streams ----------------------------------------
 
-/// Implemented by the composition root: what this node can serve right now. Called once
-/// per [`PUSH_TICK`]; must be cheap (an in-memory snapshot). `None` while the node does
+/// Implemented by the composition root: what this node can serve right now. Called at
+/// most once per [`PUSH_TICK`] on a blocking worker. `None` while the node does
 /// not know its holdings yet (startup): nothing is pushed, so peers ask the directory
 /// instead of trusting an exact set that is still missing paths.
 pub trait HoldingsSource: Send + Sync {
@@ -1243,6 +1243,7 @@ struct PushTarget {
     startup_retry_used: bool,
     last_push: Option<Instant>,
     in_flight: bool,
+    full_refresh: bool,
 }
 
 // Reserve an identity before reading the fixed certificate, independently
@@ -1366,6 +1367,7 @@ async fn push_once(
             .await
             .map_err(|e| match e {
                 libp2p_stream::OpenStreamError::UnsupportedProtocol(_) => PushError::Unsupported,
+                other if crate::swarm::open_queue_full(&other) => PushError::LocalQueueFull,
                 other => PushError::Failed(other.to_string()),
             })?;
         let io = |e: std::io::Error| PushError::Failed(e.to_string());
@@ -1390,6 +1392,7 @@ async fn push_once(
 
 #[derive(Debug)]
 enum PushError {
+    LocalQueueFull,
     Unsupported,
     Failed(String),
 }
@@ -1447,6 +1450,16 @@ impl PushSchedule {
                     target.retry_after = now + KEEPALIVE;
                 }
             }
+            Err(PushError::LocalQueueFull) => {
+                // Preserve the last ACK. Avoid rebuilding a full set or a
+                // large delta every tick while the local queue is saturated.
+                let delay = if target.full_refresh || sent > 64 * 1024 {
+                    KEEPALIVE
+                } else {
+                    PUSH_TICK
+                };
+                target.retry_after = now + delay;
+            }
             Err(PushError::Unsupported) => {
                 tracing::info!(%peer, "LAN peer does not speak the holdings protocol");
                 // The remote can finish its bootstrap handshake before
@@ -1488,6 +1501,7 @@ impl PushSchedule {
                     startup_retry_used: false,
                     last_push: None,
                     in_flight: false,
+                    full_refresh: false,
                 }
             });
         }
@@ -1528,6 +1542,7 @@ impl PushSchedule {
                 self.next_turn += 1;
                 target.turn = self.next_turn;
                 target.in_flight = true;
+                target.full_refresh = matches!(message, HoldingsMessage::Full { .. });
                 target.last_push = Some(now);
                 Some((peer, connection, message))
             })
@@ -1608,6 +1623,7 @@ impl SwarmHandle {
                 .as_ref()
                 .map(|(encoding, _)| HoldingsPublisher::new(*encoding));
             let mut schedule = PushSchedule::default();
+            let mut snapshots = tokio::task::JoinSet::new();
             let mut receives = tokio::task::JoinSet::new();
             let mut pushes = tokio::task::JoinSet::new();
             // The peer must be recoverable even when a push task panics.
@@ -1662,20 +1678,34 @@ impl SwarmHandle {
                         // pushes a full set again on its next connection.
                         handle.lan_holdings().retain(|peer| live.contains_key(peer));
                         schedule.retain(&live, Instant::now());
-                        let (Some(publisher), Some((_, source))) = (publisher.as_mut(), source.as_ref()) else {
-                            continue;
-                        };
                         if connected.is_empty() { continue; }
-                        let Some(snapshot) = source.snapshot() else {
+                        let (Some(mut state), Some((_, source))) = (publisher.take(), source.as_ref()) else {
                             continue;
                         };
-                        if publisher.update_snapshot(snapshot) {
-                            tracing::debug!(
-                                generation = publisher.generation(),
-                                encoding = ?publisher.encoding(),
-                                "LAN holdings changed"
-                            );
-                        }
+                        // Transfer the only publisher to the worker. A slow store
+                        // stat or set diff cannot queue more work on later ticks,
+                        // or cause a keepalive to repeat stale quiet information.
+                        let source = source.clone();
+                        snapshots.spawn_blocking(move || {
+                            let Some(snapshot) = source.snapshot() else {
+                                return (state, false);
+                            };
+                            if state.update_snapshot(snapshot) {
+                                tracing::debug!(
+                                    generation = state.generation(),
+                                    encoding = ?state.encoding(),
+                                    "LAN holdings changed"
+                                );
+                            }
+                            (state, true)
+                        });
+                    }
+                    Some(done) = snapshots.join_next(), if !snapshots.is_empty() => {
+                        let (state, ready) = done.expect("LAN holdings snapshot worker failed");
+                        let publisher = publisher.insert(state);
+                        if !ready { continue; }
+                        // Connections and acknowledgments can change during a refresh.
+                        let connected = handle.lan_connected_peers();
                         let now = Instant::now();
                         for (peer, connection, message) in schedule.pending(publisher,connected,pushes.len(),now) {
                             let bytes = message.encode();
@@ -1699,6 +1729,119 @@ impl SwarmHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf55_local_queue_refusal_respects_failed_full_push_cooldown() {
+        for local in [false, true] {
+            let mut schedule = PushSchedule::default();
+            let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+            publisher.update(holdings(0..128));
+            let peer = PeerId::random();
+            let connection = ConnectionId::new_unchecked(1);
+            let start = Instant::now();
+            let mut now = start;
+            let mut attempts = Vec::new();
+            while now <= start + KEEPALIVE {
+                let batch = schedule.batch(&mut publisher, vec![(peer, connection)], 0, now);
+                for (_, _, message) in batch {
+                    assert!(matches!(message, HoldingsMessage::Full { .. }));
+                    attempts.push(now.duration_since(start));
+                    let error = if local {
+                        PushError::LocalQueueFull
+                    } else {
+                        PushError::Failed("push timed out".into())
+                    };
+                    schedule.complete(
+                        peer,
+                        connection,
+                        message.encode().len(),
+                        message.generation(),
+                        Err(error),
+                        now,
+                    );
+                }
+                now += PUSH_TICK;
+            }
+            assert_eq!(
+                attempts,
+                [Duration::ZERO, KEEPALIVE],
+                "repeated refusals rebuilt an unacknowledged full set, local={local}"
+            );
+        }
+    }
+
+    #[test]
+    fn perf55_local_queue_refusal_paces_bloom_refresh_after_ack() {
+        let mut schedule = PushSchedule::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Bloom);
+        let snapshot = |count: u64| LocalHoldings {
+            store: (0..count).collect(),
+            ..Default::default()
+        };
+        publisher.update(snapshot(20_000));
+        let peer = PeerId::random();
+        let connection = ConnectionId::new_unchecked(1);
+        let connected = vec![(peer, connection)];
+        let now = Instant::now();
+        let initial = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        let ack = initial[0].2.generation();
+        schedule.complete(peer, connection, 0, ack, Ok(ack), now);
+
+        // Bloom growth invalidates the acknowledged base. The replacement
+        // still fits in 64 KiB but rebuilding it takes 280,000 bit probes.
+        publisher.update(snapshot(40_000));
+        let refresh = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        let message = &refresh[0].2;
+        assert!(matches!(message, HoldingsMessage::Full { .. }));
+        let sent = message.encode().len();
+        assert!(sent < 64 * 1024);
+        schedule.complete(
+            peer,
+            connection,
+            sent,
+            message.generation(),
+            Err(PushError::LocalQueueFull),
+            now,
+        );
+        let early = schedule.batch(&mut publisher, connected.clone(), 0, now + PUSH_TICK);
+        assert!(
+            early.is_empty(),
+            "rebuilt a full Bloom refresh on the next tick"
+        );
+        let retry = schedule.batch(&mut publisher, connected, 0, now + KEEPALIVE);
+        assert!(matches!(
+            retry.as_slice(),
+            [(_, _, HoldingsMessage::Full { .. })]
+        ));
+    }
+
+    #[test]
+    fn perf55_local_queue_refusal_preserves_acknowledged_holdings() {
+        let mut schedule = PushSchedule::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..10));
+        let peer = PeerId::random();
+        let connection = ConnectionId::new_unchecked(1);
+        let now = Instant::now();
+        let connected = vec![(peer, connection)];
+        let initial = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        let ack = initial[0].2.generation();
+        schedule.complete(peer, connection, 0, ack, Ok(ack), now);
+        publisher.update(holdings(0..11));
+        let delta = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        schedule.complete(
+            peer,
+            connection,
+            0,
+            delta[0].2.generation(),
+            Err(PushError::LocalQueueFull),
+            now,
+        );
+        let retry = schedule.batch(&mut publisher, connected, 0, now + PUSH_TICK);
+        assert!(
+            matches!(retry.as_slice(), [(_, _, HoldingsMessage::Delta { base, .. })] if *base == ack)
+        );
+    }
 
     #[test]
     fn security_sec55_zero_ack_cooldown_survives_connection_replacement_and_disconnect() {
@@ -2429,6 +2572,70 @@ mod tests {
                 Some(true)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn perf57_inbound_push_is_acked_while_local_snapshot_is_stalled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        struct StalledSource {
+            calls: AtomicUsize,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+        impl HoldingsSource for StalledSource {
+            fn holdings(&self) -> Option<LocalHoldings> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let first = self.release.lock().unwrap().take();
+                if let Some(release) = first {
+                    // Bound even the broken case where the sole runtime thread
+                    // cannot poll the test until this synchronous call returns.
+                    let _ = release.recv_timeout(Duration::from_secs(5));
+                }
+                None
+            }
+        }
+
+        let receiver = node(158, true);
+        let publisher = node(159, true);
+        let (release, stalled) = mpsc::channel();
+        let source = Arc::new(StalledSource {
+            calls: AtomicUsize::new(0),
+            release: Mutex::new(Some(stalled)),
+        });
+        let _task = receiver
+            .handle
+            .run_lan_holdings(Some((HoldingsEncoding::Exact, source.clone())))
+            .unwrap();
+        receiver
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = receiver.handle.listen_addrs().await.remove(0);
+        publisher.handle.dial(address).await.unwrap();
+        wait_until(|| {
+            source.calls.load(Ordering::SeqCst) != 0
+                && !publisher.handle.lan_connected_peers().is_empty()
+        })
+        .await;
+        let (peer, connection) = publisher.handle.lan_connected_peers()[0];
+        let ack = push_once(
+            publisher.handle.metadata_control(),
+            peer,
+            connection,
+            publisher.handle.lan_holdings_protocol().unwrap(),
+            exact_store(vec![store_fingerprint(HELD)]).encode(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, 1);
+        tokio::time::sleep(PUSH_TICK * 2).await;
+        release
+            .send(())
+            .expect("snapshot watchdog expired before inbound ACK and subsequent ticks");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
     }
 
     const HELD: &str = "0123456789abcdfghijklmnpqrsvwxyz";
