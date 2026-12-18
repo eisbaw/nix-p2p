@@ -1203,9 +1203,11 @@ pub(crate) async fn pump_bao_wire<R>(
 where
     R: AsyncRead + Unpin,
 {
+    use futures::FutureExt;
+
     let mut buf = vec![0u8; NAR_STREAM_CHUNK];
     loop {
-        let read = tokio::select! {
+        let mut read = tokio::select! {
             () = sender.closed() => {
                 return Err(TransferError::Unavailable(format!(
                     "Bao verifier stopped before the wire ended for {content}"
@@ -1213,7 +1215,32 @@ where
             }
             read = tokio::time::timeout(body_idle_timeout, reader.read(&mut buf)) => read,
         };
-        let n = match read {
+        // A transport frame can be much smaller than a Bao leaf. Amortize the
+        // blocking verifier wakeup over at most four immediately ready reads.
+        // Never wait to fill the buffer or poll past a terminal result.
+        let mut filled = 0;
+        if let Ok(Ok(first)) = &read {
+            filled = *first;
+            for _ in 1..4 {
+                if filled == 0 || filled == buf.len() || sender.sender.is_closed() {
+                    break;
+                }
+                match reader.read(&mut buf[filled..]).now_or_never() {
+                    None => break,
+                    Some(end @ (Ok(0) | Err(_))) => {
+                        read = Ok(end);
+                        break;
+                    }
+                    Some(Ok(n)) => filled += n,
+                }
+            }
+        }
+        if filled > 0 && sender.send(buf[..filled].to_vec()).await.is_err() {
+            return Err(TransferError::Unavailable(format!(
+                "Bao verifier stopped before the wire ended for {content}"
+            )));
+        }
+        match read {
             Ok(Ok(0)) => {
                 sender.finish().await.map_err(|()| {
                     TransferError::Unavailable(format!(
@@ -1222,7 +1249,7 @@ where
                 })?;
                 break;
             }
-            Ok(Ok(n)) => n,
+            Ok(Ok(_)) => {}
             Ok(Err(error)) => {
                 sender
                     .fail(io::Error::new(error.kind(), error.to_string()))
@@ -1242,11 +1269,6 @@ where
                     "NAR transfer for {content} stalled: no bytes for {body_idle_timeout:?}"
                 )));
             }
-        };
-        if sender.send(buf[..n].to_vec()).await.is_err() {
-            return Err(TransferError::Unavailable(format!(
-                "Bao verifier stopped before the wire ended for {content}"
-            )));
         }
     }
     Ok(())
@@ -4492,6 +4514,83 @@ mod tests {
             let expected = raw.len().div_ceil((4 * size).min(NAR_STREAM_CHUNK));
             assert_eq!(count, expected, "ready fragment size {size}");
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_verifier_bounds_wire_read_ahead() {
+        use futures::TryStreamExt;
+
+        let content = Blake3Digest::from_raw_nar(b"fixture");
+        let reads = AtomicUsize::new(0);
+        let mut reader = futures::stream::iter(std::iter::repeat_with(|| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, io::Error>([0u8; 4096])
+        }))
+        .into_async_read();
+        let (sender, rx) = tokio::sync::mpsc::channel(1);
+        let sink = VerifiedNarWireSink {
+            sender,
+            transport_failure: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let pump = pump_bao_wire(&mut reader, sink, IDLE, &content);
+        tokio::pin!(pump);
+        assert!(futures::poll!(&mut pump).is_pending());
+        // One queued batch plus one blocked on handoff.
+        assert_eq!(reads.load(Ordering::Relaxed), 8);
+        drop(rx);
+        assert!(pump.await.is_err());
+        assert_eq!(reads.load(Ordering::Relaxed), 8);
+    }
+
+    #[tokio::test]
+    async fn pending_fragment_does_not_hold_ready_bytes_or_block_cancellation() {
+        use futures::{StreamExt, TryStreamExt};
+
+        let content = Blake3Digest::from_raw_nar(b"abc");
+        let mut reader = futures::stream::iter([Ok::<_, io::Error>(b"abc")])
+            .chain(futures::stream::pending())
+            .into_async_read();
+        let (sender, mut rx) = tokio::sync::mpsc::channel(1);
+        let sink = VerifiedNarWireSink {
+            sender,
+            transport_failure: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let cancel = async move {
+            assert!(matches!(rx.recv().await, Some(BaoWireItem::Data(b)) if b == b"abc"));
+            drop(rx);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                pump_bao_wire(&mut reader, sink, Duration::from_secs(60), &content),
+                cancel
+            )
+        })
+        .await
+        .expect("ready bytes and cancellation must not wait for another read");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn wire_error_after_ready_bytes_is_delivered_after_the_bytes() {
+        use futures::TryStreamExt;
+
+        let content = Blake3Digest::from_raw_nar(b"abc");
+        let mut reader =
+            futures::stream::iter([Ok(b"abc"), Err(io::Error::other("reset"))]).into_async_read();
+        let (sender, mut rx) = tokio::sync::mpsc::channel(1);
+        let sink = VerifiedNarWireSink {
+            sender,
+            transport_failure: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let drain = async {
+            assert!(matches!(rx.recv().await, Some(BaoWireItem::Data(b)) if b == b"abc"));
+            assert!(
+                matches!(rx.recv().await, Some(BaoWireItem::Error(e)) if e.to_string() == "reset")
+            );
+            assert!(rx.recv().await.is_none());
+        };
+        let (result, ()) = tokio::join!(pump_bao_wire(&mut reader, sink, IDLE, &content), drain);
+        assert!(result.is_err());
     }
 
     /// The async socket pump and blocking verifier have independent lifetimes.
