@@ -274,6 +274,25 @@ mod tests {
     }
 
     #[test]
+    fn security_read_small_rejects_cached_metadata_above_one_mib() {
+        const LIMIT: u64 = 1024 * 1024;
+        let tree = PrivateTree::new();
+        let cache = DiskCache::new(tree.0.join("cache")).unwrap();
+        for path in ["/example.narinfo", "/nix-cache-info"] {
+            let disk = cache.resolve(path).unwrap();
+            // Seed a sparse file directly, bypassing upstream ingestion.
+            let file = File::create(&disk).unwrap();
+            file.set_len(LIMIT).unwrap();
+            assert_eq!(cache.read_small(&disk).unwrap().len() as u64, LIMIT);
+            file.set_len(LIMIT + 1).unwrap();
+            assert!(
+                cache.read_small(&disk).is_none(),
+                "oversized {path} must be a cache miss"
+            );
+        }
+    }
+
+    #[test]
     fn security_sec53_staging_symlink_cannot_redirect_orphan_cleanup() {
         let tree = PrivateTree::new();
         let root = tree.0.join("cache");

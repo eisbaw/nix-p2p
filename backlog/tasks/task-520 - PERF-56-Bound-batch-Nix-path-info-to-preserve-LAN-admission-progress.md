@@ -4,7 +4,7 @@ title: PERF-56 Bound batch Nix path-info to preserve LAN admission progress
 status: In Progress
 assignee: []
 created_date: '2026-12-18T16:56:00Z'
-updated_date: '2026-12-18T17:45:00Z'
+updated_date: '2026-12-18T17:49:00Z'
 labels:
   - performance
 dependencies: []
@@ -34,4 +34,6 @@ Red at 4ed4b38, GitLab job 30320. startup readiness and the second fresh chunk b
 Review at 10f786b. A batch timeout still skips persisted aliases, and a full registry prevents normal backfill. TASK-387 addressed publication before initial readiness. Include the timeout recovery here.
 
 GitLab 30563 on a6cbaf7. Both initial timeouts passed. Private classification, recovery and aggregate deadline failed.
+
+Reconfirmed at 0f49865. Protect persisted store entries that are dangling symlinks on restart.
 <!-- SECTION:NOTES:END -->

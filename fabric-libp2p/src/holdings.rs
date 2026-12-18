@@ -1723,6 +1723,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn perf55_local_queue_refusal_respects_failed_full_push_cooldown() {
+        for local in [false, true] {
+            let mut schedule = PushSchedule::default();
+            let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+            publisher.update(holdings(0..128));
+            let peer = PeerId::random();
+            let connection = ConnectionId::new_unchecked(1);
+            let start = Instant::now();
+            let mut now = start;
+            let mut attempts = Vec::new();
+            while now <= start + KEEPALIVE {
+                let batch = schedule.batch(&mut publisher, vec![(peer, connection)], 0, now);
+                for (_, _, message) in batch {
+                    assert!(matches!(message, HoldingsMessage::Full { .. }));
+                    attempts.push(now.duration_since(start));
+                    let error = if local {
+                        PushError::LocalQueueFull
+                    } else {
+                        PushError::Failed("push timed out".into())
+                    };
+                    schedule.complete(
+                        peer,
+                        connection,
+                        message.encode().len(),
+                        message.generation(),
+                        Err(error),
+                        now,
+                    );
+                }
+                now += PUSH_TICK;
+            }
+            assert_eq!(
+                attempts,
+                [Duration::ZERO, KEEPALIVE],
+                "repeated refusals rebuilt an unacknowledged full set, local={local}"
+            );
+        }
+    }
+
+    #[test]
     fn perf55_local_queue_refusal_preserves_acknowledged_holdings() {
         let mut schedule = PushSchedule::default();
         let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);

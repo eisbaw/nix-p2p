@@ -5846,9 +5846,28 @@ mod tests {
 
     #[tokio::test]
     async fn perf56_unresolved_persisted_paths_are_never_advertised_as_public() {
-        use fabric_libp2p::holdings::{HoldingsSource, store_fingerprint};
         let (fixture, stalled) = StalledFirstBatch::full_registry(145, 1, true).await;
-        let source = &fixture.metadata;
+        assert_private_restart(&fixture.metadata, &stalled).await;
+    }
+
+    #[tokio::test]
+    async fn perf56_dangling_symlink_alias_stays_private_on_restart() {
+        // A second regular entry reaches the stalled lookup even if startup
+        // wrongly skips the symlink, so the failure is the missing custom bit.
+        let (fixture, stalled) = StalledFirstBatch::full_registry(151, 2, true).await;
+        let path = fixture
+            .metadata
+            .store_dir
+            .join("00000000000000000000000000000000-persisted");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("missing-target", &path).unwrap();
+        assert!(StorePath::path_exists(&path));
+        assert!(!path.exists());
+        assert_private_restart(&fixture.metadata, &stalled).await;
+    }
+
+    async fn assert_private_restart(source: &Arc<LocalLanMetadata>, stalled: &StalledFirstBatch) {
+        use fabric_libp2p::holdings::{HoldingsSource, store_fingerprint};
         let _index_task = source.start_store_index();
         stalled.advance_past_deadline().await;
         let snapshot = tokio::time::timeout(Duration::from_secs(1), async {

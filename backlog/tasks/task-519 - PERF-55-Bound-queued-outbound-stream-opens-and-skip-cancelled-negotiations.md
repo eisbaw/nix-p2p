@@ -4,7 +4,7 @@ title: PERF-55 Bound queued outbound stream opens and skip cancelled negotiation
 status: In Progress
 assignee: []
 created_date: '2026-12-18T16:46:00Z'
-updated_date: '2026-12-18T17:45:00Z'
+updated_date: '2026-12-18T17:49:00Z'
 labels:
   - performance
 dependencies: []
@@ -34,4 +34,6 @@ Red at 4ed4b38, GitLab job 30320. 256 queued instead of 64, expired request nego
 Reconfirmed at 10f786b. New local queue refusals enter the existing transport error path. Cover caller behavior before landing PERF-55.
 
 GitLab 30563 on a6cbaf7. Both queue tests passed. Local saturation triggered peer backoff and fresh dial eligibility.
+
+Reconfirmed at 0f49865. Apply the existing full-push cooldown after local queue refusal.
 <!-- SECTION:NOTES:END -->
