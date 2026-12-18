@@ -5481,6 +5481,61 @@ mod additive_supply_tests {
         std::env::temp_dir().join(format!("nix-p2p-task278-{stem}-{suffix}"))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sec74_provide_store_startup_stops_oversized_dump_during_production() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let dir = unique_temp("sec74-startup");
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let program = dir.join("dump");
+        // A fitting size query cannot substitute for bounding actual output.
+        // The marker changes only after the entire finite dump clears the pipe.
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = --query ]; then echo 4096; exit 0; fi
+[ "$1" = --dump ]
+count=$(cat "$2")
+echo started > "$2"
+head -c "$count" /dev/zero
+echo complete > "$2"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut budget = provider_serve_budget();
+        budget.max_nar_bytes_uncompressed_nar = 4096;
+        let build = |size: usize| {
+            let path = dir.join(format!("store-{size}"));
+            std::fs::write(&path, size.to_string()).unwrap();
+            let key = NarHashKey::from_raw_nar(&vec![0; size]);
+            let cfg = supply_cfg(
+                vec![],
+                vec![(key, path.to_string_lossy().into_owned())],
+                false,
+            );
+            let result = build_provider_supply(
+                &cfg,
+                &budget,
+                Arc::new(daemon_core::CommandNarDumper::with_program(program.clone())),
+                NodeId::from_bytes([0; 32]),
+            );
+            (result, std::fs::read_to_string(path).unwrap())
+        };
+        let (exact, exact_progress) = build(4096);
+        let (oversized, oversized_progress) = build(4 * 1024 * 1024);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(exact.unwrap().provisions[0].declared_size(), 4096);
+        assert_eq!(exact_progress, "complete\n");
+        assert!(oversized.is_err());
+        assert_eq!(
+            oversized_progress, "started\n",
+            "startup buffered an entire oversized store provision before rejecting it"
+        );
+    }
+
     /// A PROVIDER config carrying the seed + provide-store + announce-after-fetch fields under test;
     /// every other field is an immaterial safe default (`build_provider_supply` reads only the three
     /// supply fields).

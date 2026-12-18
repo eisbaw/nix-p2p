@@ -325,6 +325,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn perf53_late_transport_failure_cannot_back_off_a_responsive_peer() {
+        const OLD: &str = "00000000000000000000000000000000";
+        const LIVE: &str = "11111111111111111111111111111111";
+        const FRESH: &str = "22222222222222222222222222222222";
+        #[derive(Default)]
+        struct OrderedReplies {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl LanMetadataSource for OrderedReplies {
+            async fn lookup(&self, _: PeerId, hash: &str) -> Option<Vec<u8>> {
+                if hash == LIVE {
+                    return Some(b"answer".to_vec());
+                }
+                if hash == OLD {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                // The server drops this stream without sending a size header.
+                Some(vec![0; MAX_LAN_NARINFO + 1])
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let consumer = confined_node(141);
+            let provider = confined_node(142);
+            let peer = provider.peer_id;
+            provider
+                .handle
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = provider.handle.listen_addrs().await.remove(0);
+            let replies = Arc::new(OrderedReplies::default());
+            let _server = provider.handle.serve_lan_metadata(replies.clone()).unwrap();
+            let handle = &consumer.handle;
+            handle.add_address(peer, address).await;
+            let old = handle.fetch_lan_metadata(peer, OLD);
+            let newer = async {
+                replies.started.notified().await;
+                assert_eq!(
+                    handle.fetch_lan_metadata(peer, LIVE).await,
+                    Some(b"answer".to_vec())
+                );
+                replies.release.notify_one();
+            };
+            let (failure, ()) = tokio::join!(old, newer);
+            assert!(failure.is_none());
+            let stale_backoff = handle.metadata_peer_backed_off(peer);
+            assert!(handle.fetch_lan_metadata(peer, FRESH).await.is_none());
+            assert!(
+                handle.metadata_peer_backed_off(peer),
+                "fresh failure must back off"
+            );
+            assert!(
+                !stale_backoff,
+                "old failure erased a newer successful reply"
+            );
+        })
+        .await
+        .expect("bounded concurrent metadata exchanges");
+    }
+
+    #[tokio::test]
     async fn security_sec63_metadata_permits_release_on_cancellation() {
         let slots = Arc::new(MetadataSlots::default());
         let peer = PeerId::random();

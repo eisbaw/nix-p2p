@@ -4,7 +4,7 @@ title: PERF-51 Coalesce Bao parent proofs with their following raw LAN leaf
 status: In Progress
 assignee: []
 created_date: '2026-12-18T14:22:00Z'
-updated_date: '2026-12-18T14:59:00Z'
+updated_date: '2026-12-18T15:28:00Z'
 labels:
   - performance
 dependencies: []
@@ -29,4 +29,6 @@ Warm full LAN optimization. TASK-197 covers protocol correctness. Each tiny pare
 Reconfirmed at b491117. Each raw 64-byte parent proof triggers a separate worker handoff.
 
 Red at bcf3428 in GitLab workspace tests 29512. 129 handoffs for 65 raw leaves.
+
+GitLab 29747 at 7812125 passed the 65-handoff regression, canonical output and backpressure checks. Paired VM job 29830 measures the combined effect.
 <!-- SECTION:NOTES:END -->

@@ -1,10 +1,10 @@
 ---
 id: TASK-504
 title: SEC-74 Limit candidate NAR verification output before buffering
-status: Done
+status: In Progress
 assignee: []
 created_date: '2026-12-18T12:51:00Z'
-updated_date: '2026-12-18T13:19:00Z'
+updated_date: '2026-12-18T15:24:00Z'
 labels:
   - security
   - performance
@@ -22,6 +22,7 @@ Verifying candidate paths collects unbounded nix-store stdout before checking th
 <!-- AC:BEGIN -->
 - [x] #1 Re-confirm on current HEAD before fixing
 - [x] #2 Prove with a controlled overrun that the candidate ceiling is enforced while dumping, preserve exact-size verification and cleanup
+- [ ] #3 Re-confirm on current HEAD and enforce the producer ceiling during explicit provide-store startup before a large local path can exhaust memory
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -32,4 +33,6 @@ Reconfirmed at e504a1e. CommandNarDumper uses stdout_limit None for candidate ve
 GitLab job 28904 a1357bc passed the 4 KiB control but the oversized producer completed all 4 MiB. Enforce the caller limit during production.
 
 GitLab job 29026 at 17c3c73 passed the exact-size and early producer-stop regression. This bounds candidate verification, not every unrelated dump caller.
+
+Reopened at 7812125. The announce candidate fix is green but explicit startup still calls unbounded hold before checking the per-NAR serve limit. Operator-selected paths only.
 <!-- SECTION:NOTES:END -->
