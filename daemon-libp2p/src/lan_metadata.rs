@@ -3537,6 +3537,172 @@ mod tests {
         (response.status, bytes)
     }
 
+    const AUTHORITY_HASH: &str = "00000000000000000000000000000000";
+
+    enum OriginReply {
+        Metadata(Vec<u8>),
+        Status(u16),
+        Stalled,
+    }
+
+    struct TestAuthority {
+        reply: OriginReply,
+        requests: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl NarinfoSource for TestAuthority {
+        async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+            self.requests.lock().unwrap().push(hash.as_str().to_owned());
+            match &self.reply {
+                OriginReply::Metadata(bytes) => Ok(lan_response(bytes.clone())),
+                OriginReply::Status(status) => upstream_status(*status),
+                OriginReply::Stalled => std::future::pending().await,
+            }
+        }
+    }
+
+    fn origin_signer() -> LanSigningKey {
+        LanSigningKey {
+            name: "cache.example-1".into(),
+            key: SigningKey::from_bytes(&[9; 32]),
+        }
+    }
+
+    fn origin_metadata(hash: &str) -> Vec<u8> {
+        origin_signer().sign(
+            &format!("/nix/store/{hash}-example"),
+            NarHashKey::from_raw_nar(b"official"),
+            8,
+            &[],
+            &[],
+        )
+    }
+
+    // A trusted producer both claims the path is custom and supplies a valid
+    // signature for different bytes. Neither can establish upstream absence.
+    async fn lookup_against_authority(
+        seed: u8,
+        reply: OriginReply,
+    ) -> Result<UpstreamResponse, SourceError> {
+        use fabric_libp2p::holdings::{HoldingsEncoding, HoldingsPublisher, store_fingerprint};
+        let name = format!("{AUTHORITY_HASH}-example");
+        let fixture = StartupAdmissionFixture::start(
+            seed,
+            "metadata-authority",
+            1,
+            StartupAdmissionPace::DEFAULT,
+            &[(&name, b"private", Duration::ZERO, true)],
+        )
+        .await;
+        let local = &fixture.metadata;
+        let key = NarHashKey::from_raw_nar(b"private");
+        let bytes = local
+            .signer
+            .sign(&format!("/nix/store/{name}"), key, 7, &[], &[]);
+        let hash = StoreHash::new(AUTHORITY_HASH);
+        let keys = TrustedNarKeys::from_lines([local.signer.public_key()]).unwrap();
+        assert!(validate_lan_metadata(&bytes, &hash, &keys).is_some());
+        local.remember_answer(AUTHORITY_HASH, &local.store_dir.join(name), key, &bytes);
+        let handle = local.fabric.handle().clone();
+        let peer = PeerId::random();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        let item = store_fingerprint(AUTHORITY_HASH);
+        publisher.update(LocalHoldings {
+            store: [item].into(),
+            custom: [item].into(),
+            ..Default::default()
+        });
+        handle.lan_holdings().apply_certified(
+            peer,
+            publisher.full(),
+            &local.signer.holdings_certificate(peer),
+            &[local.signer.key.verifying_key().to_bytes()],
+        );
+        assert!(handle.lan_holdings().known_custom_store(AUTHORITY_HASH));
+        let origin = Arc::new(TestAuthority {
+            reply,
+            requests: Mutex::default(),
+        });
+        let source = LanNarinfoSource {
+            upstream: origin.clone(),
+            handle,
+            local: Some(local.clone()),
+            keys,
+            upstream_keys: TrustedNarKeys::from_lines([origin_signer().public_key()]).unwrap(),
+            min_peer_bytes_per_s: 0,
+            delegate_absent: true,
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            source.fetch_within(&hash, Some(Duration::from_secs(1))),
+        )
+        .await
+        .expect("metadata lookup ignored the caller's deadline");
+        assert_eq!(
+            origin.requests.lock().unwrap().as_slice(),
+            [AUTHORITY_HASH],
+            "a certified custom claim bypassed the origin check"
+        );
+        response
+    }
+
+    #[tokio::test]
+    async fn authority_public_signature_survives_conflicting_trusted_lan_answer() {
+        let official = origin_metadata(AUTHORITY_HASH);
+        let result = lookup_against_authority(155, OriginReply::Metadata(official.clone())).await;
+        assert_eq!(body(result).await, (200, official));
+    }
+
+    #[tokio::test]
+    async fn authority_real_404_allows_trusted_custom_metadata() {
+        let result = lookup_against_authority(157, OriginReply::Status(404)).await;
+        let (status, bytes) = body(result).await;
+        assert_eq!(status, 200);
+        let signer = LanSigningKey {
+            name: "test-lan".into(),
+            key: SigningKey::from_bytes(&[0x55; 32]),
+        };
+        let keys = TrustedNarKeys::from_lines([signer.public_key()]).unwrap();
+        let proof = daemon_core::public_allowlist::prove_public(&bytes, &keys).unwrap();
+        assert_eq!(proof.store_hash, AUTHORITY_HASH);
+        assert_eq!(proof.nar_hash, NarHashKey::from_raw_nar(b"private"));
+    }
+
+    async fn assert_authority_failure(seed: u8, reply: OriginReply) {
+        if let Ok(response) = lookup_against_authority(seed, reply).await {
+            assert!(
+                (500..600).contains(&response.status),
+                "unexpected status {}",
+                response.status
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn authority_mismatched_signed_store_path_fails_closed() {
+        let wrong = origin_metadata("11111111111111111111111111111111");
+        assert_authority_failure(159, OriginReply::Metadata(wrong)).await;
+    }
+
+    #[tokio::test]
+    async fn authority_invalid_signature_fails_closed() {
+        let mut bad = origin_metadata(AUTHORITY_HASH);
+        let pos = bad.windows(8).position(|w| w == b"-example").unwrap();
+        bad[pos + 1] = b'x';
+        assert_authority_failure(161, OriginReply::Metadata(bad)).await;
+    }
+
+    #[tokio::test]
+    async fn authority_timeout_cannot_authorize_lan_metadata() {
+        assert_authority_failure(163, OriginReply::Stalled).await;
+    }
+
+    #[tokio::test]
+    async fn authority_outage_cannot_authorize_lan_metadata() {
+        assert_authority_failure(165, OriginReply::Status(503)).await;
+    }
+
     #[test]
     fn delegation_gates() {
         let peers = || vec![PeerId::random(), PeerId::random()];
@@ -4217,6 +4383,77 @@ mod tests {
         assert!(lan_only_metadata(&only_lan, &lan_keys, &upstream_keys));
         assert!(lan_only_metadata(&forged, &lan_keys, &upstream_keys));
         assert!(!lan_only_metadata(&carried, &lan_keys, &upstream_keys));
+    }
+
+    #[test]
+    fn producer_preserves_original_signers_without_endorsing_a_relayed_path() {
+        let relay = LanSigningKey {
+            name: "relay".into(),
+            key: SigningKey::from_bytes(&[17; 32]),
+        };
+        let path = "/nix/store/00000000000000000000000000000000-output";
+        let hash = NarHashKey::from_raw_nar(b"x");
+        let fingerprint = format!("1;{path};{hash};1;");
+        let originals: Vec<_> = (1..=6u8)
+            .map(|seed| {
+                // A name collision must not let the relay replace the original key.
+                let name = if seed == 2 {
+                    "relay".to_owned()
+                } else {
+                    format!("origin-{seed}")
+                };
+                let sig = SigningKey::from_bytes(&[seed; 32]).sign(fingerprint.as_bytes());
+                let encoded = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+                format!("{name}:{encoded}")
+            })
+            .collect();
+        let relay_keys = TrustedNarKeys::from_lines([relay.public_key()]).unwrap();
+        for count in [1, 2, 6] {
+            let bytes = relay.sign(path, hash, 1, &[], &originals[..count]);
+            let actual: Vec<_> = std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("Sig: ").map(str::to_owned))
+                .collect();
+            assert_eq!(actual, originals[..count]);
+            assert!(daemon_core::public_allowlist::prove_public(&bytes, &relay_keys).is_err());
+        }
+    }
+
+    #[test]
+    fn producer_rejects_malformed_store_signatures_instead_of_signing_as_local() {
+        for signatures in [
+            serde_json::json!(["missing-separator"]),
+            serde_json::json!(["origin:!"]),
+            serde_json::json!(["origin:eA=="]),
+            serde_json::json!([42]),
+            serde_json::json!("origin:signature"),
+        ] {
+            let info = serde_json::json!({
+                "narHash": NarHashKey::from_raw_nar(b"x").to_string(),
+                "narSize": 1,
+                "references": [],
+                "signatures": signatures,
+            });
+            assert!(parse_path_info(&info).is_none(), "accepted {signatures}");
+        }
+    }
+
+    #[test]
+    fn producer_signs_unsigned_local_outputs() {
+        let builder = LanSigningKey {
+            name: "builder".into(),
+            key: SigningKey::from_bytes(&[18; 32]),
+        };
+        let keys = TrustedNarKeys::from_lines([builder.public_key()]).unwrap();
+        let bytes = builder.sign(
+            "/nix/store/00000000000000000000000000000000-local",
+            NarHashKey::from_raw_nar(b"x"),
+            1,
+            &[],
+            &[],
+        );
+        assert!(daemon_core::public_allowlist::prove_public(&bytes, &keys).is_ok());
     }
 
     /// The peer side carries the path's other signatures, never its own key's twice.
