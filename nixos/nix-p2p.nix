@@ -595,6 +595,11 @@ in
     # `nixos-rebuild` time instead of a systemd restart-loop.
     assertions = [
       {
+        assertion = lcfg.customBuilds.trustedPublicKeys == [ ] ||
+          builtins.match "http://cache[.]nixos[.]org[.]?([:/?#].*)?" (lib.toLower cfg.upstream) == null;
+        message = "LAN metadata authorization requires HTTPS for cache.nixos.org, including through the relay.";
+      }
+      {
         assertion = !cfg.upstreamRelay.enable || cfg.upstreamRelay.port != cfg.port;
         message = "services.nix-p2p.upstreamRelay.port must differ from services.nix-p2p.port.";
       }
