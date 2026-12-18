@@ -99,6 +99,16 @@ impl SwarmHandle {
         peers
     }
 
+    /// Partition the candidate set into possible holders and peers whose
+    /// advertised holdings exclude this store hash.
+    pub async fn lan_metadata_candidates_for(&self, hash: &str) -> (Vec<PeerId>, Vec<PeerId>) {
+        let holdings = self.lan_holdings();
+        self.lan_metadata_candidates()
+            .await
+            .into_iter()
+            .partition(|peer| holdings.may_hold_store(peer, hash).unwrap_or(true))
+    }
+
     pub async fn fetch_lan_metadata(&self, peer: PeerId, hash: &str) -> Option<Vec<u8>> {
         if !valid_store_hash(hash) {
             return None;

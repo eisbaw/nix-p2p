@@ -5004,6 +5004,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn perf31_sole_certified_holder_outside_first_page_prevents_false_absence() {
+        use crate::holdings::{
+            HoldingsMessage, HoldingsSet, holdings_certificate_message, store_fingerprint,
+        };
+        use crate::metadata::LAN_METADATA_FANOUT;
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let node = Node::start(
+            NodeConfig::new([230; 32])
+                .with_lan_confinement(true)
+                .with_relay_server(false),
+        )
+        .unwrap();
+        let handle = &node.handle;
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let mut peers: Vec<_> = (0..=LAN_METADATA_FANOUT)
+            .map(|_| PeerId::random())
+            .collect();
+        peers.sort_unstable();
+        let holder = *peers.last().unwrap();
+        let signer = SigningKey::from_bytes(&[21; 32]);
+        let key = signer.verifying_key().to_bytes();
+        let mut proof = [0; 96];
+        proof[..32].copy_from_slice(&key);
+        proof[32..].copy_from_slice(
+            &signer
+                .sign(&holdings_certificate_message(holder))
+                .to_bytes(),
+        );
+        // Seed the same LAN connection registry read by the swarm command,
+        // avoiding nine real sockets and any discovery timing dependency.
+        for (i, peer) in peers.into_iter().enumerate() {
+            handle
+                .metadata_lan_conns
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .entry(peer)
+                .or_default()
+                .insert(ConnectionId::new_unchecked(i + 1));
+            let items = if peer == holder {
+                vec![store_fingerprint(hash)]
+            } else {
+                vec![]
+            };
+            let message = HoldingsMessage::Full {
+                generation: 1,
+                store_quiet: true,
+                store: HoldingsSet::Exact(items.clone()),
+                custom: HoldingsSet::Exact(items),
+                nar: HoldingsSet::Exact(vec![]),
+            };
+            let ack = if peer == holder {
+                handle
+                    .lan_holdings()
+                    .apply_certified(peer, message, &proof, &[key])
+            } else {
+                handle.lan_holdings().apply(peer, message)
+            };
+            assert_eq!(ack, 1);
+        }
+        assert!(handle.lan_holdings().known_custom_store(hash));
+        let (holders, skipped) = handle.lan_metadata_candidates_for(hash).await;
+        assert!(holders.len() + skipped.len() <= LAN_METADATA_FANOUT);
+        assert!(
+            skipped
+                .iter()
+                .all(|peer| handle.lan_holdings().store_quiet(peer) == Some(true))
+        );
+        assert_eq!(
+            holders,
+            [holder],
+            "a partial page of quiet peers cannot prove absence"
+        );
+    }
+
+    #[tokio::test]
     async fn security_sec26_metadata_backoff_prunes_disconnected_identities() {
         let node = Node::start(
             NodeConfig::new([231; 32])

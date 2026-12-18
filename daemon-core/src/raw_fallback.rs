@@ -2285,6 +2285,92 @@ mod tests {
         );
     }
 
+    #[test]
+    fn security_sec57_stalled_decoders_leave_blocking_capacity_and_recover() {
+        const WORKERS: usize = 8;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(WORKERS)
+            .build()
+            .unwrap();
+        let responsive = rt.block_on(async {
+            let raw = nar();
+            let compressed = xz_of(&raw);
+            let files = Arc::new(FeedingFile {
+                token: "f.nar.xz".into(),
+                body: Mutex::new(None),
+            });
+            let upstream = UpstreamRawNar::new(
+                Arc::new(Narinfos {
+                    body: Some(upstream_narinfo(&raw, "nar/f.nar.xz", "xz")),
+                    asked: Mutex::new(Vec::new()),
+                }),
+                files.clone(),
+                catalog_for(&raw),
+                Arc::new(Peer::Fails),
+            );
+            let key = raw_key_for(&raw);
+            let size = Some(SignedNarSize::from_verified_narinfo(raw.len() as u64));
+            let mut stalled = Vec::new();
+            let mut clients = Vec::new();
+            for _ in 0..WORKERS {
+                let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+                *files.body.lock().unwrap() = Some(rx);
+                let result =
+                    tokio::time::timeout(Duration::from_secs(2), upstream.resolve(&key, size))
+                        .await
+                        .expect("admission must not hang behind stalled bodies");
+                if let Ok(response) = result
+                    && response.status == 200
+                {
+                    clients.push(response);
+                    stalled.push(tx);
+                }
+                files.body.lock().unwrap().take();
+            }
+            assert!(
+                !clients.is_empty(),
+                "a healthy first request must be admitted"
+            );
+            // The upstream has returned headers but no body bytes. Queue work
+            // behind the decoders before allowing any upstream to reach EOF.
+            let mut sentinel = tokio::task::spawn_blocking(|| ());
+            let responsive = tokio::time::timeout(Duration::from_secs(2), &mut sentinel)
+                .await
+                .is_ok_and(|result| result.is_ok());
+            drop(clients);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                for tx in stalled {
+                    tx.closed().await;
+                }
+                // Admission may return as the blocking closure itself exits.
+                loop {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+                    tx.send(Ok(Bytes::copy_from_slice(&compressed)))
+                        .await
+                        .unwrap();
+                    drop(tx);
+                    *files.body.lock().unwrap() = Some(rx);
+                    if let Ok(response) = upstream.resolve(&key, size).await
+                        && response.status == 200
+                    {
+                        assert_eq!(body_of(response).await.unwrap(), raw);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("disconnect must release the input and permit a verified fetch");
+            responsive
+        });
+        rt.shutdown_timeout(Duration::from_secs(2));
+        assert!(
+            responsive,
+            "stalled upstream files exhausted the blocking pool"
+        );
+    }
+
     #[tokio::test]
     async fn security_sec40_disconnect_drops_pending_continuation_after_headers() {
         let raw = nar();

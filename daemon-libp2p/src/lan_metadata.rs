@@ -2440,12 +2440,7 @@ impl LanNarinfoSource {
     /// that never pushed (an older node) is asked as before. Down and backed-off peers are
     /// already excluded.
     async fn candidates(&self, hash: &StoreHash) -> (Vec<PeerId>, Vec<PeerId>) {
-        let holdings = self.handle.lan_holdings();
-        self.handle
-            .lan_metadata_candidates()
-            .await
-            .into_iter()
-            .partition(|peer| holdings.may_hold_store(peer, hash.as_str()).unwrap_or(true))
+        self.handle.lan_metadata_candidates_for(hash.as_str()).await
     }
 
     async fn lookup(&self, hash: &StoreHash, candidates: Vec<PeerId>) -> Option<Vec<u8>> {
@@ -5115,6 +5110,27 @@ mod tests {
         )
     }
 
+    async fn log_one_origin_request(listener: &tokio::net::TcpListener) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).await.unwrap();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nupstream")
+            .await
+            .unwrap();
+        first
+    }
+
     #[tokio::test]
     async fn security_sec02_saturated_bloom_cannot_suppress_public_fallback() {
         use fabric_libp2p::holdings::{HoldingsMessage, HoldingsSet, PeerHoldings};
@@ -5135,18 +5151,31 @@ mod tests {
             HoldingsMessage::decode(&push.encode()).unwrap(),
         );
         let hash = "9lmc8ad19psaj2cpwav6a0yzjqlrn00j";
-        let result = narinfo_race(
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin =
+            daemon_core::UpstreamHttp::new(&format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
+        let requested = StoreHash::new(hash);
+        let race = narinfo_race(
             consumer.known_custom_store(hash),
             Duration::from_secs(1),
-            async { None },
-            async { upstream_status(200) },
+            std::future::pending(),
+            NarinfoSource::fetch(&origin, &requested),
             LAN_HEAD_START,
             |_| LanVerdict::Use,
-        )
+        );
+        let (result, request) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(race, log_one_origin_request(&listener))
+        })
         .await
-        .unwrap();
+        .expect("silent peer suppressed the public origin");
+        assert!(
+            request.starts_with(&format!("GET /{hash}.narinfo ")),
+            "{request}"
+        );
         assert_eq!(
-            result.status, 200,
+            result.unwrap().status,
+            200,
             "unsigned all-positive filter suppressed the origin"
         );
     }
@@ -5188,6 +5217,11 @@ mod tests {
         );
         publisher.update(copy);
         assert_ne!(consumer.apply(PeerId::random(), publisher.full()), 0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream =
+            daemon_core::UpstreamHttp::new(&format!("http://{}", listener.local_addr().unwrap()))
+                .unwrap();
+        let requested = StoreHash::new(hash);
         let asked = std::cell::Cell::new(false);
         let lan = async {
             tokio::time::sleep(LAN_HEAD_START * 3).await;
@@ -5195,7 +5229,7 @@ mod tests {
         };
         let origin = async {
             asked.set(true);
-            upstream_status(404)
+            NarinfoSource::fetch(&upstream, &requested).await
         };
         let response = narinfo_race(
             consumer.known_custom_store(hash),
@@ -5207,6 +5241,11 @@ mod tests {
         )
         .await;
         assert_eq!(body(response).await, (200, b"private".to_vec()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
         assert!(
             !asked.get(),
             "origin polled for private hash after keyless copy"
