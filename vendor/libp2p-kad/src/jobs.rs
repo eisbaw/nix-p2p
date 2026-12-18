@@ -137,7 +137,7 @@ pub(crate) struct PutRecordJob {
     publish_interval: Option<Duration>,
     record_ttl: Option<Duration>,
     skipped: HashSet<record::Key>,
-    inner: PeriodicJob<vec::IntoIter<Record>>,
+    inner: PeriodicJob<vec::IntoIter<(record::Key, bool)>>,
 }
 
 impl PutRecordJob {
@@ -228,13 +228,7 @@ impl PutRecordJob {
                     if skip && !r.is_expired(now) {
                         None
                     } else {
-                        let mut record = r.into_owned();
-                        if publish && is_publisher {
-                            record.expires = record
-                                .expires
-                                .or_else(|| self.record_ttl.map(|ttl| now + ttl));
-                        }
-                        Some(record)
+                        Some((r.key.clone(), publish && is_publisher))
                     }
                 })
                 .collect::<Vec<_>>()
@@ -251,12 +245,24 @@ impl PutRecordJob {
         }
 
         if let PeriodicJobState::Running(records) = &mut self.inner.state {
-            for r in records {
+            // A refresh or withdrawal can replace a value between polls.
+            // Only expire or send the record currently installed at the key.
+            for (key, publish_local) in records {
+                let Some(r) = store.get(&key) else { continue };
                 if r.is_expired(now) {
-                    store.remove(&r.key)
-                } else {
-                    return Poll::Ready(r);
+                    drop(r);
+                    store.remove(&key);
+                    continue;
                 }
+                let local = r.publisher.as_ref() == Some(&self.local_id);
+                if local && !publish_local {
+                    continue;
+                }
+                let mut record = r.into_owned();
+                if local && record.expires.is_none() {
+                    record.expires = self.record_ttl.map(|ttl| now + ttl);
+                }
+                return Poll::Ready(record);
             }
 
             // Wait for the next run.
@@ -275,7 +281,7 @@ impl PutRecordJob {
 
 /// Periodic job for replicating provider records.
 pub(crate) struct AddProviderJob {
-    inner: PeriodicJob<vec::IntoIter<ProviderRecord>>,
+    inner: PeriodicJob<vec::IntoIter<(record::Key, PeerId)>>,
 }
 
 impl AddProviderJob {
@@ -325,14 +331,18 @@ impl AddProviderJob {
         if self.inner.check_ready(cx, now) {
             let records = store
                 .provided()
-                .map(|r| r.into_owned())
+                .map(|r| (r.key.clone(), r.provider))
                 .collect::<Vec<_>>()
                 .into_iter();
             self.inner.state = PeriodicJobState::Running(records);
         }
 
         if let PeriodicJobState::Running(keys) = &mut self.inner.state {
-            for r in keys {
+            for (key, peer) in keys {
+                // stop_providing may have removed this slot after collection.
+                let Some(r) = store.providers(&key).into_iter().find(|r| r.provider == peer) else {
+                    continue;
+                };
                 if r.is_expired(now) {
                     store.remove_provider(&r.key, &r.provider)
                 } else {

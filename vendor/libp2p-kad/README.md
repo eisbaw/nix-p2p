@@ -12,3 +12,7 @@ SEC-44 records hints after successful automatic insertion only. The job
 keeps at most 4,096 keys of up to 64 bytes until the next run. Keys outside
 that budget still replicate. Local publication and expired record removal
 are independent of remote hints.
+
+SEC-45 and SEC-47 queue identifiers across polls. Both jobs check the live
+store before expiring or sending a record so a withdrawal or replacement
+that occurred between polls takes effect.

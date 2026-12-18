@@ -33,9 +33,17 @@ use peer_fabric::{
 pub const STATE_LOCK_FILENAME: &str = ".state.lock";
 
 /// Exclusive advisory lock on `<state_dir>/.state.lock` held for the lifetime of a durable node.
-/// Dropping the guard closes the file descriptor and releases the OS lock.
+/// Explicit unlock ensures an inherited duplicate cannot extend ownership.
 pub struct StateDirLock {
-    _file: fs::File,
+    file: fs::File,
+}
+
+impl Drop for StateDirLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(%error, "could not release state directory lock before close");
+        }
+    }
 }
 
 impl StateDirLock {
@@ -53,7 +61,7 @@ impl StateDirLock {
             .open(&lock_path)
             .map_err(|e| format!("opening state_dir lock {}: {e}", lock_path.display()))?;
         match file.try_lock() {
-            Ok(()) => Ok(StateDirLock { _file: file }),
+            Ok(()) => Ok(StateDirLock { file }),
             Err(fs::TryLockError::WouldBlock) => Err(format!(
                 "durable state_dir {} is already locked by another running node ({}); \
                  two nodes must not share one state_dir",
@@ -685,9 +693,13 @@ mod tests {
             "error must clearly report lock contention, got: {err}"
         );
 
+        // Model a child between fork and exec. Closing the original file
+        // alone leaves the shared open-file description locked.
+        let inherited = guard.file.try_clone().unwrap();
         drop(guard);
         let _reacquired =
             StateDirLock::acquire(&dir).expect("lock can be reacquired after prior holder drops");
+        drop(inherited);
 
         let _ = fs::remove_dir_all(&dir);
     }
