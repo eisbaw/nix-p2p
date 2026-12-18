@@ -253,7 +253,6 @@ pkgs.testers.runNixOSTest {
     # Journal substrings counted per run, to say where the time and the bytes went.
     MARKERS = {
         "consumer": {
-            "narinfo_lan_holder_known": "holders=1",
             "narinfo_from_lan": "from_lan=true",
             "narinfo_from_upstream": "from_lan=false",
             "provider_discovered": "daemon: discovered",
@@ -273,6 +272,8 @@ pkgs.testers.runNixOSTest {
             # The two serve paths log different completion lines.
             "nar_served_process": "two-pass bounded Bao regeneration completed",
             "nar_served_memory": "in-memory NAR served",
+            "nar_served_raw": "nar_codec=Raw",
+            "nar_served_zstd": "nar_codec=Zstd",
             # Which serve bound declined (serve_decline=debug names it).
             "declined_upload_rate": 'bound="upload_rate"',
             "declined_inflight_bytes": 'bound="inflight_bytes"',
@@ -480,7 +481,13 @@ pkgs.testers.runNixOSTest {
         log = m.succeed(
             f"journalctl -u nix-p2p-daemon -o cat --no-pager --after-cursor='{cursor}'"
         )
-        return {k: log.count(v) for k, v in MARKERS[m.name].items()}
+        counts = {k: log.count(v) for k, v in MARKERS[m.name].items()}
+        if m.name == "peer":
+            completed = counts["nar_served_memory"] + counts["nar_served_process"]
+            assert counts["nar_served_raw"] + counts["nar_served_zstd"] == completed, (
+                f"missing or duplicate codec observations: {counts}"
+            )
+        return counts
 
     def daemon_usage(m):
         """(CPU ms, current bytes, peak bytes) of the nix-p2p daemon unit, from systemd."""
@@ -609,6 +616,16 @@ pkgs.testers.runNixOSTest {
             consumer.succeed("test -n \"$(find /root/.cache/nix -name 'binary-cache-v*.sqlite')\"")
             for _ in range(RUNS):
                 warm.append(realise_once(arm))
+            if arm == "full":
+                # Outside timed runs. Even when the LAN has every path,
+                # the origin's signatures must survive transport rewriting.
+                name = C["root"][11:43] + ".narinfo"
+                original = consumer.succeed(f"curl -sf {UPSTREAM}/{name}")
+                served = consumer.succeed(f"curl -sf http://127.0.0.1:8082/{name}")
+                def signatures(text):
+                    return sorted(line for line in text.splitlines() if line.startswith("Sig: "))
+                expected = signatures(original)
+                assert expected and signatures(served) == expected, "peer replaced upstream signature"
             results[arm] = {
                 "cold_runs": cold,
                 "warm_runs": warm,

@@ -1382,6 +1382,8 @@ pub struct AvailabilityIndex {
     /// until its first probe, exactly as before.
     supply_catalog: SupplyCatalog,
     dumper: Arc<dyn NarDumper>,
+    /// Byte ceiling for each dump this index buffers, including cold local holds.
+    dump_limit: u64,
     store: Arc<dyn IndexStore>,
     announce: Arc<dyn AnnounceSink>,
 }
@@ -1483,9 +1485,19 @@ impl AvailabilityIndex {
             needs_snapshot: AtomicBool::new(false),
             supply_catalog,
             dumper,
+            dump_limit: u64::MAX,
             store,
             announce,
         })
+    }
+
+    /// Limit buffered output at the producer. A provider sets this to its
+    /// per-NAR serve limit before verifying any registrations. Warm persisted
+    /// bindings do not dump and still need the caller's declared-size check.
+    #[must_use]
+    pub fn with_dump_limit(mut self, bytes: u64) -> Self {
+        self.dump_limit = bytes;
+        self
     }
 
     /// Register that this node holds `key` at `store_path`, persisting it so it
@@ -1547,6 +1559,7 @@ impl AvailabilityIndex {
         max_size: u64,
         cancellation: &dyn CancellationCheck,
     ) -> Result<DerivedNar, AvailabilityError> {
+        let max_size = max_size.min(self.dump_limit);
         let raw = self.dumper.dump_up_to(store_path, max_size, cancellation)?;
         if cancellation.is_cancelled() {
             return Err(DumpError("candidate registration cancelled".into()).into());
@@ -1880,7 +1893,9 @@ impl AvailabilityIndex {
                 )))
             })?;
         let store_path = StorePath::new(record.store_path);
-        let raw_nar = self.dumper.dump(&store_path, cancellation)?;
+        let raw_nar = self
+            .dumper
+            .dump_up_to(&store_path, self.dump_limit, cancellation)?;
         if cancellation.is_cancelled() {
             return Err(AvailabilityError::Dump(DumpError(
                 "NAR supply cancelled".into(),
@@ -2365,7 +2380,9 @@ impl AvailabilityIndex {
                 return Ok(DeriveStep::Deferred);
             }
         }
-        let raw_nar = self.dumper.dump(&entry.store_path, gate.cancellation)?;
+        let raw_nar =
+            self.dumper
+                .dump_up_to(&entry.store_path, self.dump_limit, gate.cancellation)?;
         // Verify the caller's binding BEFORE trusting the dump. sha256 of the same
         // buffer that BLAKE3 will hash: honest registration => this equals `key`.
         let computed = NarHashKey::from_raw_nar(&raw_nar);

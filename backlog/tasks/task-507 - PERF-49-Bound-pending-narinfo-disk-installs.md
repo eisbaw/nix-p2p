@@ -1,10 +1,10 @@
 ---
 id: TASK-507
 title: PERF-49 Bound pending narinfo disk installs
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-18T13:01:00Z'
-updated_date: '2026-12-18T13:19:00Z'
+updated_date: '2026-12-18T13:37:00Z'
 labels:
   - performance
 dependencies: []
@@ -20,7 +20,7 @@ TASK-389 removed synchronous waiting. Pending background writes can now monopoli
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [x] #1 Re-confirm on current HEAD before fixing
-- [ ] #2 Limit writes before enqueue, ensure bounded memory and preserve invalidation and responsiveness under stalled publication
+- [x] #2 Limit writes before enqueue, ensure bounded memory and preserve invalidation and responsiveness under stalled publication
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -29,4 +29,6 @@ TASK-389 removed synchronous waiting. Pending background writes can now monopoli
 Reconfirmed at a1357bc. No admission cap before scheduling background installs.
 
 Red at 17c3c73 in GitLab workspace tests 29026. 128 entries remained pending and same-key writes blocked an unrelated disk hit.
+
+GitLab job 29061 at c5e48f0 passed. Distinct and same-key bursts preserved reads and invalidation under an eight-slot cap.
 <!-- SECTION:NOTES:END -->

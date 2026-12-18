@@ -2326,6 +2326,7 @@ async fn serve_stream_with_process_pools<S>(
                     tracing::info!(
                         %content,
                         single_pass,
+                        nar_codec = ?codec,
                         pass1_ms,
                         encode_transfer_ms,
                         pass1_bytes,
@@ -2458,7 +2459,7 @@ async fn serve_stream_with_process_pools<S>(
         Ok(Ok(())) => {
             if served_nar {
                 gate.admitted.fetch_add(1, Ordering::Relaxed);
-                tracing::info!(%content, "libp2p serve: in-memory NAR served");
+                tracing::info!(%content, nar_codec = ?codec, "libp2p serve: in-memory NAR served");
             }
         }
         Ok(Err(ResponseWriteError::Supply(why))) => {
@@ -4559,7 +4560,12 @@ mod tests {
                     .expect("encoder hands off its next wire item")
                     .expect("encoder remains connected before its first leaf");
                 let is_leaf = match codec {
-                    WireCodec::Raw => item.bytes.len() == LEAF,
+                    WireCodec::Raw => {
+                        // The first leaf of this four-leaf tree carries the
+                        // root and left subtree parent pairs in the same item.
+                        assert_eq!(item.bytes.len(), 2 * 64 + LEAF);
+                        true
+                    }
                     WireCodec::Zstd => item.bytes.len() != 64,
                 };
                 if is_leaf {

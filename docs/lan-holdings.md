@@ -14,12 +14,13 @@ whole mpv closure (182 paths) served 31-62 of them.
 
 ## Contract
 
-* "Which live LAN peer holds X?" is a local memory probe: no network round trip
-  per narinfo or per raw-serve decision.
-* A positive is a hint, never trust. The narinfo is still LAN-signature verified,
-  the NAR still Bao-verified against the holder's signed provider record and then
-  checked by Nix. A false positive (Bloom) or a garbage-collected path costs one
-  "not held" answer or one failed peer fetch, which falls back to the upstream.
+* Holdings let the daemon identify likely LAN holders in memory. When LAN
+  keys are configured, each daemon narinfo request still requires an upstream
+  check, even on a disk hit. The upstream learns the requested store hash.
+* A positive entry is a routing hint. A signed upstream answer determines the
+  public metadata. Only an upstream 404 permits a trusted LAN signer to supply
+  custom metadata. The consumer verifies peer bytes against the signed
+  provider record with Bao, and Nix independently checks the output.
 * Down peers (ping liveness) and backed-off peers are never candidates; the
   raw-serve decision also leaves a path to the upstream when every listed holder
   is known slower (see "Peer or upstream per NAR").
@@ -63,15 +64,10 @@ Signing peers use `/nix-p2p/<scope>/lan-holdings/3/certified/1`.
 Each stream starts with the 32-byte LAN public key and its 64-byte Ed25519
 signature over `nix-p2p/holdings/peer/v1`, a zero byte and the binary libp2p
 PeerId. The receiver checks the identity of the authenticated connection and
-its configured LAN keys. The certificate delegates classification to that
-identity for as long as the key remains trusted. The normal framed v3 message
-follows. Only a trusted producer can suppress upstream queries. Any such
-producer listing the path as custom takes precedence over keyless copies.
-
-Upgrade the pool together before relying on custom hash privacy. Older nodes
-cannot receive certified pushes. Unsigned v2 and v3 snapshots provide routing
-hints only. Until the first trusted push arrives the receiver cannot infer
-privacy from holdings. A compromised trusted signer can suppress fallback.
+its configured LAN keys. The certificate binds the reporting identity to a
+trusted key. The normal framed v3 message follows. Neither a certified report
+nor a legacy unsigned snapshot can establish upstream absence, authorize a
+narinfo or prevent the consumer from querying the upstream.
 
 `/nix-p2p/<scope>/lan-holdings/3` (version 3 added the `store_quiet` freshness bit;
 version 2 added the custom set, TASK-341), installed only on a LAN-confined node and
@@ -138,19 +134,16 @@ half-applied delta.
 
 ## Where the probe is used
 
-* `LanNarinfoSource`: only peers whose holdings contain the store hash are asked
-  (peers that never pushed are asked as before). The LAN head start before the
-  upstream is also asked is the slowest candidate's `max(20 ms, 4 x smoothed
-  ping RTT)` (250 ms for an unmeasured peer, 0 with no candidate). The LAN request
-  itself keeps running to its 20 s limit, so a 20-100 ms WireGuard peer or a busy
-  one is never cut off or backed off by the RTT timeout; it races the upstream.
-* Proven-absent delegation, from memory: when no candidate holds the hash and every
-  peer the holdings ruled out pushed a store-quiet set that does not name it, the
-  delegated 404 is answered at once — nobody is asked (the peer's own rescan would
-  stat the same unchanged store and find the same names). Any not-quiet peer keeps
-  the one ask per lookup (the burst barrier: a path built <200 ms before the ask is
-  still found, because the builder's store is not quiet and its next push says so).
-* Which answer is used (TASK-341): see "Peer or upstream per NAR" below.
+* `LanNarinfoSource` checks the configured upstream (default
+  `https://cache.nixos.org`) with a 20-second deadline capped by the caller's
+  remaining budget. A peer responding within 60 ms cannot bypass the check.
+  This also applies when all peers report a path as custom or absent.
+* The store fingerprints and `store_quiet` bit help avoid unnecessary **peer**
+  requests. A missing or stale snapshot can leave a peer eligible for a query.
+  No holdings report can veto a valid upstream answer.
+* Nix may reuse its own cached URL without requesting a narinfo from the daemon.
+  See [trust and disclosure](lan-custom-builds.md#trust-and-disclosure) for
+  offline behavior, key configuration and the limits of hash privacy.
 * `PeerFabricRawServe::will_serve_raw_sized` decides through the same
   `PeerFabric::known_holders` view as the NAR fetch: while every live LAN peer has
   pushed, the pushed lists answer locally (a NAR nobody lists is a known absence: no
@@ -168,17 +161,18 @@ half-applied delta.
 
 The peer serves the raw NAR, the upstream the compressed file (2.5-3.3x smaller on
 cache.nixos.org), so a peer on a slow or distant link can lose even when it holds the
-path. Owner rule (2026-12-04):
+path. Bandwidth estimates guide payload selection after metadata authorization.
 
-* **Public path** (its narinfo carries a signature by an upstream key:
-  `--libp2p-trusted-public-key`s, else cache.nixos.org's): left to the upstream only
-  when every holder is **known slower** for that NAR; otherwise the peer is used as
-  before (LAN head start, LAN answer wins).
-* **Custom path** (no upstream signature): always from the LAN; the upstream is never
-  asked first, so the privacy property above holds exactly. With
-  `--lan-min-peer-bandwidth <B/s>` (NixOS `libp2p.lanMinPeerBandwidth`, default off) a
-  custom path held only by peers measured below it is answered 404 (logged; Nix then
-  builds it), again without asking the upstream.
+* **Public path.** A verified upstream 200 must match the requested store hash.
+  The consumer keeps the upstream signature even if it selects raw transfer
+  from a peer. If every available holder is known slower, the consumer uses
+  the upstream file.
+* **Custom path.** After a 404, any configured LAN signer can attest a matching
+  path. A timeout, server error or invalid upstream answer leaves the path
+  unauthorized. Custom NAR requests stay in the pool. With
+  `--lan-min-peer-bandwidth <B/s>` (NixOS `libp2p.lanMinPeerBandwidth`,
+  default off), a custom path held only by peers measured below the threshold
+  is declined so Nix can build it or try another substituter.
 
 "Known slower" (`peer_fabric::transfer_stats::peer_known_slower`, pure): both sides
 have a measured bandwidth and
@@ -208,47 +202,35 @@ latency_p + NarSize / bandwidth_p  >=  latency_u + FileSize / bandwidth_u
   observed, the cold codec-family prior (`NarSize / 3` for compressed codecs, `NarSize`
   for raw).
 
-Where it applies:
-
-* Narinfo from the upstream (`PeerFabricRawServe::will_serve_raw_sized`, public by
-  definition): not rewritten to raw when every listed holder is known slower.
-* LAN narinfo race (`LanNarinfoSource`): if every candidate's holdings say "public" and
-  every candidate is known slower for small or for large NARs (1 byte or 1 GiB; the
-  size is not known yet), the head start is skipped: the upstream is asked at once and
-  its 200 is used if it comes first (a public path has no hash to protect). Otherwise, once a valid LAN answer arrives, its
-  NarSize decides: public and all holders known slower -> the upstream's 200 is
-  preferred (the LAN answer stays the fallback); custom and below the minimum -> 404;
-  else the LAN answer is used.
-* The holder copies its `nix path-info` signatures into the LAN narinfo as extra `Sig:`
-  lines (same fingerprint; Nix accepts several) and derives the custom bit from them.
-  A forged signature does not verify; a LAN host relaying a real one only makes a
-  consumer ask the upstream for a public path.
+`PeerFabricRawServe::will_serve_raw_sized` uses this estimate when deciding
+whether to rewrite an upstream narinfo for raw transfer. A holder relaying a
+signed path preserves the original `Sig:` lines from `nix path-info`. It may
+sign unsigned local paths with its LAN key. The custom bit in the holdings
+message cannot change which signature the consumer requires.
 
 ## Logs
 
-Each narinfo race ends in one `NARINFO-RACE` event (hash, elapsed, status, whether
-the LAN answered, holders, head start, whether the rule overruled a LAN answer,
-time to find candidates). It is a `debug` event under the tracing target
-`narinfo_race`, and calibrations log `LAN-CALIBRATION` at info. `RUST_LOG` takes
-per-target directives, so `RUST_LOG=info,narinfo_race=debug` (what the VM tournament
-and `just lan-overhead` set) shows `NARINFO-RACE` without the rest of the debug output;
-`RUST_LOG=debug` shows everything. A value that does not parse means info.
+Use `RUST_LOG=info,narinfo_race=debug` for metadata diagnostics and
+`LAN-CALIBRATION` events. Measure metadata requests separately from NAR
+transfers. An upstream narinfo check can accompany a successful peer transfer.
 
 ## Peer side
 
 `LocalLanMetadata` keeps an index of the store directory (store hash -> name and
 inode), listed at startup and again only when the directory's mtime changes
-(spaced to 20x the last listing's duration), and a map of pre-signed narinfos for
+(spaced to 20x the last listing's duration), and a map of signed narinfos for
 servable paths. Every path that appears while the daemon runs (a new name, or a
 known name with a new inode: deleted and substituted again, or an invalid leftover
-made valid) is signed, verified, registered and announced in the background once
+made valid) is checked for existing signatures, verified, registered and
+announced in the background once
 the store has been quiet for 2 s (so verification never competes with a running
 realise, and its dumps do not pin paths a GC is deleting), two at a time, with
 per-path and per-NarHash locks instead of one global lock. A path `nix path-info`
 does not report valid yet (it returns `null`) is retried up to 10 times. So a
 holder serves what it holds without a first slow lookup.
 
-Persisted aliases are re-signed at startup and servable at once. Pre-existing valid
+At startup the daemon restores metadata for persisted aliases, keeping
+existing signatures. Pre-existing valid
 store paths not yet in the alias registry are also backfilled in the background
 after the initial scan: ordered newest-mtime first (skipping `.drv` and invalid
 entries), strictly one verification at a time (always leaving one of the two work
