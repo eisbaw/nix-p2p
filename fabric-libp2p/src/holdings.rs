@@ -589,9 +589,9 @@ struct PeerState {
     generation: u64,
     /// The sender's store was unchanged since the scan its pushed store set reflects.
     store_quiet: bool,
-    store: HoldingsSet,
-    nar: HoldingsSet,
-    custom: HoldingsSet,
+    store: Arc<HoldingsSet>,
+    nar: Arc<HoldingsSet>,
+    custom: Arc<HoldingsSet>,
 }
 
 impl PeerState {
@@ -609,7 +609,7 @@ impl PeerState {
 /// Consumer side: the latest holdings of every LAN peer that pushed one. Callers combine
 /// it with liveness and connection state; this only answers set membership.
 pub struct PeerHoldings {
-    peers: Mutex<HashMap<PeerId, PeerState>>,
+    peers: Mutex<HashMap<PeerId, Arc<PeerState>>>,
     /// Retained-set ceilings in payload bytes; the shipped defaults are the
     /// [`MAX_HOLDINGS_BYTES_*`] constants.
     per_peer: usize,
@@ -684,130 +684,132 @@ impl PeerHoldings {
     }
 
     fn apply_inner(&self, peer: PeerId, message: HoldingsMessage, authenticated: bool) -> u64 {
-        // (ack, the store fingerprints this push newly gained). Computed under the
-        // peers lock, notified AFTER it is released, so a slow observer never
-        // stalls the holdings receive loop. Every early `return` below is a push
-        // that changed nothing, so it skips notification by leaving the function.
-        let (ack, gained) = {
-            let mut peers = self.peers.lock().expect("peer holdings poisoned");
-            if peers.len() >= MAX_HOLDINGS_PEERS && !peers.contains_key(&peer) {
-                return 0;
-            }
-            if peers
-                .get(&peer)
-                .is_some_and(|s| s.authenticated && !authenticated)
+        // A wire-sized merge, sort or diff can be expensive. Readers include
+        // synchronous privacy checks on async workers, so take a cheap immutable
+        // snapshot here and validate its identity again when committing.
+        let previous = {
+            let peers = self.peers.lock().expect("peer holdings poisoned");
+            let current = peers.get(&peer);
+            if (current.is_none() && peers.len() >= MAX_HOLDINGS_PEERS)
+                || current.is_some_and(|s| s.authenticated && !authenticated)
             {
                 return 0;
             }
-            // Bytes retained for every OTHER peer: the aggregate this push competes with.
-            let others = peers
-                .iter()
-                .filter(|(id, _)| *id != &peer)
-                .fold(0usize, |acc, (_, state)| acc.saturating_add(state.bytes()));
-            match message {
-                HoldingsMessage::Full {
-                    generation,
-                    store_quiet,
-                    store,
-                    nar,
-                    custom,
-                } => {
-                    let Some(_bytes) = holdings_budget_admits(
-                        store.retained_slots(),
-                        nar.retained_slots(),
-                        custom.retained_slots(),
-                        others,
-                        self.per_peer,
-                        self.total,
-                    ) else {
-                        tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
-                        return 0;
-                    };
-                    let gained = gained_by_full(peers.get(&peer).map(|old| &old.store), &store);
-                    peers.insert(
-                        peer,
-                        PeerState {
-                            authenticated,
-                            generation,
-                            store_quiet,
-                            store,
-                            nar,
-                            custom,
-                        },
-                    );
-                    (generation, gained)
+            current.cloned()
+        };
+        // Reject oversize sets before computing gains. Aggregate capacity
+        // depends on concurrent updates and must be checked at commit.
+        let fits = |store: &HoldingsSet, nar: &HoldingsSet, custom: &HoldingsSet, others| {
+            holdings_budget_admits(
+                store.retained_slots(),
+                nar.retained_slots(),
+                custom.retained_slots(),
+                others,
+                self.per_peer,
+                self.total,
+            )
+            .is_some()
+        };
+        let (next, gained) = match message {
+            HoldingsMessage::Full {
+                generation,
+                store_quiet,
+                store,
+                nar,
+                custom,
+            } => {
+                if !fits(&store, &nar, &custom, 0) {
+                    tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
+                    return 0;
                 }
-                HoldingsMessage::Delta {
-                    base,
-                    generation,
-                    store_quiet,
-                    delta,
-                } => {
-                    let Some(state) = peers.get_mut(&peer) else {
-                        return 0;
-                    };
-                    if state.authenticated != authenticated {
-                        return 0;
-                    }
-                    if state.generation != base {
-                        return state.generation;
-                    }
-                    if base == generation {
-                        // The empty in-sync probe still carries the sender's current
-                        // store_quiet: a quiet flip with an unchanged set reaches the
-                        // receiver through it.
-                        state.store_quiet = store_quiet;
-                        return state.generation;
-                    }
-                    // Stage only touched sets. Charge unchanged allocations
-                    // at their actual capacity and commit all changes together.
-                    let store = state.store.merged(&delta.store_added, &delta.store_removed);
-                    let nar = state.nar.merged(&delta.nar_added, &delta.nar_removed);
-                    let custom = state
-                        .custom
-                        .merged(&delta.custom_added, &delta.custom_removed);
-                    let next_store = store.as_ref().unwrap_or(&state.store);
-                    if holdings_budget_admits(
-                        next_store.retained_slots(),
-                        nar.as_ref().unwrap_or(&state.nar).retained_slots(),
-                        custom.as_ref().unwrap_or(&state.custom).retained_slots(),
-                        others,
-                        self.per_peer,
-                        self.total,
-                    )
-                    .is_none()
+                let gained =
+                    gained_by_full(previous.as_ref().map(|old| old.store.as_ref()), &store);
+                (
+                    PeerState {
+                        authenticated,
+                        generation,
+                        store_quiet,
+                        store: Arc::new(store),
+                        nar: Arc::new(nar),
+                        custom: Arc::new(custom),
+                    },
+                    gained,
+                )
+            }
+            HoldingsMessage::Delta {
+                base,
+                generation,
+                store_quiet,
+                delta,
+            } => {
+                let Some(state) = previous.as_deref() else {
+                    return 0;
+                };
+                if state.authenticated != authenticated {
+                    return 0;
+                }
+                if state.generation != base {
+                    return state.generation;
+                }
+                // Share untouched sets, including all three for a quiet-only probe.
+                let mut next = state.clone();
+                next.store_quiet = store_quiet;
+                next.generation = generation;
+                if base == generation {
+                    (next, GainedStore::Items(Vec::new()))
+                } else {
+                    if let Some(set) = state.store.merged(&delta.store_added, &delta.store_removed)
                     {
+                        next.store = Arc::new(set);
+                    }
+                    if let Some(set) = state.nar.merged(&delta.nar_added, &delta.nar_removed) {
+                        next.nar = Arc::new(set);
+                    }
+                    if let Some(set) = state
+                        .custom
+                        .merged(&delta.custom_added, &delta.custom_removed)
+                    {
+                        next.custom = Arc::new(set);
+                    }
+                    if !fits(&next.store, &next.nar, &next.custom, 0) {
                         tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
                         return 0;
                     }
-
-                    // A wire delta need not be canonical. Only actual new
-                    // membership warrants invalidating cached misses. A Bloom
-                    // filter cannot distinguish old positives from collisions,
-                    // so keep conservative notifications for that encoding.
+                    // Ignore cancellations and existing items on exact sets. Bloom
+                    // positives may be collisions, so notify conservatively.
                     let mut gained = delta.store_added;
-                    if let HoldingsSet::Exact(old) = &state.store {
+                    if let HoldingsSet::Exact(old) = state.store.as_ref() {
                         gained.retain(|item| {
-                            old.binary_search(item).is_err() && next_store.contains(*item)
+                            old.binary_search(item).is_err() && next.store.contains(*item)
                         });
                     }
                     gained.sort_unstable();
                     gained.dedup();
-                    if let Some(store) = store {
-                        state.store = store;
-                    }
-                    if let Some(nar) = nar {
-                        state.nar = nar;
-                    }
-                    if let Some(custom) = custom {
-                        state.custom = custom;
-                    }
-                    state.store_quiet = store_quiet;
-                    state.generation = generation;
-                    (generation, GainedStore::Items(gained))
+                    (next, GainedStore::Items(gained))
                 }
             }
         };
+        let ack = next.generation;
+        {
+            let mut peers = self.peers.lock().expect("peer holdings poisoned");
+            match (previous.as_ref(), peers.get(&peer)) {
+                (Some(old), Some(current)) if Arc::ptr_eq(old, current) => {}
+                (None, None) if peers.len() < MAX_HOLDINGS_PEERS => {}
+                // Disconnect or competing push. Never restore an obsolete
+                // snapshot or notify for it. Ask the sender to resynchronize.
+                _ => return 0,
+            }
+            let others = peers
+                .iter()
+                .filter(|(id, _)| *id != &peer)
+                .fold(0usize, |acc, (_, state)| acc.saturating_add(state.bytes()));
+            if !fits(&next.store, &next.nar, &next.custom, others) {
+                drop(peers);
+                tracing::warn!(%peer, "holdings refused: over a retained-set ceiling");
+                return 0;
+            }
+            peers.insert(peer, Arc::new(next));
+        }
         let observer = self
             .observer
             .lock()
@@ -1579,7 +1581,7 @@ mod tests {
                     assert!(live.iter().all(|i| state.nar.contains(i + 1000)));
                     if encoding == HoldingsEncoding::Exact {
                         assert_eq!(
-                            state.store,
+                            *state.store,
                             HoldingsSet::Exact(live.iter().copied().collect())
                         );
                     }
@@ -1720,7 +1722,7 @@ mod tests {
         receiver.set_store_gain_observer(observer.clone());
         let store_address = || {
             let peers = receiver.peers.lock().unwrap();
-            let HoldingsSet::Exact(items) = &peers[&peer].store else {
+            let HoldingsSet::Exact(items) = peers[&peer].store.as_ref() else {
                 panic!("expected exact store")
             };
             assert_eq!(items.len(), 131_072);
@@ -1843,7 +1845,7 @@ mod tests {
             assert_eq!(receiver.apply(peer, store_delta(5, vec![99], vec![])), 0);
             let states = receiver.peers.lock().unwrap();
             assert_eq!(states[&peer].generation, 5);
-            assert_eq!(states[&peer].store, HoldingsSet::Exact(full.clone()));
+            assert_eq!(*states[&peer].store, HoldingsSet::Exact(full.clone()));
         }
         let states = receiver.peers.lock().unwrap();
         let sizes: Vec<_> = states
@@ -2043,6 +2045,56 @@ mod tests {
             Ok(true),
             "privacy read blocked behind another peer's merge"
         );
+    }
+
+    #[test]
+    fn perf29_staged_delta_rechecks_disconnect_authentication_and_aggregate() {
+        use std::sync::mpsc::channel;
+
+        for scenario in ["disconnect", "authenticate", "capacity"] {
+            let receiver = Arc::new(PeerHoldings::with_ceilings(16, 16));
+            let peer = PeerId::random();
+            assert_eq!(receiver.apply(peer, exact_store(vec![1])), 1);
+            let observer = Arc::new(RecordingObserver::default());
+            receiver.set_store_gain_observer(observer.clone());
+            let (entered, paused) = channel();
+            let (release, resume) = channel();
+            let writer = receiver.clone();
+            let update = std::thread::spawn(move || {
+                PAUSE_MERGE.set(Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                })));
+                writer.apply(peer, store_delta(1, vec![2], vec![]))
+            });
+            paused.recv_timeout(Duration::from_secs(5)).unwrap();
+            match scenario {
+                "disconnect" => receiver.retain(|_| false),
+                "authenticate" => {
+                    assert_eq!(receiver.apply_inner(peer, exact_store(vec![1]), true), 1)
+                }
+                "capacity" => assert_eq!(receiver.apply(PeerId::random(), exact_store(vec![3])), 1),
+                _ => unreachable!(),
+            }
+            release.send(()).unwrap();
+            assert_eq!(update.join().unwrap(), 0, "{scenario}");
+            assert_eq!(
+                receiver.generation(&peer),
+                (scenario != "disconnect").then_some(1)
+            );
+            if scenario == "authenticate" {
+                assert_eq!(receiver.apply(peer, exact_store(vec![2])), 0);
+            }
+            assert!(receiver.footprint().1 <= 16);
+            assert!(
+                !observer
+                    .gained
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|g| g.contains(&2))
+            );
+        }
     }
 
     #[test]
@@ -2476,7 +2528,7 @@ mod tests {
                 // The receiver keeps exactly its last accepted set, not a partial merge.
                 let state = receiver.peers.lock().unwrap().get(&peer).cloned().unwrap();
                 assert_eq!(
-                    state.store,
+                    *state.store,
                     HoldingsSet::Exact(live.iter().copied().collect())
                 );
                 assert_eq!(state.generation, acked);

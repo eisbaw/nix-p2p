@@ -26,7 +26,7 @@
 //! A discovery miss / exhausted offer set folds to a fast fallback to HTTP upstream (S2); a
 //! deliberate size abort propagates (every offer addresses the same oversized content).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -2388,11 +2388,14 @@ struct AnnounceLedger {
     /// node self-heals a record it can no longer serve. This is EVENTUALLY consistent, not
     /// instantaneous: between a GC (or an ambiguous announce) and the next successful reconcile, the
     /// node CAN transiently keep advertising a record it cannot serve - bounded by reconcile-on-
-    /// dispatch and the record's kad TTL (a stale record costs a querier one clean-declined retry,
+    /// dispatch batches and the record's kad TTL (a stale record costs a querier one clean-declined retry,
     /// within the TCB; see the module doc's eventually-consistent residual). A withdrawn holding is
     /// dropped from here ONLY on a SUCCESSFUL withdraw (a failed one is KEPT for retry); it stays in
     /// `announced` for dedup, so its one budget unit is not re-spent.
-    held: HashMap<NarHashKey, (ContentKey, String)>,
+    held: BTreeMap<NarHashKey, (ContentKey, String)>,
+    /// Continue after the last inspected key, even if it has since been retired.
+    cursor: Option<NarHashKey>,
+    reconciling: bool,
     /// The NarHashes owned by the DURABLE, memory-resident `--libp2p-seed-nar` leg (TASK-279 AC#1).
     /// This hook is a strict NO-OP for any key in here: it never reserves a budget unit, never
     /// announces, and — the load-bearing part — never TRACKS it in `held`, so [`reconcile`] can never
@@ -2510,7 +2513,7 @@ impl Withdrawer for FabricWithdrawer {
             Err(_) => {
                 eprintln!(
                     "LIBP2P-ANNOUNCE-AFTER-FETCH withdraw failed (retained; retried \
-                     on the next fetch, and it expires by TTL regardless)"
+                     on a later sweep, and it expires by TTL regardless)"
                 );
                 false
             }
@@ -2547,46 +2550,67 @@ impl SupplyPruner for IndexSupplyPruner {
     }
 }
 
-/// GC-serveability reconcile (TASK-77 FIX 3b, AC#3 / TASK-72): WITHDRAW every held record whose
-/// store path is no longer materialised (GC'd since the announce), self-healing toward
-/// index==provider coverage. This is EVENTUALLY consistent, not instantaneous: it runs
-/// OPPORTUNISTICALLY (on the next dispatch), so between a GC and the next successful reconcile the
-/// node CAN transiently keep advertising a record it cannot serve - bounded by that reconcile and
-/// the record's kad TTL. Self-correcting, no disk growth, reuses the existing TASK-231 withdraw.
-/// `path.exists()` is the GC signal (the store GC unlinks the path); the serve side ALSO fails
-/// cleanly on a vanished path (fabric-libp2p re-dumps + BLAKE3-re-verifies before emitting a byte,
-/// so a stale holding costs a peer a clean Declined retry, never a wrong byte - the transient
-/// window is within the TCB), so this is the ACTIVE self-heal on top of that passive safety. A
-/// holding is dropped from `held` ONLY on a SUCCESSFUL withdraw (FIX B): a failed withdraw is KEPT
-/// so the next dispatch retries it. Removing the `withdraw` call - the mutation the production GC
-/// bite catches - leaves a lasting false holding on the DHT.
-async fn reconcile(
-    ledger: &Mutex<AnnounceLedger>,
-    withdrawer: &dyn Withdrawer,
-    pruner: &dyn SupplyPruner,
-) {
-    // Snapshot the GC'd holdings under the lock (do not hold it across the async withdraw).
-    let gone: Vec<(NarHashKey, ContentKey)> = {
-        let led = ledger.lock().expect("announce ledger poisoned");
-        led.held
-            .iter()
-            .filter(|(_, (_, store_path))| {
-                matches!(StorePath::try_exists_at(Path::new(store_path)), Ok(false))
-            })
-            .map(|(key, (content_key, _))| (*key, *content_key))
-            .collect()
-    };
-    for (key, content_key) in gone {
-        // TASK-297 HIGH-B: retire the SERVABLE supply record too, not just the DHT announcement.
-        // Identity-safe and independent of the withdraw below (a re-materialised path survives the
-        // prune; a failed withdraw retries but the prune is idempotent), so the provider's index
-        // heals toward index==provider even on a pure-direct-serve node.
-        pruner.prune(&key);
-        if withdrawer.withdraw(&content_key).await {
-            // Drop it from `held` (stop tracking) ONLY on success; it stays in `announced` so its
-            // budget unit is not re-spent by a later re-fetch of the same path. A FAILED withdraw is
-            // KEPT in `held` so the next dispatch retries it (FIX B).
-            ledger
+/// A single in-flight sweep per ledger. The guard follows the blocking probes
+/// and then the network withdrawals, including if the caller is cancelled.
+struct Sweep(Arc<Mutex<AnnounceLedger>>);
+
+impl Sweep {
+    fn reserve(ledger: &Arc<Mutex<AnnounceLedger>>) -> Option<Self> {
+        let mut led = ledger.lock().expect("announce ledger poisoned");
+        if led.reconciling || led.held.is_empty() {
+            return None;
+        }
+        led.reconciling = true;
+        Some(Self(ledger.clone()))
+    }
+
+    fn batch(&self) -> Vec<(NarHashKey, ContentKey, String)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        const BATCH: usize = 16;
+        let mut led = self.0.lock().expect("announce ledger poisoned");
+        let start = led.cursor.map_or(Unbounded, Excluded);
+        // Wrap once. The length bound prevents duplicates when fewer than
+        // BATCH holdings remain. Only the snapshot needs the ledger lock.
+        let batch: Vec<_> = led
+            .held
+            .range((start, Unbounded))
+            .chain(led.held.iter())
+            .take(BATCH.min(led.held.len()))
+            .map(|(key, (content, path))| (*key, *content, path.clone()))
+            .collect();
+        led.cursor = batch.last().map(|(key, _, _)| *key);
+        batch
+    }
+}
+
+impl Drop for Sweep {
+    fn drop(&mut self) {
+        self.0.lock().expect("announce ledger poisoned").reconciling = false;
+    }
+}
+
+/// Each available fetch checks a bounded batch, including after growth stops.
+/// An idle node still relies on clean serve failure and record TTL. A successful
+/// withdrawal retires only the tracking entry. Its announcement budget stays
+/// spent, and a failed withdrawal stays eligible for the next sweep past this key.
+async fn reconcile(sweep: Sweep, withdrawer: &dyn Withdrawer, pruner: Arc<dyn SupplyPruner>) {
+    let (sweep, gone) = tokio::task::spawn_blocking(move || {
+        let mut gone = Vec::new();
+        for (key, content, path) in sweep.batch() {
+            if matches!(StorePath::try_exists_at(Path::new(&path)), Ok(false)) {
+                // Pruning may persist the index and rechecks disappearance.
+                pruner.prune(&key);
+                gone.push((key, content));
+            }
+        }
+        (sweep, gone)
+    })
+    .await
+    .expect("reconcile worker panicked");
+    for (key, content) in gone {
+        if withdrawer.withdraw(&content).await {
+            sweep
+                .0
                 .lock()
                 .expect("announce ledger poisoned")
                 .held
@@ -2928,7 +2952,7 @@ fn announce_error_is_ambiguous(err: &AnnounceError) -> bool {
 }
 
 /// The announce side-effect for one fetched path, DECOUPLED from the ledger/spawn wiring so the
-/// production-wired GC/retry bites can drive the real dispatch body ([`WorkerSpawner::run`]) with a
+/// production-wired GC/retry bites can drive the real dispatch body ([`WorkerSpawner::prepare`]) with a
 /// fake. The production impl is [`GrowWorker`].
 #[async_trait]
 trait Grower: Send + Sync {
@@ -3016,15 +3040,13 @@ impl Grower for GrowWorker {
 trait GrowSpawner: Send + Sync {
     /// On EVERY fetch: reconcile GC'd holdings (FIX 3b), and - iff `grow` is `Some` (the fetch was
     /// admitted by the budget gate) - run the grow for that reserved key, committing the outcome
-    /// back to `ledger`. Running reconcile on every fetch (not only on a grow) means a
+    /// back to `ledger`. Offering a sweep on every fetch, including duplicates, means a
     /// budget-exhausted node still self-heals its stale holdings.
     fn dispatch(&self, ledger: Arc<Mutex<AnnounceLedger>>, grow: Option<(NarHashKey, String)>);
 }
 
-/// The production [`GrowSpawner`]. Its [`run`](WorkerSpawner::run) body - self-heal GC'd holdings,
-/// then (if admitted) grow + commit - is async over its `Arc<dyn>` deps, so the production-wired
-/// GC/retry bites drive `run` DIRECTLY with fakes (removing the `reconcile` call in `run` reddens
-/// the GC bite). `dispatch` is the thin `tokio::spawn(run(..))` fire-and-forget wrapper.
+/// Reserve a sweep before spawning so duplicate requests cost no extra task.
+/// Independently admitted growth still proceeds while a sweep is busy.
 struct WorkerSpawner {
     grower: Arc<dyn Grower>,
     withdrawer: Arc<dyn Withdrawer>,
@@ -3032,9 +3054,33 @@ struct WorkerSpawner {
 }
 
 impl WorkerSpawner {
-    /// The production dispatch BODY (what `dispatch` spawns): reconcile GC'd holdings, then (if
-    /// admitted) grow + commit its outcome. `commit_success` on a published/ambiguous grow (track +
-    /// keep budget spent); `commit_failure` (REFUND) on a clean pre-publication failure.
+    fn prepare(
+        &self,
+        ledger: Arc<Mutex<AnnounceLedger>>,
+        grow: Option<(NarHashKey, String)>,
+    ) -> Option<impl Future<Output = ()> + use<>> {
+        let sweep = Sweep::reserve(&ledger);
+        if sweep.is_none() && grow.is_none() {
+            return None;
+        }
+        let grower = self.grower.clone();
+        let withdrawer = self.withdrawer.clone();
+        let pruner = self.pruner.clone();
+        Some(async move {
+            if let Some(sweep) = sweep {
+                reconcile(sweep, &*withdrawer, pruner).await;
+            }
+            if let Some((key, store_path)) = grow {
+                match grower.grow(&key, &store_path).await {
+                    Some(content_key) => commit_success(&ledger, &key, content_key, store_path),
+                    None => commit_failure(&ledger, &key),
+                }
+            }
+        })
+    }
+
+    /// Drive exactly the task dispatch would spawn, with deterministic completion.
+    #[cfg(test)]
     async fn run(
         ledger: Arc<Mutex<AnnounceLedger>>,
         grower: Arc<dyn Grower>,
@@ -3042,29 +3088,22 @@ impl WorkerSpawner {
         pruner: Arc<dyn SupplyPruner>,
         grow: Option<(NarHashKey, String)>,
     ) {
-        // FIX 3b + TASK-297 HIGH-B: WITHDRAW the DHT record AND retire the supply record for any
-        // holding whose store path was GC'd since we announced it. Runs on EVERY fetch, so an
-        // exhausted-budget node still reconciles. Timer-free; an IDLE node relies on the clean
-        // serve-fail + record TTL (the documented eventually-consistent residual - see the module doc).
-        reconcile(&ledger, &*withdrawer, &*pruner).await;
-        if let Some((key, store_path)) = grow {
-            match grower.grow(&key, &store_path).await {
-                Some(content_key) => commit_success(&ledger, &key, content_key, store_path),
-                None => commit_failure(&ledger, &key),
-            }
+        let worker = Self {
+            grower,
+            withdrawer,
+            pruner,
+        };
+        if let Some(task) = worker.prepare(ledger, grow) {
+            task.await;
         }
     }
 }
 
 impl GrowSpawner for WorkerSpawner {
     fn dispatch(&self, ledger: Arc<Mutex<AnnounceLedger>>, grow: Option<(NarHashKey, String)>) {
-        let grower = Arc::clone(&self.grower);
-        let withdrawer = Arc::clone(&self.withdrawer);
-        let pruner = Arc::clone(&self.pruner);
-        // Fire-and-forget: never blocks the serve path. Honest limit: a detached task is not tied to
-        // a shutdown supervisor, so an in-flight announce is dropped on process exit - acceptable
-        // for a best-effort growth announce (kad republish / TTL cover it).
-        tokio::spawn(WorkerSpawner::run(ledger, grower, withdrawer, pruner, grow));
+        if let Some(task) = self.prepare(ledger, grow) {
+            tokio::spawn(task);
+        }
     }
 }
 
@@ -3131,7 +3170,9 @@ impl Libp2pAnnounceAfterFetch {
                 remaining: announce_budget_count,
                 inflight: HashSet::new(),
                 announced: HashSet::new(),
-                held: HashMap::new(),
+                held: BTreeMap::new(),
+                cursor: None,
+                reconciling: false,
                 seed_owned,
             })),
             spawner: Arc::new(WorkerSpawner {
@@ -3163,7 +3204,7 @@ impl PostFetchAnnounce for Libp2pAnnounceAfterFetch {
         // AC#2 (FIX 1): the budget gate the PRODUCTION path consults. Only a `Proceed` carries a
         // grow; removing this `begin` CALL - or the `remaining == 0` guard inside it - makes the
         // grow/announce count grow unbounded, which the production budget bite (drive on_fetched,
-        // count grows) catches. `dispatch` ALSO reconciles GC'd holdings on every fetch (FIX 3b),
+        // count grows) catches. `dispatch` ALSO offers a GC sweep on every fetch (FIX 3b),
         // so it is called regardless of the budget outcome.
         let grow = match begin(&self.ledger, &key) {
             Begin::Proceed => Some((key, store_path.to_string())),
@@ -5474,7 +5515,7 @@ mod announce_after_fetch_tests {
         classify_announce, eligible_provisions, validate_store_path,
     };
     use async_trait::async_trait;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -5521,7 +5562,9 @@ mod announce_after_fetch_tests {
             remaining: budget,
             inflight: HashSet::new(),
             announced: HashSet::new(),
-            held: HashMap::new(),
+            held: BTreeMap::new(),
+            cursor: None,
+            reconciling: false,
             seed_owned,
         }))
     }
@@ -5793,6 +5836,28 @@ mod announce_after_fetch_tests {
         ledger
     }
 
+    #[test]
+    fn perf30_cancelled_dispatch_frees_its_slot_and_live_paths_rotate() {
+        let ledger = missing_holdings(65);
+        let worker = WorkerSpawner {
+            grower: Arc::new(NoopGrower),
+            withdrawer: noop_withdrawer(),
+            pruner: noop_pruner(),
+        };
+        let pending = worker.prepare(ledger.clone(), None).unwrap();
+        assert!(worker.prepare(ledger.clone(), None).is_none());
+        drop(pending);
+        let mut visited = HashSet::new();
+        // Keep all the holdings in place as if every path were present.
+        for _ in 0..5 {
+            let sweep = super::Sweep::reserve(&ledger).unwrap();
+            let batch = sweep.batch();
+            assert!(batch.len() <= 16);
+            visited.extend(batch.into_iter().map(|(key, _, _)| key));
+        }
+        assert_eq!(visited.len(), 65);
+    }
+
     #[tokio::test]
     async fn perf30_repeated_fetches_share_one_withdrawal_and_failure_retries() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5993,7 +6058,7 @@ mod announce_after_fetch_tests {
         std::fs::write(&present_path, b"here").unwrap();
         let gone_path = format!("/nix/store/{HASH32}-gc-d");
 
-        let mut held = HashMap::new();
+        let mut held = BTreeMap::new();
         held.insert(key(1), (content_key(1), present_path));
         held.insert(key(2), (content_key(2), gone_path));
         let ledger = Arc::new(Mutex::new(AnnounceLedger {
@@ -6001,6 +6066,8 @@ mod announce_after_fetch_tests {
             inflight: HashSet::new(),
             announced: [key(1), key(2)].into_iter().collect(),
             held,
+            cursor: None,
+            reconciling: false,
             seed_owned: HashSet::new(),
         }));
         let withdrawn = Arc::new(Mutex::new(Vec::new()));
@@ -6040,13 +6107,15 @@ mod announce_after_fetch_tests {
     #[tokio::test]
     async fn a_failed_withdraw_is_retained_and_retried() {
         let gone_path = format!("/nix/store/{HASH32}-gc-d");
-        let mut held = HashMap::new();
+        let mut held = BTreeMap::new();
         held.insert(key(5), (content_key(5), gone_path));
         let ledger = Arc::new(Mutex::new(AnnounceLedger {
             remaining: 0,
             inflight: HashSet::new(),
             announced: [key(5)].into_iter().collect(),
             held,
+            cursor: None,
+            reconciling: false,
             seed_owned: HashSet::new(),
         }));
         let result = Arc::new(Mutex::new(false)); // fail the first withdraw

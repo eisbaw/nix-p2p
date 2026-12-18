@@ -217,6 +217,11 @@ pkgs.testers.runNixOSTest {
             contested.succeed("curl -fsS ${upstream}/nix-cache-info")
             for port in ports + moved_ports:
                 check_retired("disabled", port)
+            # ExecStop also runs the last saved deletion script.
+            contested.succeed("systemctl stop nftables.service")
+            for port in ports + moved_ports:
+                check_retired("firewall stopped", port)
+            contested.succeed("systemctl start nftables.service")
             assert not leaks, f"retired cache URLs failed to reject connections: {leaks}"
         finally:
             for port in ports + moved_ports:

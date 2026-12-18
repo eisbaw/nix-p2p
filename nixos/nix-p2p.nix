@@ -105,40 +105,61 @@ let
       RestrictAddressFamilies = [ "AF_UNIX" ];
     };
   };
-  # Reject an obvious local loop before either service starts. Hostname aliases
-  # still require the operator to point upstream at the actual external cache.
   listenerPorts = [ cfg.port ] ++ lib.optional cfg.upstreamRelay.enable cfg.upstreamRelay.port;
-  guardRules = ''
+  # Long-running clients can retain any URL published this boot. Keep a
+  # root-owned union in /run, shared across generations and cleared by reboot.
+  guardDir = "/run/nix-p2p-loopback";
+  # A wildcard with no matches is valid on machines that have never enabled
+  # the module and in the NixOS ruleset build check. Staging files never match.
+  # NixOS applies the saved deletion script on stop and before the next
+  # generation's script on reload. Pair each full flush with the guard in
+  # that same transaction, including when switching to a non-flushing host
+  # configuration. With per-table deletion the guard is independently owned.
+  retainedFirewall = {
+    networking.nftables.extraDeletions = lib.mkIf
+      (config.networking.nftables.enable && config.networking.nftables.flushRuleset)
+      (lib.mkAfter ''
+        table ip nix_p2p_loopback {
+          include "${guardDir}/*.nft"
+        }
+      '');
+  };
+  guardFile = pkgs.writeText "nix-p2p-loopback.nft" ''
+    table ip nix_p2p_loopback
+    delete table ip nix_p2p_loopback
+    table ip nix_p2p_loopback {
+      include "${guardDir}/rules.nft"
+    }
+  '';
+  installGuard = toString (pkgs.writeShellScript "nix-p2p-install-guard" ''
+    set -euo pipefail
+    export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.nftables ]}
+    umask 077
+    install -d -m 0700 ${guardDir}
+    cd ${guardDir}
+    exec 9>lock
+    flock 9
+    {
+      if [ -e ports ]; then cat ports; fi
+      printf '%s\n' ${lib.concatMapStringsSep " " toString listenerPorts}
+    } | sort -nu > ports.new
+    mv ports.new ports
+    ports=$(paste -sd, ports)
+    cat > rules.new <<EOF
     chain verify_listener {
       socket transparent 1 socket wildcard 0 return
       reject with tcp reset
     }
     chain check_loopback {
       type filter hook input priority -10; policy accept;
-      iifname "lo" ip daddr 127.0.0.1 tcp dport { ${lib.concatMapStringsSep ", " toString listenerPorts} } tcp flags & (syn | ack) == syn jump verify_listener
+      iifname "lo" ip daddr 127.0.0.1 tcp dport { $ports } tcp flags & (syn | ack) == syn jump verify_listener
     }
-  '';
-  # Apply the whole policy in one transaction. Other tables and the host's
-  # choice of firewall backend are independent of these two loopback ports.
-  guardFile = pkgs.writeText "nix-p2p-loopback.nft" ''
-    table ip nix_p2p_loopback
-    delete table ip nix_p2p_loopback
-    table ip nix_p2p_loopback {
-      ${guardRules}
-    }
-    table ip nix_p2p_switch
-    delete table ip nix_p2p_switch
-  '';
-  # Keep the previous ports covered until /etc has changed. The service
-  # replaces both rulesets atomically after the new configuration is live.
-  switchGuard = pkgs.writeText "nix-p2p-switch.nft" ''
-    table ip nix_p2p_switch
-    delete table ip nix_p2p_switch
-    table ip nix_p2p_switch {
-      ${guardRules}
-    }
-  '';
-  installGuard = "${pkgs.nftables}/bin/nft -f ${guardFile}";
+    EOF
+    mv rules.new rules.nft
+    nft -f ${guardFile}
+  '');
+  # Reject an obvious local loop before either service starts. Hostname aliases
+  # still require the operator to point upstream at the actual external cache.
   upstreamLoops = lib.any (port:
     let
       # parse_authority accepts bare local authorities. Linux also routes
@@ -182,9 +203,12 @@ in
         Loopback TCP port reserved by nix-p2p-http.socket. Leave the socket
         active when stopping the daemon. A dedicated nftables input rule
         protects configured loopback ports from unprivileged listeners.
-        Live activation requires nftables socket matching. The guard stays
-        installed until reboot if the module is disabled, so old clients
-        cannot send cache requests to a replacement listener.
+        Live activation requires nftables socket matching. All daemon and
+        relay ports used this boot stay protected after port changes and
+        disable, so clients holding old URLs cannot reach other listeners.
+        Reboot before reusing a retired port or removing the module import.
+        Keeping the import lets NixOS nftables reload the guard even when
+        disabled. An external firewall flush can remove this protection.
       '';
     };
 
@@ -555,7 +579,7 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkMerge [ retainedFirewall (lib.mkIf cfg.enable {
     # TASK-120 AC#2: invalid or privacy-contradictory profile combinations FAIL at EVALUATION,
     # precisely - never a silent downgrade into a weaker-than-asked mode. These mirror the daemon
     # binary's fail-fast checks (`daemon_core::SharingProfile::derive`), catching the misconfig at
@@ -658,16 +682,10 @@ in
     # them, even if a process already owns a port and the socket unit fails.
     system.activationScripts.nixP2pGuard = lib.stringAfter [ "specialfs" ] ''
       if [ -e /run/current-system ]; then
-        ${pkgs.nftables}/bin/nft -f ${switchGuard} || exit 1
+        ${installGuard} || exit 1
       fi
     '';
     system.activationScripts.etc.deps = [ "nixP2pGuard" ];
-    # Include the guard in atomic firewall reloads on hosts using nftables.
-    networking.nftables.tables.nix_p2p_loopback = lib.mkIf
-      (config.networking.nftables.enable && config.networking.nftables.flushRuleset) {
-      family = "ip";
-      content = guardRules;
-    };
     systemd.services.nix-p2p-loopback-guard = {
       description = "Protect Nix cache URLs from unprivileged listeners";
       wantedBy = [ "sysinit.target" ];
@@ -901,5 +919,5 @@ in
     nix.settings.fallback = lib.mkDefault true;
 
     nix.settings.trusted-public-keys = cfg.trustedPublicKeys ++ lcfg.customBuilds.trustedPublicKeys;
-  };
+  }) ];
 }
