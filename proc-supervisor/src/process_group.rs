@@ -432,6 +432,7 @@ impl FailureLatch {
 struct OwnedProcessGroup {
     child: Child,
     pgid: Pid,
+    kill_sent: bool,
     direct_status: Option<ExitStatus>,
     descendants_reaped: bool,
 }
@@ -442,6 +443,7 @@ impl OwnedProcessGroup {
         Self {
             child,
             pgid,
+            kill_sent: false,
             direct_status: None,
             descendants_reaped: false,
         }
@@ -451,56 +453,54 @@ impl OwnedProcessGroup {
         self.direct_status.is_some() && self.descendants_reaped
     }
 
-    /// Kill the exact process group, reap the direct child through its `Child`
-    /// handle, then reap adopted same-PGID descendants to `ECHILD`.
-    ///
+    /// The leader pins the PGID even as a zombie. Observe its exit without
+    /// consuming the status, signal the group while the leader still pins it,
+    /// then reap. Cancellation and overflow may start this sequence earlier.
+    /// A buffered stdout tail can outlive the entire group, so even a forced
+    /// poll must never signal after the leader has been reaped.
+    fn poll_retirement(&mut self, force: bool) -> Result<(), ProcessJobError> {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+
+        if self.direct_status.is_none() {
+            if !self.kill_sent {
+                let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+                let exited = loop {
+                    match waitid(WaitId::Pid(self.pgid), flags) {
+                        Ok(status) => break status.is_some(),
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(error) => {
+                            return Err(ProcessJobError::operational(format!(
+                                "observing supervised group leader: {error}"
+                            )));
+                        }
+                    }
+                };
+                if !exited && !force {
+                    return Ok(());
+                }
+                kill_group(self.pgid)?;
+                self.kill_sent = true;
+            }
+            self.direct_status = self.child.try_wait().map_err(|error| {
+                ProcessJobError::operational(format!("waiting direct child: {error}"))
+            })?;
+        }
+        if self.direct_status.is_some() && !self.descendants_reaped {
+            self.descendants_reaped = reap_descendants_once(self.pgid)?;
+        }
+        Ok(())
+    }
+
     /// Errors are latched and returned only after child-free completion. A
     /// persistent kernel failure (including an unkillable D-state task) keeps
     /// this sole owner blocked here instead of falsely publishing completion.
     fn kill_and_reap(&mut self, label: &str) -> Result<(), ProcessJobError> {
         let mut failures = FailureLatch::default();
-        let mut kill_error_recorded = false;
-        let mut direct_wait_error_recorded = false;
-        let mut descendant_wait_error_recorded = false;
-
-        while self.direct_status.is_none() {
-            if let Err(error) = kill_group(self.pgid)
-                && !kill_error_recorded
-            {
+        while !self.is_child_free() {
+            if let Err(error) = self.poll_retirement(true) {
                 failures.record(error.to_string());
-                kill_error_recorded = true;
             }
-            match self.child.try_wait() {
-                Ok(Some(status)) => self.direct_status = Some(status),
-                Ok(None) => {}
-                Err(error) if !direct_wait_error_recorded => {
-                    failures.record(format!("waiting direct child during cleanup: {error}"));
-                    direct_wait_error_recorded = true;
-                }
-                Err(_) => {}
-            }
-            if self.direct_status.is_none() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-
-        while !self.descendants_reaped {
-            if let Err(error) = kill_group(self.pgid)
-                && !kill_error_recorded
-            {
-                failures.record(error.to_string());
-                kill_error_recorded = true;
-            }
-            match reap_descendants_once(self.pgid) {
-                Ok(true) => self.descendants_reaped = true,
-                Ok(false) => {}
-                Err(error) if !descendant_wait_error_recorded => {
-                    failures.record(error.to_string());
-                    descendant_wait_error_recorded = true;
-                }
-                Err(_) => {}
-            }
-            if !self.descendants_reaped {
+            if !self.is_child_free() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -853,7 +853,6 @@ fn supervise_owned_process_group(
     stdout_mode: StdoutMode,
     owned: &mut OwnedProcessGroup,
 ) -> Result<ProcessJobOutput, ProcessJobError> {
-    let pgid = owned.pgid;
     #[cfg(test)]
     maybe_park_after_spawn(&control.label);
     let mut failures = FailureLatch::default();
@@ -894,7 +893,6 @@ fn supervise_owned_process_group(
     // Reused across every WouldBlock poll. A fresh allocation is needed only
     // when an actual chunk transfers ownership into the bounded channel.
     let mut stdout_scratch = stdout_sender.as_ref().map(|_| vec![0u8; 64 * 1024]);
-    let mut kill_sent = false;
 
     loop {
         // Cancellation must not depend on a streaming consumer making room.
@@ -909,7 +907,7 @@ fn supervise_owned_process_group(
             pending_stdout = None;
             stdout = None;
         }
-        let mut read_chunk = false;
+        let mut retry_immediately = false;
         if let Some(sender) = stdout_sender.as_ref() {
             if let Some(chunk) = pending_stdout.take() {
                 match sender.try_send(chunk) {
@@ -953,7 +951,7 @@ fn supervise_owned_process_group(
                             let mut chunk = std::mem::replace(scratch, vec![0u8; 64 * 1024]);
                             chunk.truncate(allowed);
                             pending_stdout = Some(chunk);
-                            read_chunk = true;
+                            retry_immediately = true;
                         }
                         if allowed != read {
                             stdout_exceeded_limit = true;
@@ -961,9 +959,8 @@ fn supervise_owned_process_group(
                             // Kill now, before the stderr drain below can keep this
                             // iteration busy; not via `control.cancel()`, which would
                             // drop the allowed prefix pending above.
-                            match kill_group(pgid) {
-                                Ok(()) => kill_sent = true,
-                                Err(error) => failures.record(error.to_string()),
+                            if let Err(error) = owned.poll_retirement(true) {
+                                failures.record(error.to_string());
                             }
                         }
                     }
@@ -979,6 +976,7 @@ fn supervise_owned_process_group(
         } else if let Some(pipe) = stdout.as_mut() {
             match drain_pipe(pipe, &mut stdout_bytes, spec.stdout_limit, true) {
                 Ok(DrainState::Open) => {}
+                Ok(DrainState::BatchFull) => retry_immediately = true,
                 Ok(DrainState::Eof) => stdout = None,
                 Ok(DrainState::Exceeded) => {
                     stdout_exceeded_limit = true;
@@ -996,6 +994,7 @@ fn supervise_owned_process_group(
         if let Some(pipe) = stderr.as_mut() {
             match drain_pipe(pipe, &mut stderr_bytes, Some(spec.stderr_limit), false) {
                 Ok(DrainState::Open | DrainState::Exceeded) => {}
+                Ok(DrainState::BatchFull) => retry_immediately = true,
                 Ok(DrainState::Eof) => stderr = None,
                 Err(error) => {
                     failures.record(format!("reading subprocess stderr: {error}"));
@@ -1005,51 +1004,19 @@ fn supervise_owned_process_group(
             }
         }
 
-        // Also retries an overrun kill that failed where it was detected.
-        if (control.is_cancelled() || stdout_exceeded_limit) && !kill_sent {
-            if let Err(error) = kill_group(pgid) {
-                failures.record(error.to_string());
-            } else {
-                kill_sent = true;
-            }
+        // A failed signal is retried before reaping. Once retired, the
+        // worker only drains the remaining pipe data and pending chunk.
+        if let Err(error) = owned.poll_retirement(control.is_cancelled() || stdout_exceeded_limit) {
+            failures.record(error.to_string());
+            control.cancel();
         }
-        if owned.direct_status.is_none() {
-            match owned.child.try_wait() {
-                Ok(Some(status)) => {
-                    owned.direct_status = Some(status);
-                    if !kill_sent {
-                        if let Err(error) = kill_group(pgid) {
-                            failures.record(error.to_string());
-                        } else {
-                            kill_sent = true;
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    failures.record(format!("waiting direct child: {error}"));
-                    control.cancel();
-                }
-            }
-        }
-        if owned.direct_status.is_some() && !owned.descendants_reaped {
-            match reap_descendants_once(pgid) {
-                Ok(true) => owned.descendants_reaped = true,
-                Ok(false) => {}
-                Err(error) => failures.record(error.to_string()),
-            }
-        }
-        if owned.direct_status.is_some()
-            && owned.descendants_reaped
-            && stdout.is_none()
-            && pending_stdout.is_none()
-            && stderr.is_none()
+        if owned.is_child_free() && stdout.is_none() && pending_stdout.is_none() && stderr.is_none()
         {
             break;
         }
-        // Try each new chunk immediately. A Full retry reads nothing and
-        // therefore still backs off. Every pass services stderr and reaping.
-        if read_chunk {
+        // Send a new chunk or resume a busy pipe without an extra sleep.
+        // A full channel alone still backs off.
+        if retry_immediately {
             continue;
         }
         #[cfg(test)]
@@ -1080,6 +1047,7 @@ fn supervise_owned_process_group(
 
 enum DrainState {
     Open,
+    BatchFull,
     Eof,
     Exceeded,
 }
@@ -1096,7 +1064,11 @@ fn drain_pipe(
     stop_on_exceeded: bool,
 ) -> std::io::Result<DrainState> {
     let mut chunk = [0u8; 64 * 1024];
-    loop {
+    // A nonblocking pipe can stay readable even after the retention limit.
+    // Count attempts (including EINTR) so the worker always gets back to
+    // cancellation, the other pipe and process-group retirement.
+    const READS_PER_TURN: usize = 64;
+    for _ in 0..READS_PER_TURN {
         match pipe.read(&mut chunk) {
             Ok(0) => return Ok(DrainState::Eof),
             Ok(read) => {
@@ -1119,9 +1091,14 @@ fn drain_pipe(
             Err(error) => return Err(error),
         }
     }
+    Ok(DrainState::BatchFull)
 }
 
 fn kill_group(pgid: Pid) -> Result<(), ProcessJobError> {
+    #[cfg(test)]
+    if tests::intercept_group_signal(pgid) {
+        return Ok(());
+    }
     match rustix::process::kill_process_group(pgid, Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
         Err(error) => Err(ProcessJobError::operational(format!(
@@ -1137,7 +1114,11 @@ fn reap_descendants_once(pgid: Pid) -> Result<bool, ProcessJobError> {
         match rustix::process::waitpgid(pgid, WaitOptions::NOHANG) {
             Ok(Some((_pid, _status))) => continue,
             Ok(None) => return Ok(false),
-            Err(rustix::io::Errno::CHILD) => return Ok(true),
+            Err(rustix::io::Errno::CHILD) => {
+                #[cfg(test)]
+                tests::note_group_retirement();
+                return Ok(true);
+            }
             Err(error) => {
                 return Err(ProcessJobError::operational(format!(
                     "reaping descendants from supervised process group {}: {error}",
@@ -1152,6 +1133,208 @@ fn reap_descendants_once(pgid: Pid) -> Result<bool, ProcessJobError> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn security_sec75_continuously_readable_pipes_yield_for_cancellation_and_reaping() {
+        // Model a writer that always has another byte ready. A finite sentinel
+        // makes an unbounded drain fail deterministically instead of hanging CI.
+        struct BusyPipe(usize);
+        impl Read for BusyPipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 1024 {
+                    return Ok(0);
+                }
+                buf[0] = self.0 as u8;
+                self.0 += 1;
+                Ok(1)
+            }
+        }
+
+        for (name, limit, stop) in [("stderr", Some(3), false), ("stdout", None, true)] {
+            let mut pipe = BusyPipe(0);
+            let mut retained = Vec::new();
+            loop {
+                let before = pipe.0;
+                let state = drain_pipe(&mut pipe, &mut retained, limit, stop).unwrap();
+                let reads = pipe.0 - before;
+                assert!(reads <= 64, "{name} monopolized one turn for {reads} reads");
+                if matches!(state, DrainState::Eof) {
+                    break;
+                }
+                assert!(!matches!(state, DrainState::Exceeded));
+                assert!(reads > 0, "{name} made no progress");
+            }
+            assert_eq!(pipe.0, 1024);
+            let expected: Vec<_> = (0..limit.unwrap_or(1024)).map(|n| n as u8).collect();
+            assert_eq!(retained, expected, "{name} lost or duplicated bytes");
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum GroupEvent {
+        SignalWhileLeaderWaitable,
+        SignalAfterReap,
+        Retired,
+    }
+
+    // Installed on just the dedicated worker for each SEC-72 test. The
+    // controlled children exit on their own. Never send a real signal to a
+    // potentially recycled group, even when exercising a broken supervisor.
+    thread_local! {
+        static SIGNAL_PROBE: std::cell::OnceCell<std::sync::mpsc::Sender<GroupEvent>> =
+            const { std::cell::OnceCell::new() };
+    }
+
+    pub(super) fn intercept_group_signal(pgid: Pid) -> bool {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        SIGNAL_PROBE.with(|probe| {
+            let Some(tx) = probe.get() else { return false };
+            let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            let event = match waitid(WaitId::Pid(pgid), flags) {
+                Ok(_) => GroupEvent::SignalWhileLeaderWaitable,
+                Err(rustix::io::Errno::CHILD) => GroupEvent::SignalAfterReap,
+                Err(error) => panic!("checking leader ownership: {error}"),
+            };
+            let _ = tx.send(event);
+            true
+        })
+    }
+
+    pub(super) fn note_group_retirement() {
+        SIGNAL_PROBE.with(|probe| {
+            if let Some(tx) = probe.get() {
+                let _ = tx.send(GroupEvent::Retired);
+            }
+        });
+    }
+
+    fn signal_probe() -> (PreSpawnGate, std::sync::mpsc::Receiver<GroupEvent>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gate = Box::new(move || {
+            SIGNAL_PROBE.with(|probe| probe.set(tx).unwrap());
+            true
+        });
+        (gate, rx)
+    }
+
+    #[test]
+    fn sec72_normal_exit_signals_before_reaping_the_group_leader() {
+        let (gate, events) = signal_probe();
+        let (tx, _rx) = mpsc::channel(1);
+        let job = ProcessJobRegistry::default()
+            .start_streaming(
+                "sec72-retirement",
+                ProcessJobSpec {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "exit 0".into()],
+                    environment: vec![],
+                    stdout_limit: Some(2),
+                    stderr_limit: 1024,
+                },
+                tx,
+                Some(gate),
+            )
+            .unwrap();
+        assert!(job.wait().unwrap().status.success());
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [GroupEvent::SignalWhileLeaderWaitable, GroupEvent::Retired]
+        );
+    }
+
+    #[test]
+    fn sec72_cleanup_never_resignals_after_reaping_the_leader() {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        std::thread::spawn(|| {
+            let (gate, events) = signal_probe();
+            assert!(gate());
+            let child = std::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let mut group = OwnedProcessGroup::new(child);
+            // Hold the zombie until cleanup. The probe suppresses real
+            // signals, so the child must be able to finish independently.
+            waitid(
+                WaitId::Pid(group.pgid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+            )
+            .unwrap()
+            .unwrap();
+            group.kill_and_reap("sec72-cleanup").unwrap();
+            assert!(group.is_child_free());
+            assert_eq!(
+                events.try_iter().collect::<Vec<_>>(),
+                [GroupEvent::SignalWhileLeaderWaitable, GroupEvent::Retired]
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn sec72_delayed_stream_overrun_never_signals_a_retired_group() {
+        let release = unique_marker("sec72-release");
+        let (gate, events) = signal_probe();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Vec::new()).unwrap();
+        let job = ProcessJobRegistry::default()
+            .start_streaming(
+                "sec72-overrun",
+                ProcessJobSpec {
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        r#"printf A
+                       n=0
+                       while [ ! -f "$1" ]; do
+                           n=$((n+1))
+                           [ "$n" -lt 1000 ] || exit 1
+                           sleep 0.01
+                       done
+                       printf BC"#
+                            .into(),
+                        "sec72".into(),
+                        release.clone().into_os_string(),
+                    ],
+                    environment: vec![],
+                    stdout_limit: Some(2),
+                    stderr_limit: 1024,
+                },
+                tx,
+                Some(gate),
+            )
+            .unwrap();
+        // A is pending and cannot leave the worker. BC will stay in the
+        // child's pipe until the reader makes room after group retirement.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !job.control.stream_backpressured.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first byte did not block"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::write(&release, []).unwrap();
+        while events.recv_timeout(Duration::from_secs(5)).unwrap() != GroupEvent::Retired {}
+        std::fs::remove_file(release).unwrap();
+        assert!(rx.try_recv().unwrap().is_empty());
+        let mut bytes = Vec::new();
+        while let Some(chunk) = rx.blocking_recv() {
+            bytes.extend(chunk);
+        }
+        let output = job.wait().unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout_exceeded_limit);
+        assert_eq!(output.stdout_bytes_read, 3);
+        assert_eq!(bytes, b"AB");
+        assert_eq!(
+            events.try_recv().ok(),
+            None,
+            "signal after group retirement"
+        );
+    }
 
     fn unique_marker(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

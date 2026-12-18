@@ -407,6 +407,73 @@ fn progressing_reader_can_run_longer_than_the_write_idle_bound() {
     );
 }
 
+#[test]
+fn perf43_metadata_waiters_apply_their_own_faults_and_errors_do_not_stick() {
+    let path = "/abc.narinfo";
+    let bytes = b"URL: nar/abc.nar\n";
+    let h = harness(
+        HashMap::from([(path.to_owned(), bytes.to_vec())]),
+        HashSet::from([path.to_owned()]),
+    );
+    let addr = h.proxy_addr();
+    let original = thread::spawn(move || get(addr, path).unwrap());
+    assert!(await_until(Duration::from_secs(60), || h.hits(path) == 1));
+    h.arm_fault("wrong_narinfo=1");
+    let faulty = thread::spawn(move || get(addr, path).unwrap());
+    assert!(await_until(Duration::from_secs(60), || h.in_flight() == 2));
+    h.gate.release();
+    assert_eq!(original.join().unwrap().body.as_slice(), bytes);
+    let altered = faulty.join().unwrap();
+    assert_eq!(altered.status, Some(200));
+    assert_ne!(altered.body.as_slice(), bytes);
+    assert_eq!(h.cached("abc.narinfo").as_deref(), Some(bytes.as_slice()));
+    assert_eq!(h.hits(path), 1);
+    for _ in 0..2 {
+        assert_eq!(get(addr, "/missing.narinfo").unwrap().status, Some(404));
+    }
+    assert_eq!(h.hits("/missing.narinfo"), 2);
+}
+
+#[test]
+fn perf43_concurrent_metadata_misses_fetch_once_per_distinct_path() {
+    const CLIENTS: usize = 8;
+    let paths = [
+        ("/nix-cache-info", b"StoreDir: /nix/store\n".as_slice()),
+        ("/abc.narinfo", b"URL: nar/abc.nar\n".as_slice()),
+    ];
+    let h = harness(
+        paths
+            .iter()
+            .map(|(p, b)| (p.to_string(), b.to_vec()))
+            .collect(),
+        paths.iter().map(|(p, _)| p.to_string()).collect(),
+    );
+    let mut clients = Vec::new();
+    for (path, body) in paths {
+        for _ in 0..CLIENTS {
+            let addr = h.proxy_addr();
+            clients.push((body, thread::spawn(move || get(addr, path).unwrap())));
+        }
+    }
+
+    // Both independent leaders must reach the origin before either can finish.
+    assert!(await_until(Duration::from_secs(60), || {
+        h.in_flight() as usize == CLIENTS * paths.len()
+            && paths.iter().all(|(path, _)| h.hits(path) > 0)
+    }));
+    h.gate.release();
+    for (expected, client) in clients {
+        let response = client.join().unwrap();
+        assert_eq!(response.status, Some(200));
+        assert!(response.complete());
+        assert_eq!(response.body.as_slice(), expected);
+    }
+    for (path, body) in paths {
+        assert_eq!(h.cached(&path[1..]).as_deref(), Some(body));
+    }
+    assert_eq!(paths.map(|(path, _)| h.hits(path)), [1, 1]);
+}
+
 /// BITE 1: N concurrent misses for ONE cold path cause EXACTLY ONE upstream
 /// fetch. MUTATION (remove coalescing): all N reach the gated origin and the hit
 /// count climbs to N, reddening the `== 1` assertion below.

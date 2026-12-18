@@ -4,8 +4,8 @@ title: Accept-path serve concurrency semaphore (bound pre-admission accepted str
 status: Done
 assignee:
   - '@claude'
-created_date: '2026-08-22 12:09'
-updated_date: '2026-08-22 19:24'
+created_date: 2026-08-22 12:09
+updated_date: '2026-12-18T11:23:00Z'
 labels:
   - production
   - operator
@@ -25,6 +25,8 @@ TASK-120 AC#3 hardening (codex): the concurrent_serves_count bound is enforced a
 - [x] #1 The libp2p /nar serve accept loop acquires an admission permit (N = active profile concurrent_serves_count) BEFORE spawning a per-stream serve task; the N+1th accepted stream is bounded (queued/declined) rather than spawned unconditionally
 - [x] #2 A biting test drives >N concurrent PRE-ADMISSION accepted streams (connect + open stream, no admissible request) and proves at most N serve tasks are live; reverting the accept-path gate reddens it
 - [x] #3 The daemon-core operator marker for concurrent_serves_count is upgraded from 'parsed+admitted serves' to cover accepted streams, matching the new mechanism
+- [x] #4 Re-confirm SEC-64 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #5 If confirmed, fix with a failing regression first. Test one hostile identity with incomplete requests and an unrelated successful retrieval. Bound preamble duration, keep profile-wide admission across reinstalls and preserve normal parallelism.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -80,6 +82,12 @@ TASK-303 progress + gotchas (pre-commit):
 - clippy type_complexity on the AC#2 sink fixed via a local PermitSink type alias.
 - GATES: targeted cargo test (4 crates) all ok; clippy green; rustfmt --check green after cargo fmt;
   e2e pending.
+
+SEC-64 review at fb9f898. Protect NAR request admission against single-peer starvation. A single peer can occupy all active profile receive slots with incomplete 33-byte headers before regeneration limits, blocking legitimate users for the full serve deadline.
+
+Reconfirmed at HEAD 1bfeb38 before fixing. admit_accepted_stream receives no peer identity. MR !26 uses 64 partial requests across two connections before an unrelated valid transfer.
+
+GitLab pipeline 1402 at c801f07 passed all 115 scheduled jobs including cargo-test 28130, listeners 28131 and routing VM 28214. Regression reproduced in 27362. NAR request admission and timeout tests passed with one slow identity and an independent requester.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
