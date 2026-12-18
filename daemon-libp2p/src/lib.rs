@@ -982,7 +982,18 @@ pub fn resolve_durable_identity_seed(
         PROVIDER_FLOOR_FILENAME,
     ];
     let path = dir.join(IDENTITY_SEED_FILENAME);
-    match check_state_dir_trichotomy(dir, &required)? {
+    // Re-signers can read an initialized identity while the fabric owns
+    // the lock. A first boot must recheck under that same lock before
+    // creating anything, since another boot may have finished meanwhile.
+    let mut state = check_state_dir_trichotomy(dir, &required)?;
+    let _initialization_lock = if state == StateDirInit::Fresh {
+        let lock = fabric_libp2p::StateDirLock::acquire(dir)?;
+        state = check_state_dir_trichotomy(dir, &required)?;
+        Some(lock)
+    } else {
+        None
+    };
+    match state {
         StateDirInit::Fresh => {
             let seed = match explicit {
                 Some(seed) => seed,
@@ -2682,18 +2693,19 @@ fn validate_store_path(store_path: &str, store_dir: &str) -> Result<(), String> 
     }
     // The immediate parent must be EXACTLY the node's real store dir, so a store-shaped path
     // outside `/nix/store` (a decoy `/tmp/store/<hash>-x`) is refused rather than dumped (FIX C).
-    match path.parent() {
-        Some(parent) if parent == Path::new(store_dir) => Ok(()),
-        _ => Err(format!(
+    // Compare the raw spelling: Path equality normalises trailing / and /.
+    // which can make symlink_metadata follow a symlink at the store entry.
+    if path.as_os_str() != Path::new(store_dir).join(name).as_os_str() || name.contains('\0') {
+        return Err(format!(
             "store path {store_path:?} is not directly under the store dir {store_dir:?}"
-        )),
+        ));
     }
+    Ok(())
 }
 
-/// The pure AC#3 core: STRUCTURALLY validate `store_path` (FIX 3a), register `key -> store_path`
-/// in `index` and VERIFY it is servable (TASK-56 `sha256(--dump)==NarHash`, quarantine on
-/// mismatch), enforce the per-NAR serve-size guard, and - for a PUBLIC door - approve it against
-/// the allowlist before registration (a hold publishes to the live supplier). Returns the verified
+/// The pure AC#3 core: structurally validate `store_path`, verify the dump's NarHash and
+/// serve-size bound, and require allowlist approval for a public door before registration.
+/// A refused candidate must leave the existing holdings and supplier intact. Returns the verified
 /// provisions ready to announce, or a typed refusal. This is where "never announce what you cannot
 /// serve" is enforced independently of the announcer's own TASK-231 re-check; removing the allowlist
 /// approval (the mutation the eligibility bite catches) lets an unallowlisted fetched path become a
@@ -2722,12 +2734,24 @@ fn eligible_provisions(
                 .verify_and_register(*key, path, claim.nar_size(), &NoVerificationCancellation)
                 .map_err(|e| format!("verifying public supply: {e}"))?;
         }
-        AnnounceAfterFetchDoor::Lan(_) => index.register(*key, path).map_err(|e| {
-            format!("registering fetched store path {store_path:?} under {key}: {e}")
-        })?,
+        AnnounceAfterFetchDoor::Lan(_) => {
+            // A plain registration would advertise the key to LAN holdings
+            // and retire any previous backing even if the dump later failed.
+            let derived = index
+                .verify_candidate_up_to(
+                    *key,
+                    &path,
+                    serve_budget.max_nar_bytes_uncompressed_nar,
+                    &NoVerificationCancellation,
+                )
+                .map_err(|e| format!("verifying LAN supply: {e}"))?;
+            index
+                .register_verified(*key, path, derived)
+                .map_err(|e| format!("registering verified LAN supply: {e}"))?;
+        }
     }
-    // verify_store_provisions runs the index's TASK-56 dump+sha256==NarHash gate and refuses (Err)
-    // an Absent/quarantined/undumpable path - so index-coverage == provider-coverage.
+    // Both arms cached the verified derivation. The hold rechecks materialisation
+    // and publishes the reverse-map entry without a second dump.
     let provisions = verify_store_provisions(index, std::slice::from_ref(key))?;
     // Size guard: never announce a NAR the serve gate would then decline (TooLarge).
     for provision in &provisions {
@@ -2780,6 +2804,73 @@ impl Default for MaterialiseWait {
     }
 }
 
+impl MaterialiseWait {
+    async fn wait_for(
+        self,
+        store_dir: &str,
+        store_path: &str,
+        probe: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> bool {
+        // Correlation alone does not establish that the upstream StorePath is safe
+        // to probe. Keep the independent eligibility check at registration as well.
+        if validate_store_path(store_path, store_dir).is_err() {
+            eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=invalid-store-path");
+            return false;
+        }
+        let path = PathBuf::from(store_path);
+        let check = Arc::new(move || probe(&path));
+        for _ in 0..self.max_polls {
+            let check = Arc::clone(&check);
+            match tokio::task::spawn_blocking(move || check()).await {
+                Ok(true) => return true,
+                Ok(false) => tokio::time::sleep(self.poll_interval).await,
+                Err(_) => {
+                    eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=probe-task-failed");
+                    return false;
+                }
+            }
+        }
+        eprintln!("LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=not-materialised");
+        false
+    }
+}
+
+/// Share verification capacity across all candidates of this announce hook.
+/// At the default 256 MiB per NAR, two concurrent dumps retain at most
+/// 512 MiB of payload, apart from allocator overhead and the proof byte.
+#[derive(Clone)]
+struct VerificationWorkers {
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl VerificationWorkers {
+    fn new() -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+
+    async fn run<T: Send + 'static>(
+        &self,
+        verify: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        // Wait before dispatch so pending candidates occupy no blocking
+        // threads. Cancelling the waiter cannot stop a running dump, so the
+        // blocking closure owns the slot through verification and cleanup.
+        let slot = self
+            .slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("verification semaphore is never closed");
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            verify()
+        })
+        .await
+    }
+}
+
 /// The clonable WORKER that does the actual grow (verify + announce) for one fetched path. It
 /// holds only cheap-to-clone handles (Arcs + Copy budgets), so [`PostFetchAnnounce::on_fetched`]
 /// can clone it into a detached task without needing `Arc<Self>`. The stateful ledger stays on
@@ -2807,6 +2898,7 @@ struct GrowWorker {
     /// be DIRECTLY under it or it is refused before any dump (FIX C).
     store_dir: String,
     materialise: MaterialiseWait,
+    verification: VerificationWorkers,
 }
 
 impl GrowWorker {
@@ -2995,19 +3087,11 @@ impl Grower for GrowWorker {
     async fn grow(&self, key: &NarHashKey, store_path: &str) -> Option<ContentKey> {
         // Bounded wait for the local store to materialise the path (the daemon relayed the bytes;
         // nix imports them a moment later). A never-materialising path times out -> CLEAN failure.
-        let mut materialised = false;
-        for _ in 0..self.materialise.max_polls {
-            if StorePath::path_exists(Path::new(store_path)) {
-                materialised = true;
-                break;
-            }
-            tokio::time::sleep(self.materialise.poll_interval).await;
-        }
+        let materialised = self
+            .materialise
+            .wait_for(&self.store_dir, store_path, StorePath::path_exists)
+            .await;
         if !materialised {
-            eprintln!(
-                "LIBP2P-ANNOUNCE-AFTER-FETCH skipped reason=not-materialised \
-                 (store path did not appear within the wait bound; not announced)"
-            );
             return None; // clean pre-publication failure -> refund
         }
 
@@ -3016,8 +3100,10 @@ impl Grower for GrowWorker {
         let worker = self.clone();
         let k = *key;
         let sp = store_path.to_string();
-        let verified =
-            tokio::task::spawn_blocking(move || worker.eligible_provisions(&k, &sp)).await;
+        let verified = self
+            .verification
+            .run(move || worker.eligible_provisions(&k, &sp))
+            .await;
         let provisions = match verified {
             Ok(Ok(p)) => p,
             Ok(Err(why)) => {
@@ -3187,6 +3273,7 @@ impl Libp2pAnnounceAfterFetch {
             ttl_secs,
             store_dir,
             materialise: MaterialiseWait::default(),
+            verification: VerificationWorkers::new(),
         };
         let grower: Arc<dyn Grower> = Arc::new(worker);
         let withdrawer: Arc<dyn Withdrawer> = Arc::new(FabricWithdrawer { fabric });
@@ -6391,6 +6478,157 @@ mod announce_after_fetch_tests {
     }
 
     #[test]
+    fn security_sec79_cancelled_verifications_hold_capacity_until_the_dump_exits() {
+        use std::task::{Context, Waker};
+        use std::time::Duration;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(3)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let workers = super::VerificationWorkers::new();
+            let mut releases = Vec::new();
+            let watchdog = Duration::from_secs(5);
+            for _ in 0..2 {
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, stalled) = std::sync::mpsc::channel::<()>();
+                releases.push(release);
+                let clone = workers.clone();
+                let task = tokio::spawn(async move {
+                    clone
+                        .run(move || {
+                            started.send(()).unwrap();
+                            let _ = stalled.recv();
+                        })
+                        .await
+                });
+                tokio::time::timeout(watchdog, ready)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            }
+
+            // Both blocking calls are still alive. Poll the next request once,
+            // then run a sentinel on the sole free blocking thread. Any third
+            // dump dispatched before the sentinel would already have run.
+            let (started, mut observed) = tokio::sync::oneshot::channel();
+            let mut next = Box::pin(workers.run(move || started.send(()).unwrap()));
+            let _ = next.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            tokio::time::timeout(watchdog, tokio::task::spawn_blocking(|| ()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                observed.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+                "third candidate started while two cancelled dumps still held their buffers"
+            );
+            drop(releases);
+            tokio::time::timeout(watchdog, next).await.unwrap().unwrap();
+            observed.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn security_sec73_rejected_lan_candidates_do_not_accumulate_holdings() {
+        let (index, true_key, dir, path) = verified_index();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let budget = big_serve_budget();
+        let before = index.registration_revision();
+        for seed in 0..64 {
+            let wrong = key(seed);
+            assert_ne!(wrong, true_key);
+            assert!(eligible_provisions(&index, &budget, &door, &dir, &wrong, &path).is_err());
+        }
+        // A failed attempt refunds its announce budget. None of those keys
+        // may remain in the set the holdings publisher enumerates.
+        let retained = index.registered_nar_hashes().len();
+        let revision = index.registration_revision();
+        eligible_provisions(&index, &budget, &door, &dir, &true_key, &path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert_eq!(retained, 0);
+        assert_eq!(revision, before);
+        assert_eq!(index.registered_nar_hashes(), vec![true_key]);
+    }
+
+    #[test]
+    fn security_sec73_mismatch_preserves_verified_lan_backing() {
+        let (index, key, dir, path) = verified_index();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let budget = big_serve_budget();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let digest = peer_fabric::Blake3Digest::from_raw_nar(&bytes);
+        eligible_provisions(&index, &budget, &door, &dir, &key, &path).unwrap();
+        let catalog = index.supply_catalog();
+        let original = PathBuf::from(&path);
+        assert_eq!(catalog.probe_record(&digest).unwrap().store_path, original);
+        let before = index.registration_revision();
+
+        bytes[0] ^= 1;
+        let other = format!("{dir}/{HASH32}-other");
+        std::fs::write(&other, bytes).unwrap();
+        let result = eligible_provisions(&index, &budget, &door, &dir, &key, &other);
+        let backing = catalog.probe_record(&digest).map(|r| r.store_path);
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert!(result.is_err());
+        assert_eq!(backing, Some(original));
+        assert_eq!(index.registration_revision(), before);
+    }
+
+    #[test]
+    fn security_sec73_lan_registration_at_size_limit_dumps_once() {
+        let (_, key, dir, path) = verified_index();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut budget = big_serve_budget();
+        budget.max_nar_bytes_uncompressed_nar = bytes.len() as u64;
+        let dumper = Arc::new(daemon_core::MemoryNarDumper::new(bytes));
+        let index = AvailabilityIndex::open(
+            NodeId::from_bytes([0; 32]),
+            dumper.clone(),
+            Arc::new(NullStore),
+            Arc::new(NullAnnounce),
+        )
+        .unwrap();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let provisions = eligible_provisions(&index, &budget, &door, &dir, &key, &path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert_eq!(
+            provisions[0].declared_size(),
+            budget.max_nar_bytes_uncompressed_nar
+        );
+        assert_eq!(dumper.calls(), 1);
+    }
+
+    #[test]
+    fn security_sec73_oversized_lan_candidate_is_not_indexed() {
+        let (index, key, dir, path) = verified_index();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let mut budget = big_serve_budget();
+        let bytes = std::fs::read(&path).unwrap();
+        budget.max_nar_bytes_uncompressed_nar = bytes.len() as u64 - 1;
+        let digest = peer_fabric::Blake3Digest::from_raw_nar(&bytes);
+        let result = eligible_provisions(&index, &budget, &door, &dir, &key, &path);
+        let visible = index.supply_catalog().probe_record(&digest).is_some();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert!(result.is_err());
+        assert!(!visible);
+        assert!(index.registered_nar_hashes().is_empty());
+    }
+
+    #[test]
     fn a_mis_registered_fetched_path_is_never_announced() {
         let (index, _true_key, store_dir, store_path) = verified_index();
         let refused = eligible_provisions(
@@ -6406,6 +6644,59 @@ mod announce_after_fetch_tests {
             "a fetched path whose bytes do not hash to the registered NarHash must never be \
              announced; got {refused:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn security_sec71_invalid_correlations_never_reach_materialisation_probes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let valid = store_path_str(1);
+        // A trailing slash or /. can cause even symlink_metadata to traverse
+        // a symlink at the store entry. Path::parent normalises both suffixes.
+        for invalid in [
+            format!("/tmp/store/{HASH32}-decoy"),
+            format!("relative/{HASH32}-pkg"),
+            format!("{STORE_DIR}/../{HASH32}-pkg"),
+            format!("{STORE_DIR}/bad-pkg"),
+            format!("{valid}/"),
+            format!("{valid}/."),
+            format!("{valid}/nested"),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&calls);
+            let start = tokio::time::Instant::now();
+            let found = super::MaterialiseWait::default()
+                .wait_for(STORE_DIR, &invalid, move |_| {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    false
+                })
+                .await;
+            assert!(!found);
+            assert_eq!(calls.load(Ordering::Relaxed), 0, "probed {invalid}");
+            assert_eq!(tokio::time::Instant::now(), start, "waited on {invalid}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn security_sec71_valid_materialisation_polls_off_the_async_worker() {
+        let executor = std::thread::current().id();
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&probes);
+        let valid = store_path_str(2);
+        let found = super::MaterialiseWait::default()
+            .wait_for(STORE_DIR, &valid, move |path| {
+                let mut calls = observed.lock().unwrap();
+                calls.push((std::thread::current().id(), path.to_owned()));
+                calls.len() == 2
+            })
+            .await;
+        assert!(found);
+        let calls = probes.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (thread, path) in calls.iter() {
+            assert_eq!(path, &PathBuf::from(&valid));
+            assert_ne!(*thread, executor, "metadata probe ran on the async worker");
+        }
     }
 
     /// AC#3 FIX C BITE: `validate_store_path` requires the path DIRECTLY under the real store dir -

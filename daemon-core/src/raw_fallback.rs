@@ -631,10 +631,16 @@ impl UpstreamRawNar {
             )));
         }
         let store_hash = store_hash_of(&meta.store_path?)?;
-        Some(
-            self.open_store_hash(hash, want, &store_hash, nar_size, skip, budget)
-                .await,
-        )
+        // An early peer miss leaves the header race before this fallback starts.
+        // Bound the entire open, including metadata body reads and file headers,
+        // with one timer. The returned NAR stream has its own progress limits.
+        let open = self.open_store_hash(hash, want, &store_hash, nar_size, skip, budget);
+        Some(match budget {
+            None => open.await,
+            Some(grant) => tokio::time::timeout(grant, open)
+                .await
+                .unwrap_or_else(|_| Ok(status_only(503))),
+        })
     }
 
     async fn open_store_hash(
@@ -1474,14 +1480,16 @@ mod tests {
         struct Origin {
             metadata: Mutex<usize>,
             files: Mutex<usize>,
+            metadata_delay: Duration,
         }
         #[async_trait]
         impl NarinfoSource for Origin {
             async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
                 *self.metadata.lock().unwrap() += 1;
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
+                let delay = self.metadata_delay;
                 tokio::spawn(async move {
-                    tokio::time::sleep(STALL).await;
+                    tokio::time::sleep(delay).await;
                     let bytes = upstream_narinfo(RAW, "nar/f.nar", "none");
                     let _ = tx.send(Ok(Bytes::from(bytes))).await;
                     let _ = tx.send(end_marker()).await;
@@ -1502,12 +1510,21 @@ mod tests {
                 _: Option<SignedNarSize>,
             ) -> Result<UpstreamResponse, SourceError> {
                 *self.files.lock().unwrap() += 1;
+                tokio::time::sleep(STALL).await;
                 Ok(status_only(404))
             }
         }
 
-        for grant in [None, Some(GRANT)] {
-            let origin = Arc::new(Origin::default());
+        for (grant, metadata_delay) in [
+            (None, STALL),
+            (Some(GRANT), STALL),
+            // Metadata spends part of the grant before file headers stall.
+            (Some(GRANT), GRANT / 2),
+        ] {
+            let origin = Arc::new(Origin {
+                metadata_delay,
+                ..Origin::default()
+            });
             let upstream = Arc::new(UpstreamRawNar::new(
                 origin.clone(),
                 origin.clone(),
@@ -1530,10 +1547,13 @@ mod tests {
             assert_eq!(*origin.metadata.lock().unwrap(), 1);
             if let Some(limit) = grant {
                 assert_eq!(response.status, 503);
-                assert_eq!(*origin.files.lock().unwrap(), 0);
+                assert_eq!(
+                    *origin.files.lock().unwrap(),
+                    usize::from(metadata_delay < limit)
+                );
                 assert!(
                     elapsed >= limit && elapsed <= limit + Duration::from_millis(2),
-                    "metadata body held the secondary for {elapsed:?} on a {limit:?} grant"
+                    "secondary took {elapsed:?} on a {limit:?} grant with metadata delay {metadata_delay:?}"
                 );
             } else {
                 assert_eq!(response.status, 404);

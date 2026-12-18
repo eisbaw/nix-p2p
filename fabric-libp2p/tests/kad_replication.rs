@@ -62,6 +62,15 @@ fn security_sec68_dial_referrals_share_one_budget_across_live_queries() {
     assert_eq!(combined.len(), 8, "one peer dial expanded across queries");
     assert!(combined.iter().map(Multiaddr::len).sum::<usize>() <= 512);
     assert!(routed.len() <= 9);
+
+    // Both replies repeat the routing address and the same seven referrals.
+    // A final distinct address must still fit, regardless of query order.
+    let duplicates = candidates(vec![batch(8000), batch(8000), vec![address(8008)]], true);
+    assert_eq!(duplicates.len(), 9);
+    assert_eq!(duplicates[0], address(8000).with_p2p(peer).unwrap());
+    for port in 8001..=8008 {
+        assert!(duplicates.contains(&address(port).with_p2p(peer).unwrap()));
+    }
 }
 
 #[test]
