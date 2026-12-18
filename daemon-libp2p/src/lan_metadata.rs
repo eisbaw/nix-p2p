@@ -1902,7 +1902,12 @@ impl LocalLanMetadata {
     async fn restore_persisted_aliases(
         self: &Arc<Self>,
     ) -> Option<fabric_libp2p::metadata::LanMetadataServer> {
-        let paths = self.aliases.existing_paths(std::path::Path::exists).await;
+        // A store entry can itself be a dangling symlink. Only definite
+        // absence permits dropping it from conservative classification.
+        let paths = self
+            .aliases
+            .existing_paths(|path| !matches!(StorePath::try_exists_at(path), Ok(false)))
+            .await;
         if tokio::time::timeout(LAN_METADATA_TIMEOUT, self.sign_persisted_aliases(&paths))
             .await
             .is_err()

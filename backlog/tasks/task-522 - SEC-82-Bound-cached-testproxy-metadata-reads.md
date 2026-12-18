@@ -4,7 +4,7 @@ title: SEC-82 Bound cached testproxy metadata reads
 status: In Progress
 assignee: []
 created_date: '2026-12-18T17:49:00Z'
-updated_date: '2026-12-18T17:49:00Z'
+updated_date: '2026-12-18T17:55:00Z'
 labels:
   - security
 dependencies: []
@@ -27,4 +27,6 @@ A stale oversized fixture metadata file bypasses the upstream cap on GET and HEA
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at 0f49865. DiskCache read_small reads to EOF without checking the file length.
+
+GitLab 30806 red on 26ff50e. An oversized cached metadata file was returned.
 <!-- SECTION:NOTES:END -->

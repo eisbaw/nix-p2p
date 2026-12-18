@@ -4,7 +4,7 @@ title: PERF-56 Bound batch Nix path-info to preserve LAN admission progress
 status: In Progress
 assignee: []
 created_date: '2026-12-18T16:56:00Z'
-updated_date: '2026-12-18T17:49:00Z'
+updated_date: '2026-12-18T17:55:00Z'
 labels:
   - performance
 dependencies: []
@@ -36,4 +36,6 @@ Review at 10f786b. A batch timeout still skips persisted aliases, and a full reg
 GitLab 30563 on a6cbaf7. Both initial timeouts passed. Private classification, recovery and aggregate deadline failed.
 
 Reconfirmed at 0f49865. Protect persisted store entries that are dangling symlinks on restart.
+
+GitLab 30806 red on 26ff50e. Recovery controls passed but a dangling store symlink lost its custom marker.
 <!-- SECTION:NOTES:END -->

@@ -22,6 +22,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Shared limit for metadata received from upstream or read from disk.
+pub(crate) const METADATA_BODY_LIMIT: usize = 1024 * 1024;
+
 /// A content-addressed-by-path disk cache rooted at a directory.
 #[derive(Clone)]
 pub struct DiskCache {
@@ -150,10 +153,15 @@ impl DiskCache {
     /// Read a small cached entry (metadata: cache-info / narinfo) wholly into
     /// memory. NARs must never use this - they stream through [`CacheWriter`].
     pub fn read_small(&self, disk_path: &Path) -> Option<Vec<u8>> {
-        let (mut file, _) = self.open(disk_path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).ok()?;
-        Some(bytes)
+        let (file, len) = self.open(disk_path)?;
+        if len > METADATA_BODY_LIMIT as u64 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.take(METADATA_BODY_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 == len).then_some(bytes)
     }
 
     /// Begin an atomic write: a fresh uniquely-named tmp file. Commit renames

@@ -1450,9 +1450,14 @@ impl PushSchedule {
                 }
             }
             Err(PushError::LocalQueueFull) => {
-                // Nothing left this node. Keep the acknowledged generation
-                // and retry the delta on the next tick.
-                target.retry_after = now + PUSH_TICK;
+                // Preserve the last ACK. Avoid rebuilding a full set or a
+                // large delta every tick while the local queue is saturated.
+                let delay = if target.acked == 0 || sent > 64 * 1024 {
+                    KEEPALIVE
+                } else {
+                    PUSH_TICK
+                };
+                target.retry_after = now + delay;
             }
             Err(PushError::Unsupported) => {
                 tracing::info!(%peer, "LAN peer does not speak the holdings protocol");
