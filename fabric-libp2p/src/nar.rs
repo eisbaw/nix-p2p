@@ -1832,6 +1832,33 @@ fn dump_store_path_nar(path: &std::path::Path, declared_size: u64) -> io::Result
     peer_fabric::nar_dump::dump(path, declared_size)
 }
 
+/// The stream can stop waiting, but an active filesystem call cannot be
+/// interrupted. Keep its slot in the worker and cancel any still-queued job.
+/// The same fallback pool bounds probes and dumps for unprofiled embedders.
+async fn store_work_before<T: Send + 'static>(
+    deadline: tokio::time::Instant,
+    permit: Option<Arc<ServeCountPermit>>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<Result<T, tokio::sync::oneshot::error::RecvError>> {
+    static UNPROFILED: Semaphore = Semaphore::const_new(BAO_SERVE_WORKER_MAX_CONCURRENT);
+    let fallback = if permit.is_none() {
+        Some(UNPROFILED.try_acquire().ok()?)
+    } else {
+        None
+    };
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let _worker =
+        crate::swarm::abort::AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
+            if !send.is_closed() && tokio::time::Instant::now() < deadline {
+                let result = work();
+                drop((permit, fallback));
+                let _ = send.send(result);
+            }
+        }));
+    let result = tokio::time::timeout_at(deadline, receive).await.ok()?;
+    (tokio::time::Instant::now() < deadline).then_some(result)
+}
+
 pub(crate) async fn serve_stream_with_permit<S>(
     stream: S,
     gate: Arc<ServeGate>,
@@ -1913,7 +1940,10 @@ async fn serve_stream_with_process_pools<S>(
     // synchronously at admit, so dropping this task at ANY point after admit - including a
     // drop before the first poll - releases the reserve exactly once (`None` for a non-admit,
     // which reserved nothing).
-    let Some(admission) = gate.admit_before(content, deadline_at, permit).await else {
+    let Some(admission) = gate
+        .admit_before(content, deadline_at, permit.clone())
+        .await
+    else {
         return;
     };
     let admitted = match admission {
@@ -2004,15 +2034,16 @@ async fn serve_stream_with_process_pools<S>(
                     // declared size - the index's VERIFIED NarSize - is the serialiser's limit,
                     // and the exactness check below turns a tree that changed since verification
                     // into a supply failure instead of wrong bytes on the wire.
-                    match tokio::time::timeout_at(
-                        deadline_at,
-                        tokio::task::spawn_blocking(move || {
-                            dump_store_path_nar(&dump_path, declared_size)
-                        }),
-                    )
+                    // Return ownership of the bytes reservation with the result.
+                    // If the stream expires, the worker releases it after the walk.
+                    match store_work_before(deadline_at, permit, move || {
+                        (dump_store_path_nar(&dump_path, declared_size), reservation)
+                    })
                     .await
                     {
-                        Ok(Ok(Ok(bytes))) if bytes.len() as u64 == declared_size => {
+                        Some(Ok((Ok(bytes), reservation)))
+                            if bytes.len() as u64 == declared_size =>
+                        {
                             AdmittedServe::Immediate {
                                 response: NarResponse::Nar(Arc::new(bytes)),
                                 reservation: Some(reservation),
@@ -2024,27 +2055,27 @@ async fn serve_stream_with_process_pools<S>(
                             // reservation releases on return). An EXPIRED deadline cannot write
                             // a decline either, so it only logs and returns.
                             match outcome {
-                                Ok(Ok(Ok(bytes))) => tracing::warn!(
+                                Some(Ok((Ok(bytes), _))) => tracing::warn!(
                                     %content,
                                     declared_size,
                                     actual = bytes.len(),
                                     "libp2p serve: store path no longer dumps to its verified size"
                                 ),
-                                Ok(Ok(Err(why))) => tracing::warn!(
+                                Some(Ok((Err(why), _))) => tracing::warn!(
                                     %content,
                                     %why,
                                     "libp2p serve: in-process store-path dump failed"
                                 ),
-                                Ok(Err(join)) => tracing::warn!(
+                                Some(Err(join)) => tracing::warn!(
                                     %content,
                                     %join,
                                     "libp2p serve: store-path dump worker failed"
                                 ),
-                                Err(_elapsed) => {
+                                None => {
                                     tracing::debug!(
                                         ?serve_duration,
                                         %content,
-                                        "libp2p serve: store-path dump exceeded the serve deadline"
+                                        "libp2p serve: store-path dump timed out or no worker slot available"
                                     );
                                     return;
                                 }
@@ -3460,27 +3491,10 @@ impl ServeGate {
         if !self.supplier.plan_may_block() {
             return Some(self.admit(&content));
         }
-        // Embedders without a profile ceiling still need bounded blocking work.
-        static UNPROFILED: Semaphore = Semaphore::const_new(BAO_SERVE_WORKER_MAX_CONCURRENT);
-        let fallback = if permit.is_none() {
-            Some(UNPROFILED.try_acquire().ok()?)
-        } else {
-            None
-        };
         let gate = Arc::clone(self);
-        let (send, receive) = tokio::sync::oneshot::channel();
-        let _worker =
-            crate::swarm::abort::AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
-                let _slot = (permit, fallback);
-                if !send.is_closed() && tokio::time::Instant::now() < deadline {
-                    let _ = send.send(gate.admit(&content));
-                }
-            }));
-        let result = tokio::time::timeout_at(deadline, receive)
-            .await
-            .ok()?
-            .ok()?;
-        (tokio::time::Instant::now() < deadline).then_some(result)
+        store_work_before(deadline, permit, move || gate.admit(&content))
+            .await?
+            .ok()
     }
 
     /// Admit one inbound request, deciding WHERE its bytes are
@@ -5600,6 +5614,39 @@ mod tests {
             make: Box::new(move || ProbedSource::StorePath(root.to_path_buf())),
         };
         CatalogNarSupplier::new(probe, "unused-helper")
+    }
+
+    #[test]
+    fn security_sec76_dropped_request_skips_queued_store_work() {
+        use futures::FutureExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            let calls = Arc::new(AtomicU64::new(0));
+            let worker_calls = calls.clone();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            // Poll once to enqueue behind the blocker, then drop the request.
+            let queued = store_work_before(deadline, None, move || {
+                worker_calls.fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(queued.now_or_never().is_none());
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            // A sentinel on the sole blocking thread fences the cancelled job.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        });
     }
 
     #[tokio::test]

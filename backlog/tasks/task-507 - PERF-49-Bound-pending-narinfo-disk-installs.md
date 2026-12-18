@@ -4,7 +4,7 @@ title: PERF-49 Bound pending narinfo disk installs
 status: In Progress
 assignee: []
 created_date: '2026-12-18T13:01:00Z'
-updated_date: '2026-12-18T13:02:00Z'
+updated_date: '2026-12-18T13:19:00Z'
 labels:
   - performance
 dependencies: []
@@ -27,4 +27,6 @@ TASK-389 removed synchronous waiting. Pending background writes can now monopoli
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at a1357bc. No admission cap before scheduling background installs.
+
+Red at 17c3c73 in GitLab workspace tests 29026. 128 entries remained pending and same-key writes blocked an unrelated disk hit.
 <!-- SECTION:NOTES:END -->

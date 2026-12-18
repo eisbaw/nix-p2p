@@ -112,7 +112,7 @@
 //! least as many installs.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -121,6 +121,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use http_body_util::BodyExt;
+use rustix::fs::{AtFlags, CWD, Dir, Mode, OFlags, open, openat, renameat, unlinkat};
 
 use crate::catalog::{CorrelationStore, NarMeta};
 use crate::source::{
@@ -610,6 +611,8 @@ struct IndexLog {
 /// `'static` and outlive the poll that dispatched it.
 struct Shared {
     root: PathBuf,
+    /// Pin the verified staging directory through cleanup, writes and renames.
+    staging: std::fs::File,
     clock: std::sync::Arc<dyn Clock>,
     positive_ttl: Duration,
     negative_ttl: Duration,
@@ -624,9 +627,9 @@ struct Shared {
     book: RwLock<Bookkeeping>,
     /// The sidecar log. Lock order: `book` before `index_log`, never the reverse.
     index_log: Mutex<IndexLog>,
-    /// Entries answered to a client and still being written to disk, by store hash: a
-    /// repeat request is served from here, so the write never delays a response.
-    pending: Mutex<std::collections::HashMap<String, std::sync::Arc<Entry>>>,
+    /// One slot per queued or running install. A replacement shares its worker.
+    /// Invalidation clears the answer but retains the slot until the worker exits.
+    pending: Mutex<HashMap<String, Option<std::sync::Arc<Entry>>>>,
     /// Serialize publication (rename through eviction) with invalidation.
     /// Temporary files are written concurrently. Never hold pending over I/O.
     publication: Mutex<()>,
@@ -719,11 +722,9 @@ impl NarinfoDiskCache {
             .expect("cache read task panicked")
     }
 
-    /// Write `entry` to disk without making the caller wait: the response to Nix goes out
-    /// at once, and until the write lands a repeat request is served from memory. Under
-    /// a burst of cold narinfos the writes queue on the disk; awaited, that queue sat on
-    /// Nix's critical path (one closure level per wait).
-    /// Wait until every answered entry is on disk (tests and orderly shutdown).
+    const MAX_DISK_INSTALLS: usize = 8;
+
+    /// Wait until every admitted install has finished (tests and orderly shutdown).
     pub async fn settled(&self) {
         while !self
             .shared
@@ -736,27 +737,45 @@ impl NarinfoDiskCache {
         }
     }
 
+    /// Never queue unbounded work on the blocking pool. At capacity, a new key
+    /// bypasses persistence (the response still goes to Nix). For an existing
+    /// key always replace the answer so a stale queued 404 cannot win.
     fn install_in_background(&self, store_hash: &StoreHash, entry: Entry) {
-        let key = store_hash.as_str().to_string();
-        let entry = std::sync::Arc::new(entry);
-        self.shared
+        let key = store_hash.as_str();
+        let mut pending = self
+            .shared
             .pending
             .lock()
-            .expect("narinfo pending poisoned")
-            .insert(key.clone(), entry.clone());
+            .expect("narinfo pending poisoned");
+        if let Some(slot) = pending.get_mut(key) {
+            *slot = Some(std::sync::Arc::new(entry));
+            return;
+        }
+        if pending.len() >= Self::MAX_DISK_INSTALLS {
+            return;
+        }
+        let key = key.to_owned();
+        let mut entry = std::sync::Arc::new(entry);
+        pending.insert(key.clone(), Some(entry.clone()));
+        drop(pending);
         let shared = std::sync::Arc::clone(&self.shared);
         tokio::task::spawn_blocking(move || {
             let started = std::time::Instant::now();
-            shared.install_if_current(&key, &entry, true);
-            let mut pending = shared.pending.lock().expect("narinfo pending poisoned");
-            // A newer answer for the same hash may have replaced this one meanwhile.
-            if pending
-                .get(&key)
-                .is_some_and(|e| std::sync::Arc::ptr_eq(e, &entry))
-            {
-                pending.remove(&key);
+            loop {
+                shared.install_if_current(&key, &entry, true);
+                let mut pending = shared.pending.lock().expect("narinfo pending poisoned");
+                // Pick up only the newest replacement. Decide whether to retire
+                // under the same lock as admission, without holding it over I/O.
+                match pending.get(&key) {
+                    Some(Some(next)) if !std::sync::Arc::ptr_eq(next, &entry) => {
+                        entry = next.clone();
+                    }
+                    _ => {
+                        pending.remove(&key);
+                        break;
+                    }
+                }
             }
-            drop(pending);
             tracing::debug!(
                 target: "request_timing",
                 install_ms = started.elapsed().as_millis() as u64,
@@ -815,30 +834,30 @@ impl NarinfoDiskCache {
         max_entries: NonZeroUsize,
     ) -> std::io::Result<Self> {
         let root = root.into();
-        // DELIBERATELY plain `create_dir_all` + later plain `File` opens - NO
-        // O_NOFOLLOW parent check like `public_allowlist.rs` uses. This is required,
-        // not an oversight: under the NixOS module's `DynamicUser` + `StateDirectory`,
-        // the default root `/var/lib/nix-p2p` is itself a systemd-managed SYMLINK into
-        // `/var/lib/private/…`, so an O_NOFOLLOW-on-parent check would REFUSE the
-        // module's own default. It is also safe to omit: the narinfo cache is not a
-        // trust input - every entry is re-derivable, well-formedness-checked on read,
-        // and the served NAR is signature/hash-verified downstream by nix - so a
-        // symlink swap costs at most a refetch, never a bad serve (unlike the
-        // allowlist, which gates a public announce and therefore IS hardened).
+        // DynamicUser + StateDirectory uses a systemd-managed symlink in the
+        // configured root. Allow it, but never follow a staging child symlink.
         std::fs::create_dir_all(&root)?;
         let tmp_dir = root.join(".tmp");
-        std::fs::create_dir_all(&tmp_dir)?;
-        // Reap orphaned tmp files a previous crash left BETWEEN write and rename
-        // (task-7 crash hygiene). They are never valid entries - a completed
-        // write is always renamed out of `.tmp` - so removing them is safe and
-        // stops the staging area leaking across restarts.
-        if let Ok(dir) = std::fs::read_dir(&tmp_dir) {
-            for entry in dir.flatten() {
-                let _ = std::fs::remove_file(entry.path());
+        match std::fs::create_dir(&tmp_dir) {
+            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+            _ => {}
+        }
+        let staging = std::fs::File::from(open(
+            &tmp_dir,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        // Reap crash leftovers relative to the same descriptor we opened.
+        for entry in Dir::read_from(&staging)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !matches!(name.to_bytes(), b"." | b"..") {
+                let _ = unlinkat(&staging, name, AtFlags::empty());
             }
         }
         let shared = std::sync::Arc::new(Shared {
             root,
+            staging,
             clock,
             positive_ttl: POSITIVE_TTL,
             negative_ttl: NEGATIVE_TTL,
@@ -863,6 +882,37 @@ impl NarinfoDiskCache {
 }
 
 impl Shared {
+    /// Exclusively create a fresh staging file, leaving any colliding leaf
+    /// untouched. The sidecar keeps its append handle after publication.
+    fn stage(&self, stem: &str, bytes: &[u8]) -> std::io::Result<(String, std::fs::File)> {
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{stem}.{}.{seq}.tmp", std::process::id());
+        let mut file = std::fs::File::from(openat(
+            &self.staging,
+            name.as_str(),
+            OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        if let Err(err) = file.write_all(bytes) {
+            let _ = unlinkat(&self.staging, name.as_str(), AtFlags::empty());
+            return Err(err);
+        }
+        Ok((name, file))
+    }
+
+    fn publish(&self, name: &str, destination: &Path) -> std::io::Result<()> {
+        if let Err(err) = renameat(&self.staging, name, CWD, destination) {
+            let _ = unlinkat(&self.staging, name, AtFlags::empty());
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
     /// Path of the sidecar index file.
     fn index_path(&self) -> PathBuf {
         self.root.join(INDEX_FILE)
@@ -947,20 +997,10 @@ impl Shared {
         // Still holding `index_log`: a mutation after this snapshot appends to the
         // new file, never to the one being replaced.
         drop(book);
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .root
-            .join(".tmp")
-            .join(format!("index.{}.{}.tmp", std::process::id(), seq));
-        let written = std::fs::OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .open(&tmp)
-            .and_then(|mut file| {
-                file.write_all(&bytes)?;
-                std::fs::rename(&tmp, self.index_path())?;
-                Ok(file)
-            });
+        let written = self.stage("index", &bytes).and_then(|(name, file)| {
+            self.publish(&name, &self.index_path())?;
+            Ok(file)
+        });
         match written {
             Ok(file) => {
                 *log = IndexLog {
@@ -972,7 +1012,6 @@ impl Shared {
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             }
             Err(err) => {
-                let _ = std::fs::remove_file(&tmp);
                 self.drop_index(&mut log, &err);
             }
         }
@@ -1090,19 +1129,13 @@ impl Shared {
             return;
         };
         let final_path = self.root.join(format!("{key}.nic"));
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .root
-            .join(".tmp")
-            .join(format!("{key}.{}.{}.tmp", std::process::id(), seq));
-        let bytes = entry.encode();
-        if let Err(err) = write_file(&tmp, &bytes) {
-            eprintln!("narinfo-cache: write temporary entry: {err}");
-            // A mid-write failure (e.g. ENOSPC) leaves a partial tmp; remove it
-            // now rather than wait for the next startup reap (task-13 hygiene).
-            let _ = std::fs::remove_file(&tmp);
-            return;
-        }
+        let (tmp, _) = match self.stage(&key, &entry.encode()) {
+            Ok(staged) => staged,
+            Err(err) => {
+                eprintln!("narinfo-cache: write temporary entry: {err}");
+                return;
+            }
+        };
         let _publication = self.publication.lock().expect("publication poisoned");
         // Removal invalidates a queued write. Reference identity distinguishes
         // even two different answers fetched during the same clock tick.
@@ -1112,14 +1145,14 @@ impl Shared {
                 .lock()
                 .expect("narinfo pending poisoned")
                 .get(store_hash)
+                .and_then(Option::as_ref)
                 .is_some_and(|current| std::ptr::eq(current.as_ref(), entry))
         {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = unlinkat(&self.staging, tmp.as_str(), AtFlags::empty());
             return;
         }
-        if let Err(err) = std::fs::rename(&tmp, &final_path) {
+        if let Err(err) = self.publish(&tmp, &final_path) {
             eprintln!("narinfo-cache: rename temporary entry: {err}");
-            let _ = std::fs::remove_file(&tmp);
             return;
         }
         // Record the freshly-installed entry, evict the oldest over-cap entries,
@@ -1243,10 +1276,20 @@ impl Shared {
             .retain(|_, key| !now_held(key));
         // The in-memory half of a not-yet-written negative must not outlive the
         // on-disk one: a repeat request would otherwise be served from `pending`.
-        self.pending
+        for (hash, slot) in self
+            .pending
             .lock()
             .expect("narinfo pending poisoned")
-            .retain(|hash, entry| !(entry.kind == EntryKind::Negative && now_held(hash)));
+            .iter_mut()
+        {
+            if slot
+                .as_ref()
+                .is_some_and(|entry| entry.kind == EntryKind::Negative)
+                && now_held(hash)
+            {
+                *slot = None;
+            }
+        }
         let victims = {
             let mut book = self.book.write().expect("book poisoned");
             let mut victims = Vec::new();
@@ -1459,6 +1502,7 @@ impl NarinfoDiskCache {
             .lock()
             .expect("narinfo pending poisoned")
             .get(store_hash.as_str())
+            .and_then(Option::as_ref)
             .filter(|entry| self.shared.is_fresh(entry))
             .map(|entry| entry.as_ref().clone());
         let hit = match pending {
@@ -1643,30 +1687,30 @@ fn safe_key(store_hash: &str) -> Option<String> {
     is_valid_store_hash_bytes(store_hash.as_bytes()).then(|| store_hash.to_string())
 }
 
-/// Read a persistent-cache file WHOLE, but never more than `bound` bytes: the
-/// file's on-disk size is checked BEFORE any read, so an oversized (corrupt or
-/// hostile) file is rejected without being read into memory at all - no
-/// unbounded `std::fs::read` on a disk-cache path. Returns `Ok(None)` for a size
-/// over the bound (the caller treats the file as absent/invalid: a miss, a
-/// rescan, a refetch - never a wrong serve), and `Err` only for real I/O
-/// problems, so the caller's existing missing/unreadable split is preserved.
+/// Reject oversized files before allocation and cap the read itself in case
+/// the file grows or reports an inaccurate size. One extra byte detects overflow.
 fn read_bounded(path: &Path, bound: usize) -> std::io::Result<Option<Vec<u8>>> {
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    // NONBLOCK avoids waiting for a FIFO writer before we can check the type.
+    let file = std::fs::File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected a regular cache file",
+        ));
+    }
+    let len = metadata.len();
     if len > bound as u64 {
         return Ok(None);
     }
     let mut raw = Vec::with_capacity(len as usize);
-    std::io::Read::read_to_end(&mut file, &mut raw)?;
-    Ok(Some(raw))
-}
-
-/// Write `bytes` to a fresh tmp `path` for a following atomic rename. No fsync: a torn
-/// entry after a crash fails `Entry::decode`'s length guard and is refetched (module doc).
-fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(bytes)?;
-    Ok(())
+    file.take((bound as u64).saturating_add(1))
+        .read_to_end(&mut raw)?;
+    Ok((raw.len() <= bound).then_some(raw))
 }
 
 /// Evict the oldest entries (smallest `(fetched_at, store_hash)`) from `book`
@@ -2271,22 +2315,9 @@ NarSize: 40";
 
     #[test]
     fn fuzz_hostile_cache_keys_never_escape_root() {
-        let root = PathBuf::from("/var/cache/nixp2p-narinfo");
-        let shared = Shared {
-            root: root.clone(),
-            clock: std::sync::Arc::new(SystemClock),
-            positive_ttl: POSITIVE_TTL,
-            negative_ttl: NEGATIVE_TTL,
-            max_entries: NonZeroUsize::new(DEFAULT_MAX_ENTRIES).unwrap(),
-            tmp_seq: AtomicU64::new(0),
-            book: RwLock::new(Bookkeeping::default()),
-            index_log: Mutex::new(IndexLog::default()),
-            pending: Mutex::new(std::collections::HashMap::new()),
-            publication: Mutex::new(()),
-            misses: Mutex::new(HashMap::new()),
-            next_miss: AtomicU64::new(0),
-            index_bytes_written: AtomicU64::new(0),
-        };
+        let dir = TempCacheDir::new("hostile-keys");
+        let root = dir.path().to_owned();
+        let shared = cache_with_cap(&root, DEFAULT_MAX_ENTRIES).shared;
         let mut rng = Rng(0x1234_5678_9abc_def0);
         let mut accepted = 0usize;
         for _ in 0..20_000 {
@@ -2746,6 +2777,49 @@ NarSize: 40";
         stalled_install_burst(true);
     }
 
+    #[test]
+    fn perf49_saturated_installs_honor_replacement_and_invalidation() {
+        let dir = TempCacheDir::new("perf49-saturated");
+        let cache = cache_with_cap(dir.path(), 256);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (ready, wait) = std::sync::mpsc::channel();
+        rt.spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = blocked.recv();
+        });
+        wait.recv().unwrap();
+        let now = SystemClock.now_unix_secs();
+        rt.block_on(async {
+            for i in 0..NarinfoDiskCache::MAX_DISK_INSTALLS {
+                cache.install_in_background(
+                    &StoreHash::new(key_n(i)),
+                    Entry {
+                        kind: EntryKind::Negative,
+                        fetched_at: now,
+                        body: Vec::new(),
+                    },
+                );
+            }
+            cache.install_in_background(&StoreHash::new(key_n(0)), positive(now));
+            cache.invalidate_negatives(|key| key == key_n(1));
+            // The invalidated worker is still queued and counts toward the limit.
+            cache.install_in_background(&StoreHash::new(VALID_KEY), positive(now));
+        });
+        release.send(()).unwrap();
+        drop(rt);
+        assert_eq!(
+            cache.shared.read_fresh(&key_n(0)).unwrap().kind,
+            EntryKind::Positive
+        );
+        assert!(cache.shared.read_fresh(&key_n(1)).is_none());
+        assert!(cache.shared.read_fresh(VALID_KEY).is_none());
+        assert!(cache.shared.pending.lock().unwrap().is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn sec77_startup_does_not_reap_a_linked_staging_directory() {
@@ -2777,6 +2851,27 @@ NarSize: 40";
             .shared
             .install(VALID_KEY, &positive(SystemClock.now_unix_secs()));
         assert!(cache.shared.read_fresh(VALID_KEY).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec77_staging_collision_preserves_the_link_and_target() {
+        let dir = TempCacheDir::new("sec77-collision");
+        let cache = cache_with_cap(dir.path(), 2);
+        let sentinel = dir.path().join("sentinel");
+        std::fs::write(&sentinel, b"preserve").unwrap();
+        let seq = cache.shared.tmp_seq.load(Ordering::Relaxed);
+        let link = dir
+            .path()
+            .join(".tmp")
+            .join(format!("{VALID_KEY}.{}.{seq}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&sentinel, &link).unwrap();
+        cache
+            .shared
+            .install(VALID_KEY, &positive(SystemClock.now_unix_secs()));
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve");
+        assert!(link.is_symlink());
+        assert!(cache.shared.read_fresh(VALID_KEY).is_none());
     }
 
     #[cfg(unix)]

@@ -907,7 +907,7 @@ fn supervise_owned_process_group(
             pending_stdout = None;
             stdout = None;
         }
-        let mut read_chunk = false;
+        let mut retry_immediately = false;
         if let Some(sender) = stdout_sender.as_ref() {
             if let Some(chunk) = pending_stdout.take() {
                 match sender.try_send(chunk) {
@@ -951,7 +951,7 @@ fn supervise_owned_process_group(
                             let mut chunk = std::mem::replace(scratch, vec![0u8; 64 * 1024]);
                             chunk.truncate(allowed);
                             pending_stdout = Some(chunk);
-                            read_chunk = true;
+                            retry_immediately = true;
                         }
                         if allowed != read {
                             stdout_exceeded_limit = true;
@@ -976,6 +976,7 @@ fn supervise_owned_process_group(
         } else if let Some(pipe) = stdout.as_mut() {
             match drain_pipe(pipe, &mut stdout_bytes, spec.stdout_limit, true) {
                 Ok(DrainState::Open) => {}
+                Ok(DrainState::BatchFull) => retry_immediately = true,
                 Ok(DrainState::Eof) => stdout = None,
                 Ok(DrainState::Exceeded) => {
                     stdout_exceeded_limit = true;
@@ -993,6 +994,7 @@ fn supervise_owned_process_group(
         if let Some(pipe) = stderr.as_mut() {
             match drain_pipe(pipe, &mut stderr_bytes, Some(spec.stderr_limit), false) {
                 Ok(DrainState::Open | DrainState::Exceeded) => {}
+                Ok(DrainState::BatchFull) => retry_immediately = true,
                 Ok(DrainState::Eof) => stderr = None,
                 Err(error) => {
                     failures.record(format!("reading subprocess stderr: {error}"));
@@ -1012,9 +1014,9 @@ fn supervise_owned_process_group(
         {
             break;
         }
-        // Try each new chunk immediately. A Full retry reads nothing and
-        // therefore still backs off. Every pass services stderr and reaping.
-        if read_chunk {
+        // Send a new chunk or resume a busy pipe without an extra sleep.
+        // A full channel alone still backs off.
+        if retry_immediately {
             continue;
         }
         #[cfg(test)]
@@ -1045,6 +1047,7 @@ fn supervise_owned_process_group(
 
 enum DrainState {
     Open,
+    BatchFull,
     Eof,
     Exceeded,
 }
@@ -1061,7 +1064,11 @@ fn drain_pipe(
     stop_on_exceeded: bool,
 ) -> std::io::Result<DrainState> {
     let mut chunk = [0u8; 64 * 1024];
-    loop {
+    // A nonblocking pipe can stay readable even after the retention limit.
+    // Count attempts (including EINTR) so the worker always gets back to
+    // cancellation, the other pipe and process-group retirement.
+    const READS_PER_TURN: usize = 64;
+    for _ in 0..READS_PER_TURN {
         match pipe.read(&mut chunk) {
             Ok(0) => return Ok(DrainState::Eof),
             Ok(read) => {
@@ -1084,6 +1091,7 @@ fn drain_pipe(
             Err(error) => return Err(error),
         }
     }
+    Ok(DrainState::BatchFull)
 }
 
 fn kill_group(pgid: Pid) -> Result<(), ProcessJobError> {

@@ -4,7 +4,7 @@ title: SEC-77 Refuse symlinked narinfo staging directory before cleanup
 status: In Progress
 assignee: []
 created_date: '2026-12-18T13:01:00Z'
-updated_date: '2026-12-18T13:02:00Z'
+updated_date: '2026-12-18T13:19:00Z'
 labels:
   - security
 dependencies: []
@@ -27,4 +27,6 @@ Startup orphan cleanup can remove unrelated files via a .tmp symlink. TASK-480 p
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at a1357bc. Startup cleanup follows the staging directory symlink.
+
+Red at 17c3c73 in GitLab workspace tests 29026. The linked staging directory lost the disposable sentinel. Parent-link control passed.
 <!-- SECTION:NOTES:END -->

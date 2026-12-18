@@ -4,7 +4,7 @@ title: SEC-75 Bound supervisor drain work before cancellation and reaping
 status: In Progress
 assignee: []
 created_date: '2026-12-18T13:01:00Z'
-updated_date: '2026-12-18T13:02:00Z'
+updated_date: '2026-12-18T13:19:00Z'
 labels:
   - security
 dependencies: []
@@ -27,4 +27,6 @@ Continuous stderr and retained stdout can monopolize drain_pipe before retiremen
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at a1357bc. Continuous stderr can prevent the next cancellation poll.
+
+Red at 17c3c73 in GitLab workspace tests 29026. The synthetic source monopolized a drain turn.
 <!-- SECTION:NOTES:END -->
