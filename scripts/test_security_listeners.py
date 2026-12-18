@@ -134,6 +134,52 @@ class SecurityListeners(unittest.TestCase):
                         self.assertNotIn(complete, output)
                         self.assertNotIn(aborted, output)
 
+    def test_security_sec61_cache_warnings_hide_store_hashes(self):
+        class Origin(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "3")
+                self.end_headers()
+                self.wfile.write(b"bad")
+
+            def log_message(self, *args):
+                pass
+
+        with (
+            ThreadingHTTPServer(("127.0.0.1", 0), Origin) as server,
+            ExitStack() as cleanup,
+            tempfile.TemporaryDirectory() as cache,
+        ):
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            cleanup.callback(thread.join)
+            cleanup.callback(server.shutdown)
+            with listener(
+                "daemon-libp2p",
+                "--narinfo-cache-dir",
+                cache,
+                upstream=f"http://127.0.0.1:{server.server_port}",
+            ) as (_, address, log):
+                check_health(address, "/nix-cache-info")
+                for key, warning in (
+                    ("a" * 32, "not cacheable"),
+                    ("b" * 32, "discarding corrupt entry"),
+                    ("c" * 32, "read"),
+                ):
+                    with self.subTest(warning=warning):
+                        entry = Path(cache) / f"{key}.nic"
+                        if warning == "discarding corrupt entry":
+                            entry.write_bytes(b"corrupt")
+                        elif warning == "read":
+                            # A directory reliably makes read fail even as root.
+                            entry.mkdir()
+                        check_health(address, f"/{key}.narinfo")
+                        wait_for_log(log, rf"narinfo-cache: .*{warning}")
+                        if warning == "discarding corrupt entry":
+                            self.assertFalse(entry.exists())
+                        self.assertNotIn(key, log.read_text())
+                check_health(address, "/nix-cache-info")
+
     @unittest.skipUnless(
         hasattr(resource, "prlimit"), "requires Linux child descriptor limits"
     )
