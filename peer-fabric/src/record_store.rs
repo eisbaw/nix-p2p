@@ -145,6 +145,16 @@ enum Slot {
 }
 
 impl Slot {
+    fn floor(&self) -> SlotFloor {
+        match self {
+            Slot::Active(record) => SlotFloor::Active(record.clone()),
+            Slot::Withdrawn { sequence, expiry } => SlotFloor::Withdrawn {
+                sequence: *sequence,
+                expiry: *expiry,
+            },
+        }
+    }
+
     fn sequence(&self) -> u64 {
         match self {
             Slot::Active(r) => r.sequence,
@@ -363,20 +373,18 @@ impl ProviderRecordSet {
         existed
     }
 
+    /// Snapshot one slot for replica filtering without walking unrelated keys.
+    pub fn slot_floor(&self, key: &ContentKey, provider: &NodeId) -> Option<SlotFloor> {
+        self.by_key.get(key)?.get(provider).map(Slot::floor)
+    }
+
     /// Export every slot's durable floor (TASK-176, the DURABLE SEQUENCE obligation), so
     /// a backend can persist it and re-seed after a restart. Order is unspecified.
     pub fn export_floors(&self) -> Vec<(ContentKey, NodeId, SlotFloor)> {
         let mut out = Vec::with_capacity(self.slot_count());
         for (key, providers) in &self.by_key {
             for (provider, slot) in providers {
-                let floor = match slot {
-                    Slot::Active(record) => SlotFloor::Active(record.clone()),
-                    Slot::Withdrawn { sequence, expiry } => SlotFloor::Withdrawn {
-                        sequence: *sequence,
-                        expiry: *expiry,
-                    },
-                };
-                out.push((*key, *provider, floor));
+                out.push((*key, *provider, slot.floor()));
             }
         }
         out

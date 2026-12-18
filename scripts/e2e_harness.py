@@ -55,6 +55,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -394,6 +395,14 @@ def create_on_address_plan(topology) -> contextlib.ExitStack:
         return stack.pop_all()
 
 
+def _checked_proxy_stats(body: str | bytes) -> dict:
+    """Incomplete history cannot support request-count and gap assertions."""
+    stats = json.loads(body)
+    if stats["dropped_records"] or stats["dropped_gaps"]:
+        die(f"testproxy exceeded its observation budget: {stats}")
+    return stats
+
+
 def http_get(url: str, timeout: float = HTTP_HANG_GUARD_S) -> tuple[int, bytes]:
     """GET a URL, returning (status, body). A non-2xx is returned, not raised,
     because several oracles assert on the status itself (e.g. 404-fidelity)."""
@@ -591,6 +600,12 @@ def build_p2p_seed_dir(
             P2pSeed(filename, nar_hash, entry["nar_size"], entry["store_path"])
         )
     return seed_dir, seeds
+
+
+def private_scratch(tag: str) -> Path:
+    """Atomically create a private run directory before creating writable mounts."""
+    parent = os.environ.get("TMPDIR") or "/tmp"
+    return Path(tempfile.mkdtemp(prefix=f"nix-p2p-{tag}-", dir=parent))
 
 
 def libp2p_allowlist_volume(scratch: Path, tag: str) -> list[str]:
@@ -1681,7 +1696,7 @@ class Pod:
         status, body = http_get(f"http://127.0.0.1:{HOST_PROXY}/__testproxy/stats")
         if status != 200:
             die(f"proxy stats returned {status}")
-        return json.loads(body)
+        return _checked_proxy_stats(body)
 
     def proxy_log(self) -> list[dict]:
         status, body = http_get(f"http://127.0.0.1:{HOST_PROXY}/__testproxy/log")
@@ -2383,7 +2398,7 @@ class Libp2pNetnsTopology:
         )
         if status != 200:
             die(f"netns proxy stats returned {status}: {body!r}")
-        return json.loads(body)
+        return _checked_proxy_stats(body)
 
     def provider_reachable_from_consumer(self) -> tuple[int | None, str]:
         """Prove, FROM INSIDE C's netns, that P is alive and its routable net-p IP is
@@ -2945,7 +2960,7 @@ class Libp2pMdnsTopology:
         res = run(
             [self._pm, "exec", self._c("proxy"), "python3", "-c", py], check=False
         )
-        return json.loads(res.stdout)
+        return _checked_proxy_stats(res.stdout)
 
     def client_run(self, role: str, targets: list[str], keys: str) -> "ClientResult":
         """Realise `targets` with a FRESH client substituting ONLY from `role`'s daemon (its
@@ -3345,7 +3360,7 @@ class Libp2pLanShareServeTopology:
         res = run(
             [self._pm, "exec", self._c("proxy"), "python3", "-c", py], check=False
         )
-        return json.loads(res.stdout)
+        return _checked_proxy_stats(res.stdout)
 
     def client_run(self, targets, keys):
         """Realise `targets` with a FRESH client substituting ONLY from consumer B's daemon (its
@@ -3948,7 +3963,7 @@ class Libp2pIsolationBridgeTopology:
             [self._pm, "exec", self._proxy_container(which), "python3", "-c", py],
             check=False,
         )
-        return json.loads(res.stdout)
+        return _checked_proxy_stats(res.stdout)
 
     def dump_positive_control_failure(self, client, stats, target, expected_hash):
         """Preserve a failed peer-transfer premise before teardown or the public phase."""
@@ -10707,8 +10722,7 @@ def main() -> int:
     cleanup_pods()  # clear stale pods from a crashed prior run with this run id
     cleanup_pods(label=PORTS_LABEL)  # and a dead run's pods still holding our ports
 
-    scratch = Path(os.environ.get("TMPDIR", "/tmp")) / f"nix-p2p-e2e-{os.getpid()}"
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = private_scratch("e2e")
     ctx = Ctx(podman=podman(), image=image, fixtures=fixtures, scratch=scratch)
 
     selected = SCENARIOS

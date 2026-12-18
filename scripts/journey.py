@@ -25,12 +25,10 @@ ORACLE fails (or when it registered no oracles at all - a vacuous green).
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import sys
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import e2e_harness as e2e
 import fixturelib as fx
@@ -215,8 +213,7 @@ def run_journey() -> int:
     image = e2e.load_image()
     e2e.cleanup_pods()  # clear any stale pods from a crashed prior run
 
-    scratch = Path(os.environ.get("TMPDIR", "/tmp")) / f"nix-p2p-journey-{os.getpid()}"
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = e2e.private_scratch("journey")
     ctx = e2e.Ctx(podman=e2e.podman(), image=image, fixtures=fixtures, scratch=scratch)
 
     journey = Journey()

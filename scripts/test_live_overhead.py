@@ -19,6 +19,7 @@ import sys
 import tempfile
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qsl
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -97,6 +98,79 @@ def test_private_store_refuses_symlinked_store_dir() -> None:
 
 def test_store_uri_is_explicit_local_root() -> None:
     assert lo.store_uri(Path("/abs/work/store-p2p")) == "local?root=/abs/work/store-p2p"
+
+
+def test_sec37_nested_symlinks_never_reach_delete() -> None:
+    for component in (
+        "nix",
+        "nix/store",
+        "nix/store/.links",
+        "nix/var",
+        "nix/var/nix",
+        "nix/var/nix/db",
+        "nix/var/nix/db/db.sqlite",
+        "nix/var/nix/temproots",
+    ):
+        with (
+            tempfile.TemporaryDirectory() as work,
+            tempfile.TemporaryDirectory() as other,
+        ):
+            store = Path(work) / "store-direct"
+            link = store / component
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(other, target_is_directory=True)
+            entries = store / "nix/store"
+            entries.mkdir(parents=True, exist_ok=True)
+            (entries / ("0" * 32 + "-sentinel")).mkdir()
+            # Never run nix-store, including when the validation regresses.
+            with (
+                mock.patch.object(lo, "run_out") as command,
+                mock.patch.object(lo.subprocess, "run") as process,
+            ):
+                try:
+                    lo.realise_once(mock.Mock(workdir=work), "direct", "unused", "tag")
+                except (SystemExit, ValueError):
+                    pass
+                else:
+                    raise AssertionError(f"accepted nested link {component}")
+                command.assert_not_called()
+                process.assert_not_called()
+
+
+def test_sec37_refuses_shared_benchmark_root() -> None:
+    with tempfile.TemporaryDirectory() as work:
+        Path(work).chmod(0o770)
+        try:
+            lo.private_store(work, "direct")
+        except SystemExit as exc:
+            assert "owned" in str(exc)
+        else:
+            raise AssertionError("group-writable benchmark root accepted")
+
+
+def test_sec37_rejects_writable_nested_state() -> None:
+    with tempfile.TemporaryDirectory() as work:
+        state = Path(work) / "store-direct/nix/var"
+        state.mkdir(parents=True)
+        state.chmod(0o777)
+        try:
+            lo.private_store(work, "direct")
+        except SystemExit as exc:
+            assert "owned" in str(exc)
+        else:
+            raise AssertionError("writable nested state accepted")
+
+
+def test_sec37_store_root_cannot_change_query_parameters() -> None:
+    for name in ("work&root=/other", "work%2fother", "work+data", "work#fragment"):
+        store = Path("/abs") / name / "store-direct"
+        try:
+            uri = lo.store_uri(store)
+        except (SystemExit, ValueError):
+            continue
+        prefix, query = uri.split("?", 1)
+        assert prefix == "local" and "#" not in query
+        assert parse_qsl(query, strict_parsing=True) == [("root", str(store))], uri
 
 
 def test_cli_overrides_bypass_deployed_in_narinfo_mode() -> None:

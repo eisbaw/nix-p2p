@@ -116,7 +116,7 @@ pub struct Libp2pFabric {
     _node: Node,
     /// Exclusive advisory lock on `<state_dir>/.state.lock` held for the lifetime of a durable
     /// fabric. Declared after `_node` so the swarm worker stops before the lock releases.
-    _state_lock: Option<StateDirLock>,
+    _state_lock: Option<Arc<StateDirLock>>,
 }
 
 impl Libp2pFabric {
@@ -221,7 +221,7 @@ impl Libp2pFabric {
                             .map_err(NodeError::StateInconsistent)?;
                     }
                 }
-                Some(lock)
+                Some(Arc::new(lock))
             }
             None => None,
         };
@@ -278,7 +278,8 @@ impl Libp2pFabric {
                 node.handle.clone(),
                 ledger.clone(),
                 dir.join(PROVIDER_FLOOR_FILENAME),
-            ),
+            )
+            .with_state_lock(state_lock.clone()),
             None => Libp2pProviderDirectory::new(node.handle.clone(), ledger.clone()),
         });
         // Build the announcer CONCRETELY (so the composition root can reach its durable
@@ -291,8 +292,14 @@ impl Libp2pFabric {
                 node.peer_id,
                 signing_key,
                 publication_eligibility,
-                dir.join(ANNOUNCE_SEQ_FILENAME),
-            ),
+                (
+                    dir.join(ANNOUNCE_SEQ_FILENAME),
+                    state_lock
+                        .clone()
+                        .expect("durable state directory is locked"),
+                ),
+            )
+            .map_err(|e| NodeError::StateInconsistent(format!("loading announce sequence: {e}")))?,
             None => Libp2pAvailabilityAnnouncer::new(
                 node.handle.clone(),
                 ledger.clone(),

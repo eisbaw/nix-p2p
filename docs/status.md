@@ -65,8 +65,8 @@ verify, and serve a byte-identical NAR to a real `nix build`: zero upstream NAR 
 on a hit, a clean upstream fallback on a miss.
 
 **Opt-in LAN custom builds.** `daemon-libp2p` can resolve a requested store hash
-locally, sign its Nix metadata with an explicitly configured LAN key, and supply
-the output through the existing peer transfer. This includes builds completed
+locally, sign an unsigned build with a configured LAN key and supply
+the output through the existing peer transfer. Relays keep original signatures. This includes builds completed
 after daemon startup and absent from public caches. Producers must enable custom
 sharing; consumers explicitly configure trust. Nix still verifies signatures and
 content. Trusting a LAN key alone does not enable re-sharing fetched custom
@@ -211,13 +211,13 @@ upstream signature). So "which LAN peer holds X?" is a memory lookup, not a roun
 Every LAN peer is pinged each second; a peer that misses two pings in a row is down
 (dropped from kad, dials to it refused for 30 s), and one whose last answer is overdue is
 no candidate. Each node pulls 1 MB from every LAN peer every 60 s
-(`/nix-p2p/<scope>/lan-bandwidth/1`) so bandwidth is known before the first narinfo. A
-public path goes to the upstream only when every holder is known slower for that NAR; a
-custom path is never asked of the upstream first, and with `--lan-min-peer-bandwidth` it is
-answered 404 (Nix builds it) when every holder is below the minimum. With
+(`/nix-p2p/<scope>/lan-bandwidth/1`) so bandwidth is known before the first narinfo. With
+LAN trust enabled the daemon checks every requested store hash with the
+configured upstream, including disk hits. Only a 404 permits custom metadata.
+Bandwidth estimates guide public NAR selection, and `--lan-min-peer-bandwidth`
+can decline a custom path when all holders are below the minimum. With
 `--libp2p-state-dir` the upstream estimate and compression ratio survive restarts in
-`<state>/link-memory`. The narinfo race is logged as `NARINFO-RACE` (a `debug` event,
-target `narinfo_race`). Details and known gaps: [lan-holdings.md](lan-holdings.md).
+`<state>/link-memory`. See [LAN holdings](lan-holdings.md) for details and known gaps.
 
 **Opt-in internet bootstrap via Mainline rendezvous.** mDNS only reaches the LAN, and the kad DHT
 cannot self-bootstrap across the internet (there are no default nodes). `--libp2p-mainline-rendezvous`

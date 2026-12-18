@@ -5,6 +5,12 @@ cache.nixos.org has no narinfo for it. Local signing is **off by default**.
 Enable it explicitly on each producer, and configure the producer's public key
 on consumers. Nix signature enforcement remains enabled.
 
+**The configured upstream learns every store hash requested through the
+daemon's LAN metadata service, including custom builds.** The daemon needs a
+response from that upstream even if a trusted peer has the output. A pool with
+no Internet access needs a reachable, trusted cache inside its network that
+can answer these checks.
+
 Create a Nix binary-cache key on the producer:
 
 ```sh
@@ -110,67 +116,85 @@ through Nix's normal verification.
 The helper is opt-in and its port must differ from the main daemon's port.
 Do not point the configured external upstream back at either local listener
 (including through a hostname alias). The main service wants the helper but
-does not require it: helper failure leaves peer serving active, and Nix retains
-the real external cache as its direct fallback. Fallback can still incur Nix's
-normal retries during a genuine outage. TASK-308.3 records the VM and deployment
-verification; configuration alone is not evidence of a successful fetch.
+does not require it. If the helper fails, existing peer serving can continue,
+but the daemon cannot authorize new LAN metadata requests through that route.
+Nix retains the external cache as its direct fallback for public paths.
 
 ## Trust and disclosure
 
-The LAN key replaces the missing upstream signature; it does not waive a
-signature check. Nix signing keys authorize arbitrary store paths, not a name
-prefix or a particular derivation. Trust a producer only if it may attest those
-outputs. The signer and its local store are trusted for custom-build metadata;
-untrusted transport peers remain subject to content verification. Public-cache
-behavior and trust are unchanged when this feature is disabled.
+With LAN trust enabled, the daemon checks the configured upstream (default
+`https://cache.nixos.org`) for every requested `/<store-hash>.narinfo`,
+including daemon disk-cache hits. The check has a 20-second deadline or the
+caller's remaining budget, whichever is shorter. A fast peer, a certified
+holdings entry and a previous miss all leave that check in place.
 
-LAN confinement is a network boundary, not authenticated pool membership.
-Any reachable LAN peer that knows a store hash can ask whether the producer
-holds it. A lan-share node also pushes its LAN-connected peers
-the fingerprints of the paths it can serve ([lan-holdings.md](lan-holdings.md)), with a
-bit that marks each as custom or public: any peer on
-the LAN-confined pool learns that list, so the pool is trusted with the
-inventory of servable paths. Nothing is listed outside LAN confinement. mDNS
-announces node presence, and custom provider records stay in the existing
-LAN-only scope. Private authenticated pools remain a separate feature.
+| Upstream result | What the consumer can use |
+| --- | --- |
+| 200 with a valid upstream signature and matching store hash | The upstream's signed metadata. A peer can serve the matching NAR. Rewriting the transport fields preserves the upstream signature. |
+| Complete 404 from the configured upstream | A matching narinfo signed by any configured LAN key. Without a trusted answer the custom path is unavailable. |
+| Timeout, connection failure, truncated or delegated response, other status, invalid signature or mismatched path | The daemon declines the lookup. A LAN signature cannot override the failure. |
+
+Trust the endpoint to report absence honestly. A 404 authorizes the LAN
+signers to attest that path. Use HTTPS for the external cache and protect any
+local relay. The daemon requires HTTPS and the built-in key when connecting
+directly to cache.nixos.org.
+
+For an isolated fixture with its own signed cache, set `--upstream` to that
+cache and supply its public key with `--lan-upstream-public-key`. This
+repeatable flag replaces the default upstream key set for the alternate
+origin. Configure Nix to trust that cache too. Both the names and key material
+of custom builders (`--lan-trusted-public-key`) must be distinct from the
+upstream authorities. Nix trusts configured signing keys across store paths,
+so choose builders as carefully as binary cache operators.
+
+A producer signs unsigned local builds. When relaying a signed path it keeps
+the existing `Sig:` lines and does not sign it again. Consumers must already
+trust the original signer. Peer identity, connection security and holdings
+certificates cannot substitute for a Nix signature.
+
+Nix maintains its own narinfo cache. When Nix reuses a cached URL it may
+request only the NAR, so the daemon receives no metadata request to check.
+Custom NAR URLs remain LAN-only even after the producer disconnects or the
+daemon restarts. This protects the payload request, while the metadata check
+discloses the store hash to the upstream.
+
+LAN confinement restricts network reachability. It does not authenticate
+pool membership. Any reachable LAN peer that knows a store hash can ask
+whether the producer holds it. The [holdings exchange](lan-holdings.md)
+also discloses store fingerprints and custom-path hints to connected LAN
+peers. Only join a pool you trust with this inventory. mDNS announces node
+presence, and custom provider records stay in the LAN scope.
 
 ## Data flow and bounds
 
-1. The consumer asks the known LAN peers whose pushed holdings contain the
-   store hash (a peer that never pushed holdings is asked as before) for exactly
-   one store hash using `/nix-p2p/lan-share.v1/narinfo/1`. Each request uses an
-   exact LAN-authorized connection. Candidate selection rotates between requests.
-   When the upstream has no answer either, the peers the holdings ruled out are
-   asked once (holdings lag a store change by one rescan and one push). A custom
-   path is never asked of the upstream first. With `--lan-min-peer-bandwidth <B/s>`
-   (NixOS `libp2p.lanMinPeerBandwidth`, default off) a custom path whose holders are
-   all measured below that bandwidth is answered 404 (Nix then builds it or tries
-   its next substituter)
-   ([lan-holdings.md](lan-holdings.md#peer-or-upstream-per-nar-task-341)).
-2. The producer answers from its store index: every path that appears in the
-   store while the daemon runs is signed (standard Nix fingerprint, including
-   References), verified and published in the background, so a held path is
-   answered from the pre-signed map without a first slow lookup. A path present
-   before startup is resolved from the index and admitted on demand. A build that
-   completed after daemon startup is eligible without a fetch or restart.
-3. Admission registers and verifies the NAR using the existing availability
-   index and publishes its existing LAN provider record; metadata is returned
-   only after successful publication.
-4. The consumer verifies the configured LAN signature and requested store hash,
-   normalizes unsigned transport fields, and uses the existing provider
-   discovery and `/nar/4` payload path. Nix independently verifies the signature,
-   size, references and NAR hash when realizing the output.
+1. The consumer checks upstream metadata under the policy above. A public
+   path can still use a peer for the NAR when the transfer estimate favors it.
+2. After an upstream 404, the consumer can use a trusted LAN answer. Holdings
+   help select peers for exact store-hash requests over
+   `/nix-p2p/lan-share.v1/narinfo/1`. With `--lan-min-peer-bandwidth <B/s>`
+   (NixOS `libp2p.lanMinPeerBandwidth`, default off), a custom path whose
+   holders are all measured below the threshold is declined. Nix can then
+   build it or try the next substituter.
+3. The producer uses its store index and prepared metadata, preserving the
+   original signatures or signing an unsigned build. Admission verifies the
+   NAR, registers it in the availability index and publishes its provider
+   record. This also covers builds completed after startup.
+4. The consumer verifies the requested store hash and signature, normalizes
+   unsigned transport fields and fetches peer bytes via `/nar/4`. Nix
+   independently verifies the signature, size, references and NAR hash.
 
-Metadata responses are capped at 64 KiB; queries have a 20-second deadline,
-eight-peer fanout, and four concurrent accepted streams. Local verification
+LAN metadata responses are capped at 64 KiB. After the upstream 404, the
+LAN query has at most 20 seconds, capped by the remaining caller budget,
+with eight-peer fanout, up to 25 active requests per peer and 32 overall.
+Local verification
 has two work slots and propagates its deadline to supervised dump processes.
-The existing derive ledger charges peer-requested metadata work and dump bytes;
-background admission of new store paths is this node's own work and is bounded
+The derive ledger charges peer-requested metadata work and dump bytes.
+Background admission of new store paths is this node's own work and is bounded
 by the two work slots and the path budget. The store index lists the store
 directory only when its mtime changes, at most once per 20x the last listing's
 duration (a 130k-entry store lists in ~200 ms).
 
-Custom supply persists registrations and verified digests, not NAR bodies.
+Custom supply persists registrations and verified digests. NAR bodies stay in the store.
 Its path budget is `--libp2p-announce-budget`, capped at 150,000 registrations
 with deterministic LRU eviction once full; the canonical index and verified-path
 alias registry each have a 64 MiB load bound. Paths with identical NAR contents
@@ -185,11 +209,26 @@ public-proof set is in memory: after a daemon restart, an output requested only
 through Nix's warm metadata cache is not re-shared until its public metadata is
 seen again. This does not prevent consuming that output.
 
-Consumer metadata and URL correlation use a disk-cache namespace derived from
-the configured LAN public keys. Changing/removing trust cannot reuse metadata
-from an old LAN trust set. Nix has its own narinfo cache and must also have its
-trusted keys updated. Disabling the daemon's metadata disk cache forfeits warm
+Consumer metadata and URL correlation use a versioned disk-cache namespace
+derived from the upstream URL, upstream authority keys and LAN public keys.
+Changing these settings isolates the previous entries. Update Nix's own
+trusted keys as well. Disabling the daemon's metadata disk cache forfeits warm
 URL correlation across daemon restarts, as with the existing cache behavior.
+
+## Upgrading LAN state
+
+Stop the daemon and back up the state directory before upgrading. Despite
+their filenames, `lan-custom-supply.json` and `lan-custom-supply.aliases.json`
+now use a versioned journal after migration. Each file holds a snapshot and
+subsequent changes. The daemon reads legacy JSON and compacts the journal
+periodically. Keep a single writer per directory. Older binaries cannot read
+the new files. Avoid rolling back publication sequence counters when restoring
+older supply files.
+
+Refresh cached Nix metadata for private paths on upgrade. Newly generated
+private NAR URLs use the `nar/nix-p2p-lan-` prefix so they stay private even
+when the daemon loses its URL mapping. An older unmarked URL can look like
+a public request after the mapping expires.
 
 ## Regression
 
@@ -203,8 +242,10 @@ nix develop -c just e2e-scenario libp2p-lan-custom-build
 It builds a runtime nonce derivation after producer startup, uses separate
 stores and an internal network, disables consumer builds, and verifies actual
 Nix realization and provider payload serving. No custom output or narinfo is
-copied into the consumer or served by a fixture. Its local upstream is empty.
-Additional arms exercise signer trust, tampering, disabling, expiry and restart.
+copied into the consumer or served by a fixture. The test checks the local
+origin's 404 for the exact custom hash and verifies that a 503 cannot authorize
+a peer answer. Additional arms exercise signer trust, private NAR requests,
+tampering, disabling, expiry and restart.
 
 `libp2p-lan-custom-private-bootstrap` repeats the custom-build checks with mDNS
 disabled on every process and a content-free private bootstrap router. It is

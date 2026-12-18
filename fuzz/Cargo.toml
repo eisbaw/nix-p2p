@@ -32,6 +32,8 @@ libp2p = { version = "0.57", default-features = false }
 # so the fuzzed code is the SAME code the daemon ships (see the root Cargo.toml).
 # (`mainline` is only linked by daemon-libp2p, which no target depends on.)
 [patch.crates-io]
+libp2p-kad = { path = "../vendor/libp2p-kad" }
+libp2p-mdns = { path = "../vendor/libp2p-mdns" }
 libp2p-stream = { path = "../vendor/libp2p-stream" }
 
 [profile.release]

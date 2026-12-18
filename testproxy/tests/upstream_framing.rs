@@ -77,6 +77,160 @@ const CHUNKED_NARINFO: &[u8] = b"HTTP/1.1 200 OK\r\n\
      0\r\n\
      \r\n";
 
+fn check_before_origin_eof(path: &'static str, status: u16, cached_body: bool) {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = scratch_cache("nar-length");
+    let proxy = spawn_proxy(listener.local_addr().unwrap(), dir.clone());
+    let addr = proxy.addr;
+    let (tx, rx) = mpsc::channel();
+    let client = std::thread::spawn(move || {
+        let _ = tx.send(get(addr, path));
+    });
+    let timeout = Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + timeout;
+    listener.set_nonblocking(true).unwrap();
+    let mut origin = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("missing origin request: {e}"),
+        }
+    };
+    origin.set_nonblocking(false).unwrap();
+    origin.set_read_timeout(Some(timeout)).unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") {
+        origin.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    write!(
+        origin,
+        "HTTP/1.1 {status} response\r\nContent-Length: 1\r\n\r\nXexcess"
+    )
+    .unwrap();
+    // A one-byte response is complete even if the origin keeps writing.
+    // The test client collects every forwarded byte through downstream EOF.
+    let response = rx.recv_timeout(Duration::from_secs(3));
+    drop(origin);
+    drop(listener);
+    client.join().unwrap();
+    let cached = std::fs::read(dir.join(path.trim_start_matches('/')));
+    let _ = std::fs::remove_dir_all(dir);
+    let response = response
+        .expect("complete body waited for upstream EOF")
+        .unwrap();
+    assert_eq!(response.status, Some(status));
+    assert_eq!(response.body, b"X");
+    if cached_body {
+        assert_eq!(cached.unwrap(), b"X");
+    } else {
+        assert_eq!(cached.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+}
+
+#[test]
+fn security_sec36_nar_finishes_at_declared_length_before_origin_eof() {
+    check_before_origin_eof("/nar/test.nar", 200, true);
+}
+
+#[test]
+fn security_sec36_metadata_finishes_before_origin_eof() {
+    check_before_origin_eof("/test.narinfo", 200, true);
+}
+
+#[test]
+fn security_sec36_error_finishes_before_origin_eof() {
+    check_before_origin_eof("/nar/test.nar", 404, false);
+}
+
+#[test]
+fn security_sec36_passthrough_finishes_before_origin_eof() {
+    check_before_origin_eof("/unknown", 200, false);
+}
+
+#[test]
+fn security_sec36_nar_early_eof_stays_uncached_and_close_delimited_still_streams() {
+    let responses: [(&[u8], bool); 2] = [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nxy", false),
+        (b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nxy", true),
+    ];
+    for (response, complete) in responses {
+        let dir = scratch_cache("nar-eof");
+        let proxy = spawn_proxy(raw_origin(response), dir.clone());
+        let received = get(proxy.addr, "/nar/test.nar").unwrap();
+        let cached = std::fs::read(dir.join("nar/test.nar"));
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(received.status, Some(200));
+        assert_eq!(received.body, b"xy");
+        if complete {
+            assert_eq!(cached.unwrap(), b"xy");
+        } else {
+            assert_eq!(cached.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+}
+
+#[test]
+fn security_sec32_passthrough_preserves_a_complete_upstream_miss() {
+    let origin =
+        raw_origin(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nmiss");
+    let dir = scratch_cache("passthrough-404");
+    let proxy = spawn_proxy(origin, dir.clone());
+    let response = get(proxy.addr, "/unknown").unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(response.status, Some(404));
+    assert_eq!(response.body, b"miss");
+}
+
+#[test]
+fn security_sec32_refuses_short_error_and_passthrough_bodies() {
+    let origin =
+        raw_origin(b"HTTP/1.1 404 Not Found\r\nContent-Length: 8\r\nConnection: close\r\n\r\nmiss");
+    let dir = scratch_cache("short-errors");
+    let proxy = spawn_proxy(origin, dir.clone());
+    let statuses = ["/unknown", "/x.narinfo", "/nar/test.nar"]
+        .map(|path| get(proxy.addr, path).unwrap().status);
+    assert!(!dir.join("nar/test.nar").exists());
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(statuses, [Some(502); 3]);
+}
+
+#[test]
+fn security_sec32_refuses_oversized_close_delimited_bodies() {
+    const OVERSIZE: &[u8] = &[b'x'; 1024 * 1024 + 1];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dir = scratch_cache("oversize-errors");
+    let proxy = spawn_proxy(listener.local_addr().unwrap(), dir.clone());
+    let origin = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                head.push(byte[0]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let _ = stream.write_all(OVERSIZE);
+        }
+    });
+    let statuses = ["/unknown", "/x.narinfo"].map(|path| get(proxy.addr, path).unwrap().status);
+    origin.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(statuses, [Some(502); 2]);
+}
+
 #[test]
 fn a_chunked_upstream_response_is_refused_and_never_cached() {
     // BITE on the old client: it never looked at Transfer-Encoding, so the chunk

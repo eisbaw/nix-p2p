@@ -4943,8 +4943,7 @@ def main() -> int:
     # that overlap far likelier than it was for the short instruments.
     e2e.cleanup_pods()
 
-    scratch = Path(os.environ.get("TMPDIR", "/tmp")) / f"nix-p2p-profile-{os.getpid()}"
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch = e2e.private_scratch("profile")
     state_root = scratch / "state"
     state_root.mkdir(parents=True, exist_ok=True)
     ctx = e2e.Ctx(podman=e2e.podman(), image=image, fixtures=fixtures, scratch=scratch)
