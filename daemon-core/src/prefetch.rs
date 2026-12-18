@@ -155,6 +155,18 @@ impl PrefetchingNarinfoSource {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static OWNED_REFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEEN_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn owned_reference(hash: &str, name: &str) -> (String, String) {
+    #[cfg(test)]
+    OWNED_REFS.set(OWNED_REFS.get() + 1);
+    (hash.to_string(), name.to_string())
+}
+
 /// The `References:` of a narinfo as `(store hash, full store path name)` pairs, minus the
 /// narinfo's own path (a self-reference). Malformed entries are skipped.
 pub fn references(narinfo: &[u8]) -> Vec<(String, String)> {
@@ -176,7 +188,7 @@ pub fn references(narinfo: &[u8]) -> Vec<(String, String)> {
                 && name.len() > 33
                 && name.as_bytes().get(32) == Some(&b'-')
                 && crate::nixbase32::is_valid_store_hash_bytes(hash.as_bytes());
-            (valid && hash != own).then(|| (hash.to_string(), name.to_string()))
+            (valid && hash != own).then(|| owned_reference(hash, name))
         })
         .collect()
 }
@@ -214,6 +226,8 @@ impl State {
         for (hash, name) in references(narinfo) {
             let task = {
                 let mut seen = self.seen.lock().expect("prefetch seen poisoned");
+                #[cfg(test)]
+                SEEN_LOCKS.set(SEEN_LOCKS.get() + 1);
                 if seen.contains(&hash) {
                     continue;
                 }
@@ -858,6 +872,32 @@ mod tests {
         assert!(
             (2..=1 + MAX_PREFETCH_TASKS).contains(&counts[0]) && counts[1] == 1,
             "request counts for a chain and malformed root: {counts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn perf32_duplicate_references_bound_owned_entries_and_seen_locks() {
+        let mut work = Vec::new();
+        for copies in [32, 4096] {
+            let mut refs = vec![B.to_owned(); copies];
+            refs.push(C.to_owned());
+            let inner = HangingRefs::new(A, refs);
+            let source = PrefetchingNarinfoSource::new(inner.clone(), tempfile_dir());
+            // Count synchronous work in the foreground on both a cold and
+            // repeated answer. The background tasks never return metadata.
+            for _ in 0..2 {
+                OWNED_REFS.set(0);
+                SEEN_LOCKS.set(0);
+                assert_eq!(source.fetch(&StoreHash::new(A)).await.unwrap().status, 200);
+                work.push((OWNED_REFS.get(), SEEN_LOCKS.get()));
+            }
+            wait_until(|| !inner.calls(C).is_empty() && !inner.calls(B).is_empty()).await;
+            assert_eq!(inner.calls(B).len(), 1);
+            assert_eq!(inner.calls(C).len(), 1);
+        }
+        assert!(
+            work.iter().all(|&(owned, locks)| owned <= 2 && locks <= 2),
+            "two unique references incurred (owned pairs, seen locks): {work:?}"
         );
     }
 

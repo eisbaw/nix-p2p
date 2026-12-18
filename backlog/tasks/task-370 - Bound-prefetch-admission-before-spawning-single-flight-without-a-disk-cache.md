@@ -1,10 +1,10 @@
 ---
 id: TASK-370
 title: Bound prefetch admission before spawning; single-flight without a disk cache
-status: Done
+status: To Do
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
-updated_date: '2026-12-18T03:46:00Z'
+updated_date: '2026-12-18T09:42:00Z'
 labels:
   - performance
   - hardening
@@ -28,6 +28,8 @@ Found by the 2026-12-14 multi-model review at a48e003 (Kimi 3.1 P1, Astra 6.2 #1
 - [x] #5 If confirmed, fix with a failing regression first. Abort blocked owners in both maps. Verify empty state and fresh coalesced requests.
 - [x] #6 Re-confirm PERF-10 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [x] #7 If confirmed, fix with a failing regression first. Block a delegated 404 with simultaneous callers. Require one origin lookup, accurate status and headers, and a new lookup after completion.
+- [ ] #8 Re-confirm PERF-32 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #9 If confirmed, fix with a failing regression first. Measure duplicate-heavy metadata at two sizes, retain a distinct tail, keep allocations and shared lock work proportional to unique references, and preserve task and privacy limits.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -44,6 +46,8 @@ PERF-10 review at fde1e3c. Coalesce delegated foreground misses. daemon-core/src
 Reconfirmed at HEAD 57bf89a in GitLab pipeline 1340 before remediation. Run just cargo-test. The perf10 regression failed in job 21015.
 
 GitLab pipeline 1354 passed all 114 scheduled jobs on a9f16f1, including cargo-test 22534. Both cancellation paths and the overlapping delegated 404 with fresh retry passed.
+
+PERF-32 review at b598412. Deduplicate borrowed prefetch references before allocation and lock acquisition. Each foreground 200 response collects two strings and locks the shared seen set once per repeated valid reference. The root task cap only applies to unique references after this work.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
