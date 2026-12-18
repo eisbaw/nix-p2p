@@ -1,10 +1,10 @@
 ---
 id: TASK-519
 title: PERF-55 Bound queued outbound stream opens and skip cancelled negotiations
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-18T16:46:00Z'
-updated_date: '2026-12-18T18:03:00Z'
+updated_date: '2026-12-18T19:19:00Z'
 labels:
   - performance
 dependencies: []
@@ -21,7 +21,7 @@ Inbound burst handling in TASK-517 and PERF-54 is separate. Each cloned outbound
 <!-- AC:BEGIN -->
 - [x] #1 Re-confirm on current HEAD before fixing
 - [x] #2 Regression for cancelled entries before live request and bounded admission across sender clones, preserve exact connection and dial-failure behavior
-- [ ] #3 Local WouldBlock must not mark the peer unhealthy or trigger a replacement dial
+- [x] #3 Local WouldBlock must not mark the peer unhealthy or trigger a replacement dial
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -42,4 +42,6 @@ GitLab 30806 red on 26ff50e. Both healthy peer controls passed but unacknowledge
 Reconfirmed at 50e5098. A full Bloom refresh can have a nonzero previous ACK and still be smaller than 64 KiB.
 
 GitLab 31049 at 8f89401. Full Bloom refresh retried on next tick.
+
+GitLab 31084 on 0b639af. Both queue saturation and full refresh controls passed. All 121 jobs of pipeline 1427 passed including paired tournament 31167.
 <!-- SECTION:NOTES:END -->
