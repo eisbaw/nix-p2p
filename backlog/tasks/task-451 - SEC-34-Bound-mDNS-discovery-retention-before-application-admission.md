@@ -4,7 +4,7 @@ title: SEC-34 Bound mDNS discovery retention before application admission
 status: In Progress
 assignee: []
 created_date: '2026-12-17T23:32:00Z'
-updated_date: '2026-12-18T10:10:00Z'
+updated_date: '2026-12-18T10:12:00Z'
 labels:
   - security
   - review-followup
@@ -24,7 +24,7 @@ Static review at 2a51d95. Re-confirm against current HEAD before fixing. The pin
 - [x] #2 If confirmed, fix with a failing regression first. Flood discoveries with rotating identities and ports. Bound retained addresses per peer and in total, expiry, event batches and processing per poll. Exercise refresh and expiry.
 - [x] #3 Re-confirm PERF-40 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #4 If confirmed, fix with a failing regression first. Exercise serialized repeated targets within the receive size limit. Verify bounded expansion, distinct peers and correct expiration.
-- [ ] #5 Re-confirm PERF-44 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #5 Re-confirm PERF-44 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #6 If confirmed, fix with a failing regression first. Count records inspected using a wire-sized distinct-target packet. Preserve successful resolution and TTL ordering.
 <!-- AC:END -->
 
@@ -40,4 +40,6 @@ PERF-40 review at 886d6b8. Deduplicate repeated mDNS PTR targets before parsing 
 Reconfirmed at HEAD 8f07c18 before fixing. MdnsResponse creates a peer per PTR and reparses TXT for each match. The serialized fixture repeats an identical target up to 32 times.
 
 PERF-44 review at 457c0af. Index mDNS additional records for distinct targets. Distinct compressed PTR targets with long shared suffixes trigger a full scan of all additional records each. Duplicate target deduplication alone leaves quadratic work.
+
+Reconfirmed at HEAD fd58a9b before fixing. Distinct PTR targets still scan all additional records each. The new serialized regression counts visits at 1, 8 and 96 targets with 110 additional records.
 <!-- SECTION:NOTES:END -->

@@ -5132,6 +5132,20 @@ mod tests {
     }
 
     #[test]
+    fn perf44_mixed_mdns_targets_keep_ptr_order_and_longest_expiration() {
+        let peers = [
+            (PeerId::random(), discovered_address(9000)),
+            (PeerId::random(), discovered_address(9001)),
+        ];
+        let events = mdns::tokio::Behaviour::mixed_ptr_response(peers.clone());
+        let [a, b] = peers.map(|(id, addr)| addr.with_p2p(id).unwrap());
+        assert_eq!(
+            events,
+            [(a, Duration::from_secs(90)), (b, Duration::from_secs(20))]
+        );
+    }
+
+    #[test]
     fn perf44_distinct_mdns_targets_share_one_scan_of_additionals() {
         // DNS compression lets distinct PTR names share a long common suffix.
         // Each additional is a small TXT record naming the first target.

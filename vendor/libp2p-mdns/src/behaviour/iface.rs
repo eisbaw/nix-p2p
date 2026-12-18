@@ -54,6 +54,26 @@ use crate::{
 const INITIAL_TIMEOUT_INTERVAL: Duration = Duration::from_millis(500);
 
 #[cfg(feature = "test-injection")]
+pub(super) fn mixed_ptr_response(peers: [(PeerId, Multiaddr); 2]) -> Vec<(Multiaddr, Duration)> {
+    use hickory_proto::op::Message;
+
+    let [(first, a), (second, b)] = peers;
+    let response = |peer, addr: &Multiaddr, ttl| {
+        let packets = build_query_response(1, peer, vec![addr], Duration::from_secs(ttl));
+        Message::from_vec(&packets[0]).unwrap()
+    };
+    let mut packet = response(first, &a, 10);
+    let other = response(second, &b, 20);
+    let mut repeated = packet.answers[0].clone();
+    repeated.ttl = 90;
+    packet.answers.extend(other.answers);
+    packet.answers.push(repeated);
+    packet.additionals.extend(other.additionals);
+    packet.additionals.reverse();
+    extract_test_response(packet)
+}
+
+#[cfg(feature = "test-injection")]
 pub(super) fn repeated_ptr_response(
     peer: PeerId,
     addresses: &[Multiaddr],
@@ -72,6 +92,11 @@ pub(super) fn repeated_ptr_response(
         answer.ttl = ttl;
         packet.answers.push(answer);
     }
+    extract_test_response(packet)
+}
+
+#[cfg(feature = "test-injection")]
+fn extract_test_response(packet: hickory_proto::op::Message) -> Vec<(Multiaddr, Duration)> {
     let wire = packet.to_vec().unwrap();
     assert!(wire.len() <= 4096);
     let from = "192.168.1.2:5353".parse().unwrap();
@@ -83,7 +108,10 @@ pub(super) fn repeated_ptr_response(
     response
         .extract_discovered(now, PeerId::random())
         .map(|(id, addr, expiry)| {
-            assert_eq!(id, peer);
+            assert_eq!(
+                addr.iter().last(),
+                Some(libp2p_core::multiaddr::Protocol::P2p(id))
+            );
             (addr, expiry.duration_since(now))
         })
         .collect()

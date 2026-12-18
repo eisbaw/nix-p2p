@@ -4,7 +4,7 @@ title: Daemon upstream header_timeout does not compose across chain hops
 status: In Progress
 assignee: []
 created_date: 2026-08-08 14:29
-updated_date: '2026-12-18T10:10:00Z'
+updated_date: '2026-12-18T10:12:00Z'
 labels:
   - finding
   - wave-2
@@ -37,7 +37,7 @@ Consider (wave-2 / task-13 fault x depth matrix, task-25 daemon timeouts): make 
 - [ ] #8 If confirmed, fix with a failing regression first. Exercise partial and expired grants, preserve unbudgeted behavior and known-custom privacy.
 - [x] #9 Re-confirm PERF-42 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #10 If confirmed, fix with a failing regression first. Control cache read time, verify reduced or expired grants and preserve hit behavior.
-- [ ] #11 Re-confirm PERF-45 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #11 Re-confirm PERF-45 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #12 If confirmed, fix with a failing regression first. Use controlled stalled correlation and metadata, propagate only the remaining grant, fail closed without losing LAN isolation and preserve unbudgeted entry and body streaming.
 <!-- AC:END -->
 
@@ -102,6 +102,8 @@ Reconfirmed at HEAD 8f07c18 before fixing. PERF-41 narinfo_race ignores its limi
 Reconfirmed at HEAD 8f07c18 before fixing. PERF-42 NarinfoDiskCache forwards the original grant after waiting for spawn_blocking. Test queues a read behind a paused worker for 40ms.
 
 PERF-45 review at 457c0af. Apply the downstream deadline to whole HTTP response preparation. Persisted correlation lookup precedes NAR resolution and forwards an unreduced budget. Uncached metadata buffering and response preparation also run outside the lower-level deadline.
+
+Reconfirmed at HEAD fd58a9b before fixing. server.rs awaits persisted correlation before handing the original grant to NAR resolution. Buffered narinfo preparation is also outside the grant. New duplex HTTP tests include an expired private token.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
