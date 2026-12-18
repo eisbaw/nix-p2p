@@ -160,6 +160,42 @@ impl Clone for VerifiedAlias {
 struct AliasMap {
     next_use: u64,
     paths: HashMap<String, VerifiedAlias>,
+    /// Derived from the durable paths at open. Only update after save
+    /// succeeds, under the same lock as the corresponding paths change.
+    by_nar: HashMap<NarHashKey, Vec<String>>,
+}
+
+impl AliasMap {
+    fn new(next_use: u64, paths: HashMap<String, VerifiedAlias>) -> Self {
+        let mut by_nar = HashMap::new();
+        for (hash, alias) in &paths {
+            by_nar
+                .entry(alias.key)
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(hash.clone());
+        }
+        Self {
+            next_use,
+            paths,
+            by_nar,
+        }
+    }
+
+    fn retain_group(&mut self, key: NarHashKey, keep: impl FnMut(&String) -> bool) {
+        let group = self.by_nar.get_mut(&key).expect("indexed LAN alias");
+        group.retain(keep);
+        if group.is_empty() {
+            self.by_nar.remove(&key);
+        } else if group.len() <= group.capacity() / 4 {
+            group.shrink_to_fit();
+        }
+    }
+
+    fn unlink(&mut self, hash: &str) {
+        if let Some(old) = self.paths.get(hash) {
+            self.retain_group(old.key, |h| h != hash);
+        }
+    }
 }
 
 /// Admitted output paths are the durable source of truth. AvailabilityIndex
@@ -264,7 +300,7 @@ impl LanAliases {
         let registry = Self {
             file,
             limit,
-            state: Mutex::new(AliasMap { next_use, paths }),
+            state: Mutex::new(AliasMap::new(next_use, paths)),
         };
         // Migration records only already-verified bindings. Later boots load the
         // alias set, not merely the index's most recently selected backing.
@@ -341,17 +377,10 @@ impl LanAliases {
     }
 
     fn keys(&self) -> HashSet<NarHashKey> {
-        self.state
-            .lock()
-            .expect("LAN aliases poisoned")
-            .paths
-            .values()
-            .map(|alias| {
-                #[cfg(test)]
-                ALIAS_VISITS.with(|n| n.set(n.get() + 1));
-                alias.key
-            })
-            .collect()
+        let state = self.state.lock().expect("LAN aliases poisoned");
+        #[cfg(test)]
+        ALIAS_VISITS.with(|n| n.set(n.get() + state.by_nar.len()));
+        state.by_nar.keys().copied().collect()
     }
 
     fn paths_snapshot(&self) -> Vec<PathBuf> {
@@ -410,8 +439,8 @@ impl LanAliases {
             let mut orphaned_victim: Option<VerifiedAlias> = None;
             let evicted_info = if let Some((victim_hash, victim_alias)) = victim {
                 next.remove(&victim_hash);
-                let orphaned = victim_alias.key != key
-                    && !next.values().any(|alias| alias.key == victim_alias.key);
+                let orphaned =
+                    victim_alias.key != key && state.by_nar[&victim_alias.key].len() == 1;
                 if orphaned {
                     index
                         .unregister(&victim_alias.key)
@@ -422,7 +451,7 @@ impl LanAliases {
             } else {
                 None
             };
-            let key_was_present = state.paths.values().any(|alias| alias.key == key);
+            let key_was_present = state.by_nar.contains_key(&key);
             if let Err(error) = index.register_verified(key, path.clone(), derived) {
                 if let Some(victim_alias) = orphaned_victim {
                     let _ = index.register_verified(
@@ -435,7 +464,7 @@ impl LanAliases {
             }
             let seq = state.next_use;
             next.insert(
-                hash,
+                hash.clone(),
                 VerifiedAlias {
                     key,
                     path,
@@ -456,6 +485,16 @@ impl LanAliases {
                 }
                 return Err(error);
             }
+            if let Some((victim, _)) = &evicted_info {
+                state.unlink(victim);
+            }
+            // A rebuild can replace an existing store hash with another NAR.
+            state.unlink(&hash);
+            state
+                .by_nar
+                .entry(key)
+                .or_insert_with(|| Vec::with_capacity(1))
+                .push(hash);
             state.paths = next;
             state.next_use = seq + 1;
             evicted_info
@@ -472,21 +511,28 @@ impl LanAliases {
         peer: &NodeId,
         cancellation: &dyn daemon_core::availability::CancellationCheck,
     ) -> Result<Option<Vec<crate::StoreProvision>>, String> {
-        let mut live: Vec<_> = self
-            .state
-            .lock()
-            .expect("LAN aliases poisoned")
-            .paths
-            .values()
-            .filter(|alias| {
-                #[cfg(test)]
-                ALIAS_VISITS.with(|n| n.set(n.get() + 1));
-                alias.key == key && alias.path.exists()
-            })
-            .cloned()
-            .collect();
-        live.sort_by(|a, b| a.path.as_path().cmp(b.path.as_path()));
-        let Some(first) = live.first() else {
+        // Snapshot only this NAR's aliases. Filesystem probes for a normal
+        // refresh must not stall unrelated admissions or touches.
+        let mut live: Vec<_> = {
+            let state = self.state.lock().expect("LAN aliases poisoned");
+            state
+                .by_nar
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .map(|hash| {
+                    #[cfg(test)]
+                    ALIAS_VISITS.with(|n| n.set(n.get() + 1));
+                    state.paths[hash].clone()
+                })
+                .collect()
+        };
+        let original_len = live.len();
+        live.retain(|alias| alias.path.exists());
+        let Some(first) = live
+            .iter()
+            .min_by(|a, b| a.path.as_path().cmp(b.path.as_path()))
+        else {
             index.unregister(&key).map_err(|e| e.to_string())?;
             // Retain the aliases until the caller successfully withdraws, allowing retry.
             return Ok(None);
@@ -516,15 +562,30 @@ impl LanAliases {
                 .map_err(|e| e.to_string())?;
         }
         let provisions = verify_store_provisions_cancellable(index, &[key], cancellation)?;
+        if live.len() == original_len {
+            return Ok(Some(provisions));
+        }
+        // GC was observed. Recheck against the current registry before
+        // pruning so concurrent replacements survive.
         let mut state = self.state.lock().expect("LAN aliases poisoned");
-        let mut next = state.paths.clone();
-        next.retain(|_, alias| {
-            #[cfg(test)]
-            ALIAS_VISITS.with(|n| n.set(n.get() + 1));
-            alias.key != key || alias.path.exists()
-        });
-        if next.len() != state.paths.len() {
+        let gone: Vec<_> = state
+            .by_nar
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .filter(|hash| {
+                #[cfg(test)]
+                ALIAS_VISITS.with(|n| n.set(n.get() + 1));
+                !state.paths[*hash].path.exists()
+            })
+            .collect();
+        if !gone.is_empty() {
+            let mut next = state.paths.clone();
+            for hash in gone {
+                next.remove(hash);
+            }
             self.save(&next)?;
+            state.retain_group(key, |hash| next.contains_key(hash));
             state.paths = next;
         }
         Ok(Some(provisions))
@@ -532,9 +593,15 @@ impl LanAliases {
 
     fn remove_key(&self, key: NarHashKey) -> Result<(), String> {
         let mut state = self.state.lock().expect("LAN aliases poisoned");
+        let Some(group) = state.by_nar.get(&key) else {
+            return Ok(());
+        };
         let mut next = state.paths.clone();
-        next.retain(|_, alias| alias.key != key);
+        for hash in group {
+            next.remove(hash);
+        }
         self.save(&next)?;
+        state.by_nar.remove(&key);
         state.paths = next;
         Ok(())
     }
@@ -3754,6 +3821,45 @@ mod tests {
             visits <= 4 * COUNT && copies <= 2 * COUNT,
             "refreshing {COUNT} warm NARs took {visits} alias visits and {copies} alias copies"
         );
+    }
+
+    #[test]
+    fn alias_refresh_index_changes_only_on_committed_replacement() {
+        let fixture = AliasFixture::new();
+        let (index, mut aliases) = fixture.open(2);
+        let old = NarHashKey::from_raw_nar(&fixture.bytes);
+        aliases
+            .admit(
+                &index,
+                old,
+                fixture.first.clone(),
+                fixture.bytes.len() as u64,
+                &NeverCancelled,
+            )
+            .unwrap();
+        let bytes = b"rebuilt output";
+        std::fs::write(fixture.first.as_path(), bytes).unwrap();
+        let new = NarHashKey::from_raw_nar(bytes);
+        // A regular file as the parent directory forces persistence to fail.
+        let file = std::mem::replace(
+            &mut aliases.file,
+            fixture.first.as_path().join("aliases.json"),
+        );
+        let replace = |aliases: &LanAliases| {
+            aliases.admit(
+                &index,
+                new,
+                fixture.first.clone(),
+                bytes.len() as u64,
+                &NeverCancelled,
+            )
+        };
+        assert!(replace(&aliases).is_err());
+        assert_eq!(aliases.keys(), HashSet::from([old]));
+        aliases.file = file;
+        replace(&aliases).unwrap();
+        assert_eq!(aliases.keys(), HashSet::from([new]));
+        assert_eq!(fixture.open(2).1.keys(), aliases.keys());
     }
 
     #[test]
