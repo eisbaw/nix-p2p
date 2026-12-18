@@ -8,7 +8,7 @@ use std::{
 
 use futures::{
     channel::{mpsc, oneshot},
-    SinkExt as _, StreamExt as _,
+    StreamExt as _,
 };
 use libp2p_identity::PeerId;
 use libp2p_swarm::{ConnectionId, Stream, StreamProtocol};
@@ -35,12 +35,8 @@ impl Control {
     ///
     /// ## Backpressure
     ///
-    /// [`Control`]s support backpressure similarly to bounded channels:
-    /// Each [`Control`] has a guaranteed slot for internal messages.
-    /// A single control will always open one stream at a
-    /// time which is enforced by requiring `&mut self`.
-    ///
-    /// This backpressure mechanism breaks if you clone [`Control`]s excessively.
+    /// All controls share up to 64 queued opens per connection or pending
+    /// dial. A full queue returns [`io::ErrorKind::WouldBlock`] immediately.
     pub async fn open_stream(
         &mut self,
         peer: PeerId,
@@ -48,8 +44,7 @@ impl Control {
     ) -> Result<Stream, OpenStreamError> {
         tracing::debug!(%peer, "Requesting new stream");
 
-        let mut new_stream_sender = Shared::lock(&self.shared).sender(peer);
-        Self::request_stream(&mut new_stream_sender, protocol).await
+        self.request_stream(peer, None, protocol).await
     }
 
     /// Open a stream on one exact, already-established connection.
@@ -66,21 +61,26 @@ impl Control {
     ) -> Result<Stream, OpenStreamError> {
         tracing::debug!(%peer, %connection, "Requesting new stream on exact connection");
 
-        let mut new_stream_sender =
-            Shared::lock(&self.shared).sender_on_connection(peer, connection)?;
-        Self::request_stream(&mut new_stream_sender, protocol).await
+        self.request_stream(peer, Some(connection), protocol).await
     }
 
     async fn request_stream(
-        new_stream_sender: &mut mpsc::Sender<NewStream>,
+        &self,
+        peer: PeerId,
+        connection: Option<ConnectionId>,
         protocol: StreamProtocol,
     ) -> Result<Stream, OpenStreamError> {
         let (sender, receiver) = oneshot::channel();
-
-        new_stream_sender
-            .send(NewStream { protocol, sender })
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionReset, e))?;
+        {
+            let mut shared = Shared::lock(&self.shared);
+            let queue = match connection {
+                Some(id) => shared.sender_on_connection(peer, id)?,
+                None => shared.sender(peer)?,
+            };
+            queue
+                .try_send(NewStream { protocol, sender })
+                .map_err(crate::shared::send_error)?;
+        }
 
         let stream = receiver
             .await
@@ -96,7 +96,20 @@ impl Control {
         &mut self,
         protocol: StreamProtocol,
     ) -> Result<IncomingStreams, AlreadyRegistered> {
-        Shared::lock(&self.shared).accept(protocol)
+        self.accept_with_backlog(protocol, 0)
+    }
+
+    /// Accept a bounded burst of negotiated streams before the next listener poll.
+    ///
+    /// The single sender already has one slot. At most 24 extra slots are
+    /// permitted per protocol, even for a larger request. On overflow the
+    /// handler drops the new stream without blocking the swarm.
+    pub fn accept_with_backlog(
+        &mut self,
+        protocol: StreamProtocol,
+        extra_slots: usize,
+    ) -> Result<IncomingStreams, AlreadyRegistered> {
+        Shared::lock(&self.shared).accept(protocol, extra_slots)
     }
 }
 
@@ -156,6 +169,10 @@ impl IncomingStreams {
 
 impl futures::Stream for IncomingStreams {
     type Item = (PeerId, ConnectionId, Stream);
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        futures::Stream::size_hint(&self.receiver)
+    }
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.receiver.poll_next_unpin(cx)

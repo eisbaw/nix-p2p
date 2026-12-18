@@ -2,16 +2,17 @@
 
 > **LAN custom-build extension (TASK-305, owner request 2026-09-28).** The
 > upstream-only metadata/v2 deferral below is superseded for explicitly enabled
-> LAN custom-build sharing. A producer may sign valid local outputs with an
-> operator-configured Nix key; consumers explicitly configure that authority.
-> This setting defaults off. Missing upstream signatures never mean disabled
-> signature checking: Nix verifies the configured LAN signature and content.
-> Public-cache trust and public-publication eligibility remain unchanged.
-> Metadata lookup is bounded, exact-key, and LAN confined; this extension adds no
-> holdings list or public publication (the LAN-confined holdings list came later,
-> TASK-335: see the privacy invariant). The signer/local store are trusted for
-> custom output attestations. This does not supply authenticated private pool
-> membership. Configuration, wire scope and bounds are in
+> LAN custom-build sharing. A producer may sign unsigned local outputs with
+> an operator-configured Nix key. Relays preserve existing signatures. This
+> setting defaults off. With LAN trust enabled every daemon narinfo request
+> checks the configured upstream, including disk hits. The deadline is 20 s
+> capped by the caller's remaining budget. A successful answer must verify
+> under upstream trust and match the requested hash. Only an upstream 404
+> permits a matching answer from any configured LAN signer. Nix independently
+> verifies signatures and content. Peer lookups and custom NAR requests stay
+> LAN confined. The upstream learns the requested store hash. Public
+> publication eligibility is unchanged. The pool trusts the custom signer
+> and its local store. Pool membership remains unauthenticated. Configuration, wire scope and bounds are in
 > [docs/lan-custom-builds.md](docs/lan-custom-builds.md); acceptance requires the
 > real multi-store `libp2p-lan-custom-build` regression, not a public-cache fixture.
 > **Private routed discovery (TASK-307).** Explicit bootstrap peers may use the
@@ -148,8 +149,9 @@ Standing test topologies (settled, round 4, owner):
   bandwidth offload and bounded latency.
 - **Peers**: other instances of the same daemon; untrusted byte
   sources, DHT publishers, optional gossip participants.
-- **cache.nixos.org**: unchanged; sole metadata/trust authority and
-  HTTP fallback.
+- **cache.nixos.org** is the default upstream metadata authority and
+  HTTP fallback. Explicit LAN trust permits custom signatures after an
+  upstream 404 as described above.
 - **HISTORICAL deployment model (round 1; superseded for Wave 2c): public
   global swarm, documented privacy risk.** Announcing was opt-out (leech mode).
   The provenance is retained, but current installs are upstream-only/private
@@ -173,9 +175,10 @@ Standing test topologies (settled, round 4, owner):
   hint; trust and integrity checks are untouched (docs/lan-holdings.md).
   **Owner decision 2026-12-04 (TASK-341):** the list also marks each path
   public (upstream-signed) or custom, and pool nodes measure each other's
-  bandwidth (1 MB probe per peer per minute). A public path goes to the
-  upstream only when every holder is measured slower for that NAR; a custom
-  path is never asked of the upstream first, so its hash stays in the pool.
+  bandwidth (1 MB probe per peer per minute). These measurements guide the
+  choice of payload source for public NARs. The upstream metadata check
+  takes precedence over the earlier custom-hash privacy rule. Holdings
+  cannot suppress it, even when every peer reports a custom path.
 
 ## What good looks like
 
