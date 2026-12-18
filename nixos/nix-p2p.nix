@@ -77,12 +77,26 @@ let
     builtins.match "https?://cache[.]nixos[.]org([/?#].*)?" cfg.upstream != null;
   upstreamRelayUrl = "http://127.0.0.1:${toString cfg.upstreamRelay.port}";
   daemonUpstream = if cfg.upstreamRelay.enable then upstreamRelayUrl else cfg.upstream;
+  # NixOS leaves changed .socket units running across a live switch. Give a
+  # new bind address its own socket and matching proxy so that removal stops
+  # the old pair even when the proxy has never been activated.
+  primaryUnit = "nix-p2p-http-${toString cfg.port}";
+  relayUnit = "nix-p2p-relay-http-${toString cfg.upstreamRelay.port}";
+  primarySocket = "${primaryUnit}.socket";
+  relaySocket = "${relayUnit}.socket";
   # Reserve both addresses independently of the workers. Activating a proxy
   # must never start a stopped worker. A missing backend closes the request.
   httpSocket = port: {
     wantedBy = [ "sockets.target" ];
+    # Reserve the listener even if the kernel lacks the additional guard.
+    # No ordinary user should be able to bind it during boot.
+    wants = [ "nix-p2p-loopback-guard.service" ];
+    after = [ "nix-p2p-loopback-guard.service" ];
     listenStreams = [ "127.0.0.1:${toString port}" ];
     socketConfig.NoDelay = true;
+    # IP_TRANSPARENT requires network privileges. The bind address remains
+    # exactly 127.0.0.1. The input rule below checks this flag on the listener.
+    socketConfig.Transparent = true;
   };
   backendPath = name: "/run/${name}/http.sock";
   httpProxy = name: {
@@ -98,9 +112,61 @@ let
       RestrictAddressFamilies = [ "AF_UNIX" ];
     };
   };
+  listenerPorts = [ cfg.port ] ++ lib.optional cfg.upstreamRelay.enable cfg.upstreamRelay.port;
+  # Long-running clients can retain any URL published this boot. Keep a
+  # root-owned union in /run, shared across generations and cleared by reboot.
+  guardDir = "/run/nix-p2p-loopback";
+  # A wildcard with no matches is valid on machines that have never enabled
+  # the module and in the NixOS ruleset build check. Staging files never match.
+  # NixOS applies the saved deletion script on stop and before the next
+  # generation's script on reload. Pair each full flush with the guard in
+  # that same transaction, including when switching to a non-flushing host
+  # configuration. With per-table deletion the guard is independently owned.
+  retainedFirewall = {
+    networking.nftables.extraDeletions = lib.mkIf
+      (config.networking.nftables.enable && config.networking.nftables.flushRuleset)
+      (lib.mkAfter ''
+        table ip nix_p2p_loopback {
+          include "${guardDir}/*.nft"
+        }
+      '');
+  };
+  guardFile = pkgs.writeText "nix-p2p-loopback.nft" ''
+    table ip nix_p2p_loopback
+    delete table ip nix_p2p_loopback
+    table ip nix_p2p_loopback {
+      include "${guardDir}/rules.nft"
+    }
+  '';
+  installGuard = toString (pkgs.writeShellScript "nix-p2p-install-guard" ''
+    set -euo pipefail
+    export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.util-linux pkgs.nftables ]}
+    umask 077
+    install -d -m 0700 ${guardDir}
+    cd ${guardDir}
+    exec 9>lock
+    flock 9
+    {
+      if [ -e ports ]; then cat ports; fi
+      printf '%s\n' ${lib.concatMapStringsSep " " toString listenerPorts}
+    } | sort -nu > ports.new
+    mv ports.new ports
+    ports=$(paste -sd, ports)
+    cat > rules.new <<EOF
+    chain verify_listener {
+      socket transparent 1 socket wildcard 0 return
+      reject with tcp reset
+    }
+    chain check_loopback {
+      type filter hook input priority -10; policy accept;
+      iifname "lo" ip daddr 127.0.0.1 tcp dport { $ports } tcp flags & (syn | ack) == syn jump verify_listener
+    }
+    EOF
+    mv rules.new rules.nft
+    nft -f ${guardFile}
+  '');
   # Reject an obvious local loop before either service starts. Hostname aliases
   # still require the operator to point upstream at the actual external cache.
-  listenerPorts = [ cfg.port ] ++ lib.optional cfg.upstreamRelay.enable cfg.upstreamRelay.port;
   upstreamLoops = lib.any (port:
     let
       # parse_authority accepts bare local authorities. Linux also routes
@@ -141,9 +207,16 @@ in
       type = lib.types.port;
       default = 8082;
       description = ''
-        Loopback TCP port reserved by nix-p2p-http.socket. Leave the socket
-        active when stopping the daemon. The daemon is
-        a local substituter, not a network service.
+        Loopback TCP port reserved by a port-specific socket unit
+        (nix-p2p-http-8082.socket by default). Leave the socket
+        active when stopping the daemon. A dedicated nftables input rule
+        protects configured loopback ports from unprivileged listeners.
+        Live activation requires nftables socket matching. All daemon and
+        relay ports used this boot stay protected after port changes and
+        disable, so clients holding old URLs cannot reach other listeners.
+        Reboot before reusing a retired port or removing the module import.
+        Keeping the import lets NixOS nftables reload the guard even when
+        disabled. An external firewall flush can remove this protection.
       '';
     };
 
@@ -166,7 +239,8 @@ in
         type = lib.types.port;
         default = 8083;
         description = ''
-          Loopback port reserved by nix-p2p-relay-http.socket. Keep this socket
+          Loopback port reserved by a port-specific socket unit
+          (nix-p2p-relay-http-8083.socket by default). Keep this socket
           active when stopping the relay. Must differ from port.
           This process follows normal host routing, has its own DynamicUser,
           no peer transport, no signing credentials and no persistent cache.
@@ -514,12 +588,17 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkMerge [ retainedFirewall (lib.mkIf cfg.enable {
     # TASK-120 AC#2: invalid or privacy-contradictory profile combinations FAIL at EVALUATION,
     # precisely - never a silent downgrade into a weaker-than-asked mode. These mirror the daemon
     # binary's fail-fast checks (`daemon_core::SharingProfile::derive`), catching the misconfig at
     # `nixos-rebuild` time instead of a systemd restart-loop.
     assertions = [
+      {
+        assertion = lcfg.customBuilds.trustedPublicKeys == [ ] ||
+          builtins.match "http://cache[.]nixos[.]org[.]?([:/?#].*)?" (lib.toLower cfg.upstream) == null;
+        message = "LAN metadata authorization requires HTTPS for cache.nixos.org, including through the relay.";
+      }
       {
         assertion = !cfg.upstreamRelay.enable || cfg.upstreamRelay.port != cfg.port;
         message = "services.nix-p2p.upstreamRelay.port must differ from services.nix-p2p.port.";
@@ -613,16 +692,39 @@ in
 
     users.groups.nix-p2p-daemon-ipc = { };
     users.groups.nix-p2p-upstream-ipc = lib.mkIf cfg.upstreamRelay.enable { };
-    systemd.sockets.nix-p2p-http = httpSocket cfg.port;
-    systemd.services.nix-p2p-http = httpProxy "nix-p2p-daemon";
-    systemd.sockets.nix-p2p-relay-http = lib.mkIf cfg.upstreamRelay.enable (httpSocket cfg.upstreamRelay.port);
-    systemd.services.nix-p2p-relay-http = lib.mkIf cfg.upstreamRelay.enable (httpProxy "nix-p2p-upstream");
+    # On a live switch protect the new URLs before /etc/nix/nix.conf exposes
+    # them, even if a process already owns a port and the socket unit fails.
+    system.activationScripts.nixP2pGuard = lib.stringAfter [ "specialfs" ] ''
+      if [ -e /run/current-system ]; then
+        ${installGuard} || exit 1
+      fi
+    '';
+    system.activationScripts.etc.deps = [ "nixP2pGuard" ];
+    systemd.services.nix-p2p-loopback-guard = {
+      description = "Protect Nix cache URLs from unprivileged listeners";
+      wantedBy = [ "sysinit.target" ];
+      before = [ "sysinit.target" "shutdown.target" ];
+      after = [ "systemd-modules-load.service" "local-fs.target" ];
+      conflicts = [ "shutdown.target" ];
+      unitConfig.DefaultDependencies = false;
+      reloadIfChanged = true;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = installGuard;
+        ExecReload = installGuard;
+      };
+    };
+    systemd.sockets.${primaryUnit} = httpSocket cfg.port;
+    systemd.services.${primaryUnit} = httpProxy "nix-p2p-daemon";
+    systemd.sockets.${relayUnit} = lib.mkIf cfg.upstreamRelay.enable (httpSocket cfg.upstreamRelay.port);
+    systemd.services.${relayUnit} = lib.mkIf cfg.upstreamRelay.enable (httpProxy "nix-p2p-upstream");
 
     systemd.services.nix-p2p-daemon = {
       description = "nix-p2p decentralized binary cache daemon";
       wantedBy = [ "multi-user.target" ];
-      requires = [ "nix-p2p-http.socket" ] ++ lib.optional cfg.upstreamRelay.enable "nix-p2p-relay-http.socket";
-      after = [ "network.target" "nix-p2p-http.socket" ] ++ lib.optionals cfg.upstreamRelay.enable [ "nix-p2p-relay-http.socket" "nix-p2p-upstream.service" ];
+      requires = [ primarySocket ] ++ lib.optional cfg.upstreamRelay.enable relaySocket;
+      after = [ "network.target" primarySocket ] ++ lib.optionals cfg.upstreamRelay.enable [ relaySocket "nix-p2p-upstream.service" ];
       environment.NIX_CACHE_HTTP_SOCKET = backendPath "nix-p2p-daemon";
       wants = lib.optional cfg.upstreamRelay.enable "nix-p2p-upstream.service";
       # A libp2p PROVIDER serving real store paths (`--libp2p-provide-store`)
@@ -788,8 +890,8 @@ in
     # Wants+After, deliberately not Requires: its outage must not stop peers.
     systemd.services.nix-p2p-upstream = lib.mkIf cfg.upstreamRelay.enable {
       description = "nix-p2p upstream HTTP forwarding";
-      requires = [ "nix-p2p-relay-http.socket" ];
-      after = [ "network.target" "nix-p2p-relay-http.socket" ];
+      requires = [ relaySocket ];
+      after = [ "network.target" relaySocket ];
       environment.NIX_CACHE_HTTP_SOCKET = backendPath "nix-p2p-upstream";
       serviceConfig = {
         Group = "nix-p2p-upstream-ipc";
@@ -831,5 +933,5 @@ in
     nix.settings.fallback = lib.mkDefault true;
 
     nix.settings.trusted-public-keys = cfg.trustedPublicKeys ++ lcfg.customBuilds.trustedPublicKeys;
-  };
+  }) ];
 }

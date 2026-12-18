@@ -5,8 +5,8 @@ title: >-
   channel)
 status: To Do
 assignee: []
-created_date: '2026-08-08 20:28'
-updated_date: '2026-08-18 20:36'
+created_date: 2026-08-08 20:28
+updated_date: '2026-12-18T10:05:00Z'
 labels:
   - irreversible
   - measurement
@@ -79,4 +79,6 @@ Deprioritized to Low in the Wave-2c cleanup (2026-08-14): libp2p-PRIMARY trunk p
 2026-08-18 superseding priority ruling: TASK-237 and the field pilot require hedge-aware net egress, so this is pilot-critical after TASK-62, not deferred optional comparator work. Freeze v3 before any hedge/value measurement; v2 remains the explicit no-hedge rule.
 
 Downgraded 2026-08-18 (COMPASS F3): an IRREVERSIBLE freeze for a mechanism (hedging) that is not implemented, whose only consumer TASK-44 is Low/deferred. The TASK-237 edge is dropped. Re-raise when a hedge policy is actually on the near path -- freezing a counting rule before the mechanism exists is how a frozen surface gets burned.
+
+Round 24 review at cc67478. Re-confirm against current HEAD before changing counters. RuntimeMetrics upstream attempts count fallback outcomes, including selected upstream hedges. A peer win or a race timeout can still cancel a started upstream leg without that leg appearing in the counter. Do not infer hedge waste from it. Include a started then cancelled upstream control when implementing the planned request provenance accounting.
 <!-- SECTION:NOTES:END -->

@@ -112,7 +112,7 @@
 //! least as many installs.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -121,6 +121,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use http_body_util::BodyExt;
+use rustix::fs::{AtFlags, CWD, Dir, Mode, OFlags, open, openat, renameat, unlinkat};
 
 use crate::catalog::{CorrelationStore, NarMeta};
 use crate::source::{
@@ -128,9 +129,9 @@ use crate::source::{
     UpstreamResponse,
 };
 
-use crate::nixbase32::is_valid_store_hash_bytes;
 #[cfg(test)]
-use crate::nixbase32::{ALPHABET as NIX_BASE32, STORE_HASH_LEN};
+use crate::nixbase32::ALPHABET as NIX_BASE32;
+use crate::nixbase32::{STORE_HASH_LEN, is_valid_store_hash_bytes};
 
 /// Positive narinfo TTL: 30 days, matching Nix's default `narinfo-cache-positive-ttl`.
 pub const POSITIVE_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -164,9 +165,19 @@ const INDEX_MAGIC: &str = "NIXP2P-NARINFO-INDEX\t4";
 const INDEX_COMPACT_SLACK: usize = 64;
 
 /// Upper bound on ONE sidecar record's bytes: the op, separators, the 32-char
-/// store hash, a Unix-seconds stamp, a 3-char status, and a narinfo URL token
-/// (which embeds a store-path NAME, a few hundred chars at the extreme).
+/// store hash, a Unix-seconds stamp, a 3-char status and both URL tokens.
 const MAX_INDEX_RECORD_BYTES: usize = 512;
+const _: () = assert!(
+    1 + 5
+        + STORE_HASH_LEN
+        + 20
+        + 3
+        + 1
+        + crate::catalog::MAX_TOKEN_BYTES
+        + crate::catalog::MAX_NAR_HASH_BYTES
+        + ".nar".len()
+        <= MAX_INDEX_RECORD_BYTES
+);
 
 /// Upper bound on one entry FILE's bytes: the verbatim narinfo body (bounded at
 /// [`crate::source::MAX_NARINFO_BYTES`] on every network write path) plus the
@@ -600,6 +611,8 @@ struct IndexLog {
 /// `'static` and outlive the poll that dispatched it.
 struct Shared {
     root: PathBuf,
+    /// Pin the verified staging directory through cleanup, writes and renames.
+    staging: std::fs::File,
     clock: std::sync::Arc<dyn Clock>,
     positive_ttl: Duration,
     negative_ttl: Duration,
@@ -614,9 +627,9 @@ struct Shared {
     book: RwLock<Bookkeeping>,
     /// The sidecar log. Lock order: `book` before `index_log`, never the reverse.
     index_log: Mutex<IndexLog>,
-    /// Entries answered to a client and still being written to disk, by store hash: a
-    /// repeat request is served from here, so the write never delays a response.
-    pending: Mutex<std::collections::HashMap<String, std::sync::Arc<Entry>>>,
+    /// One slot per queued or running install. A replacement shares its worker.
+    /// Invalidation clears the answer but retains the slot until the worker exits.
+    pending: Mutex<HashMap<String, Option<std::sync::Arc<Entry>>>>,
     /// Serialize publication (rename through eviction) with invalidation.
     /// Temporary files are written concurrently. Never hold pending over I/O.
     publication: Mutex<()>,
@@ -676,14 +689,42 @@ impl Drop for Miss<'_> {
 pub struct NarinfoDiskCache {
     shared: std::sync::Arc<Shared>,
     inner: std::sync::Arc<dyn NarinfoSource>,
+    read_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl NarinfoDiskCache {
-    /// Write `entry` to disk without making the caller wait: the response to Nix goes out
-    /// at once, and until the write lands a repeat request is served from memory. Under
-    /// a burst of cold narinfos the writes queue on the disk; awaited, that queue sat on
-    /// Nix's critical path (one closure level per wait).
-    /// Wait until every answered entry is on disk (tests and orderly shutdown).
+    // Bound the combined queue of cache hits and persisted correlations.
+    // A cancelled Tokio blocking job can stay queued until a worker is free.
+    const MAX_DISK_READS: usize = 64;
+
+    async fn disk_read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Shared) -> T + Send + 'static,
+    ) -> T {
+        let permit = self
+            .read_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("cache read semaphore never closes");
+        let shared = self.shared.clone();
+        // Dropping the set aborts a queued read. A running read cannot be
+        // interrupted, so keep its permit until the worker drops the closure.
+        // Background installs deliberately outlive requests and bypass this.
+        let mut job = tokio::task::JoinSet::new();
+        job.spawn_blocking(move || {
+            let _permit = permit;
+            read(&shared)
+        });
+        job.join_next()
+            .await
+            .expect("one cache read queued")
+            .expect("cache read task panicked")
+    }
+
+    const MAX_DISK_INSTALLS: usize = 8;
+
+    /// Wait until every admitted install has finished (tests and orderly shutdown).
     pub async fn settled(&self) {
         while !self
             .shared
@@ -696,30 +737,53 @@ impl NarinfoDiskCache {
         }
     }
 
+    /// Never queue unbounded work on the blocking pool. At capacity, a new key
+    /// bypasses persistence (the response still goes to Nix). For an existing
+    /// key always replace the answer so a stale queued 404 cannot win.
     fn install_in_background(&self, store_hash: &StoreHash, entry: Entry) {
-        let key = store_hash.as_str().to_string();
-        let entry = std::sync::Arc::new(entry);
-        self.shared
+        let key = store_hash.as_str();
+        let mut pending = self
+            .shared
             .pending
             .lock()
-            .expect("narinfo pending poisoned")
-            .insert(key.clone(), entry.clone());
+            .expect("narinfo pending poisoned");
+        if let Some(slot) = pending.get_mut(key) {
+            *slot = Some(std::sync::Arc::new(entry));
+            return;
+        }
+        if pending.len() >= Self::MAX_DISK_INSTALLS {
+            return;
+        }
+        let key = key.to_owned();
+        let mut entry = std::sync::Arc::new(entry);
+        pending.insert(key.clone(), Some(entry.clone()));
+        drop(pending);
         let shared = std::sync::Arc::clone(&self.shared);
+        let correlation_only = self.requires_fresh_authority();
         tokio::task::spawn_blocking(move || {
             let started = std::time::Instant::now();
-            shared.install_if_current(&key, &entry, true);
-            let mut pending = shared.pending.lock().expect("narinfo pending poisoned");
-            // A newer answer for the same hash may have replaced this one meanwhile.
-            if pending
-                .get(&key)
-                .is_some_and(|e| std::sync::Arc::ptr_eq(e, &entry))
-            {
-                pending.remove(&key);
+            loop {
+                // Only a freshly authorized reply reaches this worker. In
+                // correlation-only mode timestamps never authorize a hit,
+                // so identical indexed bytes don't need a new TTL or rename.
+                if !correlation_only || !shared.same_correlation(&key, &entry) {
+                    shared.install_if_current(&key, &entry, true);
+                }
+                let mut pending = shared.pending.lock().expect("narinfo pending poisoned");
+                // Pick up only the newest replacement. Decide whether to retire
+                // under the same lock as admission, without holding it over I/O.
+                match pending.get(&key) {
+                    Some(Some(next)) if !std::sync::Arc::ptr_eq(next, &entry) => {
+                        entry = next.clone();
+                    }
+                    _ => {
+                        pending.remove(&key);
+                        break;
+                    }
+                }
             }
-            drop(pending);
             tracing::debug!(
                 target: "request_timing",
-                hash = key.as_str(),
                 install_ms = started.elapsed().as_millis() as u64,
                 "NARINFO-CACHE-INSTALL"
             );
@@ -776,30 +840,30 @@ impl NarinfoDiskCache {
         max_entries: NonZeroUsize,
     ) -> std::io::Result<Self> {
         let root = root.into();
-        // DELIBERATELY plain `create_dir_all` + later plain `File` opens - NO
-        // O_NOFOLLOW parent check like `public_allowlist.rs` uses. This is required,
-        // not an oversight: under the NixOS module's `DynamicUser` + `StateDirectory`,
-        // the default root `/var/lib/nix-p2p` is itself a systemd-managed SYMLINK into
-        // `/var/lib/private/…`, so an O_NOFOLLOW-on-parent check would REFUSE the
-        // module's own default. It is also safe to omit: the narinfo cache is not a
-        // trust input - every entry is re-derivable, well-formedness-checked on read,
-        // and the served NAR is signature/hash-verified downstream by nix - so a
-        // symlink swap costs at most a refetch, never a bad serve (unlike the
-        // allowlist, which gates a public announce and therefore IS hardened).
+        // DynamicUser + StateDirectory uses a systemd-managed symlink in the
+        // configured root. Allow it, but never follow a staging child symlink.
         std::fs::create_dir_all(&root)?;
         let tmp_dir = root.join(".tmp");
-        std::fs::create_dir_all(&tmp_dir)?;
-        // Reap orphaned tmp files a previous crash left BETWEEN write and rename
-        // (task-7 crash hygiene). They are never valid entries - a completed
-        // write is always renamed out of `.tmp` - so removing them is safe and
-        // stops the staging area leaking across restarts.
-        if let Ok(dir) = std::fs::read_dir(&tmp_dir) {
-            for entry in dir.flatten() {
-                let _ = std::fs::remove_file(entry.path());
+        match std::fs::create_dir(&tmp_dir) {
+            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+            _ => {}
+        }
+        let staging = std::fs::File::from(open(
+            &tmp_dir,
+            OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        // Reap crash leftovers relative to the same descriptor we opened.
+        for entry in Dir::read_from(&staging)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !matches!(name.to_bytes(), b"." | b"..") {
+                let _ = unlinkat(&staging, name, AtFlags::empty());
             }
         }
         let shared = std::sync::Arc::new(Shared {
             root,
+            staging,
             clock,
             positive_ttl: POSITIVE_TTL,
             negative_ttl: NEGATIVE_TTL,
@@ -815,11 +879,46 @@ impl NarinfoDiskCache {
             index_bytes_written: AtomicU64::new(0),
         });
         shared.load_index();
-        Ok(NarinfoDiskCache { shared, inner })
+        Ok(NarinfoDiskCache {
+            shared,
+            inner,
+            read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(Self::MAX_DISK_READS)),
+        })
     }
 }
 
 impl Shared {
+    /// Exclusively create a fresh staging file, leaving any colliding leaf
+    /// untouched. The sidecar keeps its append handle after publication.
+    fn stage(&self, stem: &str, bytes: &[u8]) -> std::io::Result<(String, std::fs::File)> {
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{stem}.{}.{seq}.tmp", std::process::id());
+        let mut file = std::fs::File::from(openat(
+            &self.staging,
+            name.as_str(),
+            OFlags::WRONLY
+                | OFlags::APPEND
+                | OFlags::CREATE
+                | OFlags::EXCL
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        if let Err(err) = file.write_all(bytes) {
+            let _ = unlinkat(&self.staging, name.as_str(), AtFlags::empty());
+            return Err(err);
+        }
+        Ok((name, file))
+    }
+
+    fn publish(&self, name: &str, destination: &Path) -> std::io::Result<()> {
+        if let Err(err) = renameat(&self.staging, name, CWD, destination) {
+            let _ = unlinkat(&self.staging, name, AtFlags::empty());
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
     /// Path of the sidecar index file.
     fn index_path(&self) -> PathBuf {
         self.root.join(INDEX_FILE)
@@ -858,16 +957,19 @@ impl Shared {
         replay_index(&raw)
     }
 
-    /// The sidecar's byte bound: one record per live entry plus the compaction
+    /// The sidecar's byte bound: two records per live entry plus the compaction
     /// slack, each at most [`MAX_INDEX_RECORD_BYTES`], plus the magic line. The
     /// bound is derived from the RECORD format, not the narinfo bound: a sidecar
     /// holds one short record per entry, not a narinfo, so the narinfo bound
     /// would falsely "corrupt" a legitimately large index and force a rescan on
     /// every start.
     fn index_byte_bound(&self) -> usize {
-        (self.max_entries.get() + INDEX_COMPACT_SLACK) * MAX_INDEX_RECORD_BYTES
-            + INDEX_MAGIC.len()
-            + 1
+        self.max_entries
+            .get()
+            .saturating_mul(2)
+            .saturating_add(INDEX_COMPACT_SLACK)
+            .saturating_mul(MAX_INDEX_RECORD_BYTES)
+            .saturating_add(INDEX_MAGIC.len() + 1)
     }
 
     /// Serialise the current bookkeeping as a compact log: the magic line, then one
@@ -901,20 +1003,10 @@ impl Shared {
         // Still holding `index_log`: a mutation after this snapshot appends to the
         // new file, never to the one being replaced.
         drop(book);
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .root
-            .join(".tmp")
-            .join(format!("index.{}.{}.tmp", std::process::id(), seq));
-        let written = std::fs::OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .open(&tmp)
-            .and_then(|mut file| {
-                file.write_all(&bytes)?;
-                std::fs::rename(&tmp, self.index_path())?;
-                Ok(file)
-            });
+        let written = self.stage("index", &bytes).and_then(|(name, file)| {
+            self.publish(&name, &self.index_path())?;
+            Ok(file)
+        });
         match written {
             Ok(file) => {
                 *log = IndexLog {
@@ -926,7 +1018,6 @@ impl Shared {
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             }
             Err(err) => {
-                let _ = std::fs::remove_file(&tmp);
                 self.drop_index(&mut log, &err);
             }
         }
@@ -954,12 +1045,12 @@ impl Shared {
     /// accelerator.
     fn drop_index(&self, log: &mut IndexLog, err: &std::io::Error) {
         let path = self.index_path();
-        eprintln!("narinfo-cache: write sidecar {path:?}: {err}; it is rebuilt at next start");
+        eprintln!("narinfo-cache: write sidecar: {err}; it is rebuilt at next start");
         log.file = None;
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => eprintln!("narinfo-cache: remove sidecar {path:?}: {err}"),
+            Err(err) => eprintln!("narinfo-cache: remove sidecar: {err}"),
         }
     }
 
@@ -983,7 +1074,7 @@ impl Shared {
                 // hostile, so discard it like any corrupt entry (the next fetch
                 // repopulates cleanly) - never read it whole.
                 eprintln!(
-                    "narinfo-cache: discarding oversized entry {path:?} (> {} B); will refetch",
+                    "narinfo-cache: discarding oversized entry (> {} B); will refetch",
                     MAX_ENTRY_FILE_BYTES
                 );
                 let _ = std::fs::remove_file(&path);
@@ -996,7 +1087,7 @@ impl Shared {
                 // surface it (fail-verbose; this is a path task-7's crash suite
                 // exercises).
                 if err.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("narinfo-cache: read {path:?}: {err}");
+                    eprintln!("narinfo-cache: read entry: {err}; will refetch");
                 }
                 return None;
             }
@@ -1005,7 +1096,7 @@ impl Shared {
             // Corrupt entry: discard so the next fetch repopulates it cleanly.
             // Logged, not silent - a corrupt entry is a signal, not routine.
             eprintln!(
-                "narinfo-cache: discarding corrupt entry {path:?} ({} bytes); will refetch",
+                "narinfo-cache: discarding corrupt entry ({} bytes); will refetch",
                 raw.len()
             );
             let _ = std::fs::remove_file(&path);
@@ -1036,6 +1127,46 @@ impl Shared {
         self.install_if_current(store_hash, entry, false);
     }
 
+    fn same_correlation(&self, key: &str, entry: &Entry) -> bool {
+        if entry.kind != EntryKind::Positive
+            || !self
+                .book
+                .read()
+                .expect("book poisoned")
+                .records
+                .contains_key(key)
+        {
+            return false;
+        }
+        let Some(path) = self.entry_path(key) else {
+            return false;
+        };
+        let Ok(Some(raw)) = read_bounded(&path, MAX_ENTRY_FILE_BYTES) else {
+            return false;
+        };
+        let Some(old) = Entry::decode(&raw) else {
+            return false;
+        };
+        if old.kind != EntryKind::Positive || old.body != entry.body {
+            return false;
+        }
+        // An eviction or another alias may have displaced a token while
+        // the file was read. Republish to repair missing correlations.
+        let (token, raw_token) = entry_tokens(&entry.body);
+        let book = self.book.read().expect("book poisoned");
+        let owns = |owner: Option<&String>| owner.is_some_and(|hash| hash == key);
+        book.records.get(key).is_some_and(|record| {
+            record.kind == EntryKind::Positive
+                && record.fetched_at == old.fetched_at
+                && record.token == token
+                && record.raw_token == raw_token
+                && token.as_ref().is_none_or(|t| owns(book.token_index.get(t)))
+                && raw_token
+                    .as_ref()
+                    .is_none_or(|t| owns(book.raw_token_index.get(t)))
+        })
+    }
+
     fn install_if_current(&self, store_hash: &str, entry: &Entry, queued: bool) {
         // Validate the key ONCE: a hostile hash never reaches the filesystem, and
         // the same validated key names both the tmp file and the final path (no
@@ -1044,19 +1175,13 @@ impl Shared {
             return;
         };
         let final_path = self.root.join(format!("{key}.nic"));
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp = self
-            .root
-            .join(".tmp")
-            .join(format!("{key}.{}.{}.tmp", std::process::id(), seq));
-        let bytes = entry.encode();
-        if let Err(err) = write_file(&tmp, &bytes) {
-            eprintln!("narinfo-cache: write tmp {tmp:?}: {err}");
-            // A mid-write failure (e.g. ENOSPC) leaves a partial tmp; remove it
-            // now rather than wait for the next startup reap (task-13 hygiene).
-            let _ = std::fs::remove_file(&tmp);
-            return;
-        }
+        let (tmp, _) = match self.stage(&key, &entry.encode()) {
+            Ok(staged) => staged,
+            Err(err) => {
+                eprintln!("narinfo-cache: write temporary entry: {err}");
+                return;
+            }
+        };
         let _publication = self.publication.lock().expect("publication poisoned");
         // Removal invalidates a queued write. Reference identity distinguishes
         // even two different answers fetched during the same clock tick.
@@ -1066,14 +1191,14 @@ impl Shared {
                 .lock()
                 .expect("narinfo pending poisoned")
                 .get(store_hash)
+                .and_then(Option::as_ref)
                 .is_some_and(|current| std::ptr::eq(current.as_ref(), entry))
         {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = unlinkat(&self.staging, tmp.as_str(), AtFlags::empty());
             return;
         }
-        if let Err(err) = std::fs::rename(&tmp, &final_path) {
-            eprintln!("narinfo-cache: rename into {final_path:?}: {err}");
-            let _ = std::fs::remove_file(&tmp);
+        if let Err(err) = self.publish(&tmp, &final_path) {
+            eprintln!("narinfo-cache: rename temporary entry: {err}");
             return;
         }
         // Record the freshly-installed entry, evict the oldest over-cap entries,
@@ -1156,7 +1281,7 @@ impl Shared {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => eprintln!("narinfo-cache: evict {path:?}: {err}"),
+                    Err(err) => eprintln!("narinfo-cache: evict entry: {err}"),
                 }
             }
         }
@@ -1197,10 +1322,20 @@ impl Shared {
             .retain(|_, key| !now_held(key));
         // The in-memory half of a not-yet-written negative must not outlive the
         // on-disk one: a repeat request would otherwise be served from `pending`.
-        self.pending
+        for (hash, slot) in self
+            .pending
             .lock()
             .expect("narinfo pending poisoned")
-            .retain(|hash, entry| !(entry.kind == EntryKind::Negative && now_held(hash)));
+            .iter_mut()
+        {
+            if slot
+                .as_ref()
+                .is_some_and(|entry| entry.kind == EntryKind::Negative)
+                && now_held(hash)
+            {
+                *slot = None;
+            }
+        }
         let victims = {
             let mut book = self.book.write().expect("book poisoned");
             let mut victims = Vec::new();
@@ -1369,6 +1504,10 @@ impl Shared {
 
 #[async_trait]
 impl NarinfoSource for NarinfoDiskCache {
+    fn requires_fresh_authority(&self) -> bool {
+        self.inner.requires_fresh_authority()
+    }
+
     fn lan_classifier(self: std::sync::Arc<Self>) -> Option<crate::source::LanClassifier> {
         self.inner.clone().lan_classifier()
     }
@@ -1384,35 +1523,54 @@ impl NarinfoSource for NarinfoDiskCache {
         store_hash: &StoreHash,
         budget: Option<std::time::Duration>,
     ) -> Result<UpstreamResponse, SourceError> {
-        // 1. Disk hit (fresh, valid): serve verbatim, upstream untouched. A HIT
-        // issues NO upstream request, so the chain budget does not apply here.
+        // A downstream caller waits for cache IO and metadata buffering too.
+        // Bound its wait even if a blocking read or body cannot be interrupted.
+        let lookup = self.lookup(store_hash, budget);
+        match budget {
+            None => lookup.await,
+            Some(grant) => tokio::time::timeout(grant, lookup)
+                .await
+                .map_err(|_| SourceError::Upstream("narinfo cache deadline expired".into()))?,
+        }
+    }
+}
+
+impl NarinfoDiskCache {
+    async fn lookup(
+        &self,
+        store_hash: &StoreHash,
+        budget: Option<Duration>,
+    ) -> Result<UpstreamResponse, SourceError> {
+        // 1. Disk hit (fresh, valid): serve verbatim, upstream untouched.
         // The read + frame-decode + TTL check is blocking `std::fs`, so it runs
         // OFF the Tokio worker on a `spawn_blocking` thread (TASK-28) - the worker
         // stays free to poll other connections while a slow disk answers.
-        let started = std::time::Instant::now();
-        let pending = self
-            .shared
-            .pending
-            .lock()
-            .expect("narinfo pending poisoned")
-            .get(store_hash.as_str())
-            .filter(|entry| self.shared.is_fresh(entry))
-            .map(|entry| entry.as_ref().clone());
-        let hit = match pending {
-            Some(entry) => Some(entry),
-            None => {
-                let shared = std::sync::Arc::clone(&self.shared);
-                let key = store_hash.as_str().to_string();
-                tokio::task::spawn_blocking(move || shared.read_fresh(&key))
-                    .await
-                    .expect("narinfo cache read task panicked")
+        let started = tokio::time::Instant::now();
+        // A new upstream decision is required even if a signed custom
+        // response was cached. Keep writes for durable raw URL correlation.
+        if !self.requires_fresh_authority() {
+            let pending = self
+                .shared
+                .pending
+                .lock()
+                .expect("narinfo pending poisoned")
+                .get(store_hash.as_str())
+                .and_then(Option::as_ref)
+                .filter(|entry| self.shared.is_fresh(entry))
+                .map(|entry| entry.as_ref().clone());
+            let hit = match pending {
+                Some(entry) => Some(entry),
+                None => {
+                    let key = store_hash.as_str().to_string();
+                    self.disk_read(move |shared| shared.read_fresh(&key)).await
+                }
+            };
+            if let Some(entry) = hit {
+                return Ok(match entry.kind {
+                    EntryKind::Positive => positive_response(entry.body),
+                    EntryKind::Negative => negative_response(),
+                });
             }
-        };
-        if let Some(entry) = hit {
-            return Ok(match entry.kind {
-                EntryKind::Positive => positive_response(entry.body),
-                EntryKind::Negative => negative_response(),
-            });
         }
 
         // 2. Miss: go to the inner source, FORWARDING the composing chain budget
@@ -1420,6 +1578,12 @@ impl NarinfoSource for NarinfoDiskCache {
         // than starting a fresh per-hop timeout behind the cache.
         let read_ms = started.elapsed().as_millis() as u64;
         let miss = Miss::start(&self.shared, store_hash.as_str());
+        let budget = budget.map(|grant| grant.saturating_sub(started.elapsed()));
+        if budget == Some(Duration::ZERO) {
+            return Err(SourceError::Upstream(
+                "narinfo cache deadline expired".into(),
+            ));
+        }
         let resp = self.inner.fetch_within(store_hash, budget).await?;
         let status = resp.status;
         let delegated = resp.headers.contains_key(DELEGATED_404);
@@ -1490,15 +1654,13 @@ impl NarinfoSource for NarinfoDiskCache {
             self.install_in_background(store_hash, entry);
             tracing::debug!(
                 target: "request_timing",
-                hash = store_hash.as_str(),
                 read_ms,
                 inner_ms,
                 "NARINFO-CACHE-MISS"
             );
         } else {
             eprintln!(
-                "narinfo-cache: upstream narinfo for {} not cacheable ({} bytes); not caching",
-                store_hash.as_str(),
+                "narinfo-cache: upstream narinfo not cacheable ({} bytes); not caching",
                 bytes.len()
             );
         }
@@ -1522,12 +1684,10 @@ impl CorrelationStore for NarinfoDiskCache {
         // the `/nar/<token>` request path. The blocking core lives on `Shared`;
         // the semantics (index candidate -> authoritative re-parse, TTL-immune)
         // are unchanged - only the thread differs.
-        let shared = std::sync::Arc::clone(&self.shared);
         let token = token.to_string();
         let classifier = self.inner.clone().lan_classifier();
-        tokio::task::spawn_blocking(move || shared.meta_for_token(&token, classifier.as_ref()))
+        self.disk_read(move |shared| shared.meta_for_token(&token, classifier.as_ref()))
             .await
-            .expect("narinfo cache correlation task panicked")
     }
 }
 
@@ -1581,30 +1741,30 @@ fn safe_key(store_hash: &str) -> Option<String> {
     is_valid_store_hash_bytes(store_hash.as_bytes()).then(|| store_hash.to_string())
 }
 
-/// Read a persistent-cache file WHOLE, but never more than `bound` bytes: the
-/// file's on-disk size is checked BEFORE any read, so an oversized (corrupt or
-/// hostile) file is rejected without being read into memory at all - no
-/// unbounded `std::fs::read` on a disk-cache path. Returns `Ok(None)` for a size
-/// over the bound (the caller treats the file as absent/invalid: a miss, a
-/// rescan, a refetch - never a wrong serve), and `Err` only for real I/O
-/// problems, so the caller's existing missing/unreadable split is preserved.
+/// Reject oversized files before allocation and cap the read itself in case
+/// the file grows or reports an inaccurate size. One extra byte detects overflow.
 fn read_bounded(path: &Path, bound: usize) -> std::io::Result<Option<Vec<u8>>> {
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    // NONBLOCK avoids waiting for a FIFO writer before we can check the type.
+    let file = std::fs::File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected a regular cache file",
+        ));
+    }
+    let len = metadata.len();
     if len > bound as u64 {
         return Ok(None);
     }
     let mut raw = Vec::with_capacity(len as usize);
-    std::io::Read::read_to_end(&mut file, &mut raw)?;
-    Ok(Some(raw))
-}
-
-/// Write `bytes` to a fresh tmp `path` for a following atomic rename. No fsync: a torn
-/// entry after a crash fails `Entry::decode`'s length guard and is refetched (module doc).
-fn write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(bytes)?;
-    Ok(())
+    file.take((bound as u64).saturating_add(1))
+        .read_to_end(&mut raw)?;
+    Ok((raw.len() <= bound).then_some(raw))
 }
 
 /// Evict the oldest entries (smallest `(fetched_at, store_hash)`) from `book`
@@ -1706,6 +1866,12 @@ fn replay_index(raw: &[u8]) -> Option<Bookkeeping> {
     }
     let mut book = Bookkeeping::default();
     for line in lines {
+        // Account for the newline stripped by split_terminator. Older
+        // writers could index arbitrary upstream strings. Rescan the
+        // authoritative entries through the bounded parser in that case.
+        if line.len() >= MAX_INDEX_RECORD_BYTES {
+            return None;
+        }
         let (op, rest) = line.split_once('\t')?;
         match op {
             "+" => {
@@ -1716,6 +1882,11 @@ fn replay_index(raw: &[u8]) -> Option<Bookkeeping> {
                 // so a token containing a tab survives, exactly as the writer intended.
                 let (before_status, status) = cols.next()?.rsplit_once('\t')?;
                 let (token, raw_token) = before_status.rsplit_once('\t')?;
+                if token.len() > crate::catalog::MAX_TOKEN_BYTES
+                    || raw_token.len() > crate::catalog::MAX_NAR_HASH_BYTES + ".nar".len()
+                {
+                    return None;
+                }
                 let kind = match status {
                     "200" => EntryKind::Positive,
                     "404" => EntryKind::Negative,
@@ -2198,22 +2369,9 @@ NarSize: 40";
 
     #[test]
     fn fuzz_hostile_cache_keys_never_escape_root() {
-        let root = PathBuf::from("/var/cache/nixp2p-narinfo");
-        let shared = Shared {
-            root: root.clone(),
-            clock: std::sync::Arc::new(SystemClock),
-            positive_ttl: POSITIVE_TTL,
-            negative_ttl: NEGATIVE_TTL,
-            max_entries: NonZeroUsize::new(DEFAULT_MAX_ENTRIES).unwrap(),
-            tmp_seq: AtomicU64::new(0),
-            book: RwLock::new(Bookkeeping::default()),
-            index_log: Mutex::new(IndexLog::default()),
-            pending: Mutex::new(std::collections::HashMap::new()),
-            publication: Mutex::new(()),
-            misses: Mutex::new(HashMap::new()),
-            next_miss: AtomicU64::new(0),
-            index_bytes_written: AtomicU64::new(0),
-        };
+        let dir = TempCacheDir::new("hostile-keys");
+        let root = dir.path().to_owned();
+        let shared = cache_with_cap(&root, DEFAULT_MAX_ENTRIES).shared;
         let mut rng = Rng(0x1234_5678_9abc_def0);
         let mut accepted = 0usize;
         for _ in 0..20_000 {
@@ -2625,6 +2783,314 @@ NarSize: 40";
         assert_eq!(source.inner.asked(), 2);
     }
 
+    fn stalled_install_burst(replace: bool) {
+        let dir = TempCacheDir::new("perf49");
+        let cache = cache_with_cap(dir.path(), 256);
+        let now = SystemClock.now_unix_secs();
+        cache.shared.install(VALID_KEY, &positive(now));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(16)
+            .build()
+            .unwrap();
+        // Hold every writer before rename. Even obsolete jobs for one key
+        // retain their payloads and occupy workers until publication resumes.
+        let stalled = cache.shared.publication.lock().unwrap();
+        let hit = rt.block_on(async {
+            for i in 0..128 {
+                let key = key_n(if replace { 0 } else { i });
+                cache.install_in_background(&StoreHash::new(key), positive(now));
+            }
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                cache.fetch(&StoreHash::new(VALID_KEY)),
+            )
+            .await
+        });
+        let pending = cache.shared.pending.lock().unwrap().len();
+        drop(stalled);
+        drop(rt);
+        assert!(
+            (1..=8).contains(&pending),
+            "{pending} pending cache entries"
+        );
+        assert!(
+            matches!(hit, Ok(Ok(response)) if response.status == 200),
+            "stalled installs starved an unrelated disk hit"
+        );
+        assert!(cache.shared.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn perf49_distinct_installs_have_bounded_pending_entries() {
+        stalled_install_burst(false);
+    }
+
+    #[test]
+    fn perf49_replaced_installs_leave_capacity_for_reads() {
+        stalled_install_burst(true);
+    }
+
+    #[test]
+    fn perf49_saturated_installs_honor_replacement_and_invalidation() {
+        let dir = TempCacheDir::new("perf49-saturated");
+        let cache = cache_with_cap(dir.path(), 256);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (ready, wait) = std::sync::mpsc::channel();
+        rt.spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = blocked.recv();
+        });
+        wait.recv().unwrap();
+        let now = SystemClock.now_unix_secs();
+        rt.block_on(async {
+            for i in 0..NarinfoDiskCache::MAX_DISK_INSTALLS {
+                cache.install_in_background(
+                    &StoreHash::new(key_n(i)),
+                    Entry {
+                        kind: EntryKind::Negative,
+                        fetched_at: now,
+                        body: Vec::new(),
+                    },
+                );
+            }
+            cache.install_in_background(&StoreHash::new(key_n(0)), positive(now));
+            cache.invalidate_negatives(|key| key == key_n(1));
+            // The invalidated worker is still queued and counts toward the limit.
+            cache.install_in_background(&StoreHash::new(VALID_KEY), positive(now));
+        });
+        release.send(()).unwrap();
+        drop(rt);
+        assert_eq!(
+            cache.shared.read_fresh(&key_n(0)).unwrap().kind,
+            EntryKind::Positive
+        );
+        assert!(cache.shared.read_fresh(&key_n(1)).is_none());
+        assert!(cache.shared.read_fresh(VALID_KEY).is_none());
+        assert!(cache.shared.pending.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec77_startup_does_not_reap_a_linked_staging_directory() {
+        let dir = TempCacheDir::new("sec77");
+        let victim = TempCacheDir::new("sec77-victim");
+        std::fs::create_dir(dir.path()).unwrap();
+        std::fs::create_dir(victim.path()).unwrap();
+        let sentinel = victim.path().join("sentinel");
+        std::fs::write(&sentinel, b"preserve").unwrap();
+        std::os::unix::fs::symlink(victim.path(), dir.path().join(".tmp")).unwrap();
+        let opened = NarinfoDiskCache::new(dir.path(), std::sync::Arc::new(NoopSource), a_clock());
+        assert!(sentinel.exists(), "startup removed an unrelated file");
+        assert!(opened.is_err(), "accepted a symlinked staging directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec77_real_staging_under_a_linked_state_directory_is_reaped() {
+        let dir = TempCacheDir::new("sec77-control");
+        let state = dir.path().join("private");
+        let link = dir.path().join("state");
+        std::fs::create_dir_all(state.join("cache/.tmp")).unwrap();
+        std::os::unix::fs::symlink(&state, &link).unwrap();
+        let orphan = state.join("cache/.tmp/orphan");
+        std::fs::write(&orphan, b"orphan").unwrap();
+        let cache = cache_with_cap(&link.join("cache"), 2);
+        assert!(!orphan.exists());
+        cache
+            .shared
+            .install(VALID_KEY, &positive(SystemClock.now_unix_secs()));
+        assert!(cache.shared.read_fresh(VALID_KEY).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec77_staging_collision_preserves_the_link_and_target() {
+        let dir = TempCacheDir::new("sec77-collision");
+        let cache = cache_with_cap(dir.path(), 2);
+        let sentinel = dir.path().join("sentinel");
+        std::fs::write(&sentinel, b"preserve").unwrap();
+        let seq = cache.shared.tmp_seq.load(Ordering::Relaxed);
+        let link = dir
+            .path()
+            .join(".tmp")
+            .join(format!("{VALID_KEY}.{}.{seq}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&sentinel, &link).unwrap();
+        cache
+            .shared
+            .install(VALID_KEY, &positive(SystemClock.now_unix_secs()));
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve");
+        assert!(link.is_symlink());
+        assert!(cache.shared.read_fresh(VALID_KEY).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sec78_cache_reads_refuse_symlinked_leaves() {
+        let dir = TempCacheDir::new("sec78");
+        std::fs::create_dir(dir.path()).unwrap();
+        let sentinel = dir.path().join("sentinel");
+        std::fs::write(&sentinel, b"preserve").unwrap();
+        assert_eq!(read_bounded(&sentinel, 8).unwrap().unwrap(), b"preserve");
+        for path in [
+            dir.path().join(INDEX_FILE),
+            dir.path().join(format!("{VALID_KEY}.nic")),
+        ] {
+            std::os::unix::fs::symlink(&sentinel, &path).unwrap();
+            assert!(
+                !matches!(read_bounded(&path, 8), Ok(Some(_))),
+                "followed {path:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sec78_cache_reads_bound_actual_bytes_when_metadata_underreports() {
+        // procfs provides a finite regular file with zero advertised length.
+        let path = Path::new("/proc/self/status");
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+        assert!(matches!(read_bounded(path, 8), Ok(None)));
+    }
+
+    #[test]
+    fn perf46_cancelled_lookups_do_not_drain_obsolete_reads_after_disk_recovery() {
+        use std::sync::Arc;
+        // A hit consults the clock after reading its entry. A correlation
+        // consults the classifier after reparsing that same entry.
+        #[derive(Default)]
+        struct Reads {
+            hits: AtomicU64,
+            correlations: AtomicU64,
+        }
+        impl Clock for Reads {
+            fn now_unix_secs(&self) -> u64 {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                1000
+            }
+        }
+        #[async_trait]
+        impl NarinfoSource for Reads {
+            fn lan_classifier(self: Arc<Self>) -> Option<crate::source::LanClassifier> {
+                Some(Arc::new(move |_| {
+                    self.correlations.fetch_add(1, Ordering::Relaxed);
+                    false
+                }))
+            }
+            async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                panic!("expected a disk hit")
+            }
+        }
+        let dir = TempCacheDir::new("perf46");
+        let reads = Arc::new(Reads::default());
+        let cache = NarinfoDiskCache::new(dir.path(), reads.clone(), reads.clone()).unwrap();
+        cache.shared.install(
+            VALID_KEY,
+            &Entry {
+                kind: EntryKind::Positive,
+                fetched_at: 1000,
+                body: GOOD.to_vec(),
+            },
+        );
+        reads.hits.store(0, Ordering::Relaxed);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let key = StoreHash::new(VALID_KEY);
+            let (release, blocked) = std::sync::mpsc::channel();
+            let owner = tokio::task::spawn_blocking(move || blocked.recv().unwrap());
+            for _ in 0..NarinfoDiskCache::MAX_DISK_READS {
+                // Poll each lookup once and drop it while its read is queued,
+                // exactly as when the caller's deadline expires.
+                tokio::select! {
+                    biased;
+                    _ = cache.fetch(&key) => panic!("read skipped the busy pool"),
+                    _ = cache.meta_for_token("1abc.nar.xz") => panic!("correlation skipped the busy pool"),
+                    () = std::future::ready(()) => {}
+                }
+            }
+            release.send(()).unwrap();
+            owner.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(cache.read_slots.available_permits(), NarinfoDiskCache::MAX_DISK_READS);
+            assert_eq!(cache.fetch(&key).await.unwrap().status, 200);
+            assert!(cache.meta_for_token("1abc.nar.xz").await.is_some());
+        });
+        assert_eq!(
+            (
+                reads.hits.load(Ordering::Relaxed),
+                reads.correlations.load(Ordering::Relaxed)
+            ),
+            (1, 1),
+            "only live lookups should touch disk"
+        );
+    }
+
+    #[test]
+    fn perf42_disk_miss_deducts_blocking_queue_time_before_forwarding() {
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<Option<Duration>>>);
+        #[async_trait]
+        impl NarinfoSource for Recorder {
+            async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.fetch_within(hash, None).await
+            }
+            async fn fetch_within(
+                &self,
+                _: &StoreHash,
+                budget: Option<Duration>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.0.lock().unwrap().push(budget);
+                Err(SourceError::Upstream("recorded miss".into()))
+            }
+        }
+        let dir = TempCacheDir::new("perf42");
+        let source = std::sync::Arc::new(Recorder::default());
+        let cache =
+            NarinfoDiskCache::new(dir.path(), source.clone(), std::sync::Arc::new(SystemClock))
+                .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let grant = Duration::from_millis(100);
+        let queued = Duration::from_millis(40);
+        rt.block_on(async {
+            let key = StoreHash::new(VALID_KEY);
+            for budget in [None, Some(grant), Some(queued / 2)] {
+                let (release, blocked) = std::sync::mpsc::channel();
+                let owner = tokio::task::spawn_blocking(move || blocked.recv().unwrap());
+                let fetch = cache.fetch_within(&key, budget);
+                tokio::pin!(fetch);
+                // Poll once to queue the read behind the sole occupied worker.
+                tokio::select! {
+                    biased;
+                    _ = &mut fetch => panic!("cache miss skipped the disk read"),
+                    () = std::future::ready(()) => {}
+                }
+                tokio::time::advance(queued).await;
+                // Drain the single-worker queue before yielding back to the
+                // timer driver so paused time cannot advance to the deadline.
+                let (done, drained) = std::sync::mpsc::channel();
+                tokio::task::spawn_blocking(move || done.send(()).unwrap());
+                release.send(()).unwrap();
+                drained.recv_timeout(Duration::from_secs(5)).unwrap();
+                owner.await.unwrap();
+                assert!(fetch.await.is_err());
+            }
+        });
+        assert_eq!(*source.0.lock().unwrap(), [None, Some(grant - queued)]);
+    }
+
     #[test]
     fn queued_negative_cannot_return_after_a_holdings_gain() {
         let dir = TempCacheDir::new("queued-gain");
@@ -2951,6 +3417,88 @@ NarSize: 40";
         cache.shared.compact_index(true);
     }
 
+    #[test]
+    fn security_sec56_oversized_tokens_cannot_force_repeated_rebuilds() {
+        let root = unique_tmp("oversized-correlation");
+        let cache = cache_with_cap(&root, 4);
+        cache.shared.install(VALID_KEY, &positive(1000));
+        let oversized = "a".repeat(65536);
+        for (i, field) in ["1abc.nar.xz", "1b2c3d"].iter().enumerate() {
+            let mut entry = positive(1001 + i as u64);
+            entry.body = std::str::from_utf8(GOOD)
+                .unwrap()
+                .replace(*field, &oversized)
+                .replace("1b2c3d", "9abc")
+                .replace("1abc.nar.xz", "9abc.nar.xz")
+                .into_bytes();
+            cache.shared.install(&key_n(i), &entry);
+        }
+        let longest = || {
+            std::fs::read_to_string(root.join(INDEX_FILE))
+                .unwrap()
+                .split_inclusive('\n')
+                .map(str::len)
+                .max()
+                .unwrap()
+        };
+        let written = longest();
+        let readable = cache.shared.read_sidecar().is_some();
+        drop(cache);
+        let reopened = cache_with_cap(&root, 4);
+        let compacted = longest();
+        let classifier: crate::source::LanClassifier = std::sync::Arc::new(|_| true);
+        let lookup = |token: &str| reopened.shared.meta_for_token(token, Some(&classifier));
+        assert!(lookup("1b2c3d.nar").unwrap().lan_only);
+        let retained =
+            lookup(&oversized).is_some() || lookup(&format!("{oversized}.nar")).is_some();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            written.max(compacted) <= MAX_INDEX_RECORD_BYTES && readable && !retained,
+            "written={written}, compacted={compacted}, replayable={readable}, oversized correlation retained={retained}"
+        );
+    }
+
+    #[test]
+    fn prop_security_sec56_correlation_fields_fit_replay_budget() {
+        use proptest::prelude::*;
+        let sizes = (1usize..400, 8usize..160, 1usize..1200);
+        crate::prop_support::runner()
+            .run(&sizes, |(url, hash, path)| {
+                let info = format!(
+                    "URL: nar/{}\nNarHash: sha256:{}\nNarSize: 1\nStorePath: {}\n",
+                    "a".repeat(url),
+                    "b".repeat(hash - 7),
+                    "c".repeat(path)
+                );
+                let (token, raw) = entry_tokens(info.as_bytes());
+                let expected = url <= 320 && hash <= 120 && path <= 1024;
+                prop_assert_eq!(token.is_some(), expected);
+                prop_assert_eq!(raw.is_some(), expected);
+                let mut line = String::new();
+                push_install_record(
+                    &mut line,
+                    VALID_KEY,
+                    u64::MAX,
+                    token.as_deref(),
+                    raw.as_deref(),
+                    200,
+                );
+                prop_assert!(line.len() <= MAX_INDEX_RECORD_BYTES);
+                let log = format!("{INDEX_MAGIC}\n{line}");
+                prop_assert!(replay_index(log.as_bytes()).is_some());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn security_sec56_replay_rejects_legacy_oversized_records() {
+        // A single oversized line can fit within the total file budget.
+        let mut log = format!("{INDEX_MAGIC}\n");
+        push_install_record(&mut log, VALID_KEY, 1, Some(&"a".repeat(4096)), None, 200);
+        assert!(replay_index(log.as_bytes()).is_none());
+    }
+
     fn index_records(root: &Path) -> usize {
         std::fs::read_to_string(root.join(INDEX_FILE))
             .unwrap()
@@ -3137,7 +3685,7 @@ NarSize: 40";
     /// `thread::sleep(800ms)` and the 50 ms task cannot even start until the fetch
     /// returns - so the fetch records FIRST and the assertion goes RED.
     ///
-    /// MUTATION-PROOF: replace the `spawn_blocking(move || shared.read_fresh(&key))`
+    /// MUTATION-PROOF: replace the `disk_read(move |shared| shared.read_fresh(&key))`
     /// in `fetch_within` with a direct `self.shared.read_fresh(store_hash.as_str())`
     /// and this test reddens (order becomes `["A", "B"]`).
     #[test]
@@ -3302,6 +3850,43 @@ NarSize: 40";
                     source: None,
                 }),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn perf58_recheck_authority_without_republishing_unchanged_correlation() {
+        use std::sync::Arc;
+        struct Authority(ScriptedNarinfoSource);
+        #[async_trait]
+        impl NarinfoSource for Authority {
+            fn requires_fresh_authority(&self) -> bool {
+                true
+            }
+            async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.0.fetch(hash).await
+            }
+        }
+        let dir = TempCacheDir::new("perf58");
+        let origin = Arc::new(Authority(ScriptedNarinfoSource::new()));
+        let clock = Arc::new(StepClock::new(100));
+        let cache = NarinfoDiskCache::new(dir.path(), origin.clone(), clock.clone()).unwrap();
+        let hash = StoreHash::new(VALID_KEY);
+        let path = cache.shared.entry_path(VALID_KEY).unwrap();
+        let written = || cache.shared.index_bytes_written.load(Ordering::Relaxed);
+        for (i, rev) in [1, 1, 2, 2].into_iter().enumerate() {
+            if i == 3 {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let before = written();
+            let body = narinfo_body_for(VALID_KEY, rev);
+            origin.0.set(VALID_KEY, Some(body.clone()));
+            clock.tick();
+            let answer = cache.fetch(&hash).await.unwrap();
+            assert_eq!(answer.body.collect().await.unwrap().to_bytes(), body);
+            cache.settled().await;
+            assert_eq!(origin.0.asks(), i as u64 + 1);
+            assert_eq!(cache.shared.read_fresh(VALID_KEY).unwrap().body, body);
+            assert_eq!(written() > before, i != 1, "unexpected write at step {i}");
         }
     }
 
