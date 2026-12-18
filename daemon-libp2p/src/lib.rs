@@ -5778,6 +5778,114 @@ mod announce_after_fetch_tests {
         })
     }
 
+    fn missing_holdings(count: u8) -> Arc<Mutex<AnnounceLedger>> {
+        let ledger = empty_ledger(count.into());
+        let root = unique_temp("missing");
+        for seed in 0..count {
+            assert_eq!(begin(&ledger, &key(seed)), Begin::Proceed);
+            super::commit_success(
+                &ledger,
+                key(seed),
+                content_key(seed),
+                root.join(seed.to_string()).to_string_lossy().into_owned(),
+            );
+        }
+        ledger
+    }
+
+    #[tokio::test]
+    async fn perf30_repeated_fetches_share_one_withdrawal_and_failure_retries() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+        struct Gate {
+            calls: AtomicUsize,
+            retry: AtomicBool,
+            entered: Notify,
+            release: Notify,
+        }
+        #[async_trait]
+        impl Withdrawer for Gate {
+            async fn withdraw(&self, _: &ContentKey) -> bool {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.retry.load(Ordering::SeqCst)
+            }
+        }
+        let ledger = missing_holdings(1);
+        let gate = Arc::new(Gate {
+            calls: AtomicUsize::new(0),
+            retry: AtomicBool::new(false),
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let run = || {
+            WorkerSpawner::run(
+                ledger.clone(),
+                Arc::new(NoopGrower),
+                gate.clone(),
+                noop_pruner(),
+                None,
+            )
+        };
+        // No detached worker survives the watchdog. A repeat must finish without waiting
+        // for the pending network withdrawal, even when the growth budget is exhausted.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(run(), async {
+                gate.entered.notified().await;
+                for _ in 0..64 {
+                    run().await;
+                }
+                gate.release.notify_one();
+            });
+            assert!(ledger.lock().unwrap().held.contains_key(&key(0)));
+            let overlapping = gate.calls.load(Ordering::SeqCst);
+            gate.retry.store(true, Ordering::SeqCst);
+            run().await;
+            assert!(ledger.lock().unwrap().held.is_empty());
+            assert_eq!(
+                overlapping, 1,
+                "concurrent withdrawals for one missing path"
+            );
+            assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+        })
+        .await
+        .expect("duplicate dispatch blocked behind the original withdrawal");
+    }
+
+    #[tokio::test]
+    async fn perf30_each_dispatch_reconciles_a_bounded_batch_and_eventually_covers_all() {
+        let ledger = missing_holdings(128);
+        let pruned = Arc::new(Mutex::new(Vec::new()));
+        let pruner = Arc::new(FakePruner {
+            pruned: pruned.clone(),
+        });
+        let mut largest = 0;
+        for _ in 0..128 {
+            let before = pruned.lock().unwrap().len();
+            WorkerSpawner::run(
+                ledger.clone(),
+                Arc::new(NoopGrower),
+                noop_withdrawer(),
+                pruner.clone(),
+                None,
+            )
+            .await;
+            largest = largest.max(pruned.lock().unwrap().len() - before);
+            if ledger.lock().unwrap().held.is_empty() {
+                break;
+            }
+        }
+        let pruned = pruned.lock().unwrap();
+        assert_eq!(pruned.len(), 128);
+        assert_eq!(pruned.iter().collect::<HashSet<_>>().len(), 128);
+        assert!(
+            largest <= 16,
+            "one fetch reconciled {largest} missing paths"
+        );
+    }
+
     /// AC#2 FIX 2 + FIX D BITE: a CLEAN pre-publication failure (grow -> None) REFUNDS the budget
     /// and tracks nothing; an announced/AMBIGUOUS grow (grow -> Some) SPENDS the budget and TRACKS
     /// the holding for reconcile. MUTATION: flip either arm in `WorkerSpawner::run` (None ->

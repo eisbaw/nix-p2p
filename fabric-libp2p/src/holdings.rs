@@ -295,6 +295,10 @@ impl HoldingsSet {
         }
         match self {
             Self::Exact(items) => {
+                #[cfg(test)]
+                if let Some(pause) = tests::PAUSE_MERGE.take() {
+                    pause();
+                }
                 let removed: BTreeSet<u64> = removed.iter().copied().collect();
                 let mut added: Vec<u64> = added.to_vec();
                 added.sort_unstable();
@@ -1976,6 +1980,69 @@ mod tests {
         receiver.apply(peer, HoldingsMessage::decode(&delta.encode()).unwrap());
         assert_eq!(receiver.may_be_custom(&peer, HELD), Some(true));
         assert_eq!(receiver.may_be_custom(&peer, LATER), Some(false));
+    }
+
+    thread_local! {
+        pub(super) static PAUSE_MERGE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn perf29_unsigned_delta_does_not_stall_unrelated_privacy_reads() {
+        use std::sync::mpsc::channel;
+
+        let receiver = Arc::new(PeerHoldings::default());
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        let mut custom = local(&[HELD]);
+        custom.custom.insert(store_fingerprint(HELD));
+        publisher.update(custom);
+        receiver.apply_inner(PeerId::random(), publisher.full(), true);
+        assert!(receiver.known_custom_store(HELD));
+
+        let peer = PeerId::random();
+        let mut remote = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        remote.update(local(&[LATER]));
+        let base = receiver.apply(peer, remote.full());
+        let delta = HoldingsMessage::Delta {
+            base,
+            generation: base + 1,
+            store_quiet: false,
+            delta: HoldingsDelta {
+                store_added: (0..4096).rev().collect(),
+                store_removed: vec![store_fingerprint(LATER)],
+                ..Default::default()
+            },
+        };
+        let message = HoldingsMessage::decode(&delta.encode()).unwrap();
+
+        // Freeze work on the unsigned frame independently of CPU speed.
+        // The watchdog bounds a broken implementation even on panic.
+        let (entered, paused) = channel();
+        let (release, resume) = channel();
+        let writer = receiver.clone();
+        let update = std::thread::spawn(move || {
+            PAUSE_MERGE.set(Some(Box::new(move || {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            })));
+            writer.apply(peer, message)
+        });
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (send, read) = channel();
+        let reader = receiver.clone();
+        let lookup = std::thread::spawn(move || {
+            send.send(reader.known_custom_store(HELD)).unwrap();
+        });
+        let result = read.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        assert_eq!(update.join().unwrap(), base + 1);
+        lookup.join().unwrap();
+        assert_eq!(receiver.may_hold_store(&peer, LATER), Some(false));
+        assert_eq!(
+            result,
+            Ok(true),
+            "privacy read blocked behind another peer's merge"
+        );
     }
 
     #[test]
