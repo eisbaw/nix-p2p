@@ -1474,9 +1474,13 @@ impl PublicNarAllowlist {
     pub fn contains_content_key(&self, key: &peer_fabric::ContentKey) -> bool {
         let nar_hashes: Vec<NarHashKey> = {
             let entries = self.entries.lock().expect("allowlist mutex poisoned");
+            #[cfg(test)]
+            tests::CONTENT_KEY_WORK.set(tests::CONTENT_KEY_WORK.get() + entries.len());
             entries.keys().copied().collect()
         };
         nar_hashes.iter().any(|nar_hash| {
+            #[cfg(test)]
+            tests::CONTENT_KEY_WORK.set(tests::CONTENT_KEY_WORK.get() + 1);
             &peer_fabric::ContentKey::derive_from_signed_nar_hash(nar_hash.as_bytes()) == key
         })
     }
@@ -1552,6 +1556,7 @@ pub(crate) mod tests {
     thread_local! {
         pub(super) static FINGERPRINT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CONTENT_KEY_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -1936,6 +1941,68 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
         PublicNarAllowlist::in_memory(trusted)
     }
 
+    // Simulate committed grants at startup, then reject all new writes.
+    struct ReadOnlyGrants(u8);
+
+    impl AllowlistStore for ReadOnlyGrants {
+        fn load(&self) -> Result<Vec<(NarHashKey, u64, String)>, AllowlistPersistError> {
+            Ok((0..self.0)
+                .map(|i| {
+                    (
+                        NarHashKey::from_sha256_bytes([i; 32]),
+                        408,
+                        "fixture".into(),
+                    )
+                })
+                .collect())
+        }
+
+        fn append(&self, _: &str, _: &NarHashKey, _: u64) -> Result<(), AllowlistPersistError> {
+            Err(AllowlistPersistError("read-only fixture".into()))
+        }
+    }
+
+    #[test]
+    fn perf28_content_key_probes_do_not_rescan_public_grants() {
+        // Count copied hashes and derivations during lookup, excluding startup.
+        // Probe every hit and as many misses, independently of map iteration order.
+        let work = [16_u8, 128].map(|n| {
+            let list = PublicNarAllowlist::open(trusted(), Box::new(ReadOnlyGrants(n))).unwrap();
+            CONTENT_KEY_WORK.set(0);
+            for i in 0..n {
+                for byte in [i, !i] {
+                    let key = peer_fabric::ContentKey::derive_from_signed_nar_hash(&[byte; 32]);
+                    assert_eq!(list.contains_content_key(&key), byte < n);
+                }
+            }
+            CONTENT_KEY_WORK.get()
+        });
+        assert!(
+            work[0] > 0 && work[1] <= 8 * work[0],
+            "lookup work for 16 and 128 grants: {work:?}"
+        );
+    }
+
+    #[test]
+    fn perf28_failed_append_does_not_grant_content_key() {
+        let list = PublicNarAllowlist::open(trusted(), Box::new(ReadOnlyGrants(1))).unwrap();
+        assert!(matches!(
+            list.learn(&app_hash(), APP_NARINFO),
+            LearnOutcome::PersistFailed(_)
+        ));
+        assert!(!list.contains(&app_nar_hash()));
+        assert!(
+            !list.contains_content_key(&peer_fabric::ContentKey::derive_from_signed_nar_hash(
+                app_nar_hash().as_bytes()
+            ))
+        );
+        assert!(
+            list.contains_content_key(&peer_fabric::ContentKey::derive_from_signed_nar_hash(
+                &[0; 32]
+            ))
+        );
+    }
+
     #[test]
     fn contains_content_key_matches_the_derived_key_of_an_allowlisted_nar() {
         // TASK-231 AC#2 bite: after the APP NAR is proven public, its DERIVED ContentKey
@@ -2188,6 +2255,11 @@ Sig: nix-p2p-test-1:kvRtCi6KujoW6x7esqgP8QdiaaVX4OL1beI/xmfobVHzM/tSSqmy7jcnI7QD
             Err(PublicProofReject::UntrustedKey(_))
         ));
         let reopened = PublicNarAllowlist::open_file(remaining, &path, TEST_MAC_KEY).unwrap();
+        let content_key = |hash: NarHashKey| {
+            peer_fabric::ContentKey::derive_from_signed_nar_hash(hash.as_bytes())
+        };
+        assert!(!reopened.contains_content_key(&content_key(app_nar_hash())));
+        assert!(reopened.contains_content_key(&content_key(hash_b.parse().unwrap())));
         assert!(
             reopened
                 .approve(&hash_b.parse().unwrap(), Some(66048))
