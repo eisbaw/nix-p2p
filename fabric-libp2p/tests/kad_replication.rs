@@ -136,3 +136,22 @@ fn security_sec49_referral_work_is_bounded_per_list() {
         }
     }
 }
+
+#[test]
+fn security_sec49_self_and_duplicate_referrals_do_not_consume_slots() {
+    let k = libp2p_kad::K_VALUE.get();
+    for limit in [3, k + 1] {
+        let local = PeerId::random();
+        let mut config = libp2p_kad::Config::new(libp2p::StreamProtocol::new("/test/kad"));
+        config.set_replication_factor(limit.try_into().unwrap());
+        let mut kad = Behaviour::with_config(local, MemoryStore::new(local), config);
+        let referrals = |count| {
+            let mut list = vec![local, PeerId::random()];
+            list.push(list[1]);
+            list.extend((0..count).map(|_| PeerId::random()));
+            list
+        };
+        let work = kad.referral_work_for_test("get_providers", &referrals(k), &referrals(limit));
+        assert_eq!(work, (k + limit, k + limit));
+    }
+}

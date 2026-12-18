@@ -19,3 +19,7 @@ that occurred between polls takes effect.
 
 SEC-48 limits each received peer to eight distinct addresses and 512 bytes
 after adding peer IDs. The provider store applies the same limits on insert.
+
+SEC-49 bounds each reply before query address insertion and iterative
+dialing. Closer peers use K and providers use the configured replication
+factor. Each list counts distinct, successfully decoded, nonlocal peers.

@@ -3,7 +3,8 @@
 
 use fabric_libp2p::holdings::LocalHoldings;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
+mod journal;
+use daemon_core::availability::{PersistError, PersistedRegistration};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -160,6 +161,7 @@ impl Clone for VerifiedAlias {
 }
 
 struct AliasMap {
+    journal: journal::Journal,
     next_use: u64,
     paths: HashMap<String, VerifiedAlias>,
     /// Derived from the durable paths at open. Only update after save
@@ -177,6 +179,7 @@ impl AliasMap {
                 .push(hash.clone());
         }
         Self {
+            journal: journal::Journal::default(),
             next_use,
             paths,
             by_nar,
@@ -232,53 +235,71 @@ impl LanAliases {
         excluded: &HashSet<NarHashKey>,
     ) -> Result<Self, String> {
         let mut next_use = 1u64;
-        let (mut paths, migrated) = match std::fs::File::open(&file) {
-            Ok(input) => {
-                let mut bytes = Vec::new();
-                Read::take(input, (MAX_LAN_STATE_BYTES + 1) as u64)
-                    .read_to_end(&mut bytes)
-                    .map_err(|e| format!("reading LAN aliases: {e}"))?;
-                if bytes.len() > MAX_LAN_STATE_BYTES {
-                    return Err("LAN aliases exceed state byte limit".into());
-                }
-                // Full store path -> (NarHash, verified BLAKE3, uncompressed NarSize).
-                let raw: BTreeMap<String, (String, String, u64)> =
-                    serde_json::from_slice(&bytes)
-                        .map_err(|e| format!("invalid LAN alias state: {e}"))?;
-                if raw.len() > limit {
-                    return Err("LAN aliases exceed path budget".into());
-                }
-                let mut paths = HashMap::new();
-                for (path, (key, digest, size)) in raw {
-                    let path = StorePath::new(path);
-                    let key: NarHashKey = key.parse().map_err(|_| "invalid LAN alias NarHash")?;
-                    let blake3 = digest.parse().map_err(|_| "invalid LAN alias digest")?;
-                    if size == 0 {
-                        return Err("zero LAN alias NarSize".into());
-                    }
-                    let last_used = next_use;
-                    next_use += 1;
-                    if paths
-                        .insert(
-                            Self::path_hash(&path)?,
+        let mut journal = journal::Journal::default();
+        let (mut paths, migrated) = match journal::read(&file)? {
+            Some(bytes) => {
+                if let Some(rows) = journal.replay(&bytes, limit)? {
+                    let mut paths = HashMap::new();
+                    for (id, reg) in rows {
+                        let derived = reg.derived.ok_or("missing LAN alias digest")?;
+                        if derived.nar_size_uncompressed_nar == 0
+                            || Self::path_hash(&reg.store_path)? != id
+                        {
+                            return Err("invalid LAN alias".into());
+                        }
+                        paths.insert(
+                            id,
                             VerifiedAlias {
-                                key,
-                                path,
-                                derived: daemon_core::DerivedNar {
-                                    blake3,
-                                    nar_size_uncompressed_nar: size,
-                                },
-                                last_used,
+                                key: reg.key,
+                                path: reg.store_path,
+                                derived,
+                                last_used: next_use,
                             },
-                        )
-                        .is_some()
-                    {
-                        return Err("ambiguous LAN alias store hash".into());
+                        );
+                        next_use += 1;
                     }
+                    (paths, false)
+                } else {
+                    // Full store path -> (NarHash, verified BLAKE3, uncompressed NarSize).
+                    let raw: BTreeMap<String, (String, String, u64)> =
+                        serde_json::from_slice(&bytes)
+                            .map_err(|e| format!("invalid LAN alias state: {e}"))?;
+                    if raw.len() > limit {
+                        return Err("LAN aliases exceed path budget".into());
+                    }
+                    let mut paths = HashMap::new();
+                    for (path, (key, digest, size)) in raw {
+                        let path = StorePath::new(path);
+                        let key: NarHashKey =
+                            key.parse().map_err(|_| "invalid LAN alias NarHash")?;
+                        let blake3 = digest.parse().map_err(|_| "invalid LAN alias digest")?;
+                        if size == 0 {
+                            return Err("zero LAN alias NarSize".into());
+                        }
+                        let last_used = next_use;
+                        next_use += 1;
+                        if paths
+                            .insert(
+                                Self::path_hash(&path)?,
+                                VerifiedAlias {
+                                    key,
+                                    path,
+                                    derived: daemon_core::DerivedNar {
+                                        blake3,
+                                        nar_size_uncompressed_nar: size,
+                                    },
+                                    last_used,
+                                },
+                            )
+                            .is_some()
+                        {
+                            return Err("ambiguous LAN alias store hash".into());
+                        }
+                    }
+                    (paths, true)
                 }
-                (paths, false)
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            None => {
                 let mut paths = HashMap::new();
                 for reg in legacy {
                     let Some(derived) = reg.derived else {
@@ -298,75 +319,46 @@ impl LanAliases {
                 }
                 (paths, true)
             }
-            Err(error) => return Err(format!("opening LAN aliases: {error}")),
         };
+        let original = paths.len();
         paths.retain(|_, alias| !excluded.contains(&alias.key));
-        let registry = Self {
-            file,
-            limit,
-            state: Mutex::new(AliasMap::new(next_use, paths)),
-            #[cfg(test)]
-            after_commit: Mutex::default(),
-        };
-        // Migration records only already-verified bindings. Later boots load the
-        // alias set, not merely the index's most recently selected backing.
-        if migrated {
-            let state = registry.state.lock().expect("LAN aliases poisoned");
-            registry.save(&state.paths)?;
-        }
-        Ok(registry)
-    }
-
-    fn save(&self, paths: &HashMap<String, VerifiedAlias>) -> Result<(), String> {
-        if paths.len() > self.limit {
+        if paths.len() > limit {
             return Err("LAN alias path budget exhausted".into());
         }
-        let raw: BTreeMap<_, _> = paths
-            .values()
-            .map(|alias| {
-                let path = alias
-                    .path
-                    .as_path()
-                    .to_str()
-                    .ok_or("non-UTF8 LAN alias path")?;
+        if migrated || original != paths.len() {
+            journal.replace(&file, Self::snapshot(&paths)?)?;
+        }
+        let mut state = AliasMap::new(next_use, paths);
+        state.journal = journal;
+        Ok(Self {
+            file,
+            limit,
+            state: Mutex::new(state),
+            #[cfg(test)]
+            after_commit: Mutex::default(),
+        })
+    }
+
+    fn snapshot(paths: &HashMap<String, VerifiedAlias>) -> Result<journal::Changes, String> {
+        paths
+            .iter()
+            .map(|(hash, alias)| {
                 Ok((
-                    path.to_owned(),
-                    (
-                        alias.key.to_string(),
-                        alias.derived.blake3.to_string(),
-                        alias.derived.nar_size_uncompressed_nar,
-                    ),
+                    hash.clone(),
+                    Some(journal::row(alias.key, &alias.path, Some(alias.derived))?),
                 ))
             })
-            .collect::<Result<_, String>>()?;
-        let bytes =
-            serde_json::to_vec(&raw).map_err(|e| format!("serializing LAN aliases: {e}"))?;
-        if bytes.len() > MAX_LAN_STATE_BYTES {
-            return Err("LAN aliases exceed state byte limit".into());
-        }
-        let parent = self
-            .file
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("creating LAN alias directory: {e}"))?;
-        let temp = self
-            .file
-            .with_extension(format!("tmp-{}", std::process::id()));
-        let result = (|| -> std::io::Result<()> {
-            let mut out = std::fs::File::create(&temp)?;
-            out.write_all(&bytes)?;
-            out.sync_all()?;
-            std::fs::rename(&temp, &self.file)?;
-            std::fs::File::open(parent)?.sync_all()
-        })();
-        if let Err(error) = result {
-            let _ = std::fs::remove_file(temp);
-            return Err(format!("persisting LAN aliases: {error}"));
-        }
+            .collect()
+    }
+
+    fn commit(&self, state: &mut AliasMap, changes: journal::Changes) -> Result<(), String> {
+        let _written = state
+            .journal
+            .commit(&self.file, changes, state.paths.len(), || {
+                Self::snapshot(&state.paths)
+            })?;
         #[cfg(test)]
-        ALIAS_RECORDS_WRITTEN.with(|n| n.set(n.get() + paths.len()));
+        ALIAS_RECORDS_WRITTEN.with(|n| n.set(n.get() + _written));
         Ok(())
     }
 
@@ -453,13 +445,16 @@ impl LanAliases {
             // Commit ownership before any further cancellation check. If the
             // requester leaves now, refresh still owns this verified binding.
             let mut state = self.state.lock().expect("LAN aliases poisoned");
-            let mut next = state.paths.clone();
+            let mut changes = Vec::new();
+            let row = journal::row(key, &path, Some(derived))?;
             // Rebuilding a path can orphan its old NAR even below capacity.
             // Retire that registration before reserving space for the new one.
-            let victim = if let Some(old) = next.get(&hash) {
+            let victim = if let Some(old) = state.paths.get(&hash) {
                 (old.key != key).then(|| (hash.clone(), old.clone()))
-            } else if next.len() >= self.limit {
-                next.iter()
+            } else if state.paths.len() >= self.limit {
+                state
+                    .paths
+                    .iter()
                     .min_by(|(h_a, a), (h_b, b)| {
                         (a.last_used, h_a.as_str()).cmp(&(b.last_used, h_b.as_str()))
                     })
@@ -469,7 +464,9 @@ impl LanAliases {
             };
             let mut orphaned_victim: Option<VerifiedAlias> = None;
             let evicted_info = if let Some((victim_hash, victim_alias)) = victim {
-                next.remove(&victim_hash);
+                if victim_hash != hash {
+                    changes.push((victim_hash.clone(), None));
+                }
                 let orphaned =
                     victim_alias.key != key && state.by_nar[&victim_alias.key].len() == 1;
                 if orphaned {
@@ -494,16 +491,8 @@ impl LanAliases {
                 return Err(error.to_string());
             }
             let seq = state.next_use;
-            next.insert(
-                hash.clone(),
-                VerifiedAlias {
-                    key,
-                    path,
-                    derived,
-                    last_used: seq,
-                },
-            );
-            if let Err(error) = self.save(&next) {
+            changes.push((hash.clone(), Some(row)));
+            if let Err(error) = self.commit(&mut state, changes) {
                 if !key_was_present {
                     let _ = index.unregister(&key);
                 }
@@ -520,15 +509,24 @@ impl LanAliases {
                 && victim != &hash
             {
                 state.unlink(victim);
+                state.paths.remove(victim);
             }
             // Both refresh and replacement re-index this hash exactly once.
             state.unlink(&hash);
+            state.paths.insert(
+                hash.clone(),
+                VerifiedAlias {
+                    key,
+                    path,
+                    derived,
+                    last_used: seq,
+                },
+            );
             state
                 .by_nar
                 .entry(key)
                 .or_insert_with(|| Vec::with_capacity(1))
                 .push(hash);
-            state.paths = next;
             state.next_use = seq + 1;
             if let Some((hash, retired)) = evicted_info {
                 on_eviction(hash, retired);
@@ -616,15 +614,18 @@ impl LanAliases {
                 ALIAS_VISITS.with(|n| n.set(n.get() + 1));
                 !state.paths[*hash].path.exists()
             })
+            .cloned()
             .collect();
         if !gone.is_empty() {
-            let mut next = state.paths.clone();
-            for hash in gone {
-                next.remove(hash);
+            let removed: HashSet<_> = gone.into_iter().collect();
+            self.commit(
+                &mut state,
+                removed.iter().map(|id| (id.clone(), None)).collect(),
+            )?;
+            state.retain_group(key, |hash| !removed.contains(hash));
+            for hash in removed {
+                state.paths.remove(&hash);
             }
-            self.save(&next)?;
-            state.retain_group(key, |hash| next.contains_key(hash));
-            state.paths = next;
         }
         Ok(Some(provisions))
     }
@@ -634,13 +635,11 @@ impl LanAliases {
         let Some(group) = state.by_nar.get(&key) else {
             return Ok(());
         };
-        let mut next = state.paths.clone();
-        for hash in group {
-            next.remove(hash);
+        let changes = group.iter().map(|id| (id.clone(), None)).collect();
+        self.commit(&mut state, changes)?;
+        for hash in state.by_nar.remove(&key).expect("committed alias group") {
+            state.paths.remove(&hash);
         }
-        self.save(&next)?;
-        state.by_nar.remove(&key);
-        state.paths = next;
         Ok(())
     }
 }
@@ -2016,11 +2015,35 @@ impl LocalLanMetadata {
                         Ok(Ok(_))
                     ) {
                         // A retired alias must not be answered or advertised any more.
-                        self.answers
-                            .lock()
-                            .expect("LAN answer cache poisoned")
-                            .retain(|_, signed| signed.nar_hash != key);
-                        if self.aliases.remove_key(key).is_err() {
+                        let aliases = self.aliases.clone();
+                        let answers = self.answers.clone();
+                        let retired = tokio::task::spawn_blocking(move || {
+                            // Keep publication serialized if the refresh task is cancelled.
+                            let _guard = _publication;
+                            let group = aliases
+                                .state
+                                .lock()
+                                .expect("LAN aliases poisoned")
+                                .by_nar
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or_default();
+                            {
+                                let mut cache = answers.lock().expect("LAN answer cache poisoned");
+                                for hash in group {
+                                    if cache
+                                        .entries
+                                        .get(hash.as_str())
+                                        .is_some_and(|(_, signed)| signed.nar_hash == key)
+                                    {
+                                        cache.remove(&hash);
+                                    }
+                                }
+                            }
+                            aliases.remove_key(key)
+                        })
+                        .await;
+                        if !matches!(retired, Ok(Ok(()))) {
                             tracing::warn!("LAN alias retirement persistence failed");
                         }
                     } else {
@@ -3030,48 +3053,131 @@ impl daemon_core::availability::CancellationCheck for VerificationDeadline {
 pub struct BoundedLanStore {
     path: PathBuf,
     limit: usize,
+    state: Mutex<Option<RegistrationState>>,
 }
+
+#[derive(Default)]
+struct RegistrationState {
+    journal: journal::Journal,
+    entries: HashMap<NarHashKey, PersistedRegistration>,
+}
+
 impl BoundedLanStore {
     pub fn new(path: PathBuf, limit: usize) -> Self {
         Self {
             path,
             limit: limit.min(MAX_LAN_SERVABLE_PATHS),
+            state: Mutex::default(),
         }
+    }
+
+    fn change(
+        &self,
+        state: &mut RegistrationState,
+        key: NarHashKey,
+        entry: Option<&PersistedRegistration>,
+    ) -> Result<(), PersistError> {
+        if let Some(e) = entry
+            && (key != e.key
+                || (state.entries.len() >= self.limit && !state.entries.contains_key(&key)))
+        {
+            return Err(PersistError(
+                "invalid or over-budget LAN registration".into(),
+            ));
+        }
+        let value = entry
+            .map(|e| journal::row(e.key, &e.store_path, e.derived))
+            .transpose()
+            .map_err(PersistError)?;
+        let _written = state
+            .journal
+            .commit(
+                &self.path,
+                vec![(key.to_string(), value)],
+                state.entries.len(),
+                || Self::snapshot(state.entries.values()),
+            )
+            .map_err(PersistError)?;
+        #[cfg(test)]
+        LAN_INDEX_RECORDS_WRITTEN.with(|n| n.set(n.get() + _written));
+        if let Some(e) = entry {
+            state.entries.insert(key, e.clone());
+        } else {
+            state.entries.remove(&key);
+        }
+        Ok(())
+    }
+
+    fn snapshot<'a>(
+        entries: impl Iterator<Item = &'a PersistedRegistration>,
+    ) -> Result<journal::Changes, String> {
+        entries
+            .map(|e| {
+                Ok((
+                    e.key.to_string(),
+                    Some(journal::row(e.key, &e.store_path, e.derived)?),
+                ))
+            })
+            .collect()
     }
 }
 impl daemon_core::IndexStore for BoundedLanStore {
-    fn load(
-        &self,
-    ) -> Result<
-        Vec<daemon_core::availability::PersistedRegistration>,
-        daemon_core::availability::PersistError,
-    > {
-        use daemon_core::availability::PersistError;
-        if std::fs::metadata(&self.path).is_ok_and(|m| m.len() > MAX_LAN_STATE_BYTES as u64) {
-            return Err(PersistError(
-                "LAN supply state exceeds state byte limit".into(),
-            ));
+    fn load(&self) -> Result<Vec<PersistedRegistration>, PersistError> {
+        let mut guard = self.state.lock().expect("LAN index poisoned");
+        let mut state = RegistrationState::default();
+        if let Some(bytes) = journal::read(&self.path).map_err(PersistError)? {
+            let entries = match state
+                .journal
+                .replay(&bytes, self.limit)
+                .map_err(PersistError)?
+            {
+                Some(rows) => {
+                    if rows.iter().any(|(id, e)| *id != e.key.to_string()) {
+                        return Err(PersistError("invalid LAN registration".into()));
+                    }
+                    rows.into_values().collect()
+                }
+                // Read old snapshots without writing. The first mutation replaces
+                // the legacy file with a complete journal snapshot.
+                None => daemon_core::JsonFileStore::new(&self.path).load()?,
+            };
+            if entries.len() > self.limit {
+                return Err(PersistError(
+                    "LAN supply state exceeds configured path budget".into(),
+                ));
+            }
+            state.entries = entries.into_iter().map(|e| (e.key, e)).collect();
         }
-        let entries = daemon_core::JsonFileStore::new(&self.path).load()?;
-        if entries.len() > self.limit {
-            return Err(PersistError(
-                "LAN supply state exceeds configured path budget".into(),
-            ));
-        }
+        let entries = state.entries.values().cloned().collect();
+        *guard = Some(state);
         Ok(entries)
     }
-    fn save(
+    fn save_change(
         &self,
-        entries: &[daemon_core::availability::PersistedRegistration],
-    ) -> Result<(), daemon_core::availability::PersistError> {
+        key: NarHashKey,
+        entry: Option<&PersistedRegistration>,
+    ) -> Option<Result<(), PersistError>> {
+        let mut guard = self.state.lock().expect("LAN index poisoned");
+        let state = guard.as_mut()?;
+        Some(self.change(state, key, entry))
+    }
+    fn save(&self, entries: &[PersistedRegistration]) -> Result<(), PersistError> {
+        let mut guard = self.state.lock().expect("LAN index poisoned");
         if entries.len() > self.limit {
-            return Err(daemon_core::availability::PersistError(
-                "LAN supply path budget exhausted".into(),
-            ));
+            return Err(PersistError("LAN supply path budget exhausted".into()));
         }
+        let state = guard.get_or_insert_with(RegistrationState::default);
+        state
+            .journal
+            .replace(
+                &self.path,
+                Self::snapshot(entries.iter()).map_err(PersistError)?,
+            )
+            .map_err(PersistError)?;
         #[cfg(test)]
         LAN_INDEX_RECORDS_WRITTEN.with(|n| n.set(n.get() + entries.len()));
-        daemon_core::JsonFileStore::new(&self.path).save(entries)
+        state.entries = entries.iter().map(|e| (e.key, e.clone())).collect();
+        Ok(())
     }
 }
 
@@ -3886,6 +3992,110 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn perf18_compaction_preserves_live_rows_and_rejects_external_growth() {
+        use daemon_core::IndexStore;
+        use std::io::Write;
+        let fixture = AliasFixture::new();
+        let file = fixture.dir.join("compact");
+        let store = BoundedLanStore::new(file.clone(), 2);
+        let mut registration = PersistedRegistration {
+            key: NarHashKey::from_raw_nar(&fixture.bytes),
+            store_path: fixture.first.clone(),
+            derived: None,
+        };
+        store.save(std::slice::from_ref(&registration)).unwrap();
+        let initial = std::fs::metadata(&file).unwrap().len();
+        for i in 0..132 {
+            registration.store_path = if i % 2 == 0 {
+                fixture.first.clone()
+            } else {
+                fixture.second.clone()
+            };
+            store
+                .save_change(registration.key, Some(&registration))
+                .unwrap()
+                .unwrap();
+        }
+        assert!(std::fs::metadata(&file).unwrap().len() < initial * 5);
+        assert_eq!(store.load().unwrap(), vec![registration.clone()]);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b"[]\n")
+            .unwrap();
+        let before = std::fs::read(&file).unwrap();
+        assert!(store.save_change(registration.key, None).unwrap().is_err());
+        assert_eq!(std::fs::read(file).unwrap(), before);
+    }
+
+    #[test]
+    fn perf18_legacy_and_torn_journals_recover_before_new_commits() {
+        use daemon_core::IndexStore;
+        use std::io::Write;
+        let fixture = AliasFixture::new();
+        let key = NarHashKey::from_raw_nar(&fixture.bytes);
+        let derived = daemon_core::DerivedNar {
+            blake3: Blake3Digest::from_raw_nar(&fixture.bytes),
+            nar_size_uncompressed_nar: fixture.bytes.len() as u64,
+        };
+        let index_file = fixture.dir.join("index.json");
+        let alias_file = fixture.dir.join("index.aliases.json");
+        daemon_core::JsonFileStore::new(&index_file)
+            .save(&[PersistedRegistration {
+                key,
+                store_path: fixture.first.clone(),
+                derived: Some(derived),
+            }])
+            .unwrap();
+        let old = BTreeMap::from([(
+            fixture.first.as_path().to_str().unwrap(),
+            (
+                key.to_string(),
+                derived.blake3.to_string(),
+                derived.nar_size_uncompressed_nar,
+            ),
+        )]);
+        std::fs::write(&alias_file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let (index, aliases) = fixture.open(2);
+        assert_eq!(aliases.keys(), HashSet::from([key]));
+        aliases
+            .admit(
+                &index,
+                key,
+                fixture.second.clone(),
+                fixture.bytes.len() as u64,
+                &NeverCancelled,
+            )
+            .unwrap();
+        drop((index, aliases));
+        for file in [&index_file, &alias_file] {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(file)
+                .unwrap()
+                .write_all(b"[[\"torn")
+                .unwrap();
+        }
+        let (index, aliases) = fixture.open(2);
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(index.registered_nar_hashes(), vec![key]);
+        index.unregister(&key).unwrap();
+        aliases.remove_key(key).unwrap();
+        drop((index, aliases));
+        let (index, aliases) = fixture.open(2);
+        assert_eq!(aliases.len(), 0);
+        assert!(index.registered_nar_hashes().is_empty());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&alias_file)
+            .unwrap()
+            .write_all(b"invalid\n")
+            .unwrap();
+        assert!(LanAliases::open(alias_file, 2, &[], &HashSet::new()).is_err());
     }
 
     #[test]

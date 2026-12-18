@@ -1,9 +1,10 @@
 ---
 id: TASK-472
 title: PERF-19 Bound outstanding testproxy HTTPS connection workers
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-18T04:31:00Z'
+updated_date: '2026-12-18T05:27:00Z'
 labels:
   - performance
   - review-followup
@@ -19,6 +20,12 @@ Static review at e77163e. Re-confirm against current HEAD before fixing. connect
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-confirm PERF-19 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #1 Re-confirm PERF-19 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Bound outstanding workers through actual exit and enforce one absolute deadline across resolution and dialing. Test stalled resolution and repeated dials.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD 167b907 before fixing. GitLab 1360 job 23197 failed. Two 5s attempts instead of one with 3s remaining. Worker accepted a second call during blocked resolution.
+<!-- SECTION:NOTES:END -->

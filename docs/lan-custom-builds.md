@@ -191,6 +191,21 @@ from an old LAN trust set. Nix has its own narinfo cache and must also have its
 trusted keys updated. Disabling the daemon's metadata disk cache forfeits warm
 URL correlation across daemon restarts, as with the existing cache behavior.
 
+## Upgrading LAN state
+
+Stop the daemon and back up the state directory before upgrading. Despite
+their filenames, `lan-custom-supply.json` and `lan-custom-supply.aliases.json`
+now use a versioned journal after migration. Each file holds a snapshot and
+subsequent changes. The daemon reads legacy JSON and compacts the journal
+periodically. Keep a single writer per directory. Older binaries cannot read
+the new files. Avoid rolling back publication sequence counters when restoring
+older supply files.
+
+Refresh cached Nix metadata for private paths on upgrade. Newly generated
+private NAR URLs use the `nar/nix-p2p-lan-` prefix so they stay private even
+when the daemon loses its URL mapping. An older unmarked URL can look like
+a public request after the mapping expires.
+
 ## Regression
 
 The `libp2p-lan-custom-build` Podman scenario is its own CI e2e job. Run it on a

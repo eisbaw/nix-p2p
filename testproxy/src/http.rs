@@ -446,14 +446,13 @@ fn fetch_https(
 /// connect within `cap`. std's `to_socket_addrs` (blocking getaddrinfo) has no
 /// timeout, so the resolve+connect runs on a worker thread and the caller waits
 /// at most `cap`: a stalled DNS or a black-holed connect both fail within the
-/// budget instead of hanging. The inner `connect_timeout` bounds the worker
-/// itself so a stalled connect cannot leak the thread indefinitely.
+/// budget instead of hanging. A stalled resolver keeps its process-wide
+/// slot until it exits, even after the caller has stopped waiting.
 fn connect_within(host: &str, port: u16, cap: Duration) -> io::Result<TcpStream> {
     static SLOTS: std::sync::LazyLock<Arc<AtomicUsize>> =
-        std::sync::LazyLock::new(|| Arc::new(AtomicUsize::new(126)));
+        std::sync::LazyLock::new(|| Arc::new(AtomicUsize::new(crate::server::DATA_LIMIT)));
     let host = host.to_string();
-    let start = Instant::now();
-    connect_worker(&SLOTS, cap, move || {
+    connect_worker(&SLOTS, cap, move |start| {
         resolve_and_connect(
             &host,
             port,
@@ -465,22 +464,37 @@ fn connect_within(host: &str, port: u16, cap: Duration) -> io::Result<TcpStream>
     })
 }
 
+struct ConnectSlot(Arc<AtomicUsize>);
+
+impl Drop for ConnectSlot {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn connect_worker(
-    _slots: &Arc<AtomicUsize>,
+    slots: &Arc<AtomicUsize>,
     cap: Duration,
-    work: impl FnOnce() -> io::Result<TcpStream> + Send + 'static,
+    work: impl FnOnce(Instant) -> io::Result<TcpStream> + Send + 'static,
 ) -> io::Result<TcpStream> {
+    let start = Instant::now();
     if cap.is_zero() {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "connect budget exhausted",
         ));
     }
+    slots
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "connect workers busy"))?;
+    // Capture the permit before spawning so a spawn failure also releases it.
+    let slot = ConnectSlot(Arc::clone(slots));
     let (tx, rx) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let _ = tx.send(work());
-    });
-    match rx.recv_timeout(cap) {
+    thread::Builder::new().spawn(move || {
+        let _slot = slot;
+        let _ = tx.send(work(start));
+    })?;
+    match rx.recv_timeout(cap.saturating_sub(start.elapsed())) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -496,7 +510,7 @@ fn resolve_and_connect<I: Iterator<Item = SocketAddr>>(
     host: &str,
     port: u16,
     cap: Duration,
-    _elapsed: impl Fn() -> Duration,
+    elapsed: impl Fn() -> Duration,
     resolve: impl FnOnce() -> io::Result<I>,
     mut dial: impl FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
 ) -> io::Result<TcpStream> {
@@ -504,8 +518,14 @@ fn resolve_and_connect<I: Iterator<Item = SocketAddr>>(
         io::ErrorKind::NotFound,
         format!("no address for {host}:{port}"),
     );
+    let remaining = || {
+        cap.checked_sub(elapsed())
+            .filter(|time| !time.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "connect budget exhausted"))
+    };
+    remaining()?;
     for addr in resolve()? {
-        match dial(&addr, cap) {
+        match dial(&addr, remaining()?) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_err = err,
         }
@@ -734,7 +754,7 @@ mod tests {
         let slots = Arc::new(AtomicUsize::new(1));
         let (entered, started) = mpsc::channel();
         let (release, blocked) = mpsc::channel::<()>();
-        let err = connect_worker(&slots, Duration::from_millis(20), move || {
+        let err = connect_worker(&slots, Duration::from_millis(20), move |_| {
             let _ = entered.send(());
             let _ = blocked.recv();
             Err(io::ErrorKind::NotFound.into())
@@ -744,11 +764,24 @@ mod tests {
         started.recv_timeout(Duration::from_secs(5)).unwrap();
 
         // The first caller has returned, but its resolver cannot be cancelled.
-        let retry = connect_worker(&slots, Duration::from_secs(5), || {
+        let retry = connect_worker(&slots, Duration::from_secs(5), |_| {
             Err(io::ErrorKind::ConnectionRefused.into())
         });
         drop(release);
         assert_eq!(retry.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        let until = Instant::now() + Duration::from_secs(5);
+        while slots.load(Ordering::Relaxed) == 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(slots.load(Ordering::Relaxed), 1);
+        let admitted = connect_worker(&slots, Duration::from_secs(5), |_| {
+            Err(io::ErrorKind::ConnectionRefused.into())
+        });
+        assert_eq!(
+            admitted.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
     }
 
     #[test]
@@ -774,6 +807,35 @@ mod tests {
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(attempts, [(addr, Duration::from_secs(3))]);
+    }
+
+    #[test]
+    fn perf19_retries_only_spend_budget_left_after_dns_and_previous_dials() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 443));
+        for dns_ms in 0..=6 {
+            let elapsed = std::cell::Cell::new(0);
+            let mut budgets = Vec::new();
+            let result = resolve_and_connect(
+                "fixture",
+                443,
+                Duration::from_millis(5),
+                || Duration::from_millis(elapsed.get()),
+                || {
+                    elapsed.set(dns_ms);
+                    Ok([addr; 6].into_iter())
+                },
+                |_, timeout| {
+                    budgets.push(timeout);
+                    elapsed.set(elapsed.get() + 1);
+                    Err(io::ErrorKind::ConnectionRefused.into())
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            let expected: Vec<_> = (dns_ms..5)
+                .map(|ms| Duration::from_millis(5 - ms))
+                .collect();
+            assert_eq!(budgets, expected);
+        }
     }
 
     #[test]

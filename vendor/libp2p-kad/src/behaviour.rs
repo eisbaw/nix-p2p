@@ -1215,16 +1215,27 @@ where
         }
     }
 
+    // Mirror the limits of find_closest_local_peers and provider_peers independently.
+    // Parallelism only limits simultaneous dials. A sequence of immediate failures
+    // otherwise walks every identity in the packet, even after K failures.
+    fn bounded_referrals(&self, peers: Vec<KadPeer>, limit: usize) -> Vec<KadPeer> {
+        let local = self.kbuckets.local_key().preimage();
+        let mut seen = HashSet::new();
+        peers
+            .into_iter()
+            .filter(|peer| &peer.node_id != local && seen.insert(peer.node_id))
+            .take(limit)
+            .collect()
+    }
+
     /// Processes discovered peers from a successful request in an iterative `Query`.
     fn discovered<'a, I>(&'a mut self, query_id: &QueryId, source: &PeerId, peers: I)
     where
         I: Iterator<Item = &'a KadPeer> + Clone,
     {
-        let local_id = self.kbuckets.local_key().preimage();
-        let others_iter = peers.filter(|p| &p.node_id != local_id);
         if let Some(query) = self.queries.get_mut(query_id) {
             tracing::trace!(peer=%source, query=?query_id, "Request to peer in query succeeded");
-            for peer in others_iter.clone() {
+            for peer in peers.clone() {
                 tracing::trace!(
                     ?peer,
                     %source,
@@ -1234,7 +1245,7 @@ where
                 let addrs = peer.multiaddrs.iter().cloned().collect();
                 query.peers.addresses.insert(peer.node_id, addrs);
             }
-            query.on_success(source, others_iter.map(|kp| kp.node_id))
+            query.on_success(source, peers.map(|kp| kp.node_id))
         }
     }
 
@@ -2421,6 +2432,7 @@ where
                 closer_peers,
                 query_id,
             } => {
+                let closer_peers = self.bounded_referrals(closer_peers, K_VALUE.get());
                 self.discovered(&query_id, &source, closer_peers.iter());
             }
 
@@ -2454,6 +2466,11 @@ where
                 provider_peers,
                 query_id,
             } => {
+                let closer_peers = self.bounded_referrals(closer_peers, K_VALUE.get());
+                let provider_peers = self.bounded_referrals(
+                    provider_peers,
+                    self.queries.config().replication_factor.get(),
+                );
                 let peers = closer_peers.iter().chain(provider_peers.iter());
                 self.discovered(&query_id, &source, peers);
                 if let Some(query) = self.queries.get_mut(&query_id) {
@@ -2593,6 +2610,7 @@ where
                     }
                 }
 
+                let closer_peers = self.bounded_referrals(closer_peers, K_VALUE.get());
                 self.discovered(&query_id, &source, closer_peers.iter());
             }
 

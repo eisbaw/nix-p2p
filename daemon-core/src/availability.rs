@@ -163,7 +163,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -795,6 +795,17 @@ pub trait IndexStore: Send + Sync {
 
     /// Atomically replace the persisted registrations with `entries`.
     fn save(&self, entries: &[PersistedRegistration]) -> Result<(), PersistError>;
+
+    /// Atomically upsert one registration or remove it when absent. Return
+    /// None without writing to request a full snapshot instead. Only called
+    /// after loading the initial set, under the same lock as snapshot writes.
+    fn save_change(
+        &self,
+        _key: NarHashKey,
+        _entry: Option<&PersistedRegistration>,
+    ) -> Option<Result<(), PersistError>> {
+        None
+    }
 }
 
 /// The on-disk VALUE for one key. FORWARD/BACKWARD compatible by shape: a
@@ -1316,6 +1327,9 @@ pub struct AvailabilityIndex {
     entries: Mutex<HashMap<NarHashKey, Arc<Entry>>>,
     /// Changed under the entries lock when the advertised key set changes.
     registration_revision: AtomicU64,
+    /// Serialized by entries. A failed removal still retires in memory, so
+    /// the next write must reconcile disk before incremental writes resume.
+    needs_snapshot: AtomicBool,
     /// Provider-facing SUPPLY direction (task-72 AC#2). The catalog contains
     /// inert records keyed by digest and scalar registration identity. It never
     /// contains `Arc<Entry>` or an index callback, and is rebuilt on demand.
@@ -1441,6 +1455,7 @@ impl AvailabilityIndex {
             node_id,
             entries: Mutex::new(entries),
             registration_revision: AtomicU64::new(0),
+            needs_snapshot: AtomicBool::new(false),
             supply_catalog,
             dumper,
             store,
@@ -1566,7 +1581,7 @@ impl AvailabilityIndex {
                     persisted_derived: Mutex::new(verified),
                 }),
             );
-            if let Err(error) = self.persist_locked(&entries) {
+            if let Err(error) = self.persist_locked(&entries, key) {
                 // The new entry has never published a catalog record. Restore the
                 // previous Arc without retiring its verified supply on rejection.
                 let rejected = match replaced {
@@ -1728,7 +1743,7 @@ impl AvailabilityIndex {
             // LOUD but does NOT fail the serve - the node can still hand over these
             // bytes; the only cost is a re-derive on the next boot (pre-task-82
             // behaviour). The in-memory warm state is unaffected.
-            if freshly_derived && let Err(error) = self.persist_locked(&entries) {
+            if freshly_derived && let Err(error) = self.persist_locked(&entries, *key) {
                 eprintln!(
                     "daemon: availability index: persisting the verified derived binding \
                      for {key} failed ({error}); it will be re-derived after a restart"
@@ -2165,7 +2180,7 @@ impl AvailabilityIndex {
         if let Some(removed) = entries.remove(key) {
             self.registration_revision.fetch_add(1, Ordering::Release);
             self.retire_supply_registration(&removed);
-            self.persist_locked(&entries)?;
+            self.persist_locked(&entries, *key)?;
         }
         Ok(())
     }
@@ -2217,7 +2232,7 @@ impl AvailabilityIndex {
                 entries.remove(key);
                 self.registration_revision.fetch_add(1, Ordering::Release);
                 self.retire_supply_registration(observed);
-                self.persist_locked(&entries)?;
+                self.persist_locked(&entries, *key)?;
             }
             // A concurrent register replaced (or a concurrent drop already removed)
             // the entry: leave the newer state alone.
@@ -2370,19 +2385,35 @@ impl AvailabilityIndex {
     fn persist_locked(
         &self,
         entries: &HashMap<NarHashKey, Arc<Entry>>,
+        changed: NarHashKey,
     ) -> Result<(), PersistError> {
-        let snapshot: Vec<PersistedRegistration> = entries
+        let registration = |key: NarHashKey, entry: &Arc<Entry>| PersistedRegistration {
+            key,
+            store_path: entry.store_path.clone(),
+            derived: *entry
+                .persisted_derived
+                .lock()
+                .expect("persisted-derived mutex"),
+        };
+        if !self.needs_snapshot.load(Ordering::Relaxed) {
+            let update = entries
+                .get(&changed)
+                .map(|entry| registration(changed, entry));
+            if let Some(result) = self.store.save_change(changed, update.as_ref()) {
+                if update.is_none() && result.is_err() {
+                    self.needs_snapshot.store(true, Ordering::Relaxed);
+                }
+                return result;
+            }
+        }
+        let snapshot: Vec<_> = entries
             .iter()
-            .map(|(key, entry)| PersistedRegistration {
-                key: *key,
-                store_path: entry.store_path.clone(),
-                derived: *entry
-                    .persisted_derived
-                    .lock()
-                    .expect("persisted-derived mutex"),
-            })
+            .map(|(&key, entry)| registration(key, entry))
             .collect();
-        self.store.save(&snapshot)
+        let result = self.store.save(&snapshot);
+        self.needs_snapshot
+            .store(result.is_err(), Ordering::Relaxed);
+        result
     }
 }
 
@@ -2484,6 +2515,49 @@ mod tests {
             *self.entries.lock().unwrap() = entries.to_vec();
             Ok(())
         }
+    }
+
+    #[test]
+    fn failed_incremental_removal_forces_resync_before_next_delta() {
+        #[derive(Default)]
+        struct DeltaStore(RejectingStore);
+        impl IndexStore for DeltaStore {
+            fn load(&self) -> Result<Vec<PersistedRegistration>, PersistError> {
+                self.0.load()
+            }
+            fn save(&self, entries: &[PersistedRegistration]) -> Result<(), PersistError> {
+                self.0.save(entries)
+            }
+            fn save_change(
+                &self,
+                key: NarHashKey,
+                entry: Option<&PersistedRegistration>,
+            ) -> Option<Result<(), PersistError>> {
+                let mut entries = self.load().unwrap();
+                entries.retain(|e| e.key != key);
+                entries.extend(entry.cloned());
+                Some(self.save(&entries))
+            }
+        }
+        let store = Arc::new(DeltaStore::default());
+        let index = AvailabilityIndex::open(
+            node(),
+            Arc::new(MemoryNarDumper::new(Vec::new())),
+            store.clone(),
+            Arc::new(NullAnnounce),
+        )
+        .unwrap();
+        let old = NarHashKey::from_sha256_bytes([1; 32]);
+        let new = NarHashKey::from_sha256_bytes([2; 32]);
+        let path = TempFile::new("delta-recovery");
+        index.register(old, StorePath::new(path.0.clone())).unwrap();
+        store.0.reject.store(true, Ordering::Relaxed);
+        assert!(index.unregister(&old).is_err());
+        assert_eq!(store.load().unwrap()[0].key, old);
+        store.0.reject.store(false, Ordering::Relaxed);
+        // The store only accepts one key. A delta against stale disk would fail.
+        index.register(new, StorePath::new(path.0.clone())).unwrap();
+        assert_eq!(store.load().unwrap()[0].key, new);
     }
 
     #[test]

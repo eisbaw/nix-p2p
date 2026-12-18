@@ -1,10 +1,10 @@
 ---
 id: TASK-471
 title: PERF-18 Avoid rewriting LAN aliases for every admission and retirement
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-18T04:31:00Z'
-updated_date: '2026-12-18T04:32:00Z'
+updated_date: '2026-12-18T05:27:00Z'
 labels:
   - performance
   - review-followup
@@ -20,7 +20,7 @@ Static review at e77163e. Re-confirm against current HEAD before fixing. LanAlia
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-confirm PERF-18 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #1 Re-confirm PERF-18 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Measure durable growth over admissions and retirements. Bound incremental work and verify reopen, eviction and failure semantics.
 <!-- AC:END -->
 
@@ -28,4 +28,6 @@ Static review at e77163e. Re-confirm against current HEAD before fixing. LanAlia
 
 <!-- SECTION:NOTES:BEGIN -->
 Measure both files at e77163e. BoundedLanStore also writes the complete AvailabilityIndex on each mutation of the same paths. Preserve existing legacy load and failure behavior.
+
+Reconfirmed at HEAD 167b907 before fixing. GitLab 1360 job 23197 failed. 32 admissions wrote 528 aliases and 528 registrations. Retirement wrote 496 each and copied 560 aliases.
 <!-- SECTION:NOTES:END -->

@@ -13,6 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 
+const WORKER_LIMIT: usize = 128;
+const CONTROL_RESERVE: usize = 2;
+pub(crate) const DATA_LIMIT: usize = WORKER_LIMIT - CONTROL_RESERVE;
+
 /// A running server. Holds its bound address so callers (tests, `main`) can
 /// connect, and a stop flag so it can be shut down cleanly.
 pub struct Server {
@@ -66,7 +70,7 @@ pub fn spawn<H>(addr: SocketAddr, handler: H) -> io::Result<Server>
 where
     H: Fn(Request, TcpStream) + Send + Sync + 'static,
 {
-    spawn_limited(addr, 128, handler)
+    spawn_limited(addr, WORKER_LIMIT, handler)
 }
 
 pub(crate) fn spawn_limited<H>(addr: SocketAddr, limit: usize, handler: H) -> io::Result<Server>
@@ -80,7 +84,7 @@ where
     // A held leader and its same-path waiters can only be released by a
     // control request. Keep room for observation and fault clearing, even
     // when a full log export occupies one worker.
-    let data_slots = Arc::new(AtomicUsize::new(limit.saturating_sub(2)));
+    let data_slots = Arc::new(AtomicUsize::new(limit.saturating_sub(CONTROL_RESERVE)));
 
     let stop_for_loop = Arc::clone(&stop);
     let accept = thread::spawn(move || {
