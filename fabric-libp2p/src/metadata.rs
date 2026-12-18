@@ -331,6 +331,117 @@ mod tests {
         .expect("confined test node")
     }
 
+    async fn connected_pair() -> (Node, Node, libp2p::swarm::ConnectionId) {
+        let provider = confined_node(151);
+        let consumer = confined_node(152);
+        provider
+            .handle
+            .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = provider.handle.listen_addrs().await.remove(0);
+        consumer
+            .handle
+            .add_address(provider.peer_id, address.clone())
+            .await;
+        consumer
+            .handle
+            .connect_lan_metadata(provider.peer_id, vec![address], Duration::from_secs(5))
+            .await
+            .unwrap();
+        let connection = consumer
+            .handle
+            .metadata_peer_route(provider.peer_id)
+            .await
+            .0
+            .unwrap();
+        (provider, consumer, connection)
+    }
+
+    fn fill_open_queue(
+        handle: &SwarmHandle,
+        peer: PeerId,
+        connection: libp2p::swarm::ConnectionId,
+    ) {
+        use futures::FutureExt;
+        // Poll and cancel without yielding to the handler. These requests
+        // remain queued until its next poll on this current-thread runtime.
+        let protocol = handle.lan_metadata_protocol().unwrap();
+        let mut control = handle.metadata_control();
+        for _ in 0..64 {
+            assert!(
+                control
+                    .open_stream_on_connection(peer, connection, protocol.clone())
+                    .now_or_never()
+                    .is_none()
+            );
+        }
+        assert!(matches!(
+            control.open_stream_on_connection(peer, connection, protocol).now_or_never(),
+            Some(Err(libp2p_stream::OpenStreamError::Io(error)))
+                if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf55_full_local_queue_does_not_back_off_metadata_peer() {
+        use futures::FutureExt;
+        let (provider, consumer, connection) = connected_pair().await;
+        let peer = provider.peer_id;
+        let handle = &consumer.handle;
+        let lookup = handle.fetch_lan_metadata(peer, "00000000000000000000000000000000");
+        tokio::pin!(lookup);
+        assert!(futures::poll!(&mut lookup).is_pending());
+        // The worker answers commands in FIFO order. Complete route discovery
+        // before filling the queue so the lookup's next poll attempts the open.
+        assert_eq!(handle.metadata_peer_route(peer).await.0, Some(connection));
+        fill_open_queue(handle, peer, connection);
+        assert_eq!(lookup.now_or_never(), Some(None));
+        assert!(
+            !handle.metadata_peer_backed_off(peer),
+            "local saturation penalized a remote peer"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf55_full_local_queue_does_not_trigger_nar_redial() {
+        use crate::swarm::{NarFetchRequest, NarStreamOutcome};
+        use futures::FutureExt;
+        let (provider, consumer, connection) = connected_pair().await;
+        let peer = provider.peer_id;
+        let timeout = Duration::from_secs(5);
+        let open = |id| {
+            consumer
+                .handle
+                .open_nar_stream_attributed_on_connection(
+                    peer,
+                    id,
+                    NarFetchRequest::new(
+                        peer_fabric::Blake3Digest::from_raw_nar(b"test"),
+                        None,
+                        timeout,
+                        timeout,
+                        false,
+                    ),
+                    Arc::new(peer_fabric::InflightMeter::new()),
+                    tokio::time::Instant::now() + timeout,
+                )
+                .now_or_never()
+                .expect("queue rejection should be immediate")
+        };
+        // A genuine stale route still needs the fresh-dial retry.
+        assert!(matches!(
+            open(libp2p::swarm::ConnectionId::new_unchecked(usize::MAX)),
+            NarStreamOutcome::NotOpened(_)
+        ));
+        fill_open_queue(&consumer.handle, peer, connection);
+        // Transport maps NotOpened to NotReached, triggering a fresh dial.
+        assert!(
+            !matches!(open(connection), NarStreamOutcome::NotOpened(_)),
+            "local queue saturation triggered the unreachable-provider retry"
+        );
+    }
+
     #[tokio::test]
     async fn perf53_late_transport_failure_cannot_back_off_a_responsive_peer() {
         const OLD: &str = "00000000000000000000000000000000";

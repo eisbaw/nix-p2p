@@ -5701,6 +5701,8 @@ mod tests {
     struct StalledFirstBatch {
         entered: tokio::sync::Notify,
         sizes: Mutex<Vec<usize>>,
+        stall_all: bool,
+        recovered: Option<Arc<MapPathInfo>>,
     }
 
     #[async_trait]
@@ -5715,15 +5717,59 @@ mod tests {
                 sizes.push(paths.len());
                 sizes.len() == 1
             };
-            if first {
+            if first || self.stall_all {
                 self.entered.notify_one();
                 std::future::pending::<()>().await;
             }
-            Vec::new()
+            match &self.recovered {
+                Some(info) => info.query_many(paths).await,
+                None => Vec::new(),
+            }
         }
     }
 
     impl StalledFirstBatch {
+        async fn full_registry(
+            seed: u8,
+            count: usize,
+            stall_all: bool,
+        ) -> (StartupAdmissionFixture, Arc<Self>) {
+            let names: Vec<_> = (0..count).map(|i| format!("{i:032}-persisted")).collect();
+            let entries: Vec<_> = names
+                .iter()
+                .map(|name| (name.as_str(), name.as_bytes(), Duration::ZERO, true))
+                .collect();
+            let mut fixture = StartupAdmissionFixture::start(
+                seed,
+                "perf56-full",
+                count,
+                StartupAdmissionPace::DEFAULT,
+                &entries,
+            )
+            .await;
+            let stalled = Arc::new(Self {
+                stall_all,
+                recovered: Some(fixture.path_info.clone()),
+                ..Self::default()
+            });
+            Arc::get_mut(&mut fixture.metadata).unwrap().path_info = stalled.clone();
+            let source = &fixture.metadata;
+            for (name, bytes, _, _) in entries {
+                source
+                    .aliases
+                    .admit(
+                        &source.index,
+                        NarHashKey::from_raw_nar(bytes),
+                        StorePath::new(source.store_dir.join(name)),
+                        bytes.len() as u64,
+                        &NeverCancelled,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(source.aliases.len(), source.path_limit);
+            (fixture, stalled)
+        }
+
         async fn advance_past_deadline(&self) {
             // Leave real loopback bootstrap and disk setup on the real clock.
             tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
@@ -5732,6 +5778,67 @@ mod tests {
             tokio::time::pause();
             tokio::time::advance(LAN_METADATA_TIMEOUT + Duration::from_secs(1)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn perf56_unresolved_persisted_paths_are_never_advertised_as_public() {
+        use fabric_libp2p::holdings::{HoldingsSource, store_fingerprint};
+        let (fixture, stalled) = StalledFirstBatch::full_registry(145, 1, true).await;
+        let source = &fixture.metadata;
+        let _index_task = source.start_store_index();
+        stalled.advance_past_deadline().await;
+        let snapshot = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(snapshot) = source.snapshot() {
+                    break snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stalled lookup must still allow a conservative snapshot");
+        let hash = store_fingerprint("00000000000000000000000000000000");
+        assert!(snapshot.store.contains(&hash));
+        assert!(
+            snapshot.custom.contains(&hash),
+            "a missing custom bit lets consumers race the upstream for this private hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn perf56_full_registry_recovers_persisted_answers_after_a_timeout() {
+        use fabric_libp2p::holdings::HoldingsSource;
+        let (fixture, stalled) = StalledFirstBatch::full_registry(147, 1, false).await;
+        let source = &fixture.metadata;
+        let _index_task = source.start_store_index();
+        stalled.advance_past_deadline().await;
+        tokio::time::timeout(LAN_METADATA_TIMEOUT * 2, async {
+            while source.servable_len() != 1 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("full registry skipped recovery despite path-info becoming available");
+        let snapshot = source.snapshot().expect("ready after recovery");
+        assert_eq!(snapshot.custom.len(), 1);
+        assert_eq!(snapshot.nar.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn perf56_persisted_chunks_share_a_startup_deadline() {
+        use fabric_libp2p::holdings::HoldingsSource;
+        let (fixture, stalled) =
+            StalledFirstBatch::full_registry(149, PATH_INFO_BATCH + 1, true).await;
+        let source = &fixture.metadata;
+        let _index_task = source.start_store_index();
+        stalled.advance_past_deadline().await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while source.snapshot().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("each extra chunk extended startup by another path-info timeout");
     }
 
     #[tokio::test]
