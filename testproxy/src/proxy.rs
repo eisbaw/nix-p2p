@@ -11,7 +11,7 @@
 //! cache entry, even under concurrency or an active fault) holds by
 //! construction.
 
-use crate::cache::DiskCache;
+use crate::cache::{DiskCache, METADATA_BODY_LIMIT};
 use crate::config::Config;
 use crate::fault::{self, FaultConfig, Scope};
 use crate::http::{self, Request};
@@ -59,6 +59,9 @@ impl PendingGaps {
 
 /// Shared, thread-safe proxy state.
 pub struct State {
+    /// Per cold fill, measured on the compressed wire, including HEAD misses.
+    nar_fill_bytes: u64,
+    nar_fill_timeout: std::time::Duration,
     pub config: Config,
     pub cache: DiskCache,
     pub faults: Mutex<FaultConfig>,
@@ -102,6 +105,10 @@ impl State {
         }
         let cache = DiskCache::new(config.cache_dir.clone())?;
         Ok(Arc::new(State {
+            // Leave headroom for large real-cache fixtures. Fault-injected
+            // holds and throttling are excluded from the five-minute budget.
+            nar_fill_bytes: 1 << 30,
+            nar_fill_timeout: std::time::Duration::from_secs(300),
             config,
             cache,
             faults: Mutex::new(FaultConfig::default()),
@@ -435,11 +442,6 @@ fn serve(
     outcome
 }
 
-/// The bound on an upstream metadata body held in memory. A narinfo is a few
-/// hundred bytes; 1 MiB is generous and keeps a misbehaving upstream from
-/// ballooning the proxy's memory.
-const METADATA_BODY_LIMIT: usize = 1024 * 1024;
-
 /// Ingest an upstream metadata body, BOUNDED at [`METADATA_BODY_LIMIT`] and -
 /// where the upstream declared a Content-Length - required to match it
 /// EXACTLY. A short read is not a cacheable object: committing it would serve a
@@ -612,6 +614,7 @@ fn serve_nar(
     // lease; it is dropped only AFTER the commit below so a woken waiter always
     // finds a committed (not half-written) file.
     let mut lease_guard: Option<LeaseGuard> = None;
+    let mut fill_deadline = None;
     let (mut source, total_len, upstream, mut writer): (
         Box<dyn Read + Send>,
         Option<u64>,
@@ -637,8 +640,19 @@ fn serve_nar(
                     break (Box::new(file), Some(len), false, None);
                 }
                 match http::upstream_get(&state.config.upstream, request.path()) {
-                    Ok(resp) if resp.status == 200 => {
+                    Ok(mut resp) if resp.status == 200 => {
                         let len = resp.content_length();
+                        let mut deadline =
+                            resp.nar_deadline.take().expect("successful NAR watchdog");
+                        if len.is_some_and(|n| n > state.nar_fill_bytes)
+                            || deadline.begin_fill(state.nar_fill_timeout, stream).is_err()
+                        {
+                            drop(guard);
+                            let _ =
+                                http::write_head(stream, 502, &[("Content-Length", "0".into())]);
+                            return Outcome::served(502, 0, true);
+                        }
+                        fill_deadline = Some(deadline);
                         let writer = match state.cache.begin_write() {
                             Ok(writer) => writer,
                             Err(err) => {
@@ -711,7 +725,23 @@ fn serve_nar(
     // HEAD, a truncated response or a lost client leaves no consumer on
     // cache hits. On misses the writer still needs every upstream byte.
     while client_open || writer.is_some() {
-        let n = match source.read(&mut buf) {
+        // A close-delimited response needs one lookahead byte to distinguish
+        // exact EOF from overflow. Never write that byte to disk or egress.
+        let read = if let Some(deadline) = &fill_deadline {
+            let remaining = state.nar_fill_bytes - received;
+            let count = remaining.saturating_add(1).min(buf.len() as u64) as usize;
+            deadline.check().and_then(|()| {
+                let n = source.read(&mut buf[..count])?;
+                deadline.check()?;
+                if n as u64 > remaining {
+                    return Err(std::io::Error::other("NAR exceeds wire byte limit"));
+                }
+                Ok(n)
+            })
+        } else {
+            source.read(&mut buf)
+        };
+        let n = match read {
             Ok(0) => break,
             Ok(n) => n,
             Err(err) => {
@@ -769,7 +799,11 @@ fn serve_nar(
             && state.claim_hold(client_sent)
         {
             held = true;
-            state.wait_hold_released();
+            if let Some(deadline) = &mut fill_deadline {
+                deadline.during_fault(|| state.wait_hold_released());
+            } else {
+                state.wait_hold_released();
+            }
         }
 
         // Mode 8: bandwidth throttle - pace the stream so a mid-transfer crash
@@ -784,7 +818,13 @@ fn serve_nar(
             && bps > 0
             && n > 0
         {
-            std::thread::sleep(std::time::Duration::from_secs_f64(n as f64 / bps as f64));
+            let throttle =
+                || std::thread::sleep(std::time::Duration::from_secs_f64(n as f64 / bps as f64));
+            if let Some(deadline) = &mut fill_deadline {
+                deadline.during_fault(throttle);
+            } else {
+                throttle();
+            }
         }
     }
 
@@ -1142,6 +1182,168 @@ mod tests {
             overlap.starts_with(b"HTTP/1.1 503"),
             "second complete log serialized while first stalled"
         );
+    }
+
+    #[test]
+    fn security_sec81_trickling_reader_cannot_pin_the_cold_fill_past_its_deadline() {
+        use std::time::Duration;
+
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let origin = crate::server::spawn(addr, |_, mut stream| {
+            // Larger than loopback socket buffers without allocating a large body.
+            let chunk = [7; STREAM_BUF];
+            let headers = [("Content-Length", (1024 * STREAM_BUF).to_string())];
+            http::write_head(&mut stream, 200, &headers).unwrap();
+            for _ in 0..1024 {
+                if stream.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "proxy-trickle-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir(&cache_dir).unwrap();
+        let mut state = State::new(Config {
+            cache_dir: cache_dir.clone(),
+            upstream: format!("http://{}", origin.addr),
+            downstream_write_idle: Duration::from_secs(10),
+            ..Config::default()
+        })
+        .unwrap();
+        Arc::get_mut(&mut state).unwrap().nar_fill_timeout = Duration::from_millis(500);
+        let listener = std::net::TcpListener::bind(addr).unwrap();
+        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let request = Request {
+            method: "GET".into(),
+            target: "/nar/trickle.nar".into(),
+            headers: vec![],
+        };
+        let proxy = state.clone();
+        let (done, completion) = std::sync::mpsc::channel();
+        let leader = std::thread::spawn(move || {
+            handle(&proxy, request, stream);
+            done.send(()).unwrap();
+        });
+
+        // Synchronize on real body bytes, then consume too little to release
+        // a blocked bulk write. The ordinary write-idle timer is much longer.
+        let mut prefix = [0; 1024];
+        reader.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix.last(), Some(&7));
+        let end = Instant::now() + Duration::from_secs(2);
+        let finished = loop {
+            if completion.recv_timeout(Duration::from_millis(40)).is_ok() {
+                break true;
+            }
+            if Instant::now() >= end {
+                break false;
+            }
+            if reader.read_exact(&mut [0; 16]).is_err() {
+                break completion.recv_timeout(Duration::from_secs(1)).is_ok();
+            }
+        };
+        // Always release the red implementation before reporting failures.
+        drop(reader);
+        leader.join().unwrap();
+        assert!(state.single_flight.inflight.lock().unwrap().is_empty());
+        assert!(!cache_dir.join("nar/trickle.nar").exists());
+        assert!(
+            std::fs::read_dir(cache_dir.join(".tmp"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        std::fs::remove_dir_all(cache_dir).unwrap();
+        assert!(
+            finished,
+            "downstream retained the cold fill beyond the fill deadline"
+        );
+    }
+
+    /// HEAD leaves no downstream body consumer. Exercise a cold fill with a
+    /// tiny budget, checking the lease and staging directory after completion.
+    fn sec80_head_fill(tag: &str, body: &'static [u8], stall: bool) -> Option<Vec<u8>> {
+        use std::time::Duration;
+
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let origin = crate::server::spawn(addr, move |_, mut stream| {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            stream.write_all(body).unwrap();
+            let released = if stall {
+                // Bound the old implementation too. With a deadline the proxy
+                // must close the socket before this fallback EOF.
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                matches!(stream.read(&mut [0]), Ok(0))
+            } else {
+                true
+            };
+            sent.send(released).unwrap();
+        })
+        .unwrap();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "proxy-fill-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir(&cache_dir).unwrap();
+        let mut state = State::new(Config {
+            cache_dir: cache_dir.clone(),
+            upstream: format!("http://{}", origin.addr),
+            ..Config::default()
+        })
+        .unwrap();
+        let limits = Arc::get_mut(&mut state).unwrap();
+        limits.nar_fill_bytes = 8;
+        limits.nar_fill_timeout = Duration::from_millis(if stall { 200 } else { 5000 });
+        let listener = std::net::TcpListener::bind(addr).unwrap();
+        let _reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let request = Request {
+            method: "HEAD".into(),
+            target: "/nar/fixture.nar".into(),
+            headers: vec![],
+        };
+        handle(&state, request, stream);
+        let released = received.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert!(state.single_flight.inflight.lock().unwrap().is_empty());
+        assert!(
+            std::fs::read_dir(cache_dir.join(".tmp"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let cached = std::fs::read(cache_dir.join("nar/fixture.nar")).ok();
+        std::fs::remove_dir_all(cache_dir).unwrap();
+        assert!(released, "proxy waited for the origin's fallback EOF");
+        cached
+    }
+
+    #[test]
+    fn security_sec80_close_delimited_nar_fill_stops_at_wire_byte_limit() {
+        let exact = b"12345678";
+        assert_eq!(
+            sec80_head_fill("exact", exact, false).as_deref(),
+            Some(exact.as_slice())
+        );
+        assert_eq!(sec80_head_fill("oversize", b"123456789", false), None);
+    }
+
+    #[test]
+    fn security_sec80_stalled_nar_fill_must_not_commit_on_late_eof() {
+        assert_eq!(sec80_head_fill("stalled", b"a", true), None);
     }
 
     #[test]

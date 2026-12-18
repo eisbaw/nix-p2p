@@ -360,12 +360,43 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
     // each hop re-granting a fresh `header_timeout`.
     let hop_budget = parse_hop_budget(req.headers());
 
+    let route = classify(&path);
+    let bounded = matches!(route, Route::Narinfo(_) | Route::Nar(_));
+    let response = serve_route(route, &path, app, is_head, diagnostics, hop_budget);
+    // The client has no headers until correlation, metadata buffering, grant
+    // persistence and rewriting finish. Bound that whole wait, leaving the
+    // returned streaming NAR body under its separate progress limits.
+    match hop_budget {
+        Some(grant) if bounded => {
+            if grant.is_zero() {
+                return header_deadline_expired();
+            }
+            tokio::time::timeout(grant, response)
+                .await
+                .unwrap_or_else(|_| header_deadline_expired())
+        }
+        _ => response.await,
+    }
+}
+
+fn header_deadline_expired() -> Response<NarBody> {
+    text_status(StatusCode::BAD_GATEWAY, "upstream unavailable")
+}
+
+async fn serve_route(
+    route: Route,
+    path: &str,
+    app: Arc<App>,
+    is_head: bool,
+    diagnostics: bool,
+    hop_budget: Option<Duration>,
+) -> Response<NarBody> {
     // Wave-1 choice: HEAD is answered by fetching upstream via GET (the source
     // traits carry no method) and dropping the body. Status/headers are correct,
     // but a HEAD narinfo still buffers the upstream body and a HEAD NAR still
     // opens the stream. Threading the method through the traits is a wave-2
     // refinement; documented here so it is a choice, not an oversight.
-    match classify(&path) {
+    match route {
         Route::CacheInfo => respond_cache_info(&app.cache_info, is_head),
         Route::Narinfo(hash) => {
             let started = Instant::now();
@@ -395,6 +426,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
             response
         }
         Route::Nar(token) => {
+            let correlation_started = tokio::time::Instant::now();
             let nar_token = token.as_str().to_string();
             let scoped = nar_token.strip_prefix(rewrite::LAN_RAW_PREFIX);
             let token = match scoped {
@@ -465,6 +497,13 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
                 ),
                 None => (NarKey::UpstreamPath(token), None),
             };
+            // A timeout must never be treated as an ordinary correlation miss:
+            // the missing entry could have required LAN-only routing.
+            let hop_budget =
+                hop_budget.map(|grant| grant.saturating_sub(correlation_started.elapsed()));
+            if hop_budget == Some(Duration::ZERO) {
+                return header_deadline_expired();
+            }
             let started = Instant::now();
             let result = app
                 .nar
@@ -487,8 +526,10 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
             // imports leaves the path unmaterialised, so nothing is ever announced (fail-safe). A
             // consume-only (leech) node has `post_fetch_announce == None` and never reaches here.
             // A 302 to the upstream file (TASK-352) is the same fetch, carried by Nix itself.
-            if let (Some(hook), Some((nar_hash, store_path)), Ok(resp)) =
-                (&app.post_fetch_announce, &announce_target, &result)
+            // HEAD transfers no NAR, so it must never reserve an announce slot.
+            if !is_head
+                && let (Some(hook), Some((nar_hash, store_path)), Ok(resp)) =
+                    (&app.post_fetch_announce, &announce_target, &result)
                 && (resp.status == 200 || resp.status == 302)
             {
                 hook.on_fetched(nar_hash, store_path);
@@ -507,7 +548,7 @@ async fn handle(req: Request<Incoming>, app: Arc<App>, diagnostics: bool) -> Res
                 stdout_substitution_sink(diagnostics),
             )
         }
-        Route::Other => forward(app.passthrough.get_within(&path, hop_budget).await, is_head),
+        Route::Other => forward(app.passthrough.get_within(path, hop_budget).await, is_head),
     }
 }
 
@@ -1284,7 +1325,7 @@ mod tests {
         state.correlation = Arc::new(Disk);
         state.nar = origin.clone();
         let grant = Duration::from_millis(100);
-        for budget in [None, Some(grant)] {
+        for budget in [None, Some(grant), Some(Duration::from_millis(u64::MAX))] {
             assert!(
                 get_with_budget(app.clone(), "nar/public.nar", budget)
                     .await
@@ -1299,7 +1340,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_millis(40));
         }
         let calls = origin.0.lock().unwrap();
-        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.len(), 3);
         assert_eq!(calls[0], None);
         let remaining = calls[1].unwrap();
         assert!(

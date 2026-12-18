@@ -1,10 +1,10 @@
 ---
 id: TASK-33
 title: Daemon upstream header_timeout does not compose across chain hops
-status: In Progress
+status: Done
 assignee: []
 created_date: 2026-08-08 14:29
-updated_date: '2026-12-18T10:10:00Z'
+updated_date: '2026-12-18T11:23:00Z'
 labels:
   - finding
   - wave-2
@@ -27,18 +27,18 @@ Consider (wave-2 / task-13 fault x depth matrix, task-25 daemon timeouts): make 
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 The header-timeout-at-depth behavior is either made depth/budget-aware or explicitly documented as a known ceiling with the upstream-latency vs chain-depth relationship stated
-- [ ] #2 A fault x depth scenario pins the depth at which a given upstream latency flips 200 -> 502 (bite: the boundary moves when the timeout or depth changes)
+- [x] #1 The header-timeout-at-depth behavior is either made depth/budget-aware or explicitly documented as a known ceiling with the upstream-latency vs chain-depth relationship stated
+- [x] #2 A fault x depth scenario pins the depth at which a given upstream latency flips 200 -> 502 (bite: the boundary moves when the timeout or depth changes)
 - [x] #3 Re-confirm PERF-38 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #4 If confirmed, fix with a failing regression first. Measure remaining time with controlled delays and recording sources. Preserve unbudgeted entry and skip expired work.
+- [x] #4 If confirmed, fix with a failing regression first. Measure remaining time with controlled delays and recording sources. Preserve unbudgeted entry and skip expired work.
 - [x] #5 Re-confirm PERF-39 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #6 If confirmed, fix with a failing regression first. Use a stalled metadata body with an immediate peer miss. Stop on the shared deadline without opening a file, and retain healthy entry behavior.
+- [x] #6 If confirmed, fix with a failing regression first. Use a stalled metadata body with an immediate peer miss. Stop on the shared deadline without opening a file, and retain healthy entry behavior.
 - [x] #7 Re-confirm PERF-41 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #8 If confirmed, fix with a failing regression first. Exercise partial and expired grants, preserve unbudgeted behavior and known-custom privacy.
+- [x] #8 If confirmed, fix with a failing regression first. Exercise partial and expired grants, preserve unbudgeted behavior and known-custom privacy.
 - [x] #9 Re-confirm PERF-42 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #10 If confirmed, fix with a failing regression first. Control cache read time, verify reduced or expired grants and preserve hit behavior.
-- [ ] #11 Re-confirm PERF-45 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
-- [ ] #12 If confirmed, fix with a failing regression first. Use controlled stalled correlation and metadata, propagate only the remaining grant, fail closed without losing LAN isolation and preserve unbudgeted entry and body streaming.
+- [x] #10 If confirmed, fix with a failing regression first. Control cache read time, verify reduced or expired grants and preserve hit behavior.
+- [x] #11 Re-confirm PERF-45 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #12 If confirmed, fix with a failing regression first. Use controlled stalled correlation and metadata, propagate only the remaining grant, fail closed without losing LAN isolation and preserve unbudgeted entry and body streaming.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -102,6 +102,10 @@ Reconfirmed at HEAD 8f07c18 before fixing. PERF-41 narinfo_race ignores its limi
 Reconfirmed at HEAD 8f07c18 before fixing. PERF-42 NarinfoDiskCache forwards the original grant after waiting for spawn_blocking. Test queues a read behind a paused worker for 40ms.
 
 PERF-45 review at 457c0af. Apply the downstream deadline to whole HTTP response preparation. Persisted correlation lookup precedes NAR resolution and forwards an unreduced budget. Uncached metadata buffering and response preparation also run outside the lower-level deadline.
+
+Reconfirmed at HEAD fd58a9b before fixing. server.rs awaits persisted correlation before handing the original grant to NAR resolution. Buffered narinfo preparation is also outside the grant. New duplex HTTP tests include an expired private token.
+
+GitLab pipeline 1402 at c801f07 passed all 115 scheduled jobs including cargo-test 28130, listeners 28131 and routing VM 28214. Regression reproduced in 27609, 27232, 27359 and 27486. Controlled-clock tests cover peer grace, metadata and file headers, LAN races, queued disk lookup and HTTP correlation including expired private requests. Chain timeout invariant and boundary scenarios passed. The loopback boundary demonstrates the timeout shift, not real WAN latency.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

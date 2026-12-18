@@ -752,12 +752,12 @@ impl NarFetchRequest {
 
 /// The ATTRIBUTED outcome of a streaming NAR fetch: whether a failure happened
 /// BEFORE the substream opened or AFTER. This distinction is load-bearing for the
-/// relay-reachability oracle - only a `NotOpened` failure means the provider was UNREACHABLE.
+/// relay-reachability oracle. The transport handles local overload separately.
 ///
 ///   * [`FetchOutcome::Ok`] - the NAR was fetched and Bao-authenticated.
 ///   * [`FetchOutcome::NotOpened`] - the substream was NEVER opened: `open_stream` returned an
-///     error or the dial timed out. Over a relay this is a dial / circuit-establishment failure
-///     (the provider was NOT reached at any resolved dial address).
+///     error or the dial timed out. The peer-wide measurement API also returns this for
+///     local admission failures, which do not establish remote unreachability.
 ///   * [`FetchOutcome::DroppedBeforeRequest`] - `open_stream` succeeded (a substream was opened
 ///     and `/nar/4` negotiated), but `write_request` failed because the stream was reset/closed
 ///     before the request could be delivered (for example, a non-serving peer dropping the inbound
@@ -787,9 +787,17 @@ pub enum FetchOutcome {
 /// happens BEFORE any body byte so no `200` is committed and the pre-head clean fallback holds.
 pub(crate) enum NarStreamOutcome {
     Ok(crate::nar::MeteredNarStream),
+    /// Local admission failed before negotiation. A fresh dial would add load.
+    LocalQueueFull(TransferError),
     NotOpened(TransferError),
     ProtocolIncompatible(TransferError),
     OpenedThenFailed(TransferError),
+}
+
+/// The vendored stream control returns WouldBlock on a full local open queue.
+/// Only inspect the open result, never a later read or write on the wire.
+pub(crate) fn open_queue_full(error: &libp2p_stream::OpenStreamError) -> bool {
+    matches!(error, libp2p_stream::OpenStreamError::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
 }
 
 /// Reports data read from a provider's NAR stream to
@@ -969,7 +977,7 @@ impl SwarmHandle {
     }
 
     /// Skip `peer` as a LAN metadata candidate for [`crate::metadata::LAN_METADATA_BACKOFF`].
-    pub(crate) fn back_off_metadata_peer(&self, peer: PeerId) {
+    pub(crate) fn back_off_metadata_peer(&self, watch: crate::liveness::MetadataWatch<'_>) {
         // An identity need never return. Reclaim its expired entry on the
         // next insertion and cap even a burst of distinct failures.
         const MAX_BACKOFF_PEERS: usize = 1024;
@@ -977,6 +985,11 @@ impl SwarmHandle {
             .metadata_backoff
             .lock()
             .expect("metadata backoff poisoned");
+        // Check under the same lock as clear_metadata_backoff. A newer
+        // reply either invalidates this watch first or clears this entry.
+        let Some(peer) = watch.current_peer() else {
+            return;
+        };
         let now = std::time::Instant::now();
         backoff.retain(|_, until| *until > now);
         if backoff.len() >= MAX_BACKOFF_PEERS
@@ -989,13 +1002,17 @@ impl SwarmHandle {
             backoff.remove(&oldest);
         }
         backoff.insert(peer, now + crate::metadata::LAN_METADATA_BACKOFF);
+        drop(backoff);
+        tracing::debug!(%peer, "LAN metadata peer did not answer; backing off");
     }
 
     pub(crate) fn clear_metadata_backoff(&self, peer: PeerId) {
-        self.metadata_backoff
+        let mut backoff = self
+            .metadata_backoff
             .lock()
-            .expect("metadata backoff poisoned")
-            .remove(&peer);
+            .expect("metadata backoff poisoned");
+        self.liveness.answered(peer);
+        backoff.remove(&peer);
     }
 
     /// Is `peer` known DOWN (it stopped answering LAN pings, TASK-337)?
@@ -1746,9 +1763,8 @@ impl SwarmHandle {
     }
 
     /// Streaming NAR fetch that ATTRIBUTES the failure to BEFORE vs AFTER the substream opened
-    /// (TASK-218). The split point is `open_stream`: an error/timeout there is a dial /
-    /// circuit-establishment failure ([`FetchOutcome::NotOpened`] — the provider was UNREACHABLE
-    /// at every resolved dial address); once the stream is open the provider WAS reached and
+    /// (TASK-218). The split point is `open_stream`: a local or remote failure there
+    /// returns [`FetchOutcome::NotOpened`]. Once the stream is open the provider WAS reached and
     /// every subsequent failure (a `NotHeld`/`Declined` reply, declared-size rejection, Bao
     /// `AuthenticationFailed`, malformed/truncated framing, a body-idle timeout, or a post-open
     /// write error) is
@@ -1775,18 +1791,20 @@ impl SwarmHandle {
             ),
         )
         .await
+        .unwrap_or_else(FetchOutcome::NotOpened)
     }
 
     /// Production offer fetch: open the NAR protocol only on `connection`. The vendored stream
     /// control atomically verifies `(connection, peer)` and has no random peer-wide selection,
     /// auto-dial, or fallback. A route that closes between authorization and this call is an
-    /// honest pre-open `NotConnected` failure.
+    /// honest pre-open `NotConnected` failure. Local queue refusal returns
+    /// `Err` separately so the transport never reports the peer unreachable.
     pub(crate) async fn fetch_nar_streaming_attributed_on_connection(
         &self,
         peer: PeerId,
         connection: ConnectionId,
         request: NarFetchRequest,
-    ) -> FetchOutcome {
+    ) -> Result<FetchOutcome, TransferError> {
         self.fetch_nar_streaming_attributed_inner(peer, Some(connection), request)
             .await
     }
@@ -1796,14 +1814,8 @@ impl SwarmHandle {
         peer: PeerId,
         connection: Option<ConnectionId>,
         request: NarFetchRequest,
-    ) -> FetchOutcome {
-        let NarFetchRequest {
-            content,
-            expected_size,
-            dial_timeout,
-            body_idle_timeout,
-            offer_zstd,
-        } = request;
+    ) -> Result<FetchOutcome, TransferError> {
+        let dial_timeout = request.dial_timeout;
         // Clone the Control per fetch: `open_stream` takes `&mut self` and opens one stream
         // at a time, so a fresh clone is the natural unit of concurrency here.
         let mut control = self.control.clone();
@@ -1818,27 +1830,49 @@ impl SwarmHandle {
                 None => control.open_stream(peer, protocol).await,
             }
         };
-        // THE ATTRIBUTION BOUNDARY: a failure to open/dial the substream means the provider was
-        // never reached (unreachable). Everything past this point is a post-open transfer error.
-        let mut stream = match tokio::time::timeout(dial_timeout, open).await {
+        let stream = match tokio::time::timeout(dial_timeout, open).await {
             Ok(Ok(stream)) => stream,
+            Ok(Err(error)) if open_queue_full(&error) => {
+                return Err(TransferError::Unavailable(
+                    "local NAR stream open queue full".into(),
+                ));
+            }
             Ok(Err(libp2p_stream::OpenStreamError::UnsupportedProtocol(protocol))) => {
-                return FetchOutcome::ProtocolIncompatible(TransferError::Unavailable(format!(
-                    "peer {peer} does not support required {protocol}; /nar/3 downgrade is forbidden"
-                )));
+                return Ok(FetchOutcome::ProtocolIncompatible(
+                    TransferError::Unavailable(format!(
+                        "peer {peer} does not support required {protocol}; /nar/3 downgrade is forbidden"
+                    )),
+                ));
             }
             Ok(Err(error)) => {
-                return FetchOutcome::NotOpened(TransferError::Unavailable(format!(
-                    "libp2p could not open a NAR stream to {peer}: {error}"
+                return Ok(FetchOutcome::NotOpened(TransferError::Unavailable(
+                    format!("libp2p could not open a NAR stream to {peer}: {error}"),
                 )));
             }
             Err(_elapsed) => {
-                return FetchOutcome::NotOpened(TransferError::Unavailable(format!(
-                    "libp2p dialing/opening a NAR stream to {peer} exceeded the dial timeout \
+                return Ok(FetchOutcome::NotOpened(TransferError::Unavailable(
+                    format!(
+                        "libp2p dialing/opening a NAR stream to {peer} exceeded the dial timeout \
                      {dial_timeout:?}"
+                    ),
                 )));
             }
         };
+        Ok(Self::collect_open_nar(stream, peer, request).await)
+    }
+
+    async fn collect_open_nar(
+        mut stream: libp2p::Stream,
+        peer: PeerId,
+        request: NarFetchRequest,
+    ) -> FetchOutcome {
+        let NarFetchRequest {
+            content,
+            expected_size,
+            body_idle_timeout,
+            offer_zstd,
+            ..
+        } = request;
         let accept = if offer_zstd {
             peer_fabric::ACCEPT_RAW_AND_ZSTD
         } else {
@@ -1947,6 +1981,11 @@ impl SwarmHandle {
                     format!(
                         "peer {peer} does not support required {protocol}; /nar/3 downgrade is forbidden"
                     ),
+                ));
+            }
+            Ok(Err(error)) if open_queue_full(&error) => {
+                return NarStreamOutcome::LocalQueueFull(TransferError::Unavailable(
+                    "local NAR stream open queue full".into(),
                 ));
             }
             Ok(Err(error)) => {
@@ -3505,7 +3544,7 @@ impl Worker {
 /// between requests takes effect without racing the poll loop. The loop ends when the swarm
 /// shuts down (the behaviour drops, closing `incoming`).
 ///
-/// Task-count backpressure: each spawned [`nar::serve_stream`] is itself DEADLINE-BOUND in
+/// Task-count backpressure: each spawned [`nar::serve_stream_with_permit`] is itself DEADLINE-BOUND in
 /// every phase (it self-terminates within the serve deadline), and inbound substreams are
 /// capped per connection by yamux. On TOP of those transport-level bounds, TASK-303 acquires a
 /// per-profile concurrent-serve COUNT permit ([`ServeGate::admit_accepted_stream`]) BEFORE spawning
@@ -3684,7 +3723,7 @@ async fn accept_loop_core<St, T, G, F, Fut>(
 ) where
     St: futures::Stream<Item = (PeerId, ConnectionId, T)> + Unpin,
     G: FnMut() -> Option<Arc<ServeGate>>,
-    F: FnMut(PeerId, ConnectionId, T, Arc<ServeGate>) -> Fut,
+    F: FnMut(PeerId, ConnectionId, T, Arc<ServeGate>, Option<Arc<nar::ServeCountPermit>>) -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let peer_counts = nar::PeerServeCounts::default();
@@ -3711,8 +3750,9 @@ async fn accept_loop_core<St, T, G, F, Fut>(
             nar::StreamAdmission::Spawn { gate, permit } => {
                 // Bound to a name (not `let _`) so it is not a bare discarded future
                 // (`clippy::let_underscore_future`); dropping a `JoinHandle` detaches the task.
-                let _detached =
-                    spawn_serve_holding_permit(permit, serve(peer, connection, item, gate));
+                let _detached = spawn_serve_holding_permit(permit, |slot| {
+                    serve(peer, connection, item, gate, slot)
+                });
             }
             nar::StreamAdmission::Decline {
                 cause: nar::DeclineCause::CeilingFull,
@@ -3755,12 +3795,12 @@ async fn run_accept_loop(
         // clone or `None`), never held across the serve `.await`. An install/uninstall between
         // streams then takes effect without racing the poll loop.
         move || serve_slot.lock().expect("serve slot poisoned").clone(),
-        |peer, _connection, stream, gate| {
+        |peer, _connection, stream, gate, slot| {
             tracing::trace!(%peer, "fabric-libp2p: inbound NAR stream accepted");
             // `peer` is the post-Noise AUTHENTICATED remote id (the same identity the
             // LAN-provenance gate above trusts); thread it to the serve gate so the per-peer
             // regenerate amplification budget is keyed by the real requester, not a placeholder.
-            nar::serve_stream(stream, gate, peer)
+            nar::serve_stream_with_permit(stream, gate, peer, slot)
         },
     )
     .await;
@@ -3777,11 +3817,15 @@ async fn run_accept_loop(
 /// tests can substitute a controllable future for `nar::serve_stream`.
 fn spawn_serve_holding_permit<Fut>(
     permit: Option<nar::ServeCountPermit>,
-    serve: Fut,
+    serve: impl FnOnce(Option<Arc<nar::ServeCountPermit>>) -> Fut,
 ) -> tokio::task::JoinHandle<()>
 where
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
+    // A catalog lookup may outlive its stream. Share the same global and
+    // per-peer reservation until both the lookup and the stream are gone.
+    let permit = permit.map(Arc::new);
+    let serve = serve(permit.clone());
     tokio::spawn(async move {
         // HOLD the permit for the whole serve, incl. a pre-first-poll drop (the async block owns it,
         // so aborting the task before its first poll still releases the slot).
@@ -5092,7 +5136,7 @@ mod tests {
             [holder],
             "a partial page of quiet peers cannot prove absence"
         );
-        handle.back_off_metadata_peer(holder);
+        handle.back_off_metadata_peer(handle.liveness().watch_metadata(holder));
         assert!(handle.lan_metadata_candidates_for(hash).await.0.is_empty());
         assert!(handle.lan_holdings().known_custom_store(hash));
         handle.clear_metadata_backoff(holder);
@@ -5109,7 +5153,7 @@ mod tests {
         .unwrap();
         let handle = &node.handle;
         for _ in 0..1536 {
-            handle.back_off_metadata_peer(PeerId::random());
+            handle.back_off_metadata_peer(handle.liveness().watch_metadata(PeerId::random()));
         }
         assert_eq!(handle.metadata_backoff.lock().unwrap().len(), 1024);
         // Expire the whole previous generation without sleeping for 30 seconds.
@@ -5117,7 +5161,7 @@ mod tests {
             *deadline = std::time::Instant::now() - Duration::from_secs(1);
         }
         let recent = PeerId::random();
-        handle.back_off_metadata_peer(recent);
+        handle.back_off_metadata_peer(handle.liveness().watch_metadata(recent));
         assert!(!handle.metadata_peer_backed_off(PeerId::random()));
         assert!(handle.metadata_peer_backed_off(recent));
         assert_eq!(
@@ -5129,6 +5173,31 @@ mod tests {
 
     fn discovered_address(port: u16) -> Multiaddr {
         format!("/ip4/192.168.1.2/tcp/{port}").parse().unwrap()
+    }
+
+    #[test]
+    fn perf44_mixed_mdns_targets_keep_ptr_order_and_longest_expiration() {
+        let peers = [
+            (PeerId::random(), discovered_address(9000)),
+            (PeerId::random(), discovered_address(9001)),
+        ];
+        let events = mdns::tokio::Behaviour::mixed_ptr_response(peers.clone());
+        let [a, b] = peers.map(|(id, addr)| addr.with_p2p(id).unwrap());
+        assert_eq!(
+            events,
+            [(a, Duration::from_secs(90)), (b, Duration::from_secs(20))]
+        );
+    }
+
+    #[test]
+    fn sec70_mdns_multicast_replies_share_a_burst_limit() {
+        let [ordinary, flood, recovered] = mdns::tokio::Behaviour::query_burst_replies();
+        assert_eq!(ordinary, 4);
+        assert!(
+            ordinary + flood <= 32,
+            "{flood} multicast replies to 512 questions"
+        );
+        assert_eq!(recovered, 4);
     }
 
     #[test]
@@ -6555,7 +6624,7 @@ mod tests {
             incoming,
             Some(map),
             move || unbounded.clone(),
-            move |_peer, connection, tag, _gate| {
+            move |_peer, connection, tag, _gate, _slot| {
                 sink.lock().unwrap().push((connection, tag));
                 std::future::ready(())
             },
@@ -6621,7 +6690,7 @@ mod tests {
             items(),
             None,
             || None,
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 sink.lock().unwrap().push(());
                 std::future::ready(())
             },
@@ -6643,7 +6712,7 @@ mod tests {
             items(),
             None,
             move || unbounded.clone(),
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 sink2.lock().unwrap().push(());
                 std::future::ready(())
             },
@@ -6655,6 +6724,93 @@ mod tests {
             "a wired-but-uncapped gate admits every accepted stream — the decline above is the \
              missing-gate fail-closed rule"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf48_catalog_probe_runs_off_worker_and_retains_capacity_past_deadline() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::thread::{ThreadId, current};
+
+        struct StalledCatalog {
+            executor: ThreadId,
+            started: tokio::sync::mpsc::Sender<ThreadId>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl nar::CatalogProbe for StalledCatalog {
+            fn probe(&self, _: &Blake3Digest) -> Option<nar::ProbedSupply> {
+                let thread = current().id();
+                self.started.try_send(thread).unwrap();
+                // Never deadlock the regression case: only the offloaded probe
+                // waits for the executor to observe the request deadline.
+                if thread != self.executor {
+                    let _ = self.release.lock().unwrap().recv();
+                }
+                None
+            }
+        }
+
+        let executor = current().id();
+        let (started, mut observed) = tokio::sync::mpsc::channel(1);
+        let (release, stalled) = std::sync::mpsc::channel();
+        let probe = StalledCatalog {
+            executor,
+            started,
+            release: std::sync::Mutex::new(stalled),
+        };
+        let count = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(
+            ServeGate::new(
+                peer_fabric::ServeBudget {
+                    max_nar_bytes_uncompressed_nar: 1024,
+                    max_inflight_bytes_uncompressed_nar: 4096,
+                    max_serve_duration: Duration::from_secs(1),
+                },
+                Arc::new(nar::CatalogNarSupplier::new(probe, "unused")),
+                proc_supervisor::TaskSupervisorHandle::disconnected(),
+            )
+            .with_serve_concurrency(1, count.clone()),
+        );
+        let peer = PeerId::random();
+        let counts = nar::PeerServeCounts::default();
+        let nar::StreamAdmission::Spawn { permit, .. } = counts.admit(Some(gate.clone()), peer)
+        else {
+            panic!("first stream must be admitted");
+        };
+        let (stream, wire) = nar::captured_request(b"known digest", false);
+        let task = spawn_serve_holding_permit(permit, |slot| {
+            nar::serve_stream_with_permit(stream, gate.clone(), peer, slot)
+        });
+        let watchdog = Duration::from_secs(5);
+        let thread = tokio::time::timeout(watchdog, observed.recv())
+            .await
+            .expect("catalog was never queried")
+            .expect("catalog dropped");
+        assert_ne!(thread, executor, "store metadata blocked the async worker");
+        tokio::time::timeout(watchdog, task)
+            .await
+            .expect("request deadline did not cover catalog lookup")
+            .unwrap();
+        assert!(wire.lock().unwrap().is_empty());
+        assert!(
+            matches!(
+                counts.admit(Some(gate.clone()), peer),
+                nar::StreamAdmission::Decline { .. }
+            ),
+            "a detached catalog lookup must still consume its slot"
+        );
+        drop(release);
+        tokio::time::timeout(watchdog, async {
+            while count.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("finished catalog lookup leaked its slot");
+        assert!(matches!(
+            counts.admit(Some(gate), peer),
+            nar::StreamAdmission::Spawn { .. }
+        ));
     }
 
     #[tokio::test]
@@ -6693,14 +6849,14 @@ mod tests {
             futures::stream::iter(requests),
             None,
             || Some(gate.clone()),
-            |peer, _, stream, gate| {
+            |peer, _, stream, gate, slot| {
                 admitted += usize::from(peer == attacker);
                 let mut cancel = release.subscribe();
                 let done = (peer == healthy).then(|| done.clone());
                 async move {
                     tokio::select! {
                         _ = cancel.changed() => {}
-                        _ = nar::serve_stream(stream, gate, peer) => {
+                        _ = nar::serve_stream_with_permit(stream, gate, peer, slot) => {
                             if let Some(done) = done {
                                 let _ = done.send(()).await;
                             }
@@ -6797,7 +6953,7 @@ mod tests {
             items(),
             None,
             move || gate_for_snapshot.clone(),
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 *sink.lock().unwrap() += 1;
                 let release = Arc::clone(&release_for_tasks);
                 async move {
@@ -6838,7 +6994,7 @@ mod tests {
             items(),
             None,
             move || unbounded.clone(),
-            move |_peer, _conn, _tag, _gate| {
+            move |_peer, _conn, _tag, _gate, _slot| {
                 sink2.lock().unwrap().push(());
                 std::future::ready(())
             },
@@ -6937,7 +7093,7 @@ mod tests {
                 incoming,
                 None,
                 move || Some(Arc::clone(&gate_for_loop)),
-                |_peer, _conn, signal, _gate| async move {
+                |_peer, _conn, signal, _gate, _slot| async move {
                     let _ = signal.entered.send(());
                     let _ = signal.release.await;
                 },
@@ -7036,7 +7192,7 @@ mod tests {
         };
         assert_eq!(shared.load(Ordering::Acquire), 1);
         let (_never_tx, never_rx) = tokio::sync::oneshot::channel::<()>();
-        let handle2 = spawn_serve_holding_permit(Some(permit2), async move {
+        let handle2 = spawn_serve_holding_permit(Some(permit2), |_| async move {
             let _ = never_rx.await;
         });
         handle2.abort();
