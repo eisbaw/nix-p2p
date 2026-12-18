@@ -4452,6 +4452,48 @@ mod tests {
         wire
     }
 
+    #[tokio::test]
+    async fn ready_wire_fragments_share_bounded_verifier_handoffs() {
+        use futures::TryStreamExt;
+
+        for size in [4096, 8192, 16384, NAR_STREAM_CHUNK] {
+            let raw = (0..=255u8)
+                .cycle()
+                .take(2 * NAR_STREAM_CHUNK + 17)
+                .collect::<Vec<_>>();
+            let content = Blake3Digest::from_raw_nar(&raw);
+            let mut reader =
+                futures::stream::iter(raw.chunks(size).map(Ok::<_, io::Error>)).into_async_read();
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            let sink = VerifiedNarWireSink {
+                sender,
+                transport_failure: Arc::new(std::sync::Mutex::new(None)),
+            };
+            let drain = async {
+                let mut bytes = Vec::new();
+                let mut count = 0;
+                loop {
+                    match receiver.recv().await {
+                        Some(BaoWireItem::Data(chunk)) => {
+                            assert!((1..=NAR_STREAM_CHUNK).contains(&chunk.len()));
+                            count += 1;
+                            bytes.extend(chunk);
+                        }
+                        Some(BaoWireItem::End) => break,
+                        _ => panic!("missing clean wire end"),
+                    }
+                }
+                assert_eq!(bytes, raw);
+                count
+            };
+            let (result, count) =
+                tokio::join!(pump_bao_wire(&mut reader, sink, IDLE, &content), drain);
+            result.unwrap();
+            let expected = raw.len().div_ceil((4 * size).min(NAR_STREAM_CHUNK));
+            assert_eq!(count, expected, "ready fragment size {size}");
+        }
+    }
+
     /// The async socket pump and blocking verifier have independent lifetimes.
     /// A retained cancellation sender must not prevent normal EOF, and a leaf
     /// that has already been authenticated must be observable before the peer
