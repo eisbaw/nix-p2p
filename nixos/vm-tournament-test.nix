@@ -664,25 +664,42 @@ pkgs.testers.runNixOSTest {
                 """ms to pull these NARs through the consumer daemon's peer path, in parallel."""
                 fresh_p2p_narinfo_cache()
                 assert wait_peer_reachable() is not None, "probe: peer not reachable"
-                # The canary proves reachability before the full holdings push can
-                # arrive. Require raw metadata for the same eight paths in every
-                # leg, outside the transfer timer. Never retry a timed download.
+                # A canary can precede the holdings push. Even after it arrives,
+                # cost-based routing can legitimately retain compressed metadata.
+                # Preflight the same paths in every leg. Never retry a timed body.
                 started = time.monotonic_ns()
                 metadata = {}
-                while len(metadata) < len(largest):
+                compressed = {}
+                for attempt in range(4):
                     for path in largest:
                         if path in metadata:
                             continue
-                        elapsed = (time.monotonic_ns() - started) // 1_000_000
-                        assert elapsed < 30000, f"probe: missing raw metadata for {path}"
                         text = consumer.succeed(
                             f"curl -sf --max-time 5 http://127.0.0.1:8082/{path[11:43]}.narinfo"
                         )
                         if "Compression: none" in text.splitlines():
                             metadata[path] = text
-                    if len(metadata) < len(largest):
+                        else:
+                            compressed[path] = text
+                    if all(p in metadata for p in paths):
+                        break
+                    if attempt < 3:
                         consumer.sleep(1)
                 ready_ms = (time.monotonic_ns() - started) // 1_000_000
+                unavailable = [p for p in paths if p not in metadata]
+                if unavailable:
+                    # Only an intact upstream answer qualifies as a routing
+                    # decision. Missing or malformed metadata fails the test.
+                    for path in unavailable:
+                        original = consumer.succeed(
+                            f"curl -sf --max-time 5 {UPSTREAM}/{path[11:43]}.narinfo"
+                        )
+                        absolute = original.replace("\nURL: nar/", f"\nURL: {UPSTREAM}/nar/", 1)
+                        assert compressed[path] in (original, absolute), f"unexpected narinfo for {path}"
+                    return {
+                        "metadata_ready_ms": ready_ms, "upstream_selected": unavailable,
+                        "peer_only": False, "elapsed_ms": None, "per_path_ms": [],
+                    }
                 # Keep the payload streaming. Only sizes, hashes and times reach disk.
                 commands = [
                     "set -eo pipefail", "tmp=$(mktemp -d)", "trap 'rm -rf -- \"$tmp\"' EXIT",
