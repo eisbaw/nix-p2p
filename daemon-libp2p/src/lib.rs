@@ -5924,7 +5924,7 @@ mod announce_after_fetch_tests {
             assert_eq!(begin(&ledger, &key(seed)), Begin::Proceed);
             super::commit_success(
                 &ledger,
-                key(seed),
+                &key(seed),
                 content_key(seed),
                 root.join(seed.to_string()).to_string_lossy().into_owned(),
             );
