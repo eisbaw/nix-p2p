@@ -382,6 +382,26 @@ discovery-latency:
     - when: manual
       allow_failure: true
 
+referral-canaries:
+  stage: test
+  needs: []
+  timeout: 45m
+  rules:
+    - when: manual
+      allow_failure: true
+  script:
+    - nix develop -c just referral-canaries
+
+bench-stream:
+  stage: test
+  needs: []
+  timeout: 30m
+  rules:
+    - when: manual
+      allow_failure: true
+  script:
+    - nix develop -c just bench-stream
+
 # ---- vm ----
 
 # Run both revisions sequentially on one KVM runner. Keep this manual so a

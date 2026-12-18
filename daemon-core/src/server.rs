@@ -1180,11 +1180,52 @@ fn text_status(status: StatusCode, message: &str) -> Response<NarBody> {
 mod tests {
     use super::*;
 
+    async fn get(app: Arc<App>, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, stream) = tokio::io::duplex(8192);
+        let service = service_fn(move |req| {
+            let app = app.clone();
+            async move { Ok::<_, Infallible>(handle(req, app, false).await) }
+        });
+        let server = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
+        let request = async {
+            client
+                .write_all(
+                    format!("GET /{path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        let (served, response) = tokio::join!(server, request);
+        served.unwrap();
+        response
+    }
+
+    fn test_app(public_allowlist: Arc<crate::public_allowlist::PublicNarAllowlist>) -> Arc<App> {
+        let upstream = Arc::new(crate::upstream::UpstreamHttp::new("http://127.0.0.1:1").unwrap());
+        Arc::new(App {
+            narinfo: upstream.clone(),
+            nar: upstream.clone(),
+            passthrough: upstream,
+            cache_info: CacheInfo::default(),
+            catalog: Arc::new(NarCatalog::new()),
+            upstream_label: "unused".into(),
+            nar_url_base: None,
+            correlation: Arc::new(crate::NullCorrelation),
+            raw_serve: Arc::new(rewrite::NoRawServe),
+            public_allowlist,
+            post_fetch_announce: None,
+        })
+    }
+
     #[tokio::test]
     async fn security_sec19_private_raw_url_survives_loss_of_both_correlations() {
         use crate::public_allowlist::tests::{LIB_NARINFO, lib_hash};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         #[derive(Default)]
         struct Origin(AtomicUsize);
@@ -1198,30 +1239,6 @@ mod tests {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Err(SourceError::Unreachable("origin contacted".into()))
             }
-        }
-
-        async fn get(app: Arc<App>, path: &str) -> String {
-            let (mut client, stream) = tokio::io::duplex(8192);
-            let service = service_fn(move |req| {
-                let app = app.clone();
-                async move { Ok::<_, Infallible>(handle(req, app, false).await) }
-            });
-            let server = http1::Builder::new().serve_connection(TokioIo::new(stream), service);
-            let request = async {
-                client
-                    .write_all(
-                        format!("GET /{path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
-                            .as_bytes(),
-                    )
-                    .await
-                    .unwrap();
-                let mut response = String::new();
-                client.read_to_string(&mut response).await.unwrap();
-                response
-            };
-            let (served, response) = tokio::join!(server, request);
-            served.unwrap();
-            response
         }
 
         // The client keeps the actual URL returned by a LAN-only narinfo.
@@ -1301,20 +1318,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn security_sec21_stalled_response_releases_http_slot() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let upstream = Arc::new(crate::upstream::UpstreamHttp::new("http://127.0.0.1:1").unwrap());
-        let app = Arc::new(App {
-            narinfo: upstream.clone(),
-            nar: upstream.clone(),
-            passthrough: upstream,
-            cache_info: CacheInfo::default(),
-            catalog: Arc::new(NarCatalog::new()),
-            upstream_label: "unused".into(),
-            nar_url_base: None,
-            correlation: Arc::new(crate::NullCorrelation),
-            raw_serve: Arc::new(rewrite::NoRawServe),
-            public_allowlist: Arc::new(crate::public_allowlist::PublicNarAllowlist::disabled()),
-            post_fetch_announce: None,
-        });
+        let app = test_app(Arc::new(
+            crate::public_allowlist::PublicNarAllowlist::disabled(),
+        ));
         let supervisor = crate::TaskSupervisor::new();
         let handle = supervisor.handle();
         // Four nonreaders plus a progressing reader and a fast control.
@@ -1388,7 +1394,10 @@ mod tests {
         use crate::public_allowlist::tests::{LIB_NARINFO, lib_hash, trusted};
         use crate::public_allowlist::{AllowlistPersistError, AllowlistStore, PublicNarAllowlist};
         use std::thread::{ThreadId, current};
-        struct Probe(std::sync::mpsc::Sender<ThreadId>);
+        struct Probe {
+            writer: tokio::sync::mpsc::UnboundedSender<ThreadId>,
+            resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
         impl AllowlistStore for Probe {
             fn load(&self) -> Result<Vec<(crate::NarHashKey, u64, String)>, AllowlistPersistError> {
                 Ok(Vec::new())
@@ -1399,34 +1408,61 @@ mod tests {
                 _: &crate::NarHashKey,
                 _: u64,
             ) -> Result<(), AllowlistPersistError> {
-                self.0.send(current().id()).unwrap();
+                self.writer.send(current().id()).unwrap();
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("unrelated HTTP request stalled behind persistence");
                 Ok(())
             }
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let list = Arc::new(PublicNarAllowlist::open(trusted(), Box::new(Probe(tx))).unwrap());
-        let response = respond_narinfo(
-            Ok(UpstreamResponse {
-                status: 200,
-                headers: HeaderMap::new(),
-                body: full(Bytes::from_static(LIB_NARINFO)),
-                source: None,
-            }),
-            &lib_hash(),
-            NarinfoRouting {
-                catalog: &NarCatalog::new(),
-                raw_serve: &rewrite::NoRawServe,
-                classifier: None,
-            },
-            &list,
-            None,
-            false,
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let writer = rx
-            .try_recv()
-            .expect("signed metadata must persist before the answer");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let list = Arc::new(
+            PublicNarAllowlist::open(
+                trusted(),
+                Box::new(Probe {
+                    writer: tx,
+                    resume: std::sync::Mutex::new(wait),
+                }),
+            )
+            .unwrap(),
+        );
+        let app = test_app(list.clone());
+        let unrelated = async move {
+            let writer = rx.recv().await.unwrap();
+            let response = get(app, "nix-cache-info").await;
+            assert!(response.starts_with("HTTP/1.1 200"));
+            resume.send(()).unwrap();
+            writer
+        };
+        let signed = async {
+            let response = respond_narinfo(
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: HeaderMap::new(),
+                    body: full(Bytes::from_static(LIB_NARINFO)),
+                    source: None,
+                }),
+                &lib_hash(),
+                NarinfoRouting {
+                    catalog: &NarCatalog::new(),
+                    raw_serve: &rewrite::NoRawServe,
+                    classifier: None,
+                },
+                &list,
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        };
+        let ((), writer) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(signed, unrelated)
+        })
+        .await
+        .expect("signed response must persist");
         assert_ne!(
             writer,
             current().id(),

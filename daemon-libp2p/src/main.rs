@@ -1742,13 +1742,19 @@ fn build_provider_supply(
         // NullStore/NullAnnounce: the provided set is the CLI SSOT (re-registered + re-verified each
         // boot); claims announce through the libp2p announcer, not the index's iroh sink.
         let index_store: Arc<dyn daemon_core::IndexStore> = if cfg.lan_share_custom_builds {
-            Arc::new(daemon_libp2p::lan_metadata::BoundedLanStore::open_writer(
-                cfg.libp2p_state_dir
-                    .as_ref()
-                    .expect("validated state directory")
-                    .join("lan-custom-supply.json"),
-                usize::try_from(cfg.libp2p_announce_budget).unwrap_or(usize::MAX),
-            )?)
+            Arc::new(
+                daemon_libp2p::lan_metadata::BoundedLanStore::open_writer_with_provisions(
+                    cfg.libp2p_state_dir
+                        .as_ref()
+                        .expect("validated state directory")
+                        .join("lan-custom-supply.json"),
+                    usize::try_from(cfg.libp2p_announce_budget).unwrap_or(usize::MAX),
+                    cfg.libp2p_provide_store
+                        .iter()
+                        .map(|(key, _)| *key)
+                        .collect(),
+                )?,
+            )
         } else {
             Arc::new(NullStore)
         };
@@ -2151,8 +2157,10 @@ async fn install_provider(
                     ledger: derive_ledger.clone(),
                     serve_budget,
                     announce_budget,
-                    path_limit: usize::try_from(cfg.libp2p_announce_budget)
-                        .map_err(|_| "LAN path budget exceeds platform size")?,
+                    path_limit: daemon_libp2p::lan_metadata::BoundedLanStore::dynamic_limit(
+                        usize::try_from(cfg.libp2p_announce_budget).unwrap_or(usize::MAX),
+                        cfg.libp2p_provide_store.len(),
+                    )?,
                     store_dir: cfg.store_dir.clone().into(),
                     state_file: cfg
                         .libp2p_state_dir
@@ -5451,6 +5459,20 @@ mod additive_supply_tests {
         let keys = reopened.registered_nar_hashes();
         assert_eq!(keys.len(), 3);
         assert!(keys.contains(&fixed));
+        drop(reopened);
+        cfg.libp2p_provide_store.clear();
+        let dynamic_only = build_provider_supply(
+            &cfg,
+            &provider_serve_budget(),
+            Arc::new(RegularFileNarDumper),
+            NodeId::from_bytes([1; 32]),
+        )
+        .unwrap()
+        .index
+        .unwrap();
+        let keys = dynamic_only.registered_nar_hashes();
+        assert_eq!(keys.len(), 2);
+        assert!(!keys.contains(&fixed));
     }
 
     #[test]
@@ -5476,13 +5498,24 @@ mod additive_supply_tests {
                 NodeId::from_bytes([1; 32]),
             )
         };
-        // Static registrations commit before the network fabric starts.
         // Keep only a worker's index handle alive across a restart attempt.
+        // Static CLI bindings are rebuilt at boot, so use a genuine dynamic
+        // row to test continued journal ownership.
         let live = start("first").unwrap().index.unwrap();
+        let path = dir.join("dynamic");
+        std::fs::write(&path, b"dynamic").unwrap();
+        let key = NarHashKey::from_raw_nar(b"dynamic");
+        live.verify_and_register(
+            key,
+            daemon_core::StorePath::new(path),
+            7,
+            &super::NeverCancel,
+        )
+        .unwrap();
         let before = std::fs::read(&journal).unwrap();
         let refused = start("second").is_err();
         let unchanged = std::fs::read(&journal).unwrap() == before;
-        let continued = live.unregister(&NarHashKey::from_raw_nar(b"first"));
+        let continued = live.unregister(&key);
         drop(live);
         let restarted = start("second").is_ok();
         std::fs::remove_dir_all(&dir).unwrap();

@@ -10,10 +10,13 @@
 //! egress stream (see `proxy.rs`), so the cache always holds upstream-correct
 //! data even while a corrupt/truncate fault is active.
 
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, mkdirat, openat, renameat, unlinkat};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,7 +26,27 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 pub struct DiskCache {
     root: PathBuf,
-    tmp_dir: PathBuf,
+    directory: Arc<File>,
+    staging: Arc<File>,
+}
+
+// Walk a single component relative to a pinned directory. The caller owns
+// the cache tree and its parents. No other process may move directories,
+// mount filesystems or plant hard links inside it while the proxy is live.
+fn child(parent: &File, name: &OsStr, create: bool) -> io::Result<File> {
+    if create {
+        match mkdirat(parent, name, Mode::RWXU) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?
+    .into())
 }
 
 impl DiskCache {
@@ -38,14 +61,50 @@ impl DiskCache {
     /// restarts (the narinfo cache already does this; the testproxy cache now
     /// matches).
     pub fn new(root: PathBuf) -> io::Result<Self> {
-        let tmp_dir = root.join(".tmp");
-        fs::create_dir_all(&tmp_dir)?;
-        if let Ok(dir) = fs::read_dir(&tmp_dir) {
-            for entry in dir.flatten() {
-                let _ = fs::remove_file(entry.path());
+        let mut directory = File::open(if root.is_absolute() { "/" } else { "." })?;
+        for component in root.components() {
+            match component {
+                Component::Normal(name) => directory = child(&directory, name, true)?,
+                Component::ParentDir => directory = child(&directory, OsStr::new(".."), false)?,
+                _ => {}
             }
         }
-        Ok(DiskCache { root, tmp_dir })
+        let staging = child(&directory, OsStr::new(".tmp"), true)?;
+        for entry in Dir::read_from(&staging)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !matches!(name.to_bytes(), b"." | b"..") {
+                // unlinkat removes the entry itself, including dangling links.
+                let _ = unlinkat(&staging, name, AtFlags::empty());
+            }
+        }
+        Ok(DiskCache {
+            root,
+            directory: Arc::new(directory),
+            staging: Arc::new(staging),
+        })
+    }
+
+    fn destination<'a>(&self, path: &'a Path, create: bool) -> io::Result<(File, &'a OsStr)> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid cache path");
+        let mut parts = path
+            .strip_prefix(&self.root)
+            .map_err(|_| invalid())?
+            .components();
+        let Some(Component::Normal(name)) = parts.next_back() else {
+            return Err(invalid());
+        };
+        let mut dir = self.directory.try_clone()?;
+        for part in parts {
+            let Component::Normal(component) = part else {
+                return Err(invalid());
+            };
+            if component == ".tmp" {
+                return Err(invalid());
+            }
+            dir = child(&dir, component, create)?;
+        }
+        Ok((dir, name))
     }
 
     /// Map a request path to its on-disk location, rejecting anything that
@@ -60,7 +119,8 @@ impl DiskCache {
             return None;
         }
         for component in relative.split('/') {
-            if component.is_empty() || component == "." || component == ".." {
+            if component.is_empty() || component == "." || component == ".." || component == ".tmp"
+            {
                 return None;
             }
             if component.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -73,15 +133,27 @@ impl DiskCache {
     /// Open a cached file for reading if it exists, returning its length too
     /// (needed to advertise `Content-Length` when serving a hit).
     pub fn open(&self, disk_path: &Path) -> Option<(File, u64)> {
-        let file = File::open(disk_path).ok()?;
-        let len = file.metadata().ok()?.len();
-        Some((file, len))
+        let (dir, name) = self.destination(disk_path, false).ok()?;
+        let file = File::from(
+            openat(
+                &dir,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .ok()?,
+        );
+        let meta = file.metadata().ok()?;
+        meta.is_file().then_some((file, meta.len()))
     }
 
     /// Read a small cached entry (metadata: cache-info / narinfo) wholly into
     /// memory. NARs must never use this - they stream through [`CacheWriter`].
     pub fn read_small(&self, disk_path: &Path) -> Option<Vec<u8>> {
-        fs::read(disk_path).ok()
+        let (mut file, _) = self.open(disk_path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
     }
 
     /// Begin an atomic write: a fresh uniquely-named tmp file. Commit renames
@@ -96,11 +168,16 @@ impl DiskCache {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0),
         );
-        let tmp_path = self.tmp_dir.join(unique);
-        let file = File::create(&tmp_path)?;
+        let file = File::from(openat(
+            &*self.staging,
+            unique.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
         Ok(CacheWriter {
             file: Some(file),
-            tmp_path,
+            cache: self.clone(),
+            temporary: unique,
             committed: false,
         })
     }
@@ -120,7 +197,8 @@ impl DiskCache {
 /// [`commit`]: CacheWriter::commit
 pub struct CacheWriter {
     file: Option<File>,
-    tmp_path: PathBuf,
+    cache: DiskCache,
+    temporary: String,
     committed: bool,
 }
 
@@ -133,10 +211,8 @@ impl CacheWriter {
         if let Some(file) = self.file.take() {
             file.sync_all()?;
         }
-        if let Some(parent) = final_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::rename(&self.tmp_path, final_path)?;
+        let (dir, name) = self.cache.destination(final_path, true)?;
+        renameat(&*self.cache.staging, self.temporary.as_str(), &dir, name)?;
         self.committed = true;
         Ok(())
     }
@@ -158,7 +234,11 @@ impl Drop for CacheWriter {
             // Best-effort cleanup: a leftover tmp file is harmless (it is never
             // served - only committed final paths are), but leaving it would be
             // untidy and could accumulate under a fault-heavy soak.
-            let _ = fs::remove_file(&self.tmp_path);
+            let _ = unlinkat(
+                &*self.cache.staging,
+                self.temporary.as_str(),
+                AtFlags::empty(),
+            );
         }
     }
 }
@@ -166,6 +246,7 @@ impl Drop for CacheWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::{DirBuilderExt, symlink};
 
     struct PrivateTree(PathBuf);
@@ -295,13 +376,13 @@ mod tests {
             );
             assert!(cache.resolve("/nar/ok.nar").is_some());
             // Plant an orphan .tmp file (a crash-between-write-and-rename residue).
-            fs::write(cache.tmp_dir.join("orphan-123"), b"partial").unwrap();
-            assert!(cache.tmp_dir.join("orphan-123").exists());
+            fs::write(cache.root.join(".tmp").join("orphan-123"), b"partial").unwrap();
+            assert!(cache.root.join(".tmp").join("orphan-123").exists());
         }
         // A fresh cache over the SAME root sweeps the staging area on startup.
         let cache2 = DiskCache::new(root.clone()).unwrap();
         assert!(
-            !cache2.tmp_dir.join("orphan-123").exists(),
+            !cache2.root.join(".tmp").join("orphan-123").exists(),
             "startup must reap orphaned .tmp partials (no leak across restart)"
         );
     }
@@ -388,7 +469,7 @@ mod tests {
             w.write_all(b"partial").unwrap();
         }
         assert!(!target.exists());
-        assert_eq!(fs::read_dir(cache.tmp_dir.clone()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(cache.root.join(".tmp")).unwrap().count(), 0);
 
         // Commit publishes the whole content atomically.
         let mut w = cache.begin_write().unwrap();

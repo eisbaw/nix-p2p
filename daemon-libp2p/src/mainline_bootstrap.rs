@@ -281,7 +281,7 @@ mod tests {
     // A loopback-only BEP5 responder. Echo the four-byte transaction id,
     // answer bootstrap lookups, and inject the selected get_peers results.
     async fn bootstrap_fixture(
-        referral: Option<u16>,
+        referral: Option<SocketAddrV4>,
         values: impl Fn() -> Vec<SocketAddrV4> + Send + 'static,
     ) -> SocketAddrV4 {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -294,19 +294,19 @@ mod tests {
                     continue;
                 };
                 let mut reply = vec![b'd'];
-                if let Some(port) = referral {
+                if let Some(addr) = referral {
                     // A second referral path is an address vote that triggers
                     // a ping to "confirm" our supposed public endpoint.
                     reply.extend_from_slice(b"2:ip6:");
-                    reply.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
-                    reply.extend_from_slice(&port.to_be_bytes());
+                    reply.extend_from_slice(&addr.ip().octets());
+                    reply.extend_from_slice(&addr.port().to_be_bytes());
                 }
                 reply.extend_from_slice(b"1:rd2:id20:aaaaaaaaaaaaaaaaaaaa");
                 if request.windows(9).any(|w| w == b"get_peers") {
-                    if let Some(port) = referral {
+                    if let Some(addr) = referral {
                         reply.extend_from_slice(b"5:nodes26:bbbbbbbbbbbbbbbbbbbb");
-                        reply.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
-                        reply.extend_from_slice(&port.to_be_bytes());
+                        reply.extend_from_slice(&addr.ip().octets());
+                        reply.extend_from_slice(&addr.port().to_be_bytes());
                     }
                     reply.extend_from_slice(b"5:token1:x6:valuesl");
                     for peer in values() {
@@ -329,13 +329,25 @@ mod tests {
 
     #[tokio::test]
     async fn security_sec22_public_lookup_does_not_probe_a_loopback_referral() {
-        let canary = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        // This address is only returned as a value. No TCP dial is performed.
-        let marker = SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 1234);
-        let bootstrap = bootstrap_fixture(Some(canary.local_addr().unwrap().port()), move || {
-            vec![marker]
-        })
-        .await;
+        verify_referral(Ipv4Addr::LOCALHOST, false).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated addresses from just referral-canaries"]
+    async fn security_sec22_private_and_link_local_canaries() {
+        assert_eq!(std::env::var("ISOLATED_CANARIES").as_deref(), Ok("1"));
+        for ip in [Ipv4Addr::new(10, 77, 0, 2), Ipv4Addr::new(169, 254, 77, 2)] {
+            verify_referral(ip, false).await;
+        }
+        // This address is assigned to loopback inside the isolated test network.
+        verify_referral(Ipv4Addr::new(1, 1, 1, 1), true).await;
+    }
+
+    async fn verify_referral(ip: Ipv4Addr, permitted: bool) {
+        let canary = UdpSocket::bind((ip, 0)).await.unwrap();
+        let referral = SocketAddrV4::new(ip, canary.local_addr().unwrap().port());
+        let marker = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 1234);
+        let bootstrap = bootstrap_fixture(Some(referral), move || vec![marker]).await;
         let dht = build_node_filtered(
             DhtRole::Client,
             &[bootstrap],
@@ -350,12 +362,10 @@ mod tests {
             "bootstrap response was not processed"
         );
         let mut buf = [0; 2048];
-        assert!(
-            tokio::time::timeout(Duration::from_millis(250), canary.recv_from(&mut buf))
-                .await
-                .is_err(),
-            "an untrusted closer-node referral triggered a local UDP probe"
-        );
+        let observed = tokio::time::timeout(Duration::from_millis(500), canary.recv_from(&mut buf))
+            .await
+            .is_ok_and(|received| received.is_ok());
+        assert_eq!(observed, permitted, "unexpected referral policy for {ip}");
     }
 
     #[tokio::test]

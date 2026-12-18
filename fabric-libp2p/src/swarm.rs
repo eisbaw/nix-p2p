@@ -4023,6 +4023,12 @@ impl kad::store::RecordStore for ReservedStore {
         self.own.get(key).or_else(|| self.remote.get(key))
     }
     fn put(&mut self, r: kad::Record) -> kad::store::Result<()> {
+        // provider_value_key produces one BLAKE3 digest. MemoryStore caps
+        // only the value. Reject oversized keys before storage so the
+        // inbound handler also skips replication bookkeeping for this PUT.
+        if r.key.as_ref().len() > blake3::OUT_LEN {
+            return Err(kad::store::Error::ValueTooLarge);
+        }
         // libp2p-kad 0.49 put_record sets the local publisher before
         // storage. record_received discards network claims of that identity.
         if r.publisher == Some(self.local) {
@@ -4151,7 +4157,9 @@ impl kad::store::RecordStore for ReservedStore {
 //     answer, and Nix re-verifies every fetched byte regardless. The cap's job is only to
 //     stop a poisoning FLOOD from costing unbounded memory.
 //   * AMPLIFICATION (junk parked to inflate our memory/serve cost). `STORE_MAX_VALUE_BYTES`
-//     and `STORE_MAX_RECORDS` bound remote value payloads at 8 MiB. Remote
+//     and `STORE_MAX_RECORDS` bound remote value payloads at 8 MiB. Each
+//     value key adds at most 32 bytes (128 KiB across 4096 remote records,
+//     excluding map and allocation overhead). Remote
 //     provider advertisements consume at most 19 slots per key across 1024
 //     keys, each itself size-limited by libp2p's internal
 //     per-record address-list cap. That bounds its record COUNT; we do NOT quantify its BYTE

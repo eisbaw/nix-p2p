@@ -209,7 +209,10 @@ impl AliasMap {
 struct LanAliases {
     file: PathBuf,
     limit: usize,
-    state: Mutex<AliasMap>,
+    // Commit workers hold this through disk sync. Async callers must yield
+    // while waiting for the same transaction, including warm cache hits.
+    state: tokio::sync::Mutex<AliasMap>,
+    committed_len: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     after_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -237,7 +240,9 @@ impl LanAliases {
         let mut journal = journal::Journal::default();
         let (mut paths, migrated) = match journal::read(&file)? {
             Some(bytes) => {
-                if let Some(rows) = journal.replay(&bytes, limit)? {
+                // A former dynamic alias can now be an explicit provision.
+                // Enforce the dynamic limit only after removing these keys.
+                if let Some(rows) = journal.replay(&bytes, MAX_LAN_SERVABLE_PATHS)? {
                     let mut paths = HashMap::new();
                     for (id, reg) in rows {
                         let derived = reg.derived.ok_or("missing LAN alias digest")?;
@@ -263,7 +268,7 @@ impl LanAliases {
                     let raw: BTreeMap<String, (String, String, u64)> =
                         serde_json::from_slice(&bytes)
                             .map_err(|e| format!("invalid LAN alias state: {e}"))?;
-                    if raw.len() > limit {
+                    if raw.len() > MAX_LAN_SERVABLE_PATHS {
                         return Err("LAN aliases exceed path budget".into());
                     }
                     let mut paths = HashMap::new();
@@ -332,7 +337,8 @@ impl LanAliases {
         Ok(Self {
             file,
             limit,
-            state: Mutex::new(state),
+            committed_len: std::sync::atomic::AtomicUsize::new(state.paths.len()),
+            state: tokio::sync::Mutex::new(state),
             #[cfg(test)]
             after_commit: Mutex::default(),
         })
@@ -362,12 +368,25 @@ impl LanAliases {
     }
 
     fn len(&self) -> usize {
-        self.state.lock().expect("LAN aliases poisoned").paths.len()
+        self.committed_len
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn update_len(&self, state: &AliasMap) {
+        self.committed_len
+            .store(state.paths.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Only for synchronous initialization and blocking workers. A freshly
+    /// constructed index has no competing readers even inside a runtime.
+    fn blocking_state(&self) -> tokio::sync::MutexGuard<'_, AliasMap> {
+        self.state
+            .try_lock()
+            .unwrap_or_else(|_| self.state.blocking_lock())
     }
 
     /// Record a live access so recently served paths are evicted last.
-    fn touch(&self, hash: &str) {
-        let mut state = self.state.lock().expect("LAN aliases poisoned");
+    fn touch(state: &mut AliasMap, hash: &str) {
         let seq = state.next_use;
         if let Some(alias) = state.paths.get_mut(hash) {
             let previous = std::mem::replace(&mut alias.last_used, seq);
@@ -378,16 +397,14 @@ impl LanAliases {
     }
 
     fn keys(&self) -> HashSet<NarHashKey> {
-        let state = self.state.lock().expect("LAN aliases poisoned");
+        let state = self.blocking_state();
         #[cfg(test)]
         ALIAS_VISITS.with(|n| n.set(n.get() + state.by_nar.len()));
         state.by_nar.keys().copied().collect()
     }
 
     fn paths_snapshot(&self) -> Vec<PathBuf> {
-        self.state
-            .lock()
-            .expect("LAN aliases poisoned")
+        self.blocking_state()
             .paths
             .values()
             .map(|alias| alias.path.as_path().to_path_buf())
@@ -461,7 +478,7 @@ impl LanAliases {
         {
             // Commit ownership before any further cancellation check. If the
             // requester leaves now, refresh still owns this verified binding.
-            let mut state = self.state.lock().expect("LAN aliases poisoned");
+            let mut state = self.blocking_state();
             let mut changes = Vec::new();
             let row = journal::row(key, &path, Some(derived))?;
             // Rebuilding a path can orphan its old NAR even below capacity.
@@ -539,6 +556,7 @@ impl LanAliases {
             state.order.insert(seq, hash.clone());
             state.by_nar.entry(key).or_default().insert(hash);
             state.next_use = seq + 1;
+            self.update_len(&state);
             if let Some((hash, retired)) = evicted_info {
                 on_eviction(hash, retired);
             }
@@ -561,7 +579,7 @@ impl LanAliases {
         // Snapshot only this NAR's aliases. Filesystem probes for a normal
         // refresh must not stall unrelated admissions or touches.
         let mut live: Vec<_> = {
-            let state = self.state.lock().expect("LAN aliases poisoned");
+            let state = self.blocking_state();
             state
                 .by_nar
                 .get(&key)
@@ -614,7 +632,7 @@ impl LanAliases {
         }
         // GC was observed. Recheck against the current registry before
         // pruning so concurrent replacements survive.
-        let mut state = self.state.lock().expect("LAN aliases poisoned");
+        let mut state = self.blocking_state();
         let gone: Vec<_> = state
             .by_nar
             .get(&key)
@@ -635,12 +653,13 @@ impl LanAliases {
             for hash in gone {
                 state.unlink(&hash);
             }
+            self.update_len(&state);
         }
         Ok(Some(provisions))
     }
 
     fn remove_key(&self, key: NarHashKey) -> Result<(), String> {
-        let mut state = self.state.lock().expect("LAN aliases poisoned");
+        let mut state = self.blocking_state();
         let Some(group) = state.by_nar.get(&key) else {
             return Ok(());
         };
@@ -650,6 +669,7 @@ impl LanAliases {
             let old = state.paths.remove(&hash).expect("indexed LAN alias");
             state.order.remove(&old.last_used);
         }
+        self.update_len(&state);
         Ok(())
     }
 }
@@ -1489,13 +1509,7 @@ impl LocalLanMetadata {
                             // Never wait on the retired key in the admitting
                             // worker. A newer admission owns any live alias.
                             let _publication = locks.lock(&old_key).await;
-                            if registry
-                                .state
-                                .lock()
-                                .expect("LAN aliases poisoned")
-                                .by_nar
-                                .contains_key(&old_key)
-                            {
+                            if registry.state.lock().await.by_nar.contains_key(&old_key) {
                                 return;
                             }
                             if let Some(announcer) = fabric.announcer() {
@@ -1525,7 +1539,10 @@ impl LocalLanMetadata {
             announced_ms = started.elapsed().as_millis() as u64,
             "LAN custom metadata published with verified store supply"
         );
-        if !self.remember_alias_answer(hash, &path, nar_hash, &bytes) {
+        if !self
+            .remember_alias_answer(hash, &path, nar_hash, &bytes)
+            .await
+        {
             return Err("alias retired during publication");
         }
         Ok(bytes)
@@ -1538,28 +1555,37 @@ impl LocalLanMetadata {
             .expect("LAN answer cache poisoned")
             .get_and_touch(hash)?;
         // Garbage collection can remove the path before the store index notices.
-        if tokio::fs::symlink_metadata(&signed.path).await.is_ok() {
-            self.aliases.touch(hash);
-            Some(signed.bytes.to_vec())
-        } else {
-            self.answers
-                .lock()
-                .expect("LAN answer cache poisoned")
-                .remove(hash);
-            None
+        let exists = tokio::fs::symlink_metadata(&signed.path).await.is_ok();
+        // Recheck the exact answer after waiting for a writer. Eviction or
+        // replacement during the stat must neither serve a retired binding
+        // nor remove a newer one. Keep the same alias -> answer lock order
+        // as admission and retirement.
+        let mut state = self.aliases.state.lock().await;
+        let mut answers = self.answers.lock().expect("LAN answer cache poisoned");
+        let (_, current) = answers.entries.get(hash)?;
+        if !Arc::ptr_eq(&signed.bytes, &current.bytes) {
+            return None;
         }
+        if !exists {
+            answers.remove(hash);
+            return None;
+        }
+        LanAliases::touch(&mut state, hash);
+        drop(answers);
+        drop(state);
+        Some(signed.bytes.to_vec())
     }
 
     // An announce or startup path-info query can finish after the alias
     // was evicted. Publish its answer only while that same binding exists.
-    fn remember_alias_answer(
+    async fn remember_alias_answer(
         &self,
         hash: &str,
         path: &std::path::Path,
         nar_hash: NarHashKey,
         bytes: &[u8],
     ) -> bool {
-        let state = self.aliases.state.lock().expect("LAN aliases poisoned");
+        let state = self.aliases.state.lock().await;
         if !state
             .paths
             .get(hash)
@@ -1879,7 +1905,8 @@ impl LocalLanMetadata {
                     std::path::Path::new(&path),
                     meta.nar_hash,
                     &bytes,
-                );
+                )
+                .await;
             }
         }
     }
@@ -2013,7 +2040,11 @@ impl LocalLanMetadata {
     // Renewal is maintenance of admitted registrations, not a new metadata query.
     // The index reuses verified bindings; no fake dump work is charged to peers.
     async fn refresh(&self) {
-        for key in self.aliases.keys() {
+        let aliases = self.aliases.clone();
+        let keys = tokio::task::spawn_blocking(move || aliases.keys())
+            .await
+            .expect("LAN renewal snapshot failed");
+        for key in keys {
             // One publication lifecycle per content identity, even when several
             // admitted output paths have identical NAR bytes.
             let _publication = self.key_locks.lock(&key).await;
@@ -2065,9 +2096,7 @@ impl LocalLanMetadata {
                             // Keep publication serialized if the refresh task is cancelled.
                             let _guard = _publication;
                             let group = aliases
-                                .state
-                                .lock()
-                                .expect("LAN aliases poisoned")
+                                .blocking_state()
                                 .by_nar
                                 .get(&key)
                                 .cloned()
@@ -3097,6 +3126,9 @@ impl daemon_core::availability::CancellationCheck for VerificationDeadline {
 pub struct BoundedLanStore {
     path: PathBuf,
     limit: usize,
+    // Static provisions are re-verified from CLI inputs on every start.
+    // They never become durable dynamic registrations.
+    static_keys: HashSet<NarHashKey>,
     state: Mutex<Option<RegistrationState>>,
     // The availability index can outlive the fabric on a blocking worker.
     // Keep ownership until the last index reference disappears.
@@ -3121,6 +3153,29 @@ struct RegistrationState {
 }
 
 impl BoundedLanStore {
+    /// Reserve the physical index capacity for configured static paths.
+    /// Seed NARs are served by a separate supplier and use no index slots.
+    pub fn dynamic_limit(requested: usize, provisions: usize) -> Result<usize, String> {
+        let available = MAX_LAN_SERVABLE_PATHS
+            .checked_sub(provisions)
+            .ok_or("too many static LAN provisions")?;
+        if requested > 0 && available == 0 {
+            return Err("static LAN provisions leave no room for dynamic sharing".into());
+        }
+        Ok(requested.min(available))
+    }
+
+    pub fn open_writer_with_provisions(
+        path: PathBuf,
+        requested: usize,
+        static_keys: HashSet<NarHashKey>,
+    ) -> Result<Self, String> {
+        let limit = Self::dynamic_limit(requested, static_keys.len())?;
+        let mut store = Self::open_writer(path, limit)?;
+        store.static_keys = static_keys;
+        Ok(store)
+    }
+
     /// Reserve the supply files before loading or registering static paths.
     /// The fabric takes its own directory lock later during network startup.
     pub fn open_writer(path: PathBuf, limit: usize) -> Result<Self, String> {
@@ -3152,6 +3207,7 @@ impl BoundedLanStore {
         Self {
             path,
             limit: limit.min(MAX_LAN_SERVABLE_PATHS),
+            static_keys: HashSet::new(),
             state: Mutex::default(),
             writer: None,
         }
@@ -3214,7 +3270,7 @@ impl daemon_core::IndexStore for BoundedLanStore {
         if let Some(bytes) = journal::read(&self.path).map_err(PersistError)? {
             let entries = match state
                 .journal
-                .replay(&bytes, self.limit)
+                .replay(&bytes, MAX_LAN_SERVABLE_PATHS)
                 .map_err(PersistError)?
             {
                 Some(rows) => {
@@ -3227,10 +3283,25 @@ impl daemon_core::IndexStore for BoundedLanStore {
                 // the legacy file with a complete journal snapshot.
                 None => daemon_core::JsonFileStore::new(&self.path).load()?,
             };
+            // Older versions journaled static CLI paths too. Strip those
+            // bindings before warming the supply catalog, then compact once
+            // so removing a CLI provision later cannot resurrect it on disk.
+            let mut entries = entries;
+            let previous = entries.len();
+            entries.retain(|e| !self.static_keys.contains(&e.key));
             if entries.len() > self.limit {
                 return Err(PersistError(
                     "LAN supply state exceeds configured path budget".into(),
                 ));
+            }
+            if entries.len() != previous {
+                state
+                    .journal
+                    .replace(
+                        &self.path,
+                        Self::snapshot(entries.iter()).map_err(PersistError)?,
+                    )
+                    .map_err(PersistError)?;
             }
             state.entries = entries.into_iter().map(|e| (e.key, e)).collect();
         }
@@ -3245,10 +3316,17 @@ impl daemon_core::IndexStore for BoundedLanStore {
     ) -> Option<Result<(), PersistError>> {
         let mut guard = self.state.lock().expect("LAN index poisoned");
         let state = guard.as_mut()?;
+        if self.static_keys.contains(&key) {
+            return Some(Ok(()));
+        }
         Some(self.change(state, key, entry))
     }
     fn save(&self, entries: &[PersistedRegistration]) -> Result<(), PersistError> {
         let mut guard = self.state.lock().expect("LAN index poisoned");
+        let entries = entries
+            .iter()
+            .filter(|e| !self.static_keys.contains(&e.key))
+            .collect::<Vec<_>>();
         if entries.len() > self.limit {
             return Err(PersistError("LAN supply path budget exhausted".into()));
         }
@@ -3257,12 +3335,12 @@ impl daemon_core::IndexStore for BoundedLanStore {
             .journal
             .replace(
                 &self.path,
-                Self::snapshot(entries.iter()).map_err(PersistError)?,
+                Self::snapshot(entries.iter().copied()).map_err(PersistError)?,
             )
             .map_err(PersistError)?;
         #[cfg(test)]
         LAN_INDEX_RECORDS_WRITTEN.with(|n| n.set(n.get() + entries.len()));
-        state.entries = entries.iter().map(|e| (e.key, e.clone())).collect();
+        state.entries = entries.into_iter().map(|e| (e.key, e.clone())).collect();
         Ok(())
     }
 }
@@ -4185,13 +4263,48 @@ mod tests {
     }
 
     #[test]
+    fn perf27_dynamic_cap_accounts_for_static_slots_and_legacy_provisions() {
+        use daemon_core::IndexStore;
+        assert_eq!(
+            BoundedLanStore::dynamic_limit(usize::MAX, 2).unwrap(),
+            MAX_LAN_SERVABLE_PATHS - 2
+        );
+        assert!(BoundedLanStore::dynamic_limit(1, MAX_LAN_SERVABLE_PATHS).is_err());
+        let fixture = AliasFixture::new();
+        let file = fixture.dir.join("index.json");
+        let fixed = NarHashKey::from_raw_nar(&fixture.bytes);
+        let old = PersistedRegistration {
+            key: fixed,
+            store_path: fixture.first.clone(),
+            derived: None,
+        };
+        BoundedLanStore::new(file.clone(), 2)
+            .save(std::slice::from_ref(&old))
+            .unwrap();
+        let mixed =
+            BoundedLanStore::open_writer_with_provisions(file.clone(), 1, HashSet::from([fixed]))
+                .unwrap();
+        assert!(mixed.load().unwrap().is_empty());
+        mixed.save(&[old]).unwrap();
+        drop(mixed);
+        assert!(BoundedLanStore::new(file, 1).load().unwrap().is_empty());
+    }
+
+    #[test]
     fn perf27_static_and_dynamic_supply_survive_lru_replacement_and_reopen() {
         use daemon_core::IndexStore;
         let fixture = AliasFixture::new();
         let fixed = NarHashKey::from_raw_nar(&fixture.bytes);
         let excluded = HashSet::from([fixed]);
         let open = || {
-            let store = Arc::new(BoundedLanStore::new(fixture.dir.join("index.json"), 2));
+            let store = Arc::new(
+                BoundedLanStore::open_writer_with_provisions(
+                    fixture.dir.join("index.json"),
+                    2,
+                    excluded.clone(),
+                )
+                .unwrap(),
+            );
             let index = AvailabilityIndex::open(
                 NodeId::from_bytes([3; 32]),
                 Arc::new(daemon_core::RegularFileNarDumper),
@@ -4236,6 +4349,17 @@ mod tests {
                 .collect::<HashSet<_>>(),
             HashSet::from([fixed, key(2), key(3)])
         );
+        drop((index, aliases));
+        let file = fixture.dir.join("index.aliases.json");
+        assert!(LanAliases::open(file.clone(), 1, &[], &excluded).is_err());
+        let promoted = HashSet::from([fixed, key(2)]);
+        let remaining = LanAliases::open(file.clone(), 1, &[], &promoted).unwrap();
+        assert_eq!(remaining.keys(), HashSet::from([key(3)]));
+        drop(remaining);
+        assert_eq!(
+            LanAliases::open(file, 1, &[], &excluded).unwrap().keys(),
+            HashSet::from([key(3)])
+        );
     }
 
     #[test]
@@ -4247,7 +4371,7 @@ mod tests {
             let (index, aliases) = fixture.open(N);
             for i in 0..2 * N {
                 if i == N {
-                    aliases.touch(&format!("{:032}", 0));
+                    LanAliases::touch(&mut aliases.blocking_state(), &format!("{:032}", 0));
                     ALIAS_VISITS.with(|n| n.set(0));
                 }
                 let bytes = format!("fixture {}", if shared { 0 } else { i });
@@ -4278,7 +4402,7 @@ mod tests {
                 index.registered_nar_hashes().len(),
                 if shared { 1 } else { N }
             );
-            let state = aliases.state.lock().unwrap();
+            let state = aliases.blocking_state();
             assert_eq!(state.paths.len(), N);
             assert_eq!(state.order.len(), N);
             for (hash, alias) in &state.paths {
@@ -4687,7 +4811,10 @@ mod tests {
             .unwrap();
         assert!(evicted.is_none());
         // Touch `alpha` so `beta` is the least-recently-used entry.
-        aliases.touch("00000000000000000000000000000000");
+        LanAliases::touch(
+            &mut aliases.blocking_state(),
+            "00000000000000000000000000000000",
+        );
 
         let (_, evicted) = aliases
             .admit(
@@ -5450,7 +5577,16 @@ mod tests {
             .unwrap()
             .unwrap();
         let replacement = NarHashKey::from_raw_nar(b"new");
-        assert_eq!(source.aliases.keys(), HashSet::from([replacement]));
+        assert!(
+            source
+                .aliases
+                .state
+                .lock()
+                .await
+                .by_nar
+                .contains_key(&replacement)
+        );
+        assert_eq!(source.aliases.len(), 1);
         if cancel {
             waiter.abort();
             assert!(waiter.await.unwrap_err().is_cancelled());
@@ -5475,12 +5611,16 @@ mod tests {
         );
         // A startup path-info lookup that began before the eviction must
         // not reinstall the old answer when it completes.
-        assert!(!source.remember_alias_answer(
-            &old[..32],
-            &source.store_dir.join(old),
-            NarHashKey::from_raw_nar(b"old"),
-            &original,
-        ));
+        assert!(
+            !source
+                .remember_alias_answer(
+                    &old[..32],
+                    &source.store_dir.join(old),
+                    NarHashKey::from_raw_nar(b"old"),
+                    &original,
+                )
+                .await
+        );
         assert!(fixture.admitted_hashes_in_order().is_empty());
     }
 
@@ -5573,7 +5713,7 @@ mod tests {
         let (release, wait) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
             // Simulate a delayed fsync inside the blocking commit worker.
-            let _guard = aliases.state.lock().unwrap();
+            let _guard = aliases.blocking_state();
             locked.send(()).unwrap();
             wait.recv_timeout(Duration::from_secs(2)).is_ok()
         });
