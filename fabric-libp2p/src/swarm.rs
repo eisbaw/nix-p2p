@@ -5131,6 +5131,22 @@ mod tests {
         format!("/ip4/192.168.1.2/tcp/{port}").parse().unwrap()
     }
 
+    #[test]
+    fn perf40_repeated_mdns_ptrs_do_not_multiply_txt_discoveries() {
+        let peer = PeerId::random();
+        let addresses: Vec<_> = (9000..9008).map(discovered_address).collect();
+        for copies in [1, 2, 8, 32] {
+            let mut ttls = vec![10; copies];
+            ttls[copies / 2] = 90;
+            let events = mdns::tokio::Behaviour::repeated_ptr_response(peer, &addresses, &ttls);
+            assert_eq!(events.len(), addresses.len(), "{copies} PTR answers");
+            for addr in &addresses {
+                let expected = addr.clone().with_p2p(peer).unwrap();
+                assert!(events.contains(&(expected, Duration::from_secs(90))));
+            }
+        }
+    }
+
     /// The records are injected at the decoded mDNS interface boundary, before
     /// the swarm emits Discovered and the application's admission window starts.
     #[tokio::test]

@@ -2647,6 +2647,59 @@ NarSize: 40";
     }
 
     #[test]
+    fn perf42_disk_miss_deducts_blocking_queue_time_before_forwarding() {
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<Option<Duration>>>);
+        #[async_trait]
+        impl NarinfoSource for Recorder {
+            async fn fetch(&self, hash: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                self.fetch_within(hash, None).await
+            }
+            async fn fetch_within(
+                &self,
+                _: &StoreHash,
+                budget: Option<Duration>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                self.0.lock().unwrap().push(budget);
+                Err(SourceError::Upstream("recorded miss".into()))
+            }
+        }
+        let dir = TempCacheDir::new("perf42");
+        let source = std::sync::Arc::new(Recorder::default());
+        let cache =
+            NarinfoDiskCache::new(dir.path(), source.clone(), std::sync::Arc::new(SystemClock))
+                .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let grant = Duration::from_millis(100);
+        let queued = Duration::from_millis(40);
+        rt.block_on(async {
+            let key = StoreHash::new(VALID_KEY);
+            for budget in [None, Some(grant), Some(queued / 2)] {
+                let (release, blocked) = std::sync::mpsc::channel();
+                let owner = tokio::task::spawn_blocking(move || blocked.recv().unwrap());
+                let fetch = cache.fetch_within(&key, budget);
+                tokio::pin!(fetch);
+                // Poll once to queue the read behind the sole occupied worker.
+                tokio::select! {
+                    biased;
+                    _ = &mut fetch => panic!("cache miss skipped the disk read"),
+                    () = std::future::ready(()) => {}
+                }
+                tokio::time::advance(queued).await;
+                release.send(()).unwrap();
+                owner.await.unwrap();
+                assert!(fetch.await.is_err());
+            }
+        });
+        assert_eq!(*source.0.lock().unwrap(), [None, Some(grant - queued)]);
+    }
+
+    #[test]
     fn queued_negative_cannot_return_after_a_holdings_gain() {
         let dir = TempCacheDir::new("queued-gain");
         let cache = cache_with_cap(dir.path(), 2);

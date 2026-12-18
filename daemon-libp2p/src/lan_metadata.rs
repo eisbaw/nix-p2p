@@ -3717,6 +3717,51 @@ mod tests {
         assert_eq!(body(answer).await, (200, b"upstream".to_vec()));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn perf41_expired_narinfo_grant_does_not_open_an_upstream_request() {
+        let answer = narinfo_race(
+            false,
+            Duration::ZERO,
+            async { None },
+            async { panic!("expired race opened the upstream") },
+            Duration::ZERO,
+            |_| LanVerdict::Use,
+        )
+        .await;
+        assert!(!matches!(answer, Ok(r) if r.status == 200));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn perf41_lan_head_start_spends_the_inbound_narinfo_grant() {
+        let grant = Duration::from_millis(100);
+        let head_start = Duration::from_millis(20);
+        let started = tokio::time::Instant::now();
+        let answer = narinfo_race(
+            false,
+            grant,
+            async {
+                tokio::time::sleep(grant).await;
+                None
+            },
+            async {
+                // A reply just inside an unshortened upstream timeout is
+                // already late once the LAN head start has been spent.
+                assert!(started.elapsed() >= head_start);
+                tokio::time::sleep(Duration::from_millis(95)).await;
+                upstream_status(200)
+            },
+            head_start,
+            |_| LanVerdict::Use,
+        )
+        .await;
+        assert!(
+            started.elapsed() <= grant,
+            "LAN and upstream spent {:?} on a {grant:?} grant",
+            started.elapsed()
+        );
+        assert!(!matches!(answer, Ok(r) if r.status == 200));
+    }
+
     /// Privacy: a LAN answer inside the head start means the upstream is never asked.
     #[tokio::test]
     async fn lan_answer_within_the_head_start_never_asks_upstream() {

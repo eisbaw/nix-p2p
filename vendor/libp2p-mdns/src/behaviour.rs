@@ -260,6 +260,16 @@ where
 
     #[cfg(feature = "test-injection")]
     #[doc(hidden)]
+    pub fn repeated_ptr_response(
+        peer: PeerId,
+        addresses: &[Multiaddr],
+        ttls: &[u32],
+    ) -> Vec<(Multiaddr, std::time::Duration)> {
+        iface::repeated_ptr_response(peer, addresses, ttls)
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
     pub fn expire_discoveries_at(&mut self, now: Instant) {
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let _ = self.expire_discoveries(now, &mut cx);

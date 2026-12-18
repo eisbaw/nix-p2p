@@ -4,7 +4,7 @@ title: Daemon upstream header_timeout does not compose across chain hops
 status: In Progress
 assignee: []
 created_date: 2026-08-08 14:29
-updated_date: '2026-12-18T10:04:00Z'
+updated_date: '2026-12-18T10:07:00Z'
 labels:
   - finding
   - wave-2
@@ -33,6 +33,10 @@ Consider (wave-2 / task-13 fault x depth matrix, task-25 daemon timeouts): make 
 - [ ] #4 If confirmed, fix with a failing regression first. Measure remaining time with controlled delays and recording sources. Preserve unbudgeted entry and skip expired work.
 - [x] #5 Re-confirm PERF-39 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #6 If confirmed, fix with a failing regression first. Use a stalled metadata body with an immediate peer miss. Stop on the shared deadline without opening a file, and retain healthy entry behavior.
+- [ ] #7 Re-confirm PERF-41 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #8 If confirmed, fix with a failing regression first. Exercise partial and expired grants, preserve unbudgeted behavior and known-custom privacy.
+- [ ] #9 Re-confirm PERF-42 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #10 If confirmed, fix with a failing regression first. Control cache read time, verify reduced or expired grants and preserve hit behavior.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -86,6 +90,10 @@ Reconfirmed at HEAD f2bbb36 before fixing. Elapsed time in peer grace and narinf
 PERF-39 review at 33342c6. Enforce raw metadata deadlines after immediate peer misses. An immediate miss bypasses the hedge timeout. The secondary metadata body can stall beyond the inbound grant before file resolution.
 
 Reconfirmed at HEAD cc67478 before fixing. Immediate peer misses exit race_headers. The secondary awaits the limited metadata body without a time bound. Test sends a 500ms delayed body on a 50ms grant.
+
+PERF-41 review at 886d6b8. Share a narinfo deadline across LAN head start and retry. LAN metadata selection, upstream race and lagged holdings retry reuse the original downstream time allowance.
+
+PERF-42 review at 886d6b8. Charge disk cache lookup time to narinfo misses. The cache forwards the full incoming grant even after waiting on blocking IO.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary

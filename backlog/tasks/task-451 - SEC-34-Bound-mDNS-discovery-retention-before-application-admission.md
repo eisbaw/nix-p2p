@@ -1,10 +1,10 @@
 ---
 id: TASK-451
 title: SEC-34 Bound mDNS discovery retention before application admission
-status: Done
+status: To Do
 assignee: []
 created_date: '2026-12-17T23:32:00Z'
-updated_date: '2026-12-18T03:46:00Z'
+updated_date: '2026-12-18T10:07:00Z'
 labels:
   - security
   - review-followup
@@ -22,6 +22,8 @@ Static review at 2a51d95. Re-confirm against current HEAD before fixing. The pin
 <!-- AC:BEGIN -->
 - [x] #1 Re-confirm SEC-34 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [x] #2 If confirmed, fix with a failing regression first. Flood discoveries with rotating identities and ports. Bound retained addresses per peer and in total, expiry, event batches and processing per poll. Exercise refresh and expiry.
+- [ ] #3 Re-confirm PERF-40 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [ ] #4 If confirmed, fix with a failing regression first. Exercise serialized repeated targets within the receive size limit. Verify bounded expansion, distinct peers and correct expiration.
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -30,4 +32,6 @@ Static review at 2a51d95. Re-confirm against current HEAD before fixing. The pin
 Reconfirmed at HEAD 57bf89a in GitLab pipeline 1340 before remediation. Run just cargo-test. The sec34 regression failed in job 21015.
 
 GitLab pipeline 1354 passed all 114 scheduled jobs on a9f16f1, including cargo-test 22534. Remote TTL, bounded address retention and timed removal passed.
+
+PERF-40 review at 886d6b8. Deduplicate repeated mDNS PTR targets before parsing addresses. The mDNS parser reparses matching TXT addresses for each identical PTR record and emits duplicate discoveries before downstream limits.
 <!-- SECTION:NOTES:END -->

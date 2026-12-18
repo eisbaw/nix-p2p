@@ -50,6 +50,42 @@ use crate::{
 /// Initial interval for starting probe
 const INITIAL_TIMEOUT_INTERVAL: Duration = Duration::from_millis(500);
 
+#[cfg(feature = "test-injection")]
+pub(super) fn repeated_ptr_response(
+    peer: PeerId,
+    addresses: &[Multiaddr],
+    ttls: &[u32],
+) -> Vec<(Multiaddr, Duration)> {
+    use hickory_proto::op::Message;
+
+    let packets =
+        build_query_response(1, peer, addresses.iter().collect(), Duration::from_secs(60));
+    assert_eq!(packets.len(), 1);
+    let mut packet = Message::from_vec(&packets[0]).unwrap();
+    assert_eq!(packet.answers.len(), 1);
+    let template = packet.answers.pop().unwrap();
+    for &ttl in ttls {
+        let mut answer = template.clone();
+        answer.ttl = ttl;
+        packet.answers.push(answer);
+    }
+    let wire = packet.to_vec().unwrap();
+    assert!(wire.len() <= 4096);
+    let from = "192.168.1.2:5353".parse().unwrap();
+    let Some(MdnsPacket::Response(response)) = MdnsPacket::new_from_bytes(&wire, from).unwrap()
+    else {
+        panic!("expected response");
+    };
+    let now = Instant::now();
+    response
+        .extract_discovered(now, PeerId::random())
+        .map(|(id, addr, expiry)| {
+            assert_eq!(id, peer);
+            (addr, expiry.duration_since(now))
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 enum ProbeState {
     Probing(Duration),
