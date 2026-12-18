@@ -29,6 +29,42 @@ fn security_sec48_normalization_bounds_empty_repeated_and_long_addresses() {
 }
 
 #[test]
+fn security_sec68_dial_referrals_share_one_budget_across_live_queries() {
+    use libp2p::swarm::{ConnectionId, NetworkBehaviour};
+    use libp2p::{Multiaddr, core::Endpoint};
+
+    let peer = PeerId::random();
+    let address = |port: u16| {
+        format!("/ip4/192.0.2.2/tcp/{port}")
+            .parse::<Multiaddr>()
+            .unwrap()
+    };
+    let batch = |base: u16| (base..base + 8).map(address).collect::<Vec<_>>();
+    let candidates = |batches, routed| {
+        let local = PeerId::random();
+        let mut kad = Behaviour::new(local, MemoryStore::new(local));
+        kad.concurrent_referrals_for_test(peer, batches);
+        if routed {
+            kad.add_address(&peer, address(8000));
+        }
+        kad.handle_pending_outbound_connection(
+            ConnectionId::new_unchecked(2),
+            Some(peer),
+            &[],
+            Endpoint::Dialer,
+        )
+        .unwrap()
+    };
+    assert_eq!(candidates(vec![batch(9000)], false).len(), 8);
+    let routed = candidates(vec![batch(9000), batch(9100)], true);
+    assert_eq!(routed[0], address(8000).with_p2p(peer).unwrap());
+    let combined = candidates(vec![batch(9000), batch(9100)], false);
+    assert_eq!(combined.len(), 8, "one peer dial expanded across queries");
+    assert!(combined.iter().map(Multiaddr::len).sum::<usize>() <= 512);
+    assert!(routed.len() <= 9);
+}
+
+#[test]
 fn security_sec45_queued_provider_is_not_sent_after_withdrawal() {
     let local = PeerId::random();
     let mut kad = Behaviour::new(local, MemoryStore::new(local));

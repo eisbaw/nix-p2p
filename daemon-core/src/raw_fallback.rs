@@ -1466,6 +1466,84 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn perf39_immediate_peer_miss_limits_the_secondary_metadata_body_wait() {
+        const RAW: &[u8] = b"raw nar bytes";
+        const GRANT: Duration = Duration::from_millis(50);
+        const STALL: Duration = Duration::from_millis(500);
+        #[derive(Default)]
+        struct Origin {
+            metadata: Mutex<usize>,
+            files: Mutex<usize>,
+        }
+        #[async_trait]
+        impl NarinfoSource for Origin {
+            async fn fetch(&self, _: &StoreHash) -> Result<UpstreamResponse, SourceError> {
+                *self.metadata.lock().unwrap() += 1;
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tokio::spawn(async move {
+                    tokio::time::sleep(STALL).await;
+                    let bytes = upstream_narinfo(RAW, "nar/f.nar", "none");
+                    let _ = tx.send(Ok(Bytes::from(bytes))).await;
+                    let _ = tx.send(end_marker()).await;
+                });
+                Ok(UpstreamResponse {
+                    status: 200,
+                    headers: http::HeaderMap::new(),
+                    body: channel_body(rx),
+                    source: None,
+                })
+            }
+        }
+        #[async_trait]
+        impl NarSource for Origin {
+            async fn resolve(
+                &self,
+                _: &NarKey,
+                _: Option<SignedNarSize>,
+            ) -> Result<UpstreamResponse, SourceError> {
+                *self.files.lock().unwrap() += 1;
+                Ok(status_only(404))
+            }
+        }
+
+        for grant in [None, Some(GRANT)] {
+            let origin = Arc::new(Origin::default());
+            let upstream = Arc::new(UpstreamRawNar::new(
+                origin.clone(),
+                origin.clone(),
+                catalog_for(RAW),
+                Arc::new(Peer::Fails),
+            ));
+            // A prompt peer miss exits race_headers before the secondary opens.
+            let peer = BoundedRawPeer::new(Arc::new(Peer::Fails), upstream.clone());
+            let chain = FallbackNarSource::new(Arc::new(peer), upstream);
+            let started = tokio::time::Instant::now();
+            let response = chain
+                .resolve_within(
+                    &raw_key_for(RAW),
+                    Some(SignedNarSize::from_verified_narinfo(RAW.len() as u64)),
+                    grant,
+                )
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(*origin.metadata.lock().unwrap(), 1);
+            if let Some(limit) = grant {
+                assert_eq!(response.status, 503);
+                assert_eq!(*origin.files.lock().unwrap(), 0);
+                assert!(
+                    elapsed >= limit && elapsed <= limit + Duration::from_millis(2),
+                    "metadata body held the secondary for {elapsed:?} on a {limit:?} grant"
+                );
+            } else {
+                assert_eq!(response.status, 404);
+                assert_eq!(*origin.files.lock().unwrap(), 1);
+                assert!(elapsed >= STALL);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn perf38_hedged_file_grant_deducts_peer_grace_and_metadata_headers() {
         const GRACE: Duration = Duration::from_millis(40);
         const HEADERS: Duration = Duration::from_millis(60);

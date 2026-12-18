@@ -1896,6 +1896,41 @@ where
 
     #[cfg(feature = "test-injection")]
     #[doc(hidden)]
+    pub fn concurrent_referrals_for_test(&mut self, peer: PeerId, batches: Vec<Vec<Multiaddr>>) {
+        use crate::proto::{Message, MessageType, Peer};
+        let seed = PeerId::random();
+        self.add_address(&seed, "/ip4/192.0.2.1/tcp/9000".parse().unwrap());
+        let ids: Vec<_> = (0..batches.len())
+            .map(|n| self.get_closest_peers(n.to_be_bytes().to_vec()))
+            .collect();
+        // Schedule all seed requests before the first reply exposes the target.
+        for _ in &ids {
+            let QueryPoolState::Waiting(Some((_, first))) = self.queries.poll(Instant::now())
+            else {
+                panic!("expected seed lookup");
+            };
+            assert_eq!(first, seed);
+        }
+        for (id, addresses) in ids.into_iter().zip(batches) {
+            let reply = Message {
+                r#type: MessageType::FindNode as i32,
+                closer_peers: vec![Peer {
+                    id: peer.to_bytes(),
+                    addrs: addresses.iter().map(Multiaddr::to_vec).collect(),
+                    connection: 0,
+                }],
+                ..Default::default()
+            };
+            self.on_connection_handler_event(
+                seed,
+                ConnectionId::new_unchecked(1),
+                crate::handler::reply_for_test(reply, id),
+            );
+        }
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
     pub fn inject_remote_value(&mut self, peer: PeerId, record: Record) {
         self.record_received(peer, ConnectionId::new_unchecked(1), RequestId::for_test(), record);
         self.queued_events.clear();
