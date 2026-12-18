@@ -2402,12 +2402,17 @@ where
                 Vec::new()
             };
 
-        // We add to that a temporary list of addresses from the ongoing queries.
-        for query in self.queries.iter() {
-            if let Some(addrs) = query.peers.addresses.get(&peer_id) {
-                peer_addrs.extend(addrs.iter().cloned())
-            }
-        }
+        // All live queries share one referral budget per dial. Routing addresses
+        // retain priority and duplicates must not consume referral slots.
+        let referrals = self
+            .queries
+            .iter()
+            .filter_map(|query| query.peers.addresses.get(&peer_id))
+            .flatten()
+            .filter(|addr| !peer_addrs.contains(addr))
+            .cloned();
+        let extra = KadPeer::bounded_addresses(referrals);
+        peer_addrs.extend(extra);
 
         Ok(peer_addrs)
     }

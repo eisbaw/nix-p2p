@@ -982,7 +982,18 @@ pub fn resolve_durable_identity_seed(
         PROVIDER_FLOOR_FILENAME,
     ];
     let path = dir.join(IDENTITY_SEED_FILENAME);
-    match check_state_dir_trichotomy(dir, &required)? {
+    // Re-signers can read an initialized identity while the fabric owns
+    // the lock. A first boot must recheck under that same lock before
+    // creating anything, since another boot may have finished meanwhile.
+    let mut state = check_state_dir_trichotomy(dir, &required)?;
+    let _initialization_lock = if state == StateDirInit::Fresh {
+        let lock = fabric_libp2p::StateDirLock::acquire(dir)?;
+        state = check_state_dir_trichotomy(dir, &required)?;
+        Some(lock)
+    } else {
+        None
+    };
+    match state {
         StateDirInit::Fresh => {
             let seed = match explicit {
                 Some(seed) => seed,

@@ -4,7 +4,7 @@ title: Daemon upstream header_timeout does not compose across chain hops
 status: In Progress
 assignee: []
 created_date: 2026-08-08 14:29
-updated_date: '2026-12-18T10:03:00Z'
+updated_date: '2026-12-18T10:04:00Z'
 labels:
   - finding
   - wave-2
@@ -31,7 +31,7 @@ Consider (wave-2 / task-13 fault x depth matrix, task-25 daemon timeouts): make 
 - [ ] #2 A fault x depth scenario pins the depth at which a given upstream latency flips 200 -> 502 (bite: the boundary moves when the timeout or depth changes)
 - [x] #3 Re-confirm PERF-38 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #4 If confirmed, fix with a failing regression first. Measure remaining time with controlled delays and recording sources. Preserve unbudgeted entry and skip expired work.
-- [ ] #5 Re-confirm PERF-39 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #5 Re-confirm PERF-39 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #6 If confirmed, fix with a failing regression first. Use a stalled metadata body with an immediate peer miss. Stop on the shared deadline without opening a file, and retain healthy entry behavior.
 <!-- AC:END -->
 
@@ -84,6 +84,8 @@ PERF-38 review at d82c9e4. Charge elapsed time to each raw fallback header grant
 Reconfirmed at HEAD f2bbb36 before fixing. Elapsed time in peer grace and narinfo lookup is omitted from file grants in raw_fallback.rs. MR !30 uses paused time to check both deductions.
 
 PERF-39 review at 33342c6. Enforce raw metadata deadlines after immediate peer misses. An immediate miss bypasses the hedge timeout. The secondary metadata body can stall beyond the inbound grant before file resolution.
+
+Reconfirmed at HEAD cc67478 before fixing. Immediate peer misses exit race_headers. The secondary awaits the limited metadata body without a time bound. Test sends a 500ms delayed body on a 50ms grant.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
