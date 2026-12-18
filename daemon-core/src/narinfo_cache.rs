@@ -686,9 +686,39 @@ impl Drop for Miss<'_> {
 pub struct NarinfoDiskCache {
     shared: std::sync::Arc<Shared>,
     inner: std::sync::Arc<dyn NarinfoSource>,
+    read_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl NarinfoDiskCache {
+    // Bound the combined queue of cache hits and persisted correlations.
+    // A cancelled Tokio blocking job can stay queued until a worker is free.
+    const MAX_DISK_READS: usize = 64;
+
+    async fn disk_read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Shared) -> T + Send + 'static,
+    ) -> T {
+        let permit = self
+            .read_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("cache read semaphore never closes");
+        let shared = self.shared.clone();
+        // Dropping the set aborts a queued read. A running read cannot be
+        // interrupted, so keep its permit until the worker drops the closure.
+        // Background installs deliberately outlive requests and bypass this.
+        let mut job = tokio::task::JoinSet::new();
+        job.spawn_blocking(move || {
+            let _permit = permit;
+            read(&shared)
+        });
+        job.join_next()
+            .await
+            .expect("one cache read queued")
+            .expect("cache read task panicked")
+    }
+
     /// Write `entry` to disk without making the caller wait: the response to Nix goes out
     /// at once, and until the write lands a repeat request is served from memory. Under
     /// a burst of cold narinfos the writes queue on the disk; awaited, that queue sat on
@@ -824,7 +854,11 @@ impl NarinfoDiskCache {
             index_bytes_written: AtomicU64::new(0),
         });
         shared.load_index();
-        Ok(NarinfoDiskCache { shared, inner })
+        Ok(NarinfoDiskCache {
+            shared,
+            inner,
+            read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(Self::MAX_DISK_READS)),
+        })
     }
 }
 
@@ -1430,11 +1464,8 @@ impl NarinfoDiskCache {
         let hit = match pending {
             Some(entry) => Some(entry),
             None => {
-                let shared = std::sync::Arc::clone(&self.shared);
                 let key = store_hash.as_str().to_string();
-                tokio::task::spawn_blocking(move || shared.read_fresh(&key))
-                    .await
-                    .expect("narinfo cache read task panicked")
+                self.disk_read(move |shared| shared.read_fresh(&key)).await
             }
         };
         if let Some(entry) = hit {
@@ -1555,12 +1586,10 @@ impl CorrelationStore for NarinfoDiskCache {
         // the `/nar/<token>` request path. The blocking core lives on `Shared`;
         // the semantics (index candidate -> authoritative re-parse, TTL-immune)
         // are unchanged - only the thread differs.
-        let shared = std::sync::Arc::clone(&self.shared);
         let token = token.to_string();
         let classifier = self.inner.clone().lan_classifier();
-        tokio::task::spawn_blocking(move || shared.meta_for_token(&token, classifier.as_ref()))
+        self.disk_read(move |shared| shared.meta_for_token(&token, classifier.as_ref()))
             .await
-            .expect("narinfo cache correlation task panicked")
     }
 }
 
@@ -2718,7 +2747,7 @@ NarSize: 40";
             let key = StoreHash::new(VALID_KEY);
             let (release, blocked) = std::sync::mpsc::channel();
             let owner = tokio::task::spawn_blocking(move || blocked.recv().unwrap());
-            for _ in 0..32 {
+            for _ in 0..NarinfoDiskCache::MAX_DISK_READS {
                 // Poll each lookup once and drop it while its read is queued,
                 // exactly as when the caller's deadline expires.
                 tokio::select! {
@@ -2731,6 +2760,7 @@ NarSize: 40";
             release.send(()).unwrap();
             owner.await.unwrap();
             tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(cache.read_slots.available_permits(), NarinfoDiskCache::MAX_DISK_READS);
             assert_eq!(cache.fetch(&key).await.unwrap().status, 200);
             assert!(cache.meta_for_token("1abc.nar.xz").await.is_some());
         });
@@ -3396,7 +3426,7 @@ NarSize: 40";
     /// `thread::sleep(800ms)` and the 50 ms task cannot even start until the fetch
     /// returns - so the fetch records FIRST and the assertion goes RED.
     ///
-    /// MUTATION-PROOF: replace the `spawn_blocking(move || shared.read_fresh(&key))`
+    /// MUTATION-PROOF: replace the `disk_read(move |shared| shared.read_fresh(&key))`
     /// in `fetch_within` with a direct `self.shared.read_fresh(store_hash.as_str())`
     /// and this test reddens (order becomes `["A", "B"]`).
     #[test]

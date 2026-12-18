@@ -1,9 +1,10 @@
 ---
 id: TASK-498
 title: PERF-46 Cancel queued disk reads after narinfo and correlation requests expire
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-18T10:14:00Z'
+updated_date: '2026-12-18T10:16:00Z'
 labels:
   - performance
   - review-followup
@@ -19,6 +20,12 @@ Static review at f39d1d4. Re-confirm against current HEAD before fixing. Discard
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Re-confirm PERF-46 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
+- [x] #1 Re-confirm PERF-46 on current HEAD before fixes. Record the SHA, reproduction and result. If stale, close or update with evidence.
 - [ ] #2 If confirmed, fix with a failing regression first. Block one worker and cancel lookups, verify queued reads do not perform IO after recovery. Keep valid lookups and intentional writes, and never turn private correlation cancellation into an upstream miss.
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at HEAD ed09c89 before fixing. Dropping either pending cache read drops a bare spawn_blocking handle. The new test cancels 32 requests of each kind with a held worker and counts obsolete reads after release.
+<!-- SECTION:NOTES:END -->
