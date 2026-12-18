@@ -1366,6 +1366,7 @@ async fn push_once(
             .await
             .map_err(|e| match e {
                 libp2p_stream::OpenStreamError::UnsupportedProtocol(_) => PushError::Unsupported,
+                other if crate::swarm::open_queue_full(&other) => PushError::LocalQueueFull,
                 other => PushError::Failed(other.to_string()),
             })?;
         let io = |e: std::io::Error| PushError::Failed(e.to_string());
@@ -1390,6 +1391,7 @@ async fn push_once(
 
 #[derive(Debug)]
 enum PushError {
+    LocalQueueFull,
     Unsupported,
     Failed(String),
 }
@@ -1446,6 +1448,11 @@ impl PushSchedule {
                 if target.acked == 0 {
                     target.retry_after = now + KEEPALIVE;
                 }
+            }
+            Err(PushError::LocalQueueFull) => {
+                // Nothing left this node. Keep the acknowledged generation
+                // and retry the delta on the next tick.
+                target.retry_after = now + PUSH_TICK;
             }
             Err(PushError::Unsupported) => {
                 tracing::info!(%peer, "LAN peer does not speak the holdings protocol");
@@ -1714,6 +1721,34 @@ impl SwarmHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf55_local_queue_refusal_preserves_acknowledged_holdings() {
+        let mut schedule = PushSchedule::default();
+        let mut publisher = HoldingsPublisher::new(HoldingsEncoding::Exact);
+        publisher.update(holdings(0..10));
+        let peer = PeerId::random();
+        let connection = ConnectionId::new_unchecked(1);
+        let now = Instant::now();
+        let connected = vec![(peer, connection)];
+        let initial = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        let ack = initial[0].2.generation();
+        schedule.complete(peer, connection, 0, ack, Ok(ack), now);
+        publisher.update(holdings(0..11));
+        let delta = schedule.batch(&mut publisher, connected.clone(), 0, now);
+        schedule.complete(
+            peer,
+            connection,
+            0,
+            delta[0].2.generation(),
+            Err(PushError::LocalQueueFull),
+            now,
+        );
+        let retry = schedule.batch(&mut publisher, connected, 0, now + PUSH_TICK);
+        assert!(
+            matches!(retry.as_slice(), [(_, _, HoldingsMessage::Delta { base, .. })] if *base == ack)
+        );
+    }
 
     #[test]
     fn security_sec55_zero_ack_cooldown_survives_connection_replacement_and_disconnect() {

@@ -707,8 +707,7 @@ pub struct LocalLanMetadata {
     /// exchange advertises. Entries leave when the store index loses the path, an alias
     /// is retired, or LRU eviction makes room for a newer admission.
     answers: Arc<Mutex<AnswerCache>>,
-    /// Set once the first store index and the persisted aliases are in `answers`: before
-    /// that the holdings exchange publishes nothing (an exact set would omit them).
+    /// Publish only once persisted paths are signed or conservatively marked custom.
     holdings_ready: std::sync::atomic::AtomicBool,
     /// Store hash -> file name of every entry in the store directory, maintained by
     /// [`LocalLanMetadata::start_store_index`] (rescanned only when the directory changes).
@@ -960,6 +959,9 @@ struct AnswerCache {
     limit: usize,
     next_use: u64,
     entries: HashMap<Arc<str>, (u64, Signed)>,
+    /// Persisted aliases without a fresh signature verdict. Bounded by the
+    /// startup registry. Never infer public status from a failed lookup.
+    unresolved: HashSet<String>,
     order: BTreeMap<u64, Arc<str>>,
 }
 
@@ -972,6 +974,7 @@ impl AnswerCache {
             limit,
             next_use: 1,
             entries: HashMap::new(),
+            unresolved: HashSet::new(),
             order: BTreeMap::new(),
         }
     }
@@ -1015,6 +1018,7 @@ impl AnswerCache {
         self.next_use = seq + 1;
         let key: Arc<str> = Arc::from(hash);
         self.order.insert(seq, key.clone());
+        self.unresolved.remove(hash);
         self.entries.insert(key, (seq, signed));
         self.revision = self.revision.wrapping_add(1);
         evicted
@@ -1271,6 +1275,10 @@ fn parse_path_info(info: &serde_json::Value) -> Option<PathMeta> {
 fn indexable_name(name: &str) -> Option<&str> {
     let (hash, rest) = name.split_once('-')?;
     (valid_store_hash(hash) && !rest.is_empty() && !name.ends_with(".lock")).then_some(hash)
+}
+
+fn indexed_path_hash(path: &std::path::Path) -> Option<&str> {
+    path.file_name()?.to_str().and_then(indexable_name)
 }
 
 pub struct LocalLanMetadataConfig {
@@ -1622,24 +1630,24 @@ impl LocalLanMetadata {
     /// Keep the store index current, backfill pre-existing valid store paths in the
     /// background (rate-limited, newest-mtime first, stopping at `path_limit` and on
     /// drop), and admit paths that appear while the daemon runs so a holder serves what
-    /// it holds without a first slow lookup. Persisted aliases are re-signed before
-    /// `holdings_ready` is set; the directory is listed only when its mtime changes.
+    /// it holds without a first slow lookup. A single recovery worker owned by
+    /// this task retries persisted aliases that missed the startup deadline.
     pub fn start_store_index(self: &Arc<Self>) -> fabric_libp2p::metadata::LanMetadataServer {
         let source = self.clone();
         fabric_libp2p::metadata::LanMetadataServer::new(tokio::spawn(async move {
             let started = std::time::Instant::now();
-            match source.rescan_if_changed().await {
-                Ok(_) => {
-                    source.sign_persisted_aliases().await;
-                    tracing::info!(
-                        paths = source.store_len(),
-                        servable = source.servable_len(),
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        "LAN store index built"
-                    );
-                }
-                Err(error) => tracing::warn!(%error, "LAN store index build failed"),
+            // A failed listing cannot establish absence for any persisted path.
+            while let Err(error) = source.rescan_if_changed().await {
+                tracing::warn!(%error, "LAN store index build failed");
+                tokio::time::sleep(STORE_INDEX_POLL).await;
             }
+            let _recovery = source.restore_persisted_aliases().await;
+            tracing::info!(
+                paths = source.store_len(),
+                servable = source.servable_len(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "LAN store index built"
+            );
             source
                 .holdings_ready
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -1692,7 +1700,9 @@ impl LocalLanMetadata {
             names
                 .iter()
                 .filter(|(hash, entry)| {
-                    !entry.name.ends_with(".drv") && !answers.contains_key(hash)
+                    !entry.name.ends_with(".drv")
+                        && !answers.contains_key(hash)
+                        && !answers.unresolved.contains(*hash)
                 })
                 .map(|(_, entry)| entry.name.clone())
                 .collect()
@@ -1887,10 +1897,63 @@ impl LocalLanMetadata {
         });
     }
 
-    /// Pre-sign the persisted (already verified) aliases so they are servable at once.
-    async fn sign_persisted_aliases(&self) {
+    /// One deadline for all startup queries. Retry signing independently of
+    /// new admissions, even when every registry slot is occupied.
+    async fn restore_persisted_aliases(
+        self: &Arc<Self>,
+    ) -> Option<fabric_libp2p::metadata::LanMetadataServer> {
         let paths = self.aliases.existing_paths(std::path::Path::exists).await;
+        if tokio::time::timeout(LAN_METADATA_TIMEOUT, self.sign_persisted_aliases(&paths))
+            .await
+            .is_err()
+        {
+            tracing::warn!("LAN persisted metadata exceeded startup deadline");
+        }
+        let mut pending = paths;
+        pending.retain(|path| {
+            let Some(hash) = indexed_path_hash(path) else {
+                return false;
+            };
+            let mut answers = self.answers.lock().expect("LAN answer cache poisoned");
+            if answers.contains_key(hash) {
+                return false;
+            }
+            answers.unresolved.insert(hash.to_owned());
+            answers.revision = answers.revision.wrapping_add(1);
+            true
+        });
+        if pending.is_empty() {
+            return None;
+        }
+        let source = self.clone();
+        let worker = tokio::spawn(async move {
+            for _ in 1..ADMISSION_ATTEMPTS {
+                tokio::time::sleep(STORE_QUIET_BEFORE_ADMISSION).await;
+                pending.retain(|path| {
+                    let answers = source.answers.lock().expect("LAN answer cache poisoned");
+                    indexed_path_hash(path).is_some_and(|hash| answers.unresolved.contains(hash))
+                });
+                if pending.is_empty() {
+                    return;
+                }
+                source.sign_persisted_aliases(&pending).await;
+            }
+            let remaining = source
+                .answers
+                .lock()
+                .expect("LAN answer cache poisoned")
+                .unresolved
+                .len();
+            if remaining > 0 {
+                tracing::warn!(remaining, "LAN persisted signing retries exhausted");
+            }
+        });
+        Some(fabric_libp2p::metadata::LanMetadataServer::new(worker))
+    }
+
+    async fn sign_persisted_aliases(&self, paths: &[PathBuf]) {
         for chunk in paths.chunks(PATH_INFO_BATCH) {
+            tokio::task::yield_now().await;
             let texts: Vec<String> = chunk
                 .iter()
                 .filter_map(|p| p.to_str().map(str::to_owned))
@@ -1899,11 +1962,7 @@ impl LocalLanMetadata {
                 let Some(meta) = parse_path_info(&info) else {
                     continue;
                 };
-                let Some(hash) = std::path::Path::new(&path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(indexable_name)
-                else {
+                let Some(hash) = indexed_path_hash(std::path::Path::new(&path)) else {
                     continue;
                 };
                 let bytes =
@@ -2168,6 +2227,11 @@ fn local_holdings(
     if let Some(names) = store_names {
         for entry in names.values() {
             holdings.store.insert(entry.fingerprint);
+        }
+        for hash in &answers.unresolved {
+            if let Some(entry) = names.get(hash) {
+                holdings.custom.insert(entry.fingerprint);
+            }
         }
     }
     for signed in answers.values() {

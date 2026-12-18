@@ -4,7 +4,7 @@ title: PERF-55 Bound queued outbound stream opens and skip cancelled negotiation
 status: In Progress
 assignee: []
 created_date: '2026-12-18T16:46:00Z'
-updated_date: '2026-12-18T17:38:00Z'
+updated_date: '2026-12-18T17:45:00Z'
 labels:
   - performance
 dependencies: []
@@ -20,7 +20,7 @@ Inbound burst handling in TASK-517 and PERF-54 is separate. Each cloned outbound
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [x] #1 Re-confirm on current HEAD before fixing
-- [ ] #2 Regression for cancelled entries before live request and bounded admission across sender clones, preserve exact connection and dial-failure behavior
+- [x] #2 Regression for cancelled entries before live request and bounded admission across sender clones, preserve exact connection and dial-failure behavior
 - [ ] #3 Local WouldBlock must not mark the peer unhealthy or trigger a replacement dial
 <!-- AC:END -->
 
@@ -32,4 +32,6 @@ Reconfirmed at 5842914. Cloned senders bypass the intended queue bound and cance
 Red at 4ed4b38, GitLab job 30320. 256 queued instead of 64, expired request negotiated first.
 
 Reconfirmed at 10f786b. New local queue refusals enter the existing transport error path. Cover caller behavior before landing PERF-55.
+
+GitLab 30563 on a6cbaf7. Both queue tests passed. Local saturation triggered peer backoff and fresh dial eligibility.
 <!-- SECTION:NOTES:END -->
