@@ -1,10 +1,10 @@
 ---
 id: TASK-380
 title: 'proc-supervisor: cancel can signal a retired process-group id'
-status: Done
+status: In Progress
 assignee: []
 created_date: '2026-12-14T23:40:00Z'
-updated_date: '2026-12-16T15:03:00Z'
+updated_date: '2026-12-18T12:37:00Z'
 labels:
   - hardening
   - review-2026-12
@@ -21,7 +21,14 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #18). proc-supe
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
 - [ ] #1 Signalling and retirement happen under one lifecycle owner; no bare pgid crosses retirement
+- [ ] #2 SEC-72 Re-confirm against current HEAD before fixing, prevent group signals after reaping even on delayed output overflow, preserve prefix and descendant cleanup
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+SEC-72 at 44c8f7d. Worker can signal a recycled group on delayed overrun after child-free, or between try_wait and cleanup. Prior fix covered cancellation from another thread.
+<!-- SECTION:NOTES:END -->
 
 ## Final Summary
 

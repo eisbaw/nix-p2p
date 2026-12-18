@@ -6427,6 +6427,75 @@ mod announce_after_fetch_tests {
     }
 
     #[test]
+    fn security_sec73_rejected_lan_candidates_do_not_accumulate_holdings() {
+        let (index, true_key, dir, path) = verified_index();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let budget = big_serve_budget();
+        let before = index.registration_revision();
+        for seed in 0..64 {
+            let wrong = key(seed);
+            assert_ne!(wrong, true_key);
+            assert!(eligible_provisions(&index, &budget, &door, &dir, &wrong, &path).is_err());
+        }
+        // A failed attempt refunds its announce budget. None of those keys
+        // may remain in the set the holdings publisher enumerates.
+        let retained = index.registered_nar_hashes().len();
+        let revision = index.registration_revision();
+        eligible_provisions(&index, &budget, &door, &dir, &true_key, &path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert_eq!(retained, 0);
+        assert_eq!(revision, before);
+        assert_eq!(index.registered_nar_hashes(), vec![true_key]);
+    }
+
+    #[test]
+    fn security_sec73_mismatch_preserves_verified_lan_backing() {
+        let (index, key, dir, path) = verified_index();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let budget = big_serve_budget();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let digest = peer_fabric::Blake3Digest::from_raw_nar(&bytes);
+        eligible_provisions(&index, &budget, &door, &dir, &key, &path).unwrap();
+        let catalog = index.supply_catalog();
+        let original = PathBuf::from(&path);
+        assert_eq!(catalog.probe_record(&digest).unwrap().store_path, original);
+        let before = index.registration_revision();
+
+        bytes[0] ^= 1;
+        let other = format!("{dir}/{HASH32}-other");
+        std::fs::write(&other, bytes).unwrap();
+        let result = eligible_provisions(&index, &budget, &door, &dir, &key, &other);
+        let backing = catalog.probe_record(&digest).map(|r| r.store_path);
+        std::fs::remove_file(other).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert!(result.is_err());
+        assert_eq!(backing, Some(original));
+        assert_eq!(index.registration_revision(), before);
+    }
+
+    #[test]
+    fn security_sec73_oversized_lan_candidate_is_not_indexed() {
+        let (index, key, dir, path) = verified_index();
+        let door = AnnounceAfterFetchDoor::Lan(super::LanShare::operator_assembled());
+        let mut budget = big_serve_budget();
+        let bytes = std::fs::read(&path).unwrap();
+        budget.max_nar_bytes_uncompressed_nar = bytes.len() as u64 - 1;
+        let digest = peer_fabric::Blake3Digest::from_raw_nar(&bytes);
+        let result = eligible_provisions(&index, &budget, &door, &dir, &key, &path);
+        let visible = index.supply_catalog().probe_record(&digest).is_some();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(PathBuf::from(&dir).parent().unwrap()).unwrap();
+        assert!(result.is_err());
+        assert!(!visible);
+        assert!(index.registered_nar_hashes().is_empty());
+    }
+
+    #[test]
     fn a_mis_registered_fetched_path_is_never_announced() {
         let (index, _true_key, store_dir, store_path) = verified_index();
         let refused = eligible_provisions(

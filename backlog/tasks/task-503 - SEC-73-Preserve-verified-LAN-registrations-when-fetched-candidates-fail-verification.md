@@ -1,0 +1,32 @@
+---
+id: TASK-503
+title: >-
+  SEC-73 Preserve verified LAN registrations when fetched candidates fail
+  verification
+status: In Progress
+assignee: []
+created_date: '2026-12-18T12:37:00Z'
+updated_date: '2026-12-18T12:38:00Z'
+labels:
+  - security
+dependencies: []
+priority: high
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+LAN eligible_provisions registers an unverified path before verifying bytes. Failed materialised candidates leave phantom holdings or replace valid supplies. Different from TASK-460 alias retirement and TASK-56 serving gate.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [x] #1 Re-confirm against current HEAD before fixing
+- [ ] #2 Regression test multiple mismatches and preservation of existing verified bindings, then verify before publishing
+<!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at 44c8f7d in eligible_provisions registering LAN supply before verification.
+<!-- SECTION:NOTES:END -->

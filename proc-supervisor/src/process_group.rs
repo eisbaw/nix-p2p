@@ -1122,6 +1122,10 @@ fn drain_pipe(
 }
 
 fn kill_group(pgid: Pid) -> Result<(), ProcessJobError> {
+    #[cfg(test)]
+    if tests::intercept_group_signal(pgid) {
+        return Ok(());
+    }
     match rustix::process::kill_process_group(pgid, Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
         Err(error) => Err(ProcessJobError::operational(format!(
@@ -1137,7 +1141,11 @@ fn reap_descendants_once(pgid: Pid) -> Result<bool, ProcessJobError> {
         match rustix::process::waitpgid(pgid, WaitOptions::NOHANG) {
             Ok(Some((_pid, _status))) => continue,
             Ok(None) => return Ok(false),
-            Err(rustix::io::Errno::CHILD) => return Ok(true),
+            Err(rustix::io::Errno::CHILD) => {
+                #[cfg(test)]
+                tests::note_group_retirement();
+                return Ok(true);
+            }
             Err(error) => {
                 return Err(ProcessJobError::operational(format!(
                     "reaping descendants from supervised process group {}: {error}",
@@ -1152,6 +1160,172 @@ fn reap_descendants_once(pgid: Pid) -> Result<bool, ProcessJobError> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum GroupEvent {
+        SignalWhileLeaderWaitable,
+        SignalAfterReap,
+        Retired,
+    }
+
+    // Installed on just the dedicated worker for each SEC-72 test. The
+    // controlled children exit on their own. Never send a real signal to a
+    // potentially recycled group, even when exercising a broken supervisor.
+    thread_local! {
+        static SIGNAL_PROBE: std::cell::OnceCell<std::sync::mpsc::Sender<GroupEvent>> =
+            const { std::cell::OnceCell::new() };
+    }
+
+    pub(super) fn intercept_group_signal(pgid: Pid) -> bool {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        SIGNAL_PROBE.with(|probe| {
+            let Some(tx) = probe.get() else { return false };
+            let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+            let event = match waitid(WaitId::Pid(pgid), flags) {
+                Ok(_) => GroupEvent::SignalWhileLeaderWaitable,
+                Err(rustix::io::Errno::CHILD) => GroupEvent::SignalAfterReap,
+                Err(error) => panic!("checking leader ownership: {error}"),
+            };
+            let _ = tx.send(event);
+            true
+        })
+    }
+
+    pub(super) fn note_group_retirement() {
+        SIGNAL_PROBE.with(|probe| {
+            if let Some(tx) = probe.get() {
+                let _ = tx.send(GroupEvent::Retired);
+            }
+        });
+    }
+
+    fn signal_probe() -> (PreSpawnGate, std::sync::mpsc::Receiver<GroupEvent>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gate = Box::new(move || {
+            SIGNAL_PROBE.with(|probe| probe.set(tx).unwrap());
+            true
+        });
+        (gate, rx)
+    }
+
+    #[test]
+    fn sec72_normal_exit_signals_before_reaping_the_group_leader() {
+        let (gate, events) = signal_probe();
+        let (tx, _rx) = mpsc::channel(1);
+        let job = ProcessJobRegistry::default()
+            .start_streaming(
+                "sec72-retirement",
+                ProcessJobSpec {
+                    program: "sh".into(),
+                    args: vec!["-c".into(), "exit 0".into()],
+                    environment: vec![],
+                    stdout_limit: Some(2),
+                    stderr_limit: 1024,
+                },
+                tx,
+                Some(gate),
+            )
+            .unwrap();
+        assert!(job.wait().unwrap().status.success());
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [GroupEvent::SignalWhileLeaderWaitable, GroupEvent::Retired]
+        );
+    }
+
+    #[test]
+    fn sec72_cleanup_never_resignals_after_reaping_the_leader() {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+        std::thread::spawn(|| {
+            let (gate, events) = signal_probe();
+            assert!(gate());
+            let child = std::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let mut group = OwnedProcessGroup::new(child);
+            // Hold the zombie until cleanup. The probe suppresses real
+            // signals, so the child must be able to finish independently.
+            waitid(
+                WaitId::Pid(group.pgid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+            )
+            .unwrap()
+            .unwrap();
+            group.kill_and_reap("sec72-cleanup").unwrap();
+            assert!(group.is_child_free());
+            assert_eq!(
+                events.try_iter().collect::<Vec<_>>(),
+                [GroupEvent::SignalWhileLeaderWaitable, GroupEvent::Retired]
+            );
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn sec72_delayed_stream_overrun_never_signals_a_retired_group() {
+        let release = unique_marker("sec72-release");
+        let (gate, events) = signal_probe();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(Vec::new()).unwrap();
+        let job = ProcessJobRegistry::default()
+            .start_streaming(
+                "sec72-overrun",
+                ProcessJobSpec {
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        r#"printf A
+                       n=0
+                       while [ ! -f "$1" ]; do
+                           n=$((n+1))
+                           [ "$n" -lt 1000 ] || exit 1
+                           sleep 0.01
+                       done
+                       printf BC"#
+                            .into(),
+                        "sec72".into(),
+                        release.clone().into_os_string(),
+                    ],
+                    environment: vec![],
+                    stdout_limit: Some(2),
+                    stderr_limit: 1024,
+                },
+                tx,
+                Some(gate),
+            )
+            .unwrap();
+        // A is pending and cannot leave the worker. BC will stay in the
+        // child's pipe until the reader makes room after group retirement.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !job.control.stream_backpressured.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first byte did not block"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::write(&release, []).unwrap();
+        while events.recv_timeout(Duration::from_secs(5)).unwrap() != GroupEvent::Retired {}
+        std::fs::remove_file(release).unwrap();
+        assert!(rx.try_recv().unwrap().is_empty());
+        let mut bytes = Vec::new();
+        while let Some(chunk) = rx.blocking_recv() {
+            bytes.extend(chunk);
+        }
+        let output = job.wait().unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout_exceeded_limit);
+        assert_eq!(output.stdout_bytes_read, 3);
+        assert_eq!(bytes, b"AB");
+        assert_eq!(
+            events.try_recv().ok(),
+            None,
+            "signal after group retirement"
+        );
+    }
 
     fn unique_marker(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

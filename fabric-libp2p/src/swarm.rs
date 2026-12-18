@@ -6682,6 +6682,92 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn perf48_catalog_probe_runs_off_worker_and_retains_capacity_past_deadline() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::thread::{ThreadId, current};
+
+        struct StalledCatalog {
+            executor: ThreadId,
+            started: tokio::sync::mpsc::Sender<ThreadId>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl nar::CatalogProbe for StalledCatalog {
+            fn probe(&self, _: &Blake3Digest) -> Option<nar::ProbedSupply> {
+                let thread = current().id();
+                self.started.try_send(thread).unwrap();
+                // Never deadlock the regression case: only the offloaded probe
+                // waits for the executor to observe the request deadline.
+                if thread != self.executor {
+                    let _ = self.release.lock().unwrap().recv();
+                }
+                None
+            }
+        }
+
+        let executor = current().id();
+        let (started, mut observed) = tokio::sync::mpsc::channel(1);
+        let (release, stalled) = std::sync::mpsc::channel();
+        let probe = StalledCatalog {
+            executor,
+            started,
+            release: std::sync::Mutex::new(stalled),
+        };
+        let count = Arc::new(AtomicU64::new(0));
+        let gate = Arc::new(
+            ServeGate::new(
+                peer_fabric::ServeBudget {
+                    max_nar_bytes_uncompressed_nar: 1024,
+                    max_inflight_bytes_uncompressed_nar: 4096,
+                    max_serve_duration: Duration::from_secs(1),
+                },
+                Arc::new(nar::CatalogNarSupplier::new(probe, "unused")),
+                proc_supervisor::TaskSupervisorHandle::disconnected(),
+            )
+            .with_serve_concurrency(1, count.clone()),
+        );
+        let peer = PeerId::random();
+        let counts = nar::PeerServeCounts::default();
+        let nar::StreamAdmission::Spawn { permit, .. } = counts.admit(Some(gate.clone()), peer)
+        else {
+            panic!("first stream must be admitted");
+        };
+        let (stream, wire) = nar::captured_request(b"known digest", false);
+        let task =
+            spawn_serve_holding_permit(permit, nar::serve_stream(stream, gate.clone(), peer));
+        let watchdog = Duration::from_secs(5);
+        let thread = tokio::time::timeout(watchdog, observed.recv())
+            .await
+            .expect("catalog was never queried")
+            .expect("catalog dropped");
+        assert_ne!(thread, executor, "store metadata blocked the async worker");
+        tokio::time::timeout(watchdog, task)
+            .await
+            .expect("request deadline did not cover catalog lookup")
+            .unwrap();
+        assert!(wire.lock().unwrap().is_empty());
+        assert!(
+            matches!(
+                counts.admit(Some(gate.clone()), peer),
+                nar::StreamAdmission::Decline { .. }
+            ),
+            "a detached catalog lookup must still consume its slot"
+        );
+        drop(release);
+        tokio::time::timeout(watchdog, async {
+            while count.load(Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("finished catalog lookup leaked its slot");
+        assert!(matches!(
+            counts.admit(Some(gate), peer),
+            nar::StreamAdmission::Spawn { .. }
+        ));
+    }
+
     #[tokio::test]
     async fn security_sec64_partial_requests_leave_a_public_serve_slot_for_another_peer() {
         use std::sync::atomic::{AtomicU64, Ordering};
