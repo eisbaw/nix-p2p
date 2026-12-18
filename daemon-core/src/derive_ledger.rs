@@ -178,6 +178,8 @@ const EVICT_SWEEP_THRESHOLD: usize = 1024;
 struct LedgerState {
     global: Option<Window>,
     per_peer: HashMap<NodeId, Window>,
+    #[cfg(test)]
+    eviction_visits: usize,
 }
 
 impl LedgerState {
@@ -189,6 +191,11 @@ impl LedgerState {
     fn evict_expired(&mut self, now: u64, window_millis: u64) {
         if self.per_peer.len() < EVICT_SWEEP_THRESHOLD {
             return;
+        }
+        // retain visits each resident window exactly once.
+        #[cfg(test)]
+        {
+            self.eviction_visits += self.per_peer.len();
         }
         self.per_peer
             .retain(|_, window| now.saturating_sub(window.start_millis) < window_millis);
@@ -571,6 +578,58 @@ mod tests {
             ledger.try_admit_work(&peer(3), 1, 1),
             DeriveAdmission::RefusedGlobal
         );
+    }
+
+    #[test]
+    fn perf50_live_rotating_identities_require_linear_eviction_work() {
+        let clock = ManualClock::default();
+        let ledger = PeerDeriveLedger::with_clock(
+            budget(u64::MAX, u32::MAX, u64::MAX),
+            Box::new(clock.clone()),
+        );
+        let count = EVICT_SWEEP_THRESHOLD + 128;
+        for i in 0..count {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            assert!(ledger.try_admit(&NodeId::from_bytes(id), 1).is_admitted());
+        }
+        assert_eq!(ledger.per_peer_len(), count);
+        clock.advance(60_000);
+        assert!(ledger.try_admit(&peer(255), 1).is_admitted());
+        assert_eq!(ledger.per_peer_len(), 1);
+        let visits = ledger.state.lock().unwrap().eviction_visits;
+        assert!(visits >= count, "expiry sweep was not counted");
+        assert!(
+            visits <= 3 * count,
+            "{visits} eviction visits for {count} identities"
+        );
+    }
+
+    #[test]
+    fn perf50_global_refusals_do_not_rescan_live_windows() {
+        let mut b = budget(u64::MAX, u32::MAX, u64::MAX);
+        b.max_dumps_global = EVICT_SWEEP_THRESHOLD as u32;
+        let ledger = PeerDeriveLedger::with_clock(b, Box::new(ManualClock::default()));
+        for i in 0..EVICT_SWEEP_THRESHOLD {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            assert!(ledger.try_admit(&NodeId::from_bytes(id), 1).is_admitted());
+        }
+        // Allow a first sweep when crossing the threshold.
+        assert_eq!(
+            ledger.try_admit(&peer(255), 1),
+            DeriveAdmission::RefusedGlobal
+        );
+        let before = ledger.state.lock().unwrap().eviction_visits;
+        for i in 1..=64 {
+            assert_eq!(
+                ledger.try_admit(&peer(i), 1),
+                DeriveAdmission::RefusedGlobal
+            );
+        }
+        assert_eq!(ledger.per_peer_len(), EVICT_SWEEP_THRESHOLD);
+        let visits = ledger.state.lock().unwrap().eviction_visits - before;
+        assert!(visits <= 64, "{visits} eviction visits on 64 refusals");
     }
 
     #[test]

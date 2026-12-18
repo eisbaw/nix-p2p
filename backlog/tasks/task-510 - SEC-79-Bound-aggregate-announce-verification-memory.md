@@ -1,0 +1,30 @@
+---
+id: TASK-510
+title: SEC-79 Bound aggregate announce verification memory
+status: In Progress
+assignee: []
+created_date: '2026-12-18T13:36:00Z'
+updated_date: '2026-12-18T13:42:00Z'
+labels:
+  - security
+dependencies: []
+priority: medium
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+SEC-74 limits each dump. Concurrent materialised announce candidates can still exceed the daemon memory limit.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [x] #1 Re-confirm on current HEAD before fixing
+- [ ] #2 Use a blocking stub to verify shared capacity survives cancellation and bounds concurrent dumps
+<!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at c5e48f0. Each candidate independently enters spawn_blocking after materialisation.
+<!-- SECTION:NOTES:END -->

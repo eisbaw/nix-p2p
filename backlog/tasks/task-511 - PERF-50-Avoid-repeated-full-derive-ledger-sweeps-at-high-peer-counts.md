@@ -1,0 +1,30 @@
+---
+id: TASK-511
+title: PERF-50 Avoid repeated full derive ledger sweeps at high peer counts
+status: In Progress
+assignee: []
+created_date: '2026-12-18T13:36:00Z'
+updated_date: '2026-12-18T13:42:00Z'
+labels:
+  - performance
+dependencies: []
+priority: medium
+---
+
+## Description
+
+<!-- SECTION:DESCRIPTION:BEGIN -->
+Above 1024 peers all live entries are scanned on each charge and refusal. Existing tests only verify reclamation.
+<!-- SECTION:DESCRIPTION:END -->
+
+## Acceptance Criteria
+<!-- AC:BEGIN -->
+- [x] #1 Re-confirm on current HEAD before fixing
+- [ ] #2 Deterministically count work on live peers, repeated refusals and expiry while preserving ledger semantics
+<!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reconfirmed at c5e48f0. Every admission and global refusal scans all live windows above the threshold.
+<!-- SECTION:NOTES:END -->

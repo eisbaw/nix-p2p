@@ -59,6 +59,10 @@ impl PendingGaps {
 
 /// Shared, thread-safe proxy state.
 pub struct State {
+    #[cfg(test)]
+    nar_fill_bytes: u64,
+    #[cfg(test)]
+    nar_fill_timeout: std::time::Duration,
     pub config: Config,
     pub cache: DiskCache,
     pub faults: Mutex<FaultConfig>,
@@ -102,6 +106,10 @@ impl State {
         }
         let cache = DiskCache::new(config.cache_dir.clone())?;
         Ok(Arc::new(State {
+            #[cfg(test)]
+            nar_fill_bytes: u64::MAX,
+            #[cfg(test)]
+            nar_fill_timeout: std::time::Duration::from_secs(60),
             config,
             cache,
             faults: Mutex::new(FaultConfig::default()),
@@ -1142,6 +1150,84 @@ mod tests {
             overlap.starts_with(b"HTTP/1.1 503"),
             "second complete log serialized while first stalled"
         );
+    }
+
+    /// HEAD leaves no downstream body consumer. Exercise a cold fill with a
+    /// tiny budget, checking the lease and staging directory after completion.
+    fn sec80_head_fill(tag: &str, body: &'static [u8], stall: bool) -> Option<Vec<u8>> {
+        use std::time::Duration;
+
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let origin = crate::server::spawn(addr, move |_, mut stream| {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            stream.write_all(body).unwrap();
+            let released = if stall {
+                // Bound the old implementation too. With a deadline the proxy
+                // must close the socket before this fallback EOF.
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                matches!(stream.read(&mut [0]), Ok(0))
+            } else {
+                true
+            };
+            sent.send(released).unwrap();
+        })
+        .unwrap();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "proxy-fill-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir(&cache_dir).unwrap();
+        let mut state = State::new(Config {
+            cache_dir: cache_dir.clone(),
+            upstream: format!("http://{}", origin.addr),
+            ..Config::default()
+        })
+        .unwrap();
+        let limits = Arc::get_mut(&mut state).unwrap();
+        limits.nar_fill_bytes = 8;
+        limits.nar_fill_timeout = Duration::from_millis(if stall { 200 } else { 5000 });
+        let listener = std::net::TcpListener::bind(addr).unwrap();
+        let _reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let request = Request {
+            method: "HEAD".into(),
+            target: "/nar/fixture.nar".into(),
+            headers: vec![],
+        };
+        handle(&state, request, stream);
+        let released = received.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert!(state.single_flight.inflight.lock().unwrap().is_empty());
+        assert!(
+            std::fs::read_dir(cache_dir.join(".tmp"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let cached = std::fs::read(cache_dir.join("nar/fixture.nar")).ok();
+        std::fs::remove_dir_all(cache_dir).unwrap();
+        assert!(released, "proxy waited for the origin's fallback EOF");
+        cached
+    }
+
+    #[test]
+    fn security_sec80_close_delimited_nar_fill_stops_at_wire_byte_limit() {
+        let exact = b"12345678";
+        assert_eq!(
+            sec80_head_fill("exact", exact, false).as_deref(),
+            Some(exact.as_slice())
+        );
+        assert_eq!(sec80_head_fill("oversize", b"123456789", false), None);
+    }
+
+    #[test]
+    fn security_sec80_stalled_nar_fill_must_not_commit_on_late_eof() {
+        assert_eq!(sec80_head_fill("stalled", b"a", true), None);
     }
 
     #[test]
