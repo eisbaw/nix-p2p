@@ -84,8 +84,11 @@ impl Drop for MetadataPermit {
 impl SwarmHandle {
     fn accept_lan_metadata(&self) -> Result<libp2p_stream::IncomingStreams, String> {
         let protocol = self.lan_metadata_protocol()?;
+        // Hold one Nix client's burst while the accept task is unscheduled.
+        // The channel's sole sender already owns one slot. Every queued
+        // stream still needs LAN authorization and an active serve permit.
         self.metadata_control()
-            .accept(protocol)
+            .accept_with_backlog(protocol, METADATA_SLOTS_PER_PEER - 1)
             .map_err(|e| e.to_string())
     }
 

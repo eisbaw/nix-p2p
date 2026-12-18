@@ -4,7 +4,7 @@ title: PERF-52 Prevent stale metadata timers from suppressing responsive LAN pee
 status: In Progress
 assignee: []
 created_date: '2026-12-18T14:47:00Z'
-updated_date: '2026-12-18T15:28:00Z'
+updated_date: '2026-12-18T16:44:00Z'
 labels:
   - performance
 dependencies: []
@@ -31,4 +31,6 @@ Reconfirmed at bcf3428. Each stale RTT timer independently marks a responsive pe
 Red at 2151ba9 in GitLab workspace tests 29712. The stale timeout suppressed the responding peer while the frozen-peer control passed.
 
 GitLab 29747 at 7812125 passed overlapping timers, fresh freeze and peer replacement controls. Paired VM job 29830 measures the combined effect.
+
+Paired VM job 29830. Full warm slowed from 14869 to 22943 ms, with 18 raw peer serves and 164 origin NARs. The handoff reduction is verified but does not establish an install speedup. Re-test with PERF-53 and PERF-54.
 <!-- SECTION:NOTES:END -->

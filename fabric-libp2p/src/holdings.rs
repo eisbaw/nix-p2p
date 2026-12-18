@@ -1551,8 +1551,11 @@ impl SwarmHandle {
         &self,
         protocol: StreamProtocol,
     ) -> Result<libp2p_stream::IncomingStreams, String> {
+        // Allow one burst of publishers before the accept loop next polls.
+        // The channel sender already owns one slot. All streams still pass
+        // through the connection, identity and body limits in the loop.
         self.metadata_control()
-            .accept(protocol)
+            .accept_with_backlog(protocol, MAX_HOLDINGS_BODIES - 1)
             .map_err(|e| e.to_string())
     }
 

@@ -4,7 +4,7 @@ title: PERF-54 Accept bounded LAN metadata bursts before active request admissio
 status: In Progress
 assignee: []
 created_date: '2026-12-18T16:17:00Z'
-updated_date: '2026-12-18T16:17:00Z'
+updated_date: '2026-12-18T16:44:00Z'
 labels:
   - performance
 dependencies: []
@@ -27,4 +27,6 @@ Same one-item vendor listener as TASK-517, distinct metadata protocol. A request
 
 <!-- SECTION:NOTES:BEGIN -->
 Reconfirmed at 69996c3. The metadata protocol uses the same one-item inbound stream channel as holdings. The application admission gate only runs after delivery.
+
+Red at 7e6952b in GitLab workspace tests 30077. A paused accept loop retained only 1 of 25 metadata opens.
 <!-- SECTION:NOTES:END -->

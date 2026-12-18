@@ -96,7 +96,20 @@ impl Control {
         &mut self,
         protocol: StreamProtocol,
     ) -> Result<IncomingStreams, AlreadyRegistered> {
-        Shared::lock(&self.shared).accept(protocol)
+        self.accept_with_backlog(protocol, 0)
+    }
+
+    /// Accept a bounded burst of negotiated streams before the next listener poll.
+    ///
+    /// The single sender already has one slot. At most 24 extra slots are
+    /// permitted per protocol, even for a larger request. On overflow the
+    /// handler drops the new stream without blocking the swarm.
+    pub fn accept_with_backlog(
+        &mut self,
+        protocol: StreamProtocol,
+        extra_slots: usize,
+    ) -> Result<IncomingStreams, AlreadyRegistered> {
+        Shared::lock(&self.shared).accept(protocol, extra_slots)
     }
 }
 

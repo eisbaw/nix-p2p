@@ -10,6 +10,12 @@ This directory contains the source of `libp2p-stream` 0.4.0-alpha from the
 
 TASK-517 forwards the receiver's `size_hint` through `IncomingStreams` so
 concurrent delivery tests can observe queued streams before polling them.
+The local `Control::accept_with_backlog` API also lets a listener absorb a
+bounded burst of negotiated streams. The single sender has one guaranteed
+slot, and the channel permits at most 24 extra slots per protocol. The
+holdings listeners request four slots total each and LAN metadata requests
+25. Plain `accept` retains its original single slot. The swarm still drops
+overflow immediately, and queued streams remain subject to admission checks.
 
 TASK-280 carries one further local production-source delta:
 

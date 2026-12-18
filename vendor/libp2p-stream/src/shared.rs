@@ -56,6 +56,7 @@ impl Shared {
     pub(crate) fn accept(
         &mut self,
         protocol: StreamProtocol,
+        extra_slots: usize,
     ) -> Result<IncomingStreams, AlreadyRegistered> {
         self.supported_inbound_protocols
             .retain(|_, sender| !sender.is_closed());
@@ -64,7 +65,10 @@ impl Shared {
             return Err(AlreadyRegistered);
         }
 
-        let (sender, receiver) = mpsc::channel(0);
+        // futures mpsc grants one slot to the sole stored sender. Bound the
+        // total at one parallel batch of 25 Nix requests per protocol.
+        const MAX_EXTRA_SLOTS: usize = 24;
+        let (sender, receiver) = mpsc::channel(extra_slots.min(MAX_EXTRA_SLOTS));
         self.supported_inbound_protocols
             .insert(protocol.clone(), sender);
 
