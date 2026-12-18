@@ -1,0 +1,119 @@
+//! SEC-12. Exercise the receiving swarm with a client that has no outbound LAN guard.
+//! The isolated routes set the source address independently of the listener address.
+
+use fabric_libp2p::{Node, NodeConfig};
+use futures::StreamExt;
+use libp2p::{StreamProtocol, SwarmBuilder, kad, noise, swarm::SwarmEvent, tcp, yamux};
+use std::{net::Ipv4Addr, time::Duration};
+use tokio::net::{TcpListener, TcpStream};
+
+async fn exercise(destination: Ipv4Addr, source: Ipv4Addr, confined: bool, allowed: bool) {
+    // Fail if the namespace routes do not give an ordinary TCP dial the intended
+    // provenance. Check it as seen by the receiving socket too.
+    let probe = TcpListener::bind((destination, 0)).await.unwrap();
+    let dial = TcpStream::connect(probe.local_addr().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(dial.local_addr().unwrap().ip(), source);
+    assert_eq!(probe.accept().await.unwrap().1.ip(), source);
+
+    let server = Node::start(
+        NodeConfig::new([42; 32])
+            .with_network_scope("lan-share.v1")
+            .with_lan_confinement(confined),
+    )
+    .unwrap();
+    server
+        .handle
+        .listen(format!("/ip4/{destination}/tcp/0").parse().unwrap())
+        .await
+        .unwrap();
+    let addr = server.handle.listen_addrs().await.remove(0);
+    let mut client = SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default(),
+            noise::Config::new,
+            yamux::Config::default,
+        )
+        .unwrap()
+        .with_behaviour(|key| {
+            let id = key.public().to_peer_id();
+            kad::Behaviour::with_config(
+                id,
+                kad::store::MemoryStore::new(id),
+                kad::Config::new(StreamProtocol::new("/nix-p2p/lan-share.v1/kad/1.0.0")),
+            )
+        })
+        .unwrap()
+        .with_swarm_config(|config| config.with_idle_connection_timeout(Duration::from_secs(30)))
+        .build();
+    let peer = server.peer_id;
+    client.behaviour_mut().add_address(&peer, addr);
+    let key = kad::RecordKey::new(&[21u8; 32]);
+    let value = b"lan admission canary".to_vec();
+    // put_record_to leaves the client store empty, so GET must cross the wire.
+    let put = client.behaviour_mut().put_record_to(
+        kad::Record::new(key.clone(), value.clone()),
+        std::iter::once(peer),
+        kad::Quorum::One,
+    );
+    let mut get = None;
+    let mut authenticated = false;
+    loop {
+        match client.select_next_some().await {
+            SwarmEvent::ConnectionEstablished { peer_id, .. } if peer_id == peer => {
+                authenticated = true;
+            }
+            SwarmEvent::ConnectionClosed { peer_id, .. } if peer_id == peer => {
+                assert!(
+                    authenticated && !allowed,
+                    "unexpected disconnect from {source}"
+                );
+                assert!(!server.handle.is_connected(*client.local_peer_id()).await);
+                assert_eq!(server.handle.get_record(key).await.unwrap(), None);
+                return;
+            }
+            SwarmEvent::Behaviour(kad::Event::OutboundQueryProgressed {
+                id,
+                result: kad::QueryResult::PutRecord(Ok(_)),
+                ..
+            }) if id == put => {
+                assert!(allowed, "non-LAN sender inserted a record");
+                get = Some(client.behaviour_mut().get_record(key.clone()));
+            }
+            SwarmEvent::Behaviour(kad::Event::OutboundQueryProgressed {
+                id,
+                result: kad::QueryResult::GetRecord(Ok(kad::GetRecordOk::FoundRecord(found))),
+                ..
+            }) if Some(id) == get => {
+                assert_eq!(found.peer, Some(peer));
+                assert_eq!(found.record.value, value);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires source routes from just referral-canaries"]
+async fn security_sec12_scoped_kad_checks_inbound_source() {
+    assert_eq!(std::env::var("ISOLATED_CANARIES").as_deref(), Ok("1"));
+    let public = Ipv4Addr::new(1, 1, 1, 1);
+    let listener = Ipv4Addr::new(10, 77, 0, 2);
+    let private = Ipv4Addr::new(10, 77, 0, 3);
+    let routed = Ipv4Addr::new(10, 77, 0, 4);
+    for (destination, source, confined, allowed) in [
+        (listener, public, false, true),
+        (listener, public, true, false),
+        (routed, private, true, true),
+    ] {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            exercise(destination, source, confined, allowed),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("missing Kademlia outcome from {source}, confined={confined}"));
+    }
+}

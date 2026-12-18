@@ -312,9 +312,11 @@ is not where the overhead is. The overhead is per narinfo that misses the disk c
 resolves a closure level by level, so that cost multiplies. The causes found then:
 
 - TASK-309: the LAN metadata lookup ran serially before the upstream fetch and scanned all of
-  /nix/store under a global lock, locally and on every peer. Since replaced: the upstream is
-  asked after an RTT-derived head start and races the LAN, and peers answer from a store index
-  and pre-signed map ([lan-holdings.md](lan-holdings.md)).
+  /nix/store under a global lock, locally and on every peer. A later version
+  raced the upstream after an RTT-derived LAN head start. With LAN trust
+  enabled today, each daemon narinfo request requires an upstream check,
+  including disk hits. Account for that round trip when comparing with these
+  historical measurements. See [LAN holdings](lan-holdings.md).
 - TASK-314: leaf paths (narinfo without `References:`) are never written to the disk cache, so
   they pay the cold cost on every request.
 - TASK-310: when a peer declines or is unreachable after the narinfo was rewritten to raw, Nix

@@ -48,6 +48,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -342,17 +343,52 @@ def store_entries(store: Path) -> list[str]:
 
 
 def private_store(workdir: str, arm: str) -> Path:
-    """The arm's private store dir, resolved once: absolute and inside the resolved
-    workdir. A symlinked store-<arm> must never redirect --delete into another store,
-    so refuse it instead of following it."""
-    store = Path(workdir).resolve() / f"store-{arm}"
-    if store.is_symlink():
-        sys.exit(f"{store} is a symlink; refusing to delete through it")
+    """Validate both the physical store and the Nix state used by --delete."""
+    if arm not in {"direct", "p2p"}:
+        sys.exit(f"unknown benchmark arm {arm!r}")
+    work = Path(workdir).resolve()
+    store = work / f"store-{arm}"
+
+    # The child process will reopen these paths by name. Don't let another
+    # account swap the private root between validation and execution.
+    def check_directory(directory: Path) -> None:
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(info.st_mode):
+            sys.exit(f"{directory} is a symlink; refusing to delete through it")
+        if not stat.S_ISDIR(info.st_mode):
+            sys.exit(f"{directory} is not a directory")
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            sys.exit(f"{directory} must be owned and writable only by this user")
+
+    check_directory(work)
+    check_directory(store)
+    # Inspect the layout in parent-first order. Do not descend into store
+    # outputs or GC roots, where symlinks are legitimate.
+    for relative in (
+        "nix",
+        "nix/store",
+        "nix/store/.links",
+        "nix/var",
+        "nix/var/nix",
+        "nix/var/nix/db",
+        "nix/var/nix/gcroots",
+        "nix/var/nix/profiles",
+        "nix/var/nix/temproots",
+    ):
+        check_directory(store / relative)
+    db = store / "nix/var/nix/db"
+    if db.is_dir() and any(entry.is_symlink() for entry in db.iterdir()):
+        sys.exit(f"{db} contains a symlink; refusing to access the store database")
     return store
 
 
 def store_uri(store: Path) -> str:
-    """Explicit local-store URI for an absolute, resolved root."""
+    """Keep the entire root in a single unambiguous Nix query parameter."""
+    if not store.is_absolute() or re.search(r"[&%+#?\x00-\x1f]", str(store)):
+        sys.exit(f"unsafe local store URI root {store!s}")
     return f"local?root={store}"
 
 
@@ -361,6 +397,7 @@ def realise_once(a: argparse.Namespace, arm: str, path: str, tag: str) -> dict:
     work = Path(a.workdir)
     store = private_store(a.workdir, arm)
     uri = store_uri(store)
+    store.mkdir(mode=0o700, exist_ok=True)
     live = store_entries(store)
     if live:
         # run_out: Nix's stderr stays visible if the delete fails.
@@ -523,7 +560,7 @@ def main() -> None:
     h.add_argument("--since", default="-7d")
     h.add_argument("--until")
     a = ap.parse_args()
-    Path(a.workdir).mkdir(parents=True, exist_ok=True)
+    Path(a.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
     resolve_deployed(a)
     {"narinfo": cmd_narinfo, "realise": cmd_realise, "hitrate": cmd_hitrate}[a.mode](a)
 
