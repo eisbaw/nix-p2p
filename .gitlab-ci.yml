@@ -435,7 +435,7 @@ vm-tournament:
     - when: manual
       allow_failure: true
   variables:
-    TOURNAMENT_BASE: "6f34981f01d4d3a9318f5a3e915302d2ae4d30b1"
+    TOURNAMENT_BASE: "08175d69fab9fc3b56647103404986c712bc3e7d"
   script:
     - |
       set -euo pipefail

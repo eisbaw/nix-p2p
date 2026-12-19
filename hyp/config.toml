@@ -1,0 +1,3 @@
+schema_version = 3
+name = "nix_decentralized_cache"
+min_hyp_version = "0.3.0"

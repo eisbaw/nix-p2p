@@ -166,14 +166,21 @@ let
     };
   };
 
-  closurePy = builtins.toJSON {
+  # Keep the closure and expected hashes out of the test driver's environment.
+  # The mpv manifest plus script exceeds Linux's single-argument size limit.
+  closureManifest = pkgs.writeText "tournament-closure.json" (builtins.toJSON {
     root = lockedRoot;
     paths = map (e: {
       inherit (e) path references;
       file_size = e.fileSize;
       nar_size = e.narSize;
+      nar_hash = if probeLinks then builtins.convertHash {
+        hash = lib.removePrefix "sha256:" (narinfoField "NarHash" e.text);
+        hashAlgo = "sha256";
+        toHashFormat = "base16";
+      } else null;
     }) entries;
-  };
+  });
   paramsPy = builtins.toJSON {
     closure_attr = lock.attr;
     closure_root = lockedRoot;
@@ -240,10 +247,11 @@ pkgs.testers.runNixOSTest {
     import os
     import pathlib
     import re
+    import shlex
     import time
 
     P = json.loads(r"""${paramsPy}""")
-    C = json.loads(r"""${closurePy}""")
+    C = json.loads(pathlib.Path("${closureManifest}").read_text())
     RUNS = P["runs"]
     UPSTREAM = "${upstreamUrl}"
     CONSUMER_WAN = "${ipWan 1}"
@@ -654,31 +662,113 @@ pkgs.testers.runNixOSTest {
 
             def peer_nar_ms(paths):
                 """ms to pull these NARs through the consumer daemon's peer path, in parallel."""
-                urls = []
-                for p in paths:
-                    text = consumer.succeed(f"curl -sf http://127.0.0.1:8082/{p[11:43]}.narinfo")
+                fresh_p2p_narinfo_cache()
+                assert wait_peer_reachable() is not None, "probe: peer not reachable"
+                # A canary can precede the holdings push. Even after it arrives,
+                # cost-based routing can legitimately retain compressed metadata.
+                # Preflight the same paths in every leg. Never retry a timed body.
+                started = time.monotonic_ns()
+                metadata = {}
+                compressed = {}
+                for attempt in range(4):
+                    for path in largest:
+                        if path in metadata:
+                            continue
+                        text = consumer.succeed(
+                            f"curl -sf --max-time 5 http://127.0.0.1:8082/{path[11:43]}.narinfo"
+                        )
+                        if "Compression: none" in text.splitlines():
+                            metadata[path] = text
+                        else:
+                            compressed[path] = text
+                    if all(p in metadata for p in paths):
+                        break
+                    if attempt < 3:
+                        consumer.sleep(1)
+                ready_ms = (time.monotonic_ns() - started) // 1_000_000
+                unavailable = [p for p in paths if p not in metadata]
+                if unavailable:
+                    # Only an intact upstream answer qualifies as a routing
+                    # decision. Missing or malformed metadata fails the test.
+                    for path in unavailable:
+                        original = consumer.succeed(
+                            f"curl -sf --max-time 5 {UPSTREAM}/{path[11:43]}.narinfo"
+                        )
+                        absolute = original.replace("\nURL: nar/", f"\nURL: {UPSTREAM}/nar/", 1)
+                        assert compressed[path] in (original, absolute), f"unexpected narinfo for {path}"
+                    return {
+                        "metadata_ready_ms": ready_ms, "upstream_selected": unavailable,
+                        "peer_only": False, "elapsed_ms": None, "per_path_ms": [],
+                    }
+                # Keep the payload streaming. Only sizes, hashes and times reach disk.
+                commands = [
+                    "set -eo pipefail", "tmp=$(mktemp -d)", "trap 'rm -rf -- \"$tmp\"' EXIT",
+                    "start=$(date +%s%N)", "pids=()",
+                ]
+                for i, p in enumerate(paths):
+                    text = metadata[p]
                     url = [l for l in text.splitlines() if l.startswith("URL: ")][0][5:]
-                    assert "Compression: none" in text, f"{p}: not a raw (peer) narinfo"
-                    urls.append(url)
-                fetches = " & ".join(
-                    f"curl -sf -o /dev/null http://127.0.0.1:8082/{u}" for u in urls
+                    assert url.startswith("nar/"), url
+                    size, digest = by_path[p]["nar_size"], by_path[p]["nar_hash"]
+                    endpoint = shlex.quote("http://127.0.0.1:8082/" + url)
+                    commands.extend([
+                        "(",
+                        f"curl -gsf --max-time 120 --max-filesize {size} -w '%{{stderr}}%{{size_download}}' "
+                        f"{endpoint} 2>$tmp/{i}.size | sha256sum >$tmp/{i}.hash",
+                        f"test $(cat $tmp/{i}.size) = {size}",
+                        f"grep -q '^{digest} ' $tmp/{i}.hash",
+                        f"echo $(( ($(date +%s%N) - start) / 1000000 )) >$tmp/{i}.ms",
+                        ") &", "pids+=($!)",
+                    ])
+                commands.extend([
+                    "failed=0",
+                    "for pid in \"''${pids[@]}\"; do wait \"$pid\" || failed=1; done",
+                    "test $failed = 0",
+                    "cat $tmp/*.ms",
+                ])
+                start, cursor = access_log_lines(), journal_cursor(peer)
+                client_cursor = journal_cursor(consumer)
+                times = list(map(int, consumer.succeed("\n".join(commands)).split()))
+                assert len(times) == len(paths), times
+                # Sample journals outside the timer. Incomplete evidence disqualifies a leg.
+                consumer.sleep(1)
+                log = consumer.succeed(
+                    f"journalctl -u nix-p2p-daemon -o cat --no-pager --after-cursor='{client_cursor}'"
                 )
-                return ms(consumer, f"{fetches} & wait")
+                sizes = sorted(int(n) for n, total in re.findall(
+                    r"RAW-PEER-BODY bytes=([0-9]+) nar_size=([0-9]+)", log
+                ) if n == total)
+                fallback = any(MARKERS["consumer"][k] in log for k in (
+                    "raw_from_upstream", "raw_peer_body_continued", "raw_peer_no_headers"
+                ))
+                upstream_requests = upstream_gets_since(start)
+                served = journal_counts(peer, cursor)["nar_served_raw"]
+                return {
+                    "metadata_ready_ms": ready_ms,
+                    "elapsed_ms": max(times), "per_path_ms": times,
+                    "peer_raw": served, "upstream": upstream_requests,
+                    "complete_peer_sizes": sizes, "fallback_observed": fallback,
+                    "peer_only": (
+                        served == len(paths) and upstream_requests["nar"] == 0 and not fallback
+                        and sizes == sorted(by_path[p]["nar_size"] for p in paths)
+                    ),
+                }
 
             largest = sorted(fetched, key=lambda p: -by_path[p]["nar_size"])[:8]
-            fresh_p2p_narinfo_cache()
-            assert wait_peer_reachable() is not None, "probe: peer not reachable"
-            one_ms = peer_nar_ms(largest[:1])
-            eight_ms = peer_nar_ms(largest[1:])
+            alone = peer_nar_ms(largest[:1])
+            seven = peer_nar_ms(largest[1:])
+            together = peer_nar_ms(largest)
             link_probe = {
                 "lan_iperf_1_stream_bytes_per_s": iperf(peer, "${ipLan 2}", 1),
                 "lan_iperf_8_streams_bytes_per_s": iperf(peer, "${ipLan 2}", 8),
                 "upstream_iperf_1_stream_bytes_per_s": iperf(upstream, "${ipWan 3}", 1),
                 "upstream_iperf_8_streams_bytes_per_s": iperf(upstream, "${ipWan 3}", 8),
                 "peer_nar_largest_bytes": by_path[largest[0]]["nar_size"],
-                "peer_nar_largest_ms": one_ms,
+                "peer_nar_largest_ms": alone["elapsed_ms"] if alone["peer_only"] else None,
                 "peer_nar_next7_bytes": sum(by_path[p]["nar_size"] for p in largest[1:]),
-                "peer_nar_next7_parallel_ms": eight_ms,
+                "peer_nar_next7_parallel_ms": seven["elapsed_ms"] if seven["peer_only"] else None,
+                "paths": largest,
+                "alone": alone, "next_seven": seven, "together": together,
             }
             print(f"link probe: {link_probe}")
 
