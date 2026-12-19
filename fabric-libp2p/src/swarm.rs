@@ -729,7 +729,7 @@ pub(crate) struct NarFetchRequest {
     expected_size: Option<SignedNarSize>,
     dial_timeout: Duration,
     body_idle_timeout: Duration,
-    offer_zstd: bool,
+    accept: u8,
 }
 
 impl NarFetchRequest {
@@ -738,14 +738,14 @@ impl NarFetchRequest {
         expected_size: Option<SignedNarSize>,
         dial_timeout: Duration,
         body_idle_timeout: Duration,
-        offer_zstd: bool,
+        accept: u8,
     ) -> Self {
         Self {
             content,
             expected_size,
             dial_timeout,
             body_idle_timeout,
-            offer_zstd,
+            accept,
         }
     }
 }
@@ -1787,7 +1787,11 @@ impl SwarmHandle {
                 expected_size,
                 dial_timeout,
                 body_idle_timeout,
-                offer_zstd,
+                if offer_zstd {
+                    peer_fabric::ACCEPT_RAW_AND_ZSTD
+                } else {
+                    peer_fabric::ACCEPT_RAW
+                },
             ),
         )
         .await
@@ -1870,14 +1874,9 @@ impl SwarmHandle {
             content,
             expected_size,
             body_idle_timeout,
-            offer_zstd,
+            accept,
             ..
         } = request;
-        let accept = if offer_zstd {
-            peer_fabric::ACCEPT_RAW_AND_ZSTD
-        } else {
-            peer_fabric::ACCEPT_RAW
-        };
         let request_started = std::time::Instant::now();
         // THE DELIVERY BOUNDARY: a substream can OPEN locally on a connection the remote has
         // already closed (yamux opens it from pooled state), or be reset immediately by a
@@ -1964,7 +1963,7 @@ impl SwarmHandle {
             expected_size,
             dial_timeout,
             body_idle_timeout,
-            offer_zstd,
+            accept,
         } = request;
         // Clone the Control per fetch (as the collecting path does): `open_stream` takes
         // `&mut self` and opens one stream at a time.
@@ -1999,11 +1998,6 @@ impl SwarmHandle {
                      {dial_timeout:?}"
                 )));
             }
-        };
-        let accept = if offer_zstd {
-            peer_fabric::ACCEPT_RAW_AND_ZSTD
-        } else {
-            peer_fabric::ACCEPT_RAW
         };
         // THE DELIVERY BOUNDARY: a substream can OPEN locally on a connection the remote has
         // already closed (yamux opens it from pooled state), so "the substream is open" does

@@ -51,8 +51,8 @@ use proc_supervisor::{
 };
 
 use peer_fabric::{
-    Blake3Digest, CodecChoiceReason, ServeBudget, ServeCodecPolicy, SignedNarSize, TransferError,
-    WireCodec, negotiate_serve_codec,
+    Blake3Digest, ServeBudget, ServeCodecPolicy, SignedNarSize, TransferError, WireCodec,
+    negotiate_serve_codec,
 };
 // The fetch-side in-flight meter and the substrate-neutral streaming contract
 // ([`NarChunkSource`]) are consumed by the SHIPPED streaming reader
@@ -160,12 +160,12 @@ pub enum NarResponse {
 //
 // Wire form (over one raw substream of `/nix-p2p/<scope>/nar/4`):
 //   Request  = 32 raw digest bytes + 1 `accept` byte (the codec bitmask the FETCHER can
-//              decode: bit0=raw mandatory, bit1=zstd). It keeps the write half open as the
+//              decode: bit0=raw mandatory, bit1=zstd, bit2=LZ4). It keeps the write half open as the
 //              "still interested" signal raced by `serve_stream`.
 //   Response = 1 status byte, then:
 //     * `0` NotHeld  - nothing follows; clean FIN.
 //     * `1` Nar      - 1 codec byte + raw_size u64 LE, canonical full-range Bao preorder:
-//                      raw 64-byte parent pairs; each raw leaf verbatim, or for zstd a bounded
+//                      raw 64-byte parent pairs; each raw leaf verbatim, or for zstd/LZ4 a bounded
 //                      u32 LE length plus one independent frame. `N4OK`, then clean FIN.
 //     * `2` Declined - 1 reason byte (for the caller's log; the fetch still fails).
 // -------------------------------------------------------------------------
@@ -809,6 +809,7 @@ fn parse_nar_status_header(
     let codec_bit = match codec {
         WireCodec::Raw => peer_fabric::ACCEPT_RAW,
         WireCodec::Zstd => peer_fabric::ACCEPT_ZSTD,
+        WireCodec::Lz4 => peer_fabric::ACCEPT_LZ4,
     };
     if accept & codec_bit == 0 {
         return Err(TransferError::Unavailable(format!(
@@ -1483,9 +1484,17 @@ struct ProcessServeContext<'a> {
     cleanup: &'a ServeProcessCleanup,
     pools: &'a BaoWorkerPools,
     inline_buffer_max: Option<u64>,
+    proof_dir: Option<&'a crate::proof_cache::LockedDir>,
+}
+
+struct StartedReplay {
+    process: SupervisedProcessStream,
+    first: Vec<u8>,
+    permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 struct PreparedProcessOutboard {
+    replay: Option<StartedReplay>,
     outboard: bao_tree::io::outboard::PreOrderOutboard<Vec<u8>>,
     pass1_bytes: u64,
     proof_preparation_ns: u128,
@@ -1512,16 +1521,59 @@ async fn prepare_process_outboard(
     // 32 KiB in-child-buffer window before any byte reaches the pipe) leaves it charged, because the
     // peer already caused the spawn.
     let permit = context.pools.acquire_serve().await;
-    let process = context
-        .source
-        .start(context.supervisor, context.cleanup, "pass1", charge_gate)
-        .map_err(PrepareError::Supply)?;
-    let (data_tx, data_rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(1);
     let raw_size = context.source.declared_size;
     let capture_limit = context
         .inline_buffer_max
         .filter(|&max| raw_size <= max)
         .and_then(|_| usize::try_from(raw_size).ok());
+    let requested = bao_tree::blake3::Hash::from(*content.as_bytes());
+    let slot = context
+        .proof_dir
+        .filter(|_| capture_limit.is_none() && raw_size > 65536)
+        .map(|(dir, lock)| (crate::proof_cache::slot(dir, requested), lock.clone()));
+    let mut process = context
+        .source
+        .start(context.supervisor, context.cleanup, "pass1", charge_gate)
+        .map_err(PrepareError::Supply)?;
+    let (data_tx, data_rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(1);
+    // Defer all cache I/O and proof verification until the supervisor admits
+    // the first dump. Keep the conservative two-dump reservation on a hit.
+    let permit = if let Some((path, lock)) = slot.clone() {
+        let Some(first) = process.next_chunk().await else {
+            let _ = process.finish().await;
+            if declined.load(Ordering::Acquire) {
+                return Err(PrepareError::Declined);
+            }
+            return Err(PrepareError::Supply(
+                "proof source produced no bytes".into(),
+            ));
+        };
+        let (permit, cached) = tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            (permit, crate::proof_cache::load(&path, requested, raw_size))
+        })
+        .await
+        .map_err(|e| PrepareError::Supply(e.to_string()))?;
+        if let Some(outboard) = cached {
+            return Ok(PreparedProcessOutboard {
+                replay: Some(StartedReplay {
+                    process,
+                    first,
+                    permit,
+                }),
+                outboard,
+                pass1_bytes: 0,
+                proof_preparation_ns: started.elapsed().as_nanos(),
+                buffered_body: None,
+            });
+        }
+        data_tx
+            .try_send(Ok(first))
+            .map_err(|e| PrepareError::Supply(e.to_string()))?;
+        permit
+    } else {
+        permit
+    };
     let worker = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let reader = BlockingChunkReader::new(data_rx);
@@ -1559,7 +1611,6 @@ async fn prepare_process_outboard(
             buf.len()
         )));
     }
-    let requested = bao_tree::blake3::Hash::from(*content.as_bytes());
     if outboard.root != requested {
         return Err(PrepareError::Supply(format!(
             "pass1 source {} for {content} has root {}, refusing before STATUS_NAR",
@@ -1567,7 +1618,23 @@ async fn prepare_process_outboard(
             outboard.root.to_hex()
         )));
     }
+    let outboard = if let Some((path, lock)) = slot {
+        let permit = context.pools.acquire_serve().await;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _lock = lock;
+            if let Err(error) = crate::proof_cache::store(&path, &outboard) {
+                tracing::debug!(%error, "could not cache Bao proof");
+            }
+            outboard
+        })
+        .await
+        .map_err(|e| PrepareError::Supply(e.to_string()))?
+    } else {
+        outboard
+    };
     Ok(PreparedProcessOutboard {
+        replay: None,
         outboard,
         pass1_bytes,
         proof_preparation_ns: started.elapsed().as_nanos(),
@@ -1654,22 +1721,33 @@ async fn write_process_nar_v4<W>(
     writer: &mut W,
     context: ProcessServeContext<'_>,
     outboard: bao_tree::io::outboard::PreOrderOutboard<Vec<u8>>,
+    replay: Option<StartedReplay>,
     codec: WireCodec,
     level: i32,
 ) -> Result<(u64, nar_v4::NarV4WireAccounting), ProcessServeError>
 where
     W: AsyncWrite + Unpin,
 {
-    // As in pass 1, capacity precedes process creation. Otherwise a saturated
-    // Bao pool admits up to the supervisor ceiling of idle producer groups.
-    let permit = context.pools.acquire_serve().await;
-    let process = context
-        .source
-        // pass-2: the peer was already charged at the pass-1 spawn (one charge covers both passes),
-        // so no gate is threaded here.
-        .start(context.supervisor, context.cleanup, "pass2", None)
-        .map_err(ProcessServeError::Supply)?;
     let (data_tx, data_rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(1);
+    let (permit, process) = if let Some(StartedReplay {
+        process,
+        first,
+        permit,
+    }) = replay
+    {
+        data_tx
+            .try_send(Ok(first))
+            .map_err(|e| ProcessServeError::Supply(e.to_string()))?;
+        (permit, process)
+    } else {
+        let permit = context.pools.acquire_serve().await;
+        // The uncached first dump already charged the peer.
+        let process = context
+            .source
+            .start(context.supervisor, context.cleanup, "pass2", None)
+            .map_err(ProcessServeError::Supply)?;
+        (permit, process)
+    };
     let (wire_tx, wire_rx) = tokio::sync::mpsc::channel::<OwnedWireChunk>(1);
     let encoder = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -2195,7 +2273,7 @@ async fn serve_stream_with_process_pools<S>(
                 return;
             }
         };
-        if reason != CodecChoiceReason::ZstdNegotiated {
+        if codec == WireCodec::Raw {
             tracing::trace!(%content, %reason, "libp2p serve: raw NAR codec (named fallback)");
         }
 
@@ -2219,6 +2297,7 @@ async fn serve_stream_with_process_pools<S>(
                 cleanup: &exchange_cleanup,
                 pools,
                 inline_buffer_max: gate.inline_pass1_buffer_max,
+                proof_dir: gate.proof_dir.as_ref(),
             };
             // The amplification charge rides a pre-spawn gate consulted ATOMICALLY with the OS spawn
             // (HIGH-A). `declined` is flipped by that gate iff it declines, so the caller can tell an
@@ -2227,6 +2306,7 @@ async fn serve_stream_with_process_pools<S>(
             let charge_gate =
                 gate.serve_regenerate_pre_spawn_gate(&peer, source.declared_size, &declined);
             let PreparedProcessOutboard {
+                replay,
                 outboard,
                 pass1_bytes,
                 proof_preparation_ns,
@@ -2264,7 +2344,7 @@ async fn serve_stream_with_process_pools<S>(
                 .map_err(|error| {
                     ProcessServeError::Transport(format!("writing /nar/4 response header: {error}"))
                 })?;
-            let single_pass = buffered_body.is_some();
+            let single_pass = buffered_body.is_some() || replay.is_some();
             let (pass2_bytes, wire) = match buffered_body {
                 Some(buffered_body) => {
                     write_buffered_nar_v4(
@@ -2283,6 +2363,7 @@ async fn serve_stream_with_process_pools<S>(
                         &mut write_half,
                         process_context,
                         outboard,
+                        replay,
                         codec,
                         codec_policy.level,
                     )
@@ -2448,7 +2529,7 @@ async fn serve_stream_with_process_pools<S>(
         NarResponse::Nar(bytes) => {
             match negotiate_serve_codec(accept, &codec_policy, bytes.len() as u64) {
                 Ok((codec, reason)) => {
-                    if reason != CodecChoiceReason::ZstdNegotiated {
+                    if codec == WireCodec::Raw {
                         tracing::trace!(%content, %reason, "libp2p serve: raw NAR codec (named fallback)");
                     }
                     (NarResponse::Nar(bytes), codec, codec_policy.level)
@@ -3140,6 +3221,7 @@ pub struct ServeGate {
     /// admit time. Distinct from `declined_busy` (the in-flight uncompressed-NAR-BYTE ceiling) so the
     /// operator surface — and the biting test — honestly names WHICH bound fired.
     declined_concurrency: AtomicU64,
+    pub(crate) proof_dir: Option<crate::proof_cache::LockedDir>,
     inline_pass1_buffer_max: Option<u64>,
     observations: Option<tokio::sync::mpsc::Sender<ServeObservation>>,
 }
@@ -3182,6 +3264,7 @@ impl ServeGate {
             refused_amplification: AtomicU64::new(0),
             refused_upload_rate: AtomicU64::new(0),
             declined_concurrency: AtomicU64::new(0),
+            proof_dir: None,
             inline_pass1_buffer_max: Some(INLINE_PASS1_BUFFER_MAX),
             observations: None,
         }
@@ -4707,7 +4790,7 @@ mod tests {
                         assert_eq!(item.bytes.len(), 2 * 64 + LEAF);
                         true
                     }
-                    WireCodec::Zstd => item.bytes.len() != 64,
+                    WireCodec::Zstd | WireCodec::Lz4 => item.bytes.len() != 64,
                 };
                 if is_leaf {
                     break item;
@@ -6207,6 +6290,109 @@ mod tests {
         accept: u8,
         inline_buffer_max: Option<u64>,
     ) -> ProcessServeProbe {
+        process_serve_in(
+            announced,
+            pass1,
+            pass2,
+            nonzero_pass,
+            close_completion_race,
+            fail_after_response_bytes,
+            accept,
+            inline_buffer_max,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn persisted_outboard_survives_new_gate_and_skips_first_dump() {
+        let dir = unique_temp("bao-restart");
+        std::fs::create_dir(&dir).unwrap();
+        let body = vec![31; 131073];
+        let serve = |admit| {
+            process_serve_in(
+                &body,
+                &body,
+                &body,
+                None,
+                false,
+                None,
+                peer_fabric::ACCEPT_RAW_AND_LZ4,
+                Some(65536),
+                Some((dir.clone(), admit)),
+            )
+        };
+        let cold = serve(true).await;
+        let warm = serve(true).await;
+        assert_eq!(cold.invocations, 2);
+        assert_eq!(warm.invocations, 1, "warm serve repeated proof dump");
+        assert_eq!(cold.wire, warm.wire);
+        assert_eq!(warm.observations[0].pass1_bytes, 0);
+        let blocked = serve(false).await;
+        assert_eq!(blocked.invocations, 0);
+        assert_eq!(blocked.wire, [STATUS_DECLINED, DeclineReason::Busy.wire()]);
+        let mut stale = body.clone();
+        stale[65536] ^= 1;
+        let changed = process_serve_in(
+            &body,
+            &stale,
+            &stale,
+            None,
+            false,
+            None,
+            peer_fabric::ACCEPT_RAW_AND_LZ4,
+            Some(65536),
+            Some((dir.clone(), true)),
+        )
+        .await;
+        assert_eq!(changed.invocations, 1);
+        assert!(changed.observations.is_empty());
+        assert!(!changed.wire.ends_with(nar_v4::COMPLETE_MARKER));
+        assert_eq!(changed.active_jobs_after, 0);
+        let root = bao_tree::blake3::hash(&body);
+        let path = crate::proof_cache::slot(&dir, root);
+        let original = std::fs::read(&path).unwrap();
+        assert!(
+            crate::proof_cache::load(&path, bao_tree::blake3::hash(&stale), body.len() as u64)
+                .is_none()
+        );
+        assert!(crate::proof_cache::load(&path, root, body.len() as u64 + 1).is_none());
+        for i in [0, 8, original.len() - 1] {
+            let mut damaged = original.clone();
+            damaged[i] ^= 1;
+            std::fs::write(&path, damaged).unwrap();
+            let recovered = serve(true).await;
+            assert_eq!(recovered.invocations, 2);
+            assert_eq!(recovered.wire, cold.wire);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(serve(true).await.invocations, 2);
+        #[cfg(unix)]
+        {
+            let other = dir.join("other");
+            std::fs::rename(&path, &other).unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            assert!(crate::proof_cache::load(&path, root, body.len() as u64).is_none());
+            assert_eq!(serve(true).await.invocations, 2);
+            assert!(!path.is_symlink());
+            assert_eq!(std::fs::read(other).unwrap(), original);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_serve_in(
+        announced: &[u8],
+        pass1: &[u8],
+        pass2: &[u8],
+        nonzero_pass: Option<u64>,
+        close_completion_race: bool,
+        fail_after_response_bytes: Option<usize>,
+        accept: u8,
+        inline_buffer_max: Option<u64>,
+        cache: Option<(PathBuf, bool)>,
+    ) -> ProcessServeProbe {
         let counter = unique_temp("nar4-pass-counter");
         let pass1_path = unique_temp("nar4-pass1");
         let pass2_path = unique_temp("nar4-pass2");
@@ -6242,19 +6428,23 @@ mod tests {
         let supervisor = TaskSupervisor::new();
         let (observation_tx, mut observation_rx) = tokio::sync::mpsc::channel(2);
         let max_nar = (announced.len() as u64).max(1 << 20);
-        let gate = Arc::new(
-            ServeGate::new(
-                ServeBudget {
-                    max_nar_bytes_uncompressed_nar: max_nar,
-                    max_inflight_bytes_uncompressed_nar: 1 << 30,
-                    max_serve_duration: TWO_PASS_SERVE_DEADLINE,
-                },
-                Arc::new(CatalogNarSupplier::new(probe, "unused-helper")),
-                supervisor.handle(),
-            )
-            .with_inline_pass1_buffer_max(inline_buffer_max)
-            .with_observations(observation_tx),
-        );
+        let mut gate = ServeGate::new(
+            ServeBudget {
+                max_nar_bytes_uncompressed_nar: max_nar,
+                max_inflight_bytes_uncompressed_nar: 1 << 30,
+                max_serve_duration: TWO_PASS_SERVE_DEADLINE,
+            },
+            Arc::new(CatalogNarSupplier::new(probe, "unused-helper")),
+            supervisor.handle(),
+        )
+        .with_inline_pass1_buffer_max(inline_buffer_max)
+        .with_observations(observation_tx);
+        if let Some((dir, admit)) = cache {
+            let lock = crate::persist::StateDirLock::acquire(&dir).unwrap();
+            gate.proof_dir = Some((dir, Arc::new(lock)));
+            gate = gate.with_derive_admission(Arc::new(CountingAdmission::new(admit)));
+        }
+        let gate = Arc::new(gate);
         let mut mock = RequestThenCapture::new(&content, accept);
         if close_completion_race {
             mock = mock.with_close_completion_race();
@@ -6447,13 +6637,14 @@ mod tests {
     async fn bounded_process_serve_spawns_once_and_delivers_authenticated_nar() {
         assert_eq!(INLINE_PASS1_BUFFER_MAX, 4 * 1024 * 1024);
 
-        // Multi-leaf NAR well under 4 MiB, tested with both raw and negotiated zstd codecs.
+        // Multi-leaf NAR well under 4 MiB, tested with all three supported codecs.
         let small: Vec<u8> = (0..((2 * 64 * 1024) + 19))
             .map(|i| (i % 251) as u8)
             .collect();
         for (accept, expected_codec) in [
             (peer_fabric::ACCEPT_RAW, WireCodec::Raw),
             (ACCEPT_RAW_AND_ZSTD, WireCodec::Zstd),
+            (peer_fabric::ACCEPT_RAW_AND_LZ4, WireCodec::Lz4),
         ] {
             let result = run_process_serve_configured(
                 &small,
@@ -6475,14 +6666,17 @@ mod tests {
             let content = Blake3Digest::from_raw_nar(&small);
             let mut wire = futures::io::Cursor::new(result.wire.clone());
             assert_eq!(
-                read_response_streamed(
+                read_response_streamed_since(
                     &mut wire,
                     Some(SignedNarSize::from_verified_narinfo(small.len() as u64)),
                     IDLE,
-                    &content
+                    &content,
+                    std::time::Instant::now(),
+                    accept,
                 )
                 .await
-                .expect("single-pass buffered /nar/4 response authenticates"),
+                .expect("single-pass buffered /nar/4 response authenticates")
+                .bytes,
                 small
             );
             let [observation] = result.observations.as_slice() else {

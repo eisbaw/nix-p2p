@@ -14,17 +14,17 @@ use daemon_core::claim::{
     decode_hold_response, encode_batch_hold_query, encode_batch_hold_response, encode_claim,
     encode_hold_query, encode_hold_response,
 };
+use fabric_libp2p::NarV4WireAccounting;
 use fabric_libp2p::fuzz_support::{decode_nar_v4_bao, parse_nar_v4_header};
 use fabric_libp2p::holdings::{
-    HoldingsDelta, HoldingsMessage, HoldingsSet, PeerHoldings, StoreGainObserver,
-    MAX_HOLDINGS_MESSAGE,
+    HoldingsDelta, HoldingsMessage, HoldingsSet, MAX_HOLDINGS_MESSAGE, PeerHoldings,
+    StoreGainObserver,
 };
 use fabric_libp2p::metadata::valid_store_hash;
-use fabric_libp2p::NarV4WireAccounting;
 use libfuzzer_sys::fuzz_target;
 use peer_fabric::{
-    decode_provider_assertion, encode_provider_assertion, ContentKey, SignedNarSize, WireCodec,
-    ACCEPT_RAW, ACCEPT_RAW_AND_ZSTD, ACCEPT_ZSTD, NAR_HASH_LEN,
+    ACCEPT_RAW, ACCEPT_RAW_AND_ZSTD, ACCEPT_ZSTD, ContentKey, NAR_HASH_LEN, SignedNarSize,
+    WireCodec, decode_provider_assertion, encode_provider_assertion,
 };
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -208,7 +208,8 @@ fuzz_target!(|data: &[u8]| {
                     assert!(s.is_ascii());
                 }
             }
-            let accept = match (selector >> 3) % 4 {
+            let accept = match (selector >> 3) % 5 {
+                3 => peer_fabric::ACCEPT_RAW_AND_LZ4,
                 0 => ACCEPT_RAW,
                 1 => ACCEPT_ZSTD,
                 2 => ACCEPT_RAW_AND_ZSTD,
@@ -229,6 +230,7 @@ fuzz_target!(|data: &[u8]| {
                 let codec_bit = match codec {
                     WireCodec::Raw => ACCEPT_RAW,
                     WireCodec::Zstd => ACCEPT_ZSTD,
+                    WireCodec::Lz4 => peer_fabric::ACCEPT_LZ4,
                 };
                 assert_ne!(
                     accept & codec_bit,
@@ -256,10 +258,10 @@ fuzz_target!(|data: &[u8]| {
             // branches without first guessing a 10-byte STATUS_NAR header.
             if bytes.len() >= 3 {
                 let raw_size = u64::from(u16::from_le_bytes([bytes[0], bytes[1]])) * 4;
-                let codec = if bytes[2] & 1 == 0 {
-                    WireCodec::Raw
-                } else {
-                    WireCodec::Zstd
+                let codec = match bytes[2] % 3 {
+                    0 => WireCodec::Raw,
+                    1 => WireCodec::Zstd,
+                    _ => WireCodec::Lz4,
                 };
                 let _ = decode_nar_v4_bao(&bytes[3..], root, raw_size, codec);
             }

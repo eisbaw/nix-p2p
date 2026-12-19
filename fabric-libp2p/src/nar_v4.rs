@@ -130,7 +130,7 @@ impl NarV4WireAccounting {
         let leaf_count = raw_size.div_ceil(64 * 1024).max(1);
         let leaf_length_prefix_bytes = match codec {
             WireCodec::Raw => 0,
-            WireCodec::Zstd => leaf_count
+            WireCodec::Zstd | WireCodec::Lz4 => leaf_count
                 .checked_mul(4)
                 .ok_or(WireAccountingError::LeafPrefixOverflow)?,
         };
@@ -351,6 +351,39 @@ fn parent_hash(
     }
 }
 
+/// Verify all cached proof branches against the requested root before a hit.
+/// The encoder separately authenticates each fresh leaf as it arrives.
+pub(crate) fn valid_cached_pairs(proof: &PreOrderOutboard<Vec<u8>>) -> bool {
+    let mut expected = vec![proof.root];
+    for item in ResponseIter::new(proof.tree, ChunkRanges::all()) {
+        let Some(wanted) = expected.pop() else {
+            return false;
+        };
+        if let BaoChunk::Parent {
+            node,
+            is_root,
+            left,
+            right,
+            ..
+        } = item
+        {
+            let Ok(Some((l, r))) = proof.load(node) else {
+                return false;
+            };
+            if parent_hash(&l, &r, is_root) != wanted {
+                return false;
+            }
+            if right {
+                expected.push(r);
+            }
+            if left {
+                expected.push(l);
+            }
+        }
+    }
+    expected.is_empty()
+}
+
 fn parse_hash_pair(pair: &[u8; 64]) -> (bao_tree::blake3::Hash, bao_tree::blake3::Hash) {
     let mut left = [0u8; 32];
     let mut right = [0u8; 32];
@@ -360,6 +393,25 @@ fn parse_hash_pair(pair: &[u8; 64]) -> (bao_tree::blake3::Hash, bao_tree::blake3
         bao_tree::blake3::Hash::from(left),
         bao_tree::blake3::Hash::from(right),
     )
+}
+
+/// One independent LZ4 block, acceleration 4. Only the encoded length
+/// goes on the wire. Bao geometry supplies the exact decoded length.
+fn lz4_leaf(raw: &[u8], mut framed: Vec<u8>) -> io::Result<Vec<u8>> {
+    let bound = lz4::block::compress_bound(raw.len())?;
+    if bound > MAX_ENCODED_LEAF_BYTES {
+        return Err(io::Error::other("LZ4 leaf exceeds framing bound"));
+    }
+    framed.resize(4 + bound, 0);
+    let len = lz4::block::compress_to_buffer(
+        raw,
+        Some(lz4::block::CompressionMode::FAST(4)),
+        false,
+        &mut framed[4..],
+    )?;
+    framed[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    framed.truncate(4 + len);
+    Ok(framed)
 }
 
 fn encoded_leaf(raw: &[u8], level: i32, mut framed: Vec<u8>) -> io::Result<Vec<u8>> {
@@ -406,7 +458,7 @@ pub(crate) fn encode_validated<D: ReadAt, O: Outboard, W: OwnedWireSink>(
     let mut raw = Vec::with_capacity(leaf_size + depth * 64);
     let mut framed = Vec::new();
     let mut proof = Vec::new();
-    if codec == WireCodec::Zstd {
+    if codec != WireCodec::Raw {
         framed.reserve_exact(MAX_ENCODED_LEAF_BYTES + 4);
         proof.reserve_exact(64);
     }
@@ -491,12 +543,16 @@ pub(crate) fn encode_validated<D: ReadAt, O: Outboard, W: OwnedWireSink>(
                         raw = writer.write_owned(raw)?;
                         wire_bytes = next_wire_bytes;
                     }
-                    WireCodec::Zstd => {
-                        framed = encoded_leaf(payload, level, framed)?;
+                    WireCodec::Zstd | WireCodec::Lz4 => {
+                        framed = if codec == WireCodec::Lz4 {
+                            lz4_leaf(payload, framed)?
+                        } else {
+                            encoded_leaf(payload, level, framed)?
+                        };
                         let next_wire_bytes = checked_add_bytes(
                             wire_bytes,
                             framed.len(),
-                            "zstd leaf wire byte count",
+                            "compressed leaf wire byte count",
                         )?;
                         framed = writer.write_owned(framed)?;
                         wire_bytes = next_wire_bytes;
@@ -596,12 +652,12 @@ fn read_leaf<R: Read>(reader: &mut R, size: usize, codec: WireCodec) -> io::Resu
             })?;
             Ok(raw)
         }
-        WireCodec::Zstd => {
+        WireCodec::Zstd | WireCodec::Lz4 => {
             let mut len = [0u8; 4];
             reader.read_exact(&mut len).map_err(|error| {
                 io::Error::new(
                     error.kind(),
-                    format!("Bao verification: reading zstd leaf length: {error}"),
+                    format!("Bao verification: reading compressed leaf length: {error}"),
                 )
             })?;
             let encoded_len = u32::from_le_bytes(len) as usize;
@@ -620,6 +676,19 @@ fn read_leaf<R: Read>(reader: &mut R, size: usize, codec: WireCodec) -> io::Resu
                     format!("Bao verification: reading {encoded_len}-byte encoded leaf: {error}"),
                 )
             })?;
+            if codec == WireCodec::Lz4 {
+                let mut raw = vec![0; size];
+                let actual =
+                    lz4::block::decompress_to_buffer(&encoded, Some(size as i32), &mut raw)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if actual != size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("LZ4 decoded {actual} bytes, expected {size}"),
+                    ));
+                }
+                return Ok(raw);
+            }
             // Reject zstd skippable frames explicitly. For a geometry-valid
             // empty leaf, the bounded decoder reports EmptyNar; only a real
             // standard empty frame is accepted below.
@@ -966,11 +1035,11 @@ mod tests {
             );
 
             // The outer `/nar/4` framing and direct verifier run over the same
-            // boundary, uneven-tree, and deterministic-random axis for both
+            // boundary, uneven-tree, and deterministic-random axis for the supported
             // response-global codecs. Only Raw can be compared byte-for-byte
-            // to Bao's canonical representation; zstd wraps each canonical
+            // to Bao's canonical representation; compressed codecs wrap each canonical
             // leaf in its independently bounded frame.
-            for codec in [WireCodec::Raw, WireCodec::Zstd] {
+            for codec in [WireCodec::Raw, WireCodec::Zstd, WireCodec::Lz4] {
                 let mut framed = Vec::new();
                 encode_validated(&raw[..], &outboard, &mut framed, codec, 3).unwrap();
                 framed.extend_from_slice(COMPLETE_MARKER);
@@ -1038,10 +1107,10 @@ mod tests {
     }
 
     #[test]
-    fn exact_wire_accounting_holds_at_leaf_boundaries_for_both_codecs() {
+    fn exact_wire_accounting_holds_at_leaf_boundaries_for_all_codecs() {
         for size in [0usize, 1, 65_535, 65_536, 65_537] {
             let raw = (0..size).map(|index| index as u8).collect::<Vec<_>>();
-            for codec in [WireCodec::Raw, WireCodec::Zstd] {
+            for codec in [WireCodec::Raw, WireCodec::Zstd, WireCodec::Lz4] {
                 let (outboard, framed) = encoded(&raw, codec);
                 let accounting = NarV4WireAccounting::from_framed_bao_bytes(
                     size as u64,
@@ -1055,7 +1124,7 @@ mod tests {
                 assert_eq!(accounting.leaf_count, (size as u64).div_ceil(65_536).max(1));
                 assert_eq!(
                     accounting.leaf_length_prefix_bytes,
-                    if codec == WireCodec::Zstd {
+                    if codec != WireCodec::Raw {
                         4 * accounting.leaf_count
                     } else {
                         0
@@ -1138,7 +1207,7 @@ mod tests {
                         leaves.push(offset..offset + size);
                         offset += size;
                     }
-                    WireCodec::Zstd => {
+                    WireCodec::Zstd | WireCodec::Lz4 => {
                         let encoded =
                             u32::from_le_bytes(body[offset..offset + 4].try_into().unwrap())
                                 as usize;
@@ -1190,6 +1259,30 @@ mod tests {
             let raw = (0..len).map(|index| index as u8).collect::<Vec<_>>();
             assert_eq!(round_trip(&raw, WireCodec::Raw).unwrap(), raw);
             assert_eq!(round_trip(&raw, WireCodec::Zstd).unwrap(), raw);
+            assert_eq!(round_trip(&raw, WireCodec::Lz4).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn lz4_rejects_bad_size_truncation_oversize_and_reencoded_corruption() {
+        let raw = vec![17; 65536];
+        let (tree, frame) = encoded(&raw, WireCodec::Lz4);
+        assert!(frame.len() < raw.len());
+        let mut oversized = frame.clone();
+        oversized[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        for body in [
+            oversized,
+            frame[..frame.len() - 1].to_vec(),
+            lz4_leaf(&raw[..65535], Vec::new()).unwrap(),
+            lz4_leaf(&vec![19; 65536], Vec::new()).unwrap(),
+        ] {
+            let mut input = io::Cursor::new([body.as_slice(), COMPLETE_MARKER].concat());
+            assert!(
+                decode_verified(&mut input, tree.root, 65536, WireCodec::Lz4, |_| {
+                    panic!("unverified bytes released")
+                })
+                .is_err()
+            );
         }
     }
 
@@ -1274,11 +1367,11 @@ mod tests {
     }
 
     #[test]
-    fn late_leaf_mutations_expose_only_authenticated_prefix_for_raw_and_zstd() {
+    fn late_leaf_mutations_expose_only_authenticated_prefix_for_each_codec() {
         let raw = (0..(3 * 64 * 1024))
             .map(|index| (index / (64 * 1024)) as u8)
             .collect::<Vec<_>>();
-        for codec in [WireCodec::Raw, WireCodec::Zstd] {
+        for codec in [WireCodec::Raw, WireCodec::Zstd, WireCodec::Lz4] {
             let (outboard, body) = encoded(&raw, codec);
             let leaves = framed_leaf_ranges(raw.len() as u64, codec, &body);
             assert_eq!(leaves.len(), 3);
@@ -1289,6 +1382,7 @@ mod tests {
             let corrupt_at = match codec {
                 WireCodec::Raw => leaves[1].start,
                 WireCodec::Zstd => leaves[1].start + 4,
+                WireCodec::Lz4 => leaves[1].start + 5, // Skip length and first token.
             };
             corrupt[corrupt_at] ^= 1;
             mutations.push(("corrupt", corrupt));
@@ -1608,6 +1702,7 @@ mod tests {
                         corrupted[corrupt_idx] ^= 1u8 << bit;
                         let mut forged_wire = match codec {
                             WireCodec::Raw => corrupted,
+                            WireCodec::Lz4 => lz4_leaf(&corrupted, Vec::new()).unwrap(),
                             WireCodec::Zstd => encoded_leaf(&corrupted, 3, Vec::new()).unwrap(),
                         };
                         forged_wire.extend_from_slice(COMPLETE_MARKER);
@@ -1703,6 +1798,8 @@ mod kani_proofs {
     fn any_codec() -> WireCodec {
         if kani::any() {
             WireCodec::Raw
+        } else if kani::any() {
+            WireCodec::Lz4
         } else {
             WireCodec::Zstd
         }
@@ -1739,7 +1836,7 @@ mod kani_proofs {
                     assert_eq!(acc.leaf_length_prefix_bytes, 0);
                     assert_eq!(acc.encoded_leaf_bytes, raw_size);
                 }
-                WireCodec::Zstd => {
+                WireCodec::Zstd | WireCodec::Lz4 => {
                     assert_eq!(acc.leaf_length_prefix_bytes, acc.leaf_count * 4);
                 }
             }

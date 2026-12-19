@@ -38,6 +38,7 @@ use crate::swarm::SwarmHandle;
 /// (bound at construction); each [`serve`](Libp2pServer::serve) installs a fresh
 /// [`ServeGate`] under the given budget.
 pub struct Libp2pServer {
+    pub(crate) proof_dir: Option<crate::proof_cache::LockedDir>,
     handle: SwarmHandle,
     supplier: Arc<dyn Libp2pNarSupplier>,
     /// The supervisor OFF-loop [`crate::nar::NarSource::Process`] production runs under
@@ -89,6 +90,7 @@ impl Libp2pServer {
         supervisor: TaskSupervisorHandle,
     ) -> Self {
         Libp2pServer {
+            proof_dir: None,
             handle,
             supplier,
             supervisor,
@@ -156,6 +158,7 @@ impl Drop for ServeTeardown {
 impl NarServer for Libp2pServer {
     async fn serve(&self, budget: ServeBudget) -> Result<ServeHandle, ServeError> {
         let mut gate = ServeGate::new(budget, Arc::clone(&self.supplier), self.supervisor.clone());
+        gate.proof_dir = self.proof_dir.clone();
         // TASK-297: install the per-authenticated-PeerId regenerate amplification cap the
         // composition root wired (if any) onto THIS session's gate, so every inbound Process
         // regenerate is charged against it. Absent on a server no budget was wired onto.

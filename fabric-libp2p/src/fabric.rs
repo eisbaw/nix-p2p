@@ -357,7 +357,9 @@ impl Libp2pFabric {
                 .as_ref()
                 .expect("a supplier implies a serve supervisor")
                 .handle();
-            Arc::new(Libp2pServer::new(node.handle.clone(), supplier, supervisor))
+            let mut server = Libp2pServer::new(node.handle.clone(), supplier, supervisor);
+            server.proof_dir = state_dir.clone().zip(state_lock.clone());
+            Arc::new(server)
         });
         let server: Option<Arc<dyn NarServer>> =
             provider_server.clone().map(|s| s as Arc<dyn NarServer>);

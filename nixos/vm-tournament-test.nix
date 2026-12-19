@@ -280,6 +280,7 @@ pkgs.testers.runNixOSTest {
             # The two serve paths log different completion lines.
             "nar_served_process": "two-pass bounded Bao regeneration completed",
             "nar_served_memory": "in-memory NAR served",
+            "nar_served_lz4": "nar_codec=Lz4",
             "nar_served_raw": "nar_codec=Raw",
             "nar_served_zstd": "nar_codec=Zstd",
             # Which serve bound declined (serve_decline=debug names it).
@@ -492,7 +493,10 @@ pkgs.testers.runNixOSTest {
         counts = {k: log.count(v) for k, v in MARKERS[m.name].items()}
         if m.name == "peer":
             completed = counts["nar_served_memory"] + counts["nar_served_process"]
-            assert counts["nar_served_raw"] + counts["nar_served_zstd"] == completed, (
+            # Memory responses only report byte counts at debug level.
+            sizes = re.findall(r"exchange_protocol_bytes=([0-9]+)", log)
+            counts["peer_exchange_bytes"] = sum(map(int, sizes)) if len(sizes) == completed else None
+            assert counts["nar_served_raw"] + counts["nar_served_zstd"] + counts["nar_served_lz4"] == completed, (
                 f"missing or duplicate codec observations: {counts}"
             )
         return counts
@@ -742,11 +746,14 @@ pkgs.testers.runNixOSTest {
                     "raw_from_upstream", "raw_peer_body_continued", "raw_peer_no_headers"
                 ))
                 upstream_requests = upstream_gets_since(start)
-                served = journal_counts(peer, cursor)["nar_served_raw"]
+                counts = journal_counts(peer, cursor)
+                served = counts["nar_served_raw"] + counts["nar_served_zstd"] + counts["nar_served_lz4"]
                 return {
                     "metadata_ready_ms": ready_ms,
                     "elapsed_ms": max(times), "per_path_ms": times,
-                    "peer_raw": served, "upstream": upstream_requests,
+                    "peer_raw": counts["nar_served_raw"], "upstream": upstream_requests,
+                    "peer_exchange_bytes": counts["peer_exchange_bytes"],
+                    "peer_codecs": {k: counts["nar_served_" + k] for k in ("raw", "lz4", "zstd")},
                     "complete_peer_sizes": sizes, "fallback_observed": fallback,
                     "peer_only": (
                         served == len(paths) and upstream_requests["nar"] == 0 and not fallback
