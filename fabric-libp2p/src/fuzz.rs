@@ -347,7 +347,7 @@ fn fuzz_nar_v4_decode_verified() {
     // panic and (barring a ~2^-128 collision) must not decode.
     let fixed_root = bao_tree::blake3::hash(b"nix-p2p fuzz corpus root");
     for file in corpus("nar_v4_decode") {
-        for codec in [WireCodec::Raw, WireCodec::Zstd] {
+        for codec in [WireCodec::Raw, WireCodec::Zstd, WireCodec::Lz4] {
             // raw_size is bounded so a lying length header cannot self-inflict a huge
             // allocation on the shared box (see fuzz/README.md honest limits).
             let _ = nar_decode(&file, fixed_root, 4096, codec);
@@ -361,7 +361,7 @@ fn fuzz_nar_v4_decode_verified() {
         let raw: Vec<u8> = (0..size)
             .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
             .collect();
-        for codec in [WireCodec::Raw, WireCodec::Zstd] {
+        for codec in [WireCodec::Raw, WireCodec::Zstd, WireCodec::Lz4] {
             check_nar_integrity(&raw, codec, 0, size / 2)
                 .unwrap_or_else(|msg| panic!("multi-leaf size {size}: {msg}"));
         }
@@ -370,17 +370,12 @@ fn fuzz_nar_v4_decode_verified() {
     // Bounded random-content single-leaf fuzzing of the framing + integrity path.
     let strategy = (
         prop::collection::vec(any::<u8>(), 0..4096),
-        any::<bool>(),
+        prop::sample::select(vec![WireCodec::Raw, WireCodec::Zstd, WireCodec::Lz4]),
         any::<u8>(),
         any::<usize>(),
     );
     fuzz_runner()
-        .run(&strategy, |(raw, zstd, kind, idx)| {
-            let codec = if zstd {
-                WireCodec::Zstd
-            } else {
-                WireCodec::Raw
-            };
+        .run(&strategy, |(raw, codec, kind, idx)| {
             check_nar_integrity(&raw, codec, kind, idx).map_err(TestCaseError::fail)?;
             Ok(())
         })

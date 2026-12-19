@@ -598,7 +598,9 @@ fn check_serve(
         };
     };
     let held_digest = matches!(case.digest, RequestDigest::Held) || digest == *held_id.as_bytes();
-    let servable = case.accept & (ACCEPT_RAW | ACCEPT_ZSTD) != 0;
+    let servable = case.accept & ACCEPT_RAW != 0
+        || (case.accept & (ACCEPT_ZSTD | peer_fabric::ACCEPT_LZ4) != 0
+            && held.len() as u64 >= peer_fabric::ServeCodecPolicy::default().min_compress_bytes);
     match status {
         STATUS_NOT_HELD => {
             if held_digest {
@@ -626,6 +628,7 @@ fn check_serve(
             let codec_bit = match WireCodec::from_wire(wire[1]) {
                 Some(WireCodec::Raw) => ACCEPT_RAW,
                 Some(WireCodec::Zstd) => ACCEPT_ZSTD,
+                Some(WireCodec::Lz4) => peer_fabric::ACCEPT_LZ4,
                 None => return Err(format!("unknown served codec byte {}", wire[1])),
             };
             if case.accept & codec_bit == 0 {

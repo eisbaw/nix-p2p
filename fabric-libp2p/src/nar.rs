@@ -51,8 +51,8 @@ use proc_supervisor::{
 };
 
 use peer_fabric::{
-    Blake3Digest, CodecChoiceReason, ServeBudget, ServeCodecPolicy, SignedNarSize, TransferError,
-    WireCodec, negotiate_serve_codec,
+    Blake3Digest, ServeBudget, ServeCodecPolicy, SignedNarSize, TransferError, WireCodec,
+    negotiate_serve_codec,
 };
 // The fetch-side in-flight meter and the substrate-neutral streaming contract
 // ([`NarChunkSource`]) are consumed by the SHIPPED streaming reader
@@ -160,12 +160,12 @@ pub enum NarResponse {
 //
 // Wire form (over one raw substream of `/nix-p2p/<scope>/nar/4`):
 //   Request  = 32 raw digest bytes + 1 `accept` byte (the codec bitmask the FETCHER can
-//              decode: bit0=raw mandatory, bit1=zstd). It keeps the write half open as the
+//              decode: bit0=raw mandatory, bit1=zstd, bit2=LZ4). It keeps the write half open as the
 //              "still interested" signal raced by `serve_stream`.
 //   Response = 1 status byte, then:
 //     * `0` NotHeld  - nothing follows; clean FIN.
 //     * `1` Nar      - 1 codec byte + raw_size u64 LE, canonical full-range Bao preorder:
-//                      raw 64-byte parent pairs; each raw leaf verbatim, or for zstd a bounded
+//                      raw 64-byte parent pairs; each raw leaf verbatim, or for zstd/LZ4 a bounded
 //                      u32 LE length plus one independent frame. `N4OK`, then clean FIN.
 //     * `2` Declined - 1 reason byte (for the caller's log; the fetch still fails).
 // -------------------------------------------------------------------------
@@ -809,6 +809,7 @@ fn parse_nar_status_header(
     let codec_bit = match codec {
         WireCodec::Raw => peer_fabric::ACCEPT_RAW,
         WireCodec::Zstd => peer_fabric::ACCEPT_ZSTD,
+        WireCodec::Lz4 => peer_fabric::ACCEPT_LZ4,
     };
     if accept & codec_bit == 0 {
         return Err(TransferError::Unavailable(format!(
@@ -2173,7 +2174,7 @@ async fn serve_stream_with_process_pools<S>(
                 return;
             }
         };
-        if reason != CodecChoiceReason::ZstdNegotiated {
+        if codec == WireCodec::Raw {
             tracing::trace!(%content, %reason, "libp2p serve: raw NAR codec (named fallback)");
         }
 
@@ -2426,7 +2427,7 @@ async fn serve_stream_with_process_pools<S>(
         NarResponse::Nar(bytes) => {
             match negotiate_serve_codec(accept, &codec_policy, bytes.len() as u64) {
                 Ok((codec, reason)) => {
-                    if reason != CodecChoiceReason::ZstdNegotiated {
+                    if codec == WireCodec::Raw {
                         tracing::trace!(%content, %reason, "libp2p serve: raw NAR codec (named fallback)");
                     }
                     (NarResponse::Nar(bytes), codec, codec_policy.level)
@@ -4566,7 +4567,7 @@ mod tests {
                         assert_eq!(item.bytes.len(), 2 * 64 + LEAF);
                         true
                     }
-                    WireCodec::Zstd => item.bytes.len() != 64,
+                    WireCodec::Zstd | WireCodec::Lz4 => item.bytes.len() != 64,
                 };
                 if is_leaf {
                     break item;
@@ -6306,13 +6307,14 @@ mod tests {
     async fn bounded_process_serve_spawns_once_and_delivers_authenticated_nar() {
         assert_eq!(INLINE_PASS1_BUFFER_MAX, 4 * 1024 * 1024);
 
-        // Multi-leaf NAR well under 4 MiB, tested with both raw and negotiated zstd codecs.
+        // Multi-leaf NAR well under 4 MiB, tested with all three supported codecs.
         let small: Vec<u8> = (0..((2 * 64 * 1024) + 19))
             .map(|i| (i % 251) as u8)
             .collect();
         for (accept, expected_codec) in [
             (peer_fabric::ACCEPT_RAW, WireCodec::Raw),
             (ACCEPT_RAW_AND_ZSTD, WireCodec::Zstd),
+            (peer_fabric::ACCEPT_RAW_AND_LZ4, WireCodec::Lz4),
         ] {
             let result = run_process_serve_configured(
                 &small,
@@ -6334,14 +6336,17 @@ mod tests {
             let content = Blake3Digest::from_raw_nar(&small);
             let mut wire = futures::io::Cursor::new(result.wire.clone());
             assert_eq!(
-                read_response_streamed(
+                read_response_streamed_since(
                     &mut wire,
                     Some(SignedNarSize::from_verified_narinfo(small.len() as u64)),
                     IDLE,
-                    &content
+                    &content,
+                    std::time::Instant::now(),
+                    accept,
                 )
                 .await
-                .expect("single-pass buffered /nar/4 response authenticates"),
+                .expect("single-pass buffered /nar/4 response authenticates")
+                .bytes,
                 small
             );
             let [observation] = result.observations.as_slice() else {
