@@ -78,3 +78,24 @@ pub(crate) fn store(path: &Path, proof: &PreOrderOutboard<Vec<u8>>) -> std::io::
     }
     result
 }
+
+#[cfg(kani)]
+mod cache_proofs {
+    use super::*;
+
+    /// This proves the geometry used to size cache reads. Filesystem
+    /// behavior and the contents of the proof are outside its scope.
+    #[kani::proof]
+    fn proof_cache_geometry_and_header_fit_all_sizes() {
+        let size: u64 = kani::any();
+        let len = BaoTree::new(size, BAO_BLOCK_SIZE).outboard_size();
+        let pairs = size.saturating_sub(1) >> 16;
+        assert_eq!(len, pairs * 64);
+        let fits = (1..=MAX_PROOF).contains(&len);
+        assert_eq!(fits, size > 65536 && size <= 1_073_807_360);
+        if fits {
+            assert_eq!(len as usize as u64, len);
+            assert!(len + 8 <= 1_048_584);
+        }
+    }
+}
