@@ -5083,6 +5083,47 @@ mod tests {
         .expect("expected DCUtR to finish over a live relay");
     }
 
+    #[tokio::test]
+    async fn security_egress_task281_confined_resolution_filters_sibling_addresses() {
+        use libp2p::{core::Endpoint, swarm::NetworkBehaviour};
+        check_admission(|behaviour| {
+            let peer = PeerId::random();
+            let local: Multiaddr = "/ip4/192.168.1.1/tcp/443".parse().unwrap();
+            let global: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+            for addr in [local.clone(), global] {
+                behaviour.kad.add_address(&peer, addr);
+            }
+            let resolved = behaviour
+                .handle_pending_outbound_connection(
+                    ConnectionId::new_unchecked(1),
+                    Some(peer),
+                    &[],
+                    Endpoint::Dialer,
+                )
+                .unwrap();
+            assert_eq!(resolved, vec![local.with_p2p(peer).unwrap()]);
+        });
+    }
+
+    #[tokio::test]
+    async fn security_egress_task281_mixed_explicit_addresses_are_denied() {
+        use libp2p::{core::Endpoint, swarm::NetworkBehaviour};
+        check_admission(|behaviour| {
+            let local: Multiaddr = "/ip4/192.168.1.1/tcp/443".parse().unwrap();
+            let global: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+            assert!(
+                behaviour
+                    .handle_pending_outbound_connection(
+                        ConnectionId::new_unchecked(1),
+                        Some(PeerId::random()),
+                        &[local, global],
+                        Endpoint::Dialer
+                    )
+                    .is_err()
+            );
+        });
+    }
+
     #[test]
     fn security_egress_sec91_attempt_cleanup() {
         dcutr::sec91_failed_attempts_and_relay_teardown_release_state();
