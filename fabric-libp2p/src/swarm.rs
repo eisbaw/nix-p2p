@@ -3693,6 +3693,28 @@ fn lan_serve_permitted(
     }
 }
 
+/// One fixed-size window per rejection reason, independent of peer churn.
+/// The next warning reports all rejections since the previous warning.
+#[derive(Default)]
+struct RejectionWarnings {
+    last: Option<Instant>,
+    rejected: u64,
+}
+
+impl RejectionWarnings {
+    fn record(&mut self, now: Instant) -> Option<u64> {
+        self.rejected = self.rejected.saturating_add(1);
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(30))
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.rejected))
+    }
+}
+
 /// The PRODUCTION accept-loop body, generic over the stream ITEM so a unit test can drive the EXACT
 /// control flow with sentinel items (a real `libp2p_swarm::Stream` cannot be constructed off a live
 /// connection, so the earlier test called `lan_serve_permitted` in isolation — deleting the gate here
@@ -3721,17 +3743,16 @@ async fn accept_loop_core<St, T, G, F, Fut>(
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let peer_counts = nar::PeerServeCounts::default();
+    let mut provenance_warnings = RejectionWarnings::default();
+    let mut capacity_warnings = RejectionWarnings::default();
     while let Some((peer, connection, item)) = incoming.next().await {
         // LAN-confinement serve gate: see `lan_serve_permitted`. The gate keys on the EXACT
         // connection the stream arrived on, so a non-LAN connection of an otherwise LAN-connected
         // peer is refused.
         if !lan_serve_permitted(&lan_serve_conns, &peer, connection) {
-            tracing::warn!(
-                %peer,
-                %connection,
-                "fabric-libp2p: lan-share confinement REFUSING NAR serve — this connection has no \
-                 recorded LAN provenance (serving only same-LAN connections; dropping stream)"
-            );
+            if let Some(rejected) = provenance_warnings.record(Instant::now()) {
+                tracing::warn!(rejected, "NAR stream rejected without LAN provenance");
+            }
             drop(item);
             continue;
         }
@@ -3751,12 +3772,12 @@ async fn accept_loop_core<St, T, G, F, Fut>(
             nar::StreamAdmission::Decline {
                 cause: nar::DeclineCause::CeilingFull,
             } => {
-                tracing::warn!(
-                    %peer,
-                    %connection,
-                    "fabric-libp2p: concurrent-serve ceiling full — declining accepted NAR stream \
-                     pre-admission (dropping; bounded to the profile concurrent_serves_count)"
-                );
+                if let Some(rejected) = capacity_warnings.record(Instant::now()) {
+                    tracing::warn!(
+                        rejected,
+                        "concurrent-serve ceiling full — declining NAR streams"
+                    );
+                }
                 drop(item);
             }
             // No serve gate installed. Normal on a never-serving node and triggerable by any peer,
@@ -4568,6 +4589,34 @@ pub mod abort {
     }
 }
 
+/// A public referral may contain one literal public destination, one transport
+/// and an optional terminal peer ID. Never resolve DNS or accept compound hops.
+fn public_kad_destination(addr: &Multiaddr) -> bool {
+    use libp2p::multiaddr::Protocol;
+    let mut parts = addr.iter();
+    match parts.next() {
+        Some(Protocol::Ip4(ip)) if crate::ipv4_is_public(ip) => {}
+        Some(Protocol::Ip6(ip)) => {
+            // Global unicast only. Exclude transition, special-use and documentation ranges.
+            let [first, second, ..] = ip.segments();
+            if first & 0xe000 != 0x2000
+                || first == 0x2002
+                || (first == 0x2001 && (second < 0x200 || second == 0xdb8))
+                || (first == 0x3fff && second < 0x1000)
+            {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    match parts.next() {
+        Some(Protocol::Tcp(1..)) => {}
+        Some(Protocol::Udp(1..)) if matches!(parts.next(), Some(Protocol::QuicV1)) => {}
+        _ => return false,
+    }
+    matches!(parts.next(), None | Some(Protocol::P2p(_))) && parts.next().is_none()
+}
+
 /// Build the shipped node's Kademlia behaviour: the PRIVATE, scope-namespaced kad DHT.
 ///
 /// This is the SINGLE construction site for the node's `kad::Behaviour`, called by
@@ -4603,6 +4652,7 @@ fn build_kad_behaviour(
     // (~600ms one-way) peers. See `DEFAULT_KAD_QUERY_TIMEOUT` for the default's justification.
     kad_config.set_query_timeout(kad_query_timeout);
     let mut kad = kad::Behaviour::with_config(peer_id, store, kad_config);
+    kad.set_referral_policy(multiaddr_lan_provenance, public_kad_destination);
     // TASK-120 fix A: the kad MODE derives from the operator's participation profile.
     //   * SERVER: this node STORES records and ANSWERS queries for others - a PROVIDER
     //     participates in the DHT infrastructure (needed for a decentralized directory).
@@ -4979,6 +5029,195 @@ mod tests {
     use proc_supervisor::TaskSupervisor;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[test]
+    fn security_sec86_rejected_referral_cannot_erase_a_prior_route() {
+        let mut kad = build_kad_behaviour(
+            PeerId::random(),
+            StreamProtocol::new("/test/kad"),
+            DEFAULT_KAD_QUERY_TIMEOUT,
+            true,
+            LocalLimits::default(),
+        );
+        let target = PeerId::random();
+        let public: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+        let blocked = "/ip4/127.0.0.1/tcp/80".parse().unwrap();
+        let retained = kad.repeated_referral_for_test(target, public.clone(), blocked);
+        assert_eq!(retained, vec![public.with_p2p(target).unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn security_sec86_public_referrals_cannot_dial_internal_hosts() {
+        use libp2p::{core::Endpoint, swarm::NetworkBehaviour};
+        let canary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        canary.set_nonblocking(true).unwrap();
+        let port = canary.local_addr().unwrap().port();
+        let internal: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap();
+        let public: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+        let mut kad = build_kad_behaviour(
+            PeerId::random(),
+            StreamProtocol::new("/test/kad"),
+            DEFAULT_KAD_QUERY_TIMEOUT,
+            true,
+            LocalLimits::default(),
+        );
+        let target = PeerId::random();
+        kad.concurrent_referrals_for_test(
+            target,
+            vec![vec![
+                internal.clone(),
+                public.clone(),
+                "/ip4/10.0.0.1/tcp/80".parse().unwrap(),
+                "/ip6/::ffff:127.0.0.1/tcp/80".parse().unwrap(),
+                "/dns4/localhost/tcp/80".parse().unwrap(),
+                "/ip4/8.8.8.8/tcp/1/ip4/127.0.0.1/tcp/80".parse().unwrap(),
+            ]],
+        );
+        let candidates = |kad: &mut kad::Behaviour<ReservedStore>| {
+            kad.handle_pending_outbound_connection(
+                ConnectionId::new_unchecked(2),
+                Some(target),
+                &[],
+                Endpoint::Dialer,
+            )
+            .unwrap()
+        };
+        let addresses = candidates(&mut kad);
+        let local = internal.clone().with_p2p(target).unwrap();
+        assert_eq!(addresses, vec![public.with_p2p(target).unwrap()]);
+        kad.add_address(&target, internal);
+        assert!(
+            candidates(&mut kad).contains(&local),
+            "explicit bootstrap was lost"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated loopback and public test address from just referral-canaries"]
+    async fn security_sec86_real_swarm_referral_canary() {
+        assert_eq!(std::env::var("ISOLATED_CANARIES").as_deref(), Ok("1"));
+        for (source, destination, allowed) in [
+            ("127.0.0.1", "127.0.0.1", true),
+            ("8.8.8.8", "1.1.1.1", true),
+            ("8.8.8.8", "127.0.0.1", false),
+        ] {
+            let canary = tokio::net::TcpListener::bind((destination, 0))
+                .await
+                .unwrap();
+            let port = canary.local_addr().unwrap().port();
+            let mut swarm = libp2p::SwarmBuilder::with_new_identity()
+                .with_tokio()
+                .with_tcp(
+                    tcp::Config::default(),
+                    noise::Config::new,
+                    yamux::Config::default,
+                )
+                .unwrap()
+                .with_behaviour(|key| {
+                    build_kad_behaviour(
+                        key.public().to_peer_id(),
+                        StreamProtocol::new("/test/kad"),
+                        DEFAULT_KAD_QUERY_TIMEOUT,
+                        true,
+                        LocalLimits::default(),
+                    )
+                })
+                .unwrap()
+                .build();
+            let target = PeerId::random();
+            swarm.behaviour_mut().referrals_from_for_test(
+                target,
+                vec![vec![
+                    format!("/ip4/{destination}/tcp/{port}").parse().unwrap(),
+                ]],
+                format!("/ip4/{source}/tcp/9000").parse().unwrap(),
+            );
+            let connected = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    tokio::select! {
+                        result = canary.accept() => { result.unwrap(); break; }
+                        _ = swarm.select_next_some() => {}
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            assert_eq!(connected, allowed, "{source} referred {destination}");
+        }
+    }
+
+    #[test]
+    fn security_sec87_reports_suppressed_rejections_in_next_window() {
+        let start = Instant::now();
+        let mut warnings = RejectionWarnings::default();
+        assert_eq!(warnings.record(start), Some(1));
+        assert_eq!(warnings.record(start), None);
+        assert_eq!(warnings.record(start + Duration::from_secs(29)), None);
+        assert_eq!(warnings.record(start + Duration::from_secs(30)), Some(3));
+    }
+
+    #[tokio::test]
+    async fn security_sec87_rejection_warnings_are_bounded_per_reason() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tracing_subscriber::prelude::*;
+        struct Warnings(Arc<AtomicU64>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let warnings = Arc::new(AtomicU64::new(0));
+        let subscriber = tracing_subscriber::registry().with(Warnings(warnings.clone()));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let peer = PeerId::random();
+        let good = ConnectionId::new_unchecked(1);
+        let bad = ConnectionId::new_unchecked(2);
+        let map: LanServeConns = Arc::new(Mutex::new(HashMap::new()));
+        map.lock().unwrap().entry(peer).or_default().insert(good);
+        let bounded = Arc::new(
+            Arc::into_inner(unbounded_test_serve_gate())
+                .unwrap()
+                .with_serve_concurrency(1, Arc::new(AtomicU64::new(1))),
+        );
+        let healthy = unbounded_test_serve_gate();
+        let mut count = 0;
+        let served = Arc::new(AtomicU64::new(0));
+        let sink = served.clone();
+        let items = (0..256)
+            .flat_map(|_| [(peer, bad, ()), (peer, good, ())])
+            .chain([(peer, good, ())]);
+        accept_loop_core(
+            futures::stream::iter(items),
+            Some(map),
+            || {
+                count += 1;
+                Some(if count <= 256 {
+                    bounded.clone()
+                } else {
+                    healthy.clone()
+                })
+            },
+            move |_, _, _, _, _| {
+                sink.fetch_add(1, Ordering::Relaxed);
+                async {}
+            },
+        )
+        .await;
+        tokio::task::yield_now().await;
+        assert_eq!(bounded.counters().declined_concurrency, 256);
+        assert_eq!(served.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            warnings.load(Ordering::Relaxed),
+            2,
+            "one warning per rejection class"
+        );
+    }
 
     fn probe_inbound<const ESTABLISH: bool, const SAME_PEER: bool>(behaviour: &mut Behaviour) {
         use libp2p::swarm::{FromSwarm, NetworkBehaviour, behaviour::ConnectionEstablished};

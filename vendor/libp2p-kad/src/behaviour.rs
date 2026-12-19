@@ -106,7 +106,11 @@ pub struct Behaviour<TStore> {
 
     external_addresses: ExternalAddresses,
 
-    connections: HashMap<ConnectionId, PeerId>,
+    // The source is classified per transport connection, never by a peer's
+    // advertised addresses. A peer can have simultaneous local and public links.
+    connections: HashMap<ConnectionId, (PeerId, bool)>,
+    local_source: fn(&Multiaddr) -> bool,
+    public_destination: fn(&Multiaddr) -> bool,
 
     /// See [`Config::caching`].
     caching: Caching,
@@ -509,6 +513,8 @@ where
             external_addresses: Default::default(),
             local_peer_id: id,
             connections: Default::default(),
+            local_source: |_| false,
+            public_destination: |_| true,
             mode: Mode::Client,
             auto_mode: true,
             no_events_waker: None,
@@ -1107,6 +1113,17 @@ where
         id
     }
 
+    /// Require non-local query responses to name only public destinations.
+    /// Install before the first connection. Explicit routing entries are independent.
+    pub fn set_referral_policy(
+        &mut self,
+        local_source: fn(&Multiaddr) -> bool,
+        public_destination: fn(&Multiaddr) -> bool,
+    ) {
+        self.local_source = local_source;
+        self.public_destination = public_destination;
+    }
+
     /// Set the [`Mode`] in which we should operate.
     ///
     /// By default, we are in [`Mode::Client`] and will swap into [`Mode::Server`] as soon as we
@@ -1155,7 +1172,7 @@ where
             .extend(
                 self.connections
                     .iter()
-                    .map(|(conn_id, peer_id)| ToSwarm::NotifyHandler {
+                    .map(|(conn_id, (peer_id, _))| ToSwarm::NotifyHandler {
                         peer_id: *peer_id,
                         handler: NotifyHandler::One(*conn_id),
                         event: HandlerIn::ReconfigureMode {
@@ -1218,13 +1235,25 @@ where
     // Mirror the limits of find_closest_local_peers and provider_peers independently.
     // Parallelism only limits simultaneous dials. A sequence of immediate failures
     // otherwise walks every identity in the packet, even after K failures.
-    fn bounded_referrals(&self, peers: Vec<KadPeer>, limit: usize) -> Vec<KadPeer> {
+    fn bounded_referrals(
+        &self,
+        connection: ConnectionId,
+        peers: Vec<KadPeer>,
+        limit: usize,
+    ) -> Vec<KadPeer> {
+        let from_local = self.connections.get(&connection).is_some_and(|(_, local)| *local);
         let local = self.kbuckets.local_key().preimage();
         let mut seen = HashSet::new();
         peers
             .into_iter()
             .filter(|peer| &peer.node_id != local && seen.insert(peer.node_id))
             .take(limit)
+            .map(|mut peer| {
+                if !from_local {
+                    peer.multiaddrs.retain(self.public_destination);
+                }
+                peer
+            })
             .collect()
     }
 
@@ -1242,8 +1271,12 @@ where
                     query=?query_id,
                     "Peer reported by source in query"
                 );
-                let addrs = peer.multiaddrs.iter().cloned().collect();
-                query.peers.addresses.insert(peer.node_id, addrs);
+                // An identity is useful for query progress even if its entire
+                // address list was rejected. It cannot revoke an earlier route.
+                if !peer.multiaddrs.is_empty() {
+                    let addrs = peer.multiaddrs.iter().cloned().collect();
+                    query.peers.addresses.insert(peer.node_id, addrs);
+                }
             }
             query.on_success(source, peers.map(|kp| kp.node_id))
         }
@@ -1896,10 +1929,49 @@ where
 
     #[cfg(feature = "test-injection")]
     #[doc(hidden)]
+    pub fn repeated_referral_for_test(
+        &mut self,
+        target: PeerId,
+        first: Multiaddr,
+        second: Multiaddr,
+    ) -> Vec<Multiaddr> {
+        let id = self.get_closest_peers(target);
+        for address in [first, second] {
+            let peer = KadPeer::from_wire_addresses(target, vec![address.to_vec()]).unwrap();
+            let peers = self.bounded_referrals(ConnectionId::new_unchecked(2), vec![peer], 1);
+            self.discovered(&id, &PeerId::random(), peers.iter());
+        }
+        self.queries.get_mut(&id).unwrap().peers.addresses
+            .get(&target).cloned().unwrap_or_default().to_vec()
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
     pub fn concurrent_referrals_for_test(&mut self, peer: PeerId, batches: Vec<Vec<Multiaddr>>) {
+        self.referrals_from_for_test(peer, batches, "/ip4/192.0.2.1/tcp/9000".parse().unwrap());
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
+    pub fn referrals_from_for_test(
+        &mut self,
+        peer: PeerId,
+        batches: Vec<Vec<Multiaddr>>,
+        remote: Multiaddr,
+    ) {
         use crate::proto::{Message, MessageType, Peer};
         let seed = PeerId::random();
-        self.add_address(&seed, "/ip4/192.0.2.1/tcp/9000".parse().unwrap());
+        self.add_address(&seed, remote.clone());
+        let connection_id = ConnectionId::new_unchecked(1);
+        let local = "/ip4/127.0.0.1/tcp/9100".parse().unwrap();
+        let _handler = self.handle_established_inbound_connection(connection_id, seed, &local, &remote).unwrap();
+        self.on_connection_established(ConnectionEstablished {
+            peer_id: seed,
+            connection_id,
+            endpoint: &ConnectedPoint::Listener { local_addr: local, send_back_addr: remote },
+            failed_addresses: &[],
+            other_established: 0,
+        });
         let ids: Vec<_> = (0..batches.len())
             .map(|n| self.get_closest_peers(n.to_be_bytes().to_vec()))
             .collect();
@@ -2162,9 +2234,14 @@ where
             peer_id,
             failed_addresses,
             other_established,
+            connection_id,
+            endpoint,
             ..
         }: ConnectionEstablished,
     ) {
+        if let Some((_, local)) = self.connections.get_mut(&connection_id) {
+            *local = (self.local_source)(endpoint.get_remote_address());
+        }
         for addr in failed_addresses {
             self.address_failed(peer_id, addr);
         }
@@ -2181,9 +2258,13 @@ where
             peer_id: peer,
             old,
             new,
+            connection_id,
             ..
         }: AddressChange,
     ) {
+        if let Some((_, local)) = self.connections.get_mut(&connection_id) {
+            *local = (self.local_source)(new.get_remote_address());
+        }
         let (old, new) = (old.get_remote_address(), new.get_remote_address());
 
         // Update routing table.
@@ -2305,7 +2386,7 @@ where
         connection_id: ConnectionId,
         peer: PeerId,
     ) {
-        self.connections.insert(connection_id, peer);
+        self.connections.insert(connection_id, (peer, false));
         // Queue events for sending pending RPCs to the connected peer.
         // There can be only one pending RPC for a particular peer and query per definition.
         for (_peer_id, event) in self.queries.iter_mut().filter_map(|q| {
@@ -2472,7 +2553,7 @@ where
                 closer_peers,
                 query_id,
             } => {
-                let closer_peers = self.bounded_referrals(closer_peers, K_VALUE.get());
+                let closer_peers = self.bounded_referrals(connection, closer_peers, K_VALUE.get());
                 self.discovered(&query_id, &source, closer_peers.iter());
             }
 
@@ -2506,8 +2587,9 @@ where
                 provider_peers,
                 query_id,
             } => {
-                let closer_peers = self.bounded_referrals(closer_peers, K_VALUE.get());
+                let closer_peers = self.bounded_referrals(connection, closer_peers, K_VALUE.get());
                 let provider_peers = self.bounded_referrals(
+                    connection,
                     provider_peers,
                     self.queries.config().replication_factor.get(),
                 );
@@ -2650,7 +2732,7 @@ where
                     }
                 }
 
-                let closer_peers = self.bounded_referrals(closer_peers, K_VALUE.get());
+                let closer_peers = self.bounded_referrals(connection, closer_peers, K_VALUE.get());
                 self.discovered(&query_id, &source, closer_peers.iter());
             }
 

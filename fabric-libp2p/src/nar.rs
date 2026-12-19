@@ -1776,23 +1776,14 @@ where
     Ok((pass2_bytes, wire))
 }
 
-/// Resolve once the CONSUMER hung up: after sending its 32-byte request the requester keeps
-/// its write half OPEN for the whole transfer, so a read on the server's read half PENDS
-/// while the consumer is still there and yields EOF/error the moment it drops or resets the
-/// stream. The server races this against off-loop production so an abandoned request REAPS
-/// the supervised producer instead of running a `nix-store --dump` to completion for nobody.
+/// After the complete request the consumer keeps its write half open and silent.
+/// EOF, a reset, or even one trailing byte invalidates the exchange. Return to
+/// the caller to cancel and reap producers without draining a hostile stream.
 async fn consumer_hung_up<R>(reader: &mut R)
 where
     R: AsyncRead + Unpin,
 {
-    let mut scratch = [0u8; 1];
-    loop {
-        match reader.read(&mut scratch).await {
-            Ok(0) => return,   // EOF: the consumer closed/reset the stream - gone.
-            Ok(_) => continue, // The protocol sends nothing after the request; ignore + watch.
-            Err(_) => return,  // A read error is also "gone".
-        }
-    }
+    let _ = reader.read(&mut [0u8; 1]).await;
 }
 
 enum AdmittedServe {
@@ -3856,6 +3847,15 @@ mod tests {
             max_inflight_bytes_uncompressed_nar: max_inflight,
             max_serve_duration: Duration::from_secs(120),
         }
+    }
+
+    #[tokio::test]
+    async fn security_sec85_one_trailing_byte_terminates_request() {
+        // Finite, always ready input makes the old drain loop fail without hanging CI.
+        let mut tail = futures::io::Cursor::new(vec![1; 65536]);
+        consumer_hung_up(&mut tail).await;
+        assert_eq!(tail.position(), 1, "unexpected request bytes were drained");
+        consumer_hung_up(&mut futures::io::Cursor::new(Vec::<u8>::new())).await;
     }
 
     #[test]
@@ -6132,6 +6132,7 @@ mod tests {
     struct RequestThenBudgetedWrite {
         request: [u8; 33],
         read_pos: usize,
+        tail: Option<tokio::sync::oneshot::Receiver<u8>>,
         write_budget: usize,
         written: Arc<std::sync::Mutex<Vec<u8>>>,
         write_blocked: Arc<AtomicBool>,
@@ -6145,6 +6146,7 @@ mod tests {
             Self {
                 request,
                 read_pos: 0,
+                tail: None,
                 write_budget,
                 written: Arc::new(std::sync::Mutex::new(Vec::new())),
                 write_blocked: Arc::new(AtomicBool::new(false)),
@@ -6155,7 +6157,7 @@ mod tests {
     impl AsyncRead for RequestThenBudgetedWrite {
         fn poll_read(
             mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            cx: &mut Context<'_>,
             buf: &mut [u8],
         ) -> Poll<io::Result<usize>> {
             if self.read_pos < self.request.len() && !buf.is_empty() {
@@ -6164,6 +6166,11 @@ mod tests {
                 buf[..count].copy_from_slice(&self.request[start..start + count]);
                 self.read_pos += count;
                 Poll::Ready(Ok(count))
+            } else if let Some(rx) = &mut self.tail {
+                let byte = std::task::ready!(std::future::Future::poll(Pin::new(rx), cx)).unwrap();
+                self.tail = None;
+                buf[0] = byte;
+                Poll::Ready(Ok(1))
             } else {
                 Poll::Pending
             }
@@ -7093,6 +7100,26 @@ mod tests {
             &[pass2_pid, pass2_grandchild],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn security_sec85_trailing_byte_reaps_backpressured_producer() {
+        let fixture = backpressured_process_fixture(Duration::from_secs(30), "0");
+        let proof_bytes = bao_tree::BaoTree::new(fixture.raw_size as u64, nar_v4::BAO_BLOCK_SIZE)
+            .outboard_size() as usize;
+        let mut mock =
+            RequestThenBudgetedWrite::new(&fixture.content, 10 + proof_bytes + (64 * 1024));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        mock.tail = Some(rx);
+        let blocked = Arc::clone(&mock.write_blocked);
+        let serve = tokio::spawn(serve_stream(mock, Arc::clone(&fixture.gate), test_peer()));
+        let (pid, child) = observe_backpressured_pass2(&fixture, &blocked).await;
+        tx.send(1).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("producer still running after malformed request")
+            .unwrap();
+        wait_for_process_cleanup(&fixture.supervisor, &fixture.gate, &[pid, child]).await;
     }
 
     #[tokio::test]

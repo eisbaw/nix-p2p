@@ -2833,13 +2833,12 @@ fn delegated_not_found() -> UpstreamResponse {
 }
 
 fn validate_lan_metadata(bytes: &[u8], hash: &StoreHash, keys: &TrustedNarKeys) -> Option<Vec<u8>> {
-    let proof = daemon_core::public_allowlist::prove_public(bytes, keys)
-        .map_err(|_| tracing::warn!("LAN metadata rejected"))
-        .ok()?;
-    if proof.store_hash != hash.as_str() {
-        return None;
-    }
-    Some(daemon_core::rewrite::to_raw(bytes).ok()?.body)
+    let raw = daemon_core::rewrite::to_raw(bytes).ok()?.body;
+    let proof =
+        daemon_core::public_allowlist::prove_public_with_output_limit(bytes, keys, raw.len())
+            .map_err(|_| tracing::warn!("LAN metadata rejected"))
+            .ok()?;
+    (proof.store_hash == hash.as_str()).then_some(raw)
 }
 
 struct VerificationDeadline(std::time::Instant);
@@ -3288,6 +3287,38 @@ mod tests {
         let official = origin_metadata(AUTHORITY_HASH);
         let result = lookup_against_authority(155, OriginReply::Metadata(official.clone())).await;
         assert_eq!(body(result).await, (200, official));
+    }
+
+    #[tokio::test]
+    async fn security_sec88_shortening_must_not_declassify_private_metadata() {
+        let (fixture, source, origin) = authority_fixture(183, OriginReply::Status(404)).await;
+        let local = &fixture.metadata;
+        let dir = format!("/{}", "s".repeat(1200));
+        let name = format!("{AUTHORITY_HASH}-example");
+        let refs: Vec<_> = (0..24)
+            .map(|i| format!("{dir}/{AUTHORITY_HASH}-ref{i:02}"))
+            .collect();
+        let key = NarHashKey::from_raw_nar(b"private");
+        let signed = local
+            .signer
+            .sign(&format!("{dir}/{name}"), key, 7, &refs, &[]);
+        let padded = String::from_utf8(signed)
+            .unwrap()
+            .replace("URL: nar/", &format!("URL: nar/{}", "a".repeat(4096)));
+        let bytes = padded.as_bytes();
+        assert!(daemon_core::public_allowlist::prove_public(bytes, &source.keys).is_ok());
+        let raw = daemon_core::rewrite::to_raw(bytes).unwrap().body;
+        assert!(daemon_core::public_allowlist::prove_public(&raw, &source.keys).is_err());
+        local.remember_answer(AUTHORITY_HASH, &local.store_dir.join(name), key, bytes);
+        let hash = StoreHash::new(AUTHORITY_HASH);
+        let (status, answer) = body(source.fetch(&hash).await).await;
+        assert_eq!(origin.requests.lock().unwrap().len(), 1);
+        assert!(
+            status == 404
+                || (status == 200
+                    && lan_only_metadata(&answer, &source.keys, &source.upstream_keys)),
+            "a follow-up NAR URL escaped the private routing guard (status {status})"
+        );
     }
 
     #[tokio::test]
