@@ -1,0 +1,73 @@
+import os,json,hashlib,glob,subprocess,re,time,random,statistics as st,ctypes as c
+from pathlib import Path
+C=65536
+os.sched_setaffinity(0,{0})
+def lib(name):
+    p=sorted(glob.glob("/nix/store/*"+name))[0]
+    print(p)
+    return c.CDLL(p)
+lz=lib("lz4-1.10.0*/lib/liblz4.so")
+zs=lib("zstd-1.5.7/lib/libzstd.so")
+zs.ZSTD_compress.restype=zs.ZSTD_decompress.restype=c.c_size_t
+assert lz.LZ4_versionNumber()==11000 and zs.ZSTD_versionNumber()==10507
+corpus=json.load(open("nixos/vm-tournament/closure.json"))["narinfos"]
+paths=[p for p in sorted(corpus) if Path(p).exists()]
+alphabet="0123456789abcdfghijklmnpqrsvwxyz"
+def nixhash(b):
+    h=int.from_bytes(hashlib.sha256(b).digest(),"little")
+    return "".join(alphabet[(h >> (i*5)) & 31] for i in reversed(range(52)))
+results={"paths":paths,"runs":[]}
+enc=c.create_string_buffer(2*C)
+dec=c.create_string_buffer(C)
+ops=["raw-copy","lz4fast4","lz4default","zstd-3","zstd1","zstd3"]
+def run(codec,b):
+    if codec=="raw-copy":
+        def encode(x,n):
+            c.memmove(enc,x,n)
+            return n
+        def decode(n):
+            c.memmove(dec,enc,n)
+            return n
+    elif codec=="lz4fast4" or codec=="lz4default":
+        encode=(lambda x,n:lz.LZ4_compress_fast(x,enc,n,2*C,4)) if codec=="lz4fast4" else (lambda x,n:lz.LZ4_compress_default(x,enc,n,2*C))
+        decode=lambda m:lz.LZ4_decompress_safe(enc,dec,m,C)
+    else:
+        level=int(codec[4:])
+        encode=lambda x,n:zs.ZSTD_compress(enc,2*C,x,n,level)
+        decode=lambda m:zs.ZSTD_decompress(dec,C,enc,m)
+    clock=time.thread_time_ns
+    a=d=wire=0
+    for i in range(0,len(b),C):
+        x=b[i:i+C]
+        n=len(x)
+        t=clock()
+        m=encode(x,n)
+        a+=clock()-t
+        assert 0<m<=2*C
+        t=clock()
+        out=decode(m)
+        d+=clock()-t
+        assert out==n and dec[:out]==x
+        wire+=m+(4 if codec!="raw-copy" else 0)
+    return wire,a,d
+for r in range(3):
+    res={k:[0,0,0] for k in ops}
+    size=leaves=0
+    for p in paths:
+        b=subprocess.check_output(["nix-store","--dump",p])
+        fields=dict(re.findall(r"^(NarSize|NarHash): (.+)$",corpus[p],re.M))
+        assert len(b)==int(fields["NarSize"]) and "sha256:"+nixhash(b)==fields["NarHash"]
+        size+=len(b)
+        leaves+=(len(b)+C-1)//C
+        order=ops[:]
+        random.Random(p+str(r)).shuffle(order)
+        for k in order:
+            res[k]=[x+y for x,y in zip(res[k],run(k,b))]
+        del b
+    results["runs"].append(res)
+    results.update(raw=size,leaves=leaves)
+    print(r,len(paths),size,leaves,res,flush=True)
+    Path(__file__).with_name("results.json").write_text(json.dumps(results,indent=2))
+for k in ops:
+    w,a,d=[st.median(r[k][i] for r in results["runs"]) for i in range(3)]
+    print(k,"%.2f MiB %.2f%% wire %.4f s %.4f s %.1f %.1f MiB/s %.1f%% %.1f%% at 65.3MB/s"%(w/2**20,100*w/size,a/1e9,d/1e9,size/2**20*1e9/a,size/2**20*1e9/d,100*a/1e9*65.3e6/w,100*d/1e9*65.3e6/w))

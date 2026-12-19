@@ -1,0 +1,171 @@
+{
+  "paths": [
+    "/nix/store/05xfwnl62nipbw1ankbcv2crjhb9a918-python3-3.13.14",
+    "/nix/store/0x72xwyn6hs2d91sxv5bwp6lnlipidd2-ngtcp2-1.22.1",
+    "/nix/store/1mki18fkwb4j6hfqfl5s1xc7jw44431q-attr-2.6.0",
+    "/nix/store/1sr8rmx4v0v994lkbzhwc1f0qr1gxxs9-bash-5.3p9",
+    "/nix/store/3hvvzahkkvm4vlripa0m54xx7cfsypbh-audit-4.1.4-lib",
+    "/nix/store/47yhapiws5hrm0yc43rv2grd9a8p66si-python3.13-cryptography-48.0.0",
+    "/nix/store/483x61iy35irm4wr2b7dwzihljhp6da2-zlib-1.3.2",
+    "/nix/store/4d6ayywqqp5279ll7iaya5k5z5f2c5k2-pcre2-10.46",
+    "/nix/store/5fdcnndykf5pj1hxdria3mf35g9qla8v-libyaml-0.2.5",
+    "/nix/store/5kcc5rnag7yymmsr6yqs7993xpdqs62w-coreutils-9.11",
+    "/nix/store/62f23agn9wjah8xja3jjbvj9j854aqqr-numactl-2.0.18",
+    "/nix/store/6h94c60j51k84dhyyxrhmcs149sy75bc-zstd-1.5.7",
+    "/nix/store/6qjjz7k3qhydsn4048b4w09kq9mba5w6-expat-2.8.2",
+    "/nix/store/7gglnayg0s7znbbnnsisfrhi9yry9dj6-gmp-with-cxx-6.3.0",
+    "/nix/store/7vafhlh0lmcvi75jfyy09qwr4m3x1ks3-gcc-15.2.0-lib",
+    "/nix/store/88xmswxwah7gzafp1m97vvl1lgzf8l1l-util-linux-minimal-2.42.2-swap",
+    "/nix/store/93r4g37rgbjrk6vpdaliq30s0zya1kns-util-linux-minimal-2.42.2-lib",
+    "/nix/store/9rzsx4qfd4nr9vxzq7m259wk9skiv8fl-libseccomp-2.6.1-lib",
+    "/nix/store/avld9cdn23zab2ssl30h2r6444rqh6ms-glibc-2.42-67",
+    "/nix/store/b56dnavzinqmdbwjlad0wb81krcljp58-systemd-minimal-libs-260.2",
+    "/nix/store/blvfd6gd64i83n42qgq8l40i6mgqdd6f-lz4-1.10.0-lib",
+    "/nix/store/cpb56cbg4f98fgq97z1nb5x4gf8fzsnj-zlib-1.3.2-static",
+    "/nix/store/f85fjv0016d27ivmb0ckf0kwzkz7kga0-util-linux-minimal-2.42.2-login",
+    "/nix/store/fp6wnyklwzdncp0nvhdy9d5fnir0mjq5-libunistring-1.4.2",
+    "/nix/store/frj6wj3cw9285waflfmwi434xdmhnk78-tzdata-2026c",
+    "/nix/store/fxdfnbdm9xzy1pppgki018ii8ddj4nva-nghttp3-1.15.0",
+    "/nix/store/h3f3yawg7bsbfxw2ynm057qs1k6s9ssq-python3.13-pycparser-3.00",
+    "/nix/store/h44xazrvi345rkk4sdc2wwcvnz878gyl-xz-5.8.3",
+    "/nix/store/hacgp9fd95d4719iagib7wafi7c0f58l-libselinux-3.10",
+    "/nix/store/hbyjp4b1l3kcpfhh16z1mzi7km6z23bx-libxml2-2.15.3",
+    "/nix/store/hcj6lng9z9gg8dsbirpnfi0w1v48m9jd-libbpf-1.7.0",
+    "/nix/store/hgcz0xvhpm4qkjn4nzdv1ckjfx622ljc-json-c-0.18",
+    "/nix/store/hw1g8rqrwz5w4cc23lz2mf212qx0c5kg-elfutils-0.194",
+    "/nix/store/idkmg3143brgck10kmszjq5vm1lkzv3w-mailcap-2.1.54",
+    "/nix/store/k3dr3mjn1a2sla07qnvp7c4a2jskm4ww-libcap-ng-0.9.3",
+    "/nix/store/kk811y43wcmamskr5d3gymll20jqqrdg-curl-8.21.0",
+    "/nix/store/kkm8r8ab5qx030xlh82iizinwgh21vn9-libarchive-3.8.8-lib",
+    "/nix/store/l0rnx50id60cqgq9776p9wfh9vj0w0k8-icu4c-76.1",
+    "/nix/store/l8jv5bwjn7kskl7ldqph36kchp9nh7yb-giflib-5.2.2",
+    "/nix/store/lkynrh6ccrm3zsk8ximc3dcns8rxq1xv-readline-8.3p3",
+    "/nix/store/mcsvz0pl0nzl7lgp7a4jf066v06zlxs2-libpsl-0.21.5",
+    "/nix/store/md42w65xb0x2z0k5pnyxlyz59k0g4ac5-publicsuffix-list-0-unstable-2026-05-13",
+    "/nix/store/n50dfi236jpk9ci483593fl5kc1q2d5j-gmp-with-cxx-6.3.0",
+    "/nix/store/nlwn4bxhpw9phyaqs9qcwhqk3597ac34-gdbm-1.26-lib",
+    "/nix/store/p6wfnfz0gyzhm5c9sad21304dry4r6d7-sqlite-3.51.2",
+    "/nix/store/pvc1kn4r39y8jk0wskzl8rb4m6jmy4fp-gcc-15.2.0-libgcc",
+    "/nix/store/pxg1i7w50yb325cng4da7p9xifhz15v1-keyutils-1.6.3-lib",
+    "/nix/store/q0vs3p7ykhsmcinhh1cjfbc7jj8xf27q-acl-2.4.0",
+    "/nix/store/q4pf5c7z7yx8n37272r58hcjdf58ix3j-glib-2.88.1",
+    "/nix/store/rdw0n35z6xhipyiq6sc8qv0mg7vrldaj-xgcc-15.2.0-libgcc",
+    "/nix/store/s5i4irlbpxwpw2mvzqgxpfhqyn88q2xf-bzip2-1.0.8",
+    "/nix/store/s923nbjl2x65hmnsa64jxmyafmdi9r65-db-4.8.30",
+    "/nix/store/sdbrfwmsd5jb9xj3cggzbps8210dwivg-ncurses-6.6",
+    "/nix/store/snfhq10nigj0dj05l21x509r19iwffzd-python3.13-cffi-2.0.0",
+    "/nix/store/snkj8f45zxp4p54d51l24szsbfrsbfip-linux-pam-1.7.2",
+    "/nix/store/svnc5z6vjm1bpcafsj634ipgajpm436b-util-linux-minimal-2.42.2-mount",
+    "/nix/store/sx1zn8p4cv4wv7z6yxpw2zjhdjqg8hg7-mpdecimal-4.0.1",
+    "/nix/store/sz15z7hh6c2dycdbh1h45shh8bvxda88-bash-interactive-5.3p9",
+    "/nix/store/v3385xja8kpzgl0w2zw9dgg2jhbys4xg-libxcrypt-4.5.2",
+    "/nix/store/vdrkfxzgk41jay9vfqw6l3n2kd4h2cqa-nghttp2-1.69.0-lib",
+    "/nix/store/wc7dmdfbabw94764bw0wyzlsm1jys9da-openssl-3.6.3",
+    "/nix/store/x23psp2lrfrkx151i979bi6yfzsk6d6h-libffi-3.7.0",
+    "/nix/store/xhmdqv811ljip7ci70cv78r1iaflp5iy-libssh2-1.11.1",
+    "/nix/store/xidgjdv05b8yz6w6qrhk4mmjxm4l2zjf-libidn2-2.3.8",
+    "/nix/store/y65zqm2w27lnpsd6d2crrgpmxf0rx4fz-libpng-apng-1.6.58",
+    "/nix/store/yg2hw33xi8vbg8vghzlqrwbkpx4q69gm-krb5-1.22.2-lib",
+    "/nix/store/yq8qhp7s4rdj660ym5w3crj5an7gkhql-brotli-1.2.0-lib"
+  ],
+  "runs": [
+    {
+      "raw-copy": [
+        318077584,
+        25349514,
+        25078804
+      ],
+      "lz4fast4": [
+        182365612,
+        859188669,
+        183062715
+      ],
+      "lz4default": [
+        172984581,
+        961490357,
+        180452766
+      ],
+      "zstd-3": [
+        167365754,
+        1121240707,
+        384150247
+      ],
+      "zstd1": [
+        140243576,
+        1346147799,
+        524863004
+      ],
+      "zstd3": [
+        136281495,
+        1928389125,
+        552374460
+      ]
+    },
+    {
+      "raw-copy": [
+        318077584,
+        24933934,
+        24141919
+      ],
+      "lz4fast4": [
+        182365612,
+        837722803,
+        176476402
+      ],
+      "lz4default": [
+        172984581,
+        1009633071,
+        191565461
+      ],
+      "zstd-3": [
+        167365754,
+        1130961196,
+        389622908
+      ],
+      "zstd1": [
+        140243576,
+        1397640347,
+        538261107
+      ],
+      "zstd3": [
+        136281495,
+        1959976859,
+        563050516
+      ]
+    },
+    {
+      "raw-copy": [
+        318077584,
+        27815479,
+        26809384
+      ],
+      "lz4fast4": [
+        182365612,
+        837530642,
+        181294892
+      ],
+      "lz4default": [
+        172984581,
+        969130653,
+        186717691
+      ],
+      "zstd-3": [
+        167365754,
+        1193936439,
+        414536797
+      ],
+      "zstd1": [
+        140243576,
+        1356398519,
+        520442308
+      ],
+      "zstd3": [
+        136281495,
+        2031640416,
+        573428030
+      ]
+    }
+  ],
+  "raw": 318077584,
+  "leaves": 4891
+}

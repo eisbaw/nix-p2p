@@ -4535,6 +4535,132 @@ mod tests {
         wire
     }
 
+    #[tokio::test]
+    async fn ready_wire_fragments_reach_verifier_without_read_ahead() {
+        use futures::TryStreamExt;
+
+        for size in [4096, 8192, 16384, NAR_STREAM_CHUNK] {
+            let raw = (0..=255u8)
+                .cycle()
+                .take(2 * NAR_STREAM_CHUNK + 17)
+                .collect::<Vec<_>>();
+            let content = Blake3Digest::from_raw_nar(&raw);
+            let mut reader =
+                futures::stream::iter(raw.chunks(size).map(Ok::<_, io::Error>)).into_async_read();
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            let sink = VerifiedNarWireSink {
+                sender,
+                transport_failure: Arc::new(std::sync::Mutex::new(None)),
+            };
+            let drain = async {
+                let mut bytes = Vec::new();
+                let mut count = 0;
+                loop {
+                    match receiver.recv().await {
+                        Some(BaoWireItem::Data(chunk)) => {
+                            assert!((1..=NAR_STREAM_CHUNK).contains(&chunk.len()));
+                            count += 1;
+                            bytes.extend(chunk);
+                        }
+                        Some(BaoWireItem::End) => break,
+                        _ => panic!("missing clean wire end"),
+                    }
+                }
+                assert_eq!(bytes, raw);
+                count
+            };
+            let (result, count) =
+                tokio::join!(pump_bao_wire(&mut reader, sink, IDLE, &content), drain);
+            result.unwrap();
+            let expected = raw.len().div_ceil(size);
+            assert_eq!(count, expected, "ready fragment size {size}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_verifier_bounds_wire_read_ahead() {
+        use futures::TryStreamExt;
+
+        let content = Blake3Digest::from_raw_nar(b"fixture");
+        let reads = AtomicUsize::new(0);
+        let mut reader = futures::stream::iter(std::iter::repeat_with(|| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, io::Error>([0u8; 4096])
+        }))
+        .into_async_read();
+        let (sender, rx) = tokio::sync::mpsc::channel(1);
+        let sink = VerifiedNarWireSink {
+            sender,
+            transport_failure: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let pump = pump_bao_wire(&mut reader, sink, IDLE, &content);
+        tokio::pin!(pump);
+        assert!(futures::poll!(&mut pump).is_pending());
+        // One queued fragment plus one blocked on handoff. Extra reads
+        // consume bandwidth even when the verifier cannot make progress.
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            2,
+            "stalled verifier allowed speculative reads"
+        );
+        let mut rx = rx;
+        assert!(matches!(rx.try_recv(), Ok(BaoWireItem::Data(bytes)) if bytes.len() == 4096));
+        drop(rx);
+        assert!(pump.await.is_err());
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn pending_fragment_does_not_hold_ready_bytes_or_block_cancellation() {
+        use futures::{StreamExt, TryStreamExt};
+
+        let content = Blake3Digest::from_raw_nar(b"abc");
+        let mut reader = futures::stream::iter([Ok::<_, io::Error>(b"abc")])
+            .chain(futures::stream::pending())
+            .into_async_read();
+        let (sender, mut rx) = tokio::sync::mpsc::channel(1);
+        let sink = VerifiedNarWireSink {
+            sender,
+            transport_failure: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let cancel = async move {
+            assert!(matches!(rx.recv().await, Some(BaoWireItem::Data(b)) if b == b"abc"));
+            drop(rx);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                pump_bao_wire(&mut reader, sink, Duration::from_secs(60), &content),
+                cancel
+            )
+        })
+        .await
+        .expect("ready bytes and cancellation must not wait for another read");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn wire_error_after_ready_bytes_is_delivered_after_the_bytes() {
+        use futures::TryStreamExt;
+
+        let content = Blake3Digest::from_raw_nar(b"abc");
+        let mut reader =
+            futures::stream::iter([Ok(b"abc"), Err(io::Error::other("reset"))]).into_async_read();
+        let (sender, mut rx) = tokio::sync::mpsc::channel(1);
+        let sink = VerifiedNarWireSink {
+            sender,
+            transport_failure: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let drain = async {
+            assert!(matches!(rx.recv().await, Some(BaoWireItem::Data(b)) if b == b"abc"));
+            assert!(
+                matches!(rx.recv().await, Some(BaoWireItem::Error(e)) if e.to_string() == "reset")
+            );
+            assert!(rx.recv().await.is_none());
+        };
+        let (result, ()) = tokio::join!(pump_bao_wire(&mut reader, sink, IDLE, &content), drain);
+        assert!(result.is_err());
+    }
+
     /// The async socket pump and blocking verifier have independent lifetimes.
     /// A retained cancellation sender must not prevent normal EOF, and a leaf
     /// that has already been authenticated must be observable before the peer
