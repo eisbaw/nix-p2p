@@ -1204,11 +1204,9 @@ pub(crate) async fn pump_bao_wire<R>(
 where
     R: AsyncRead + Unpin,
 {
-    use futures::FutureExt;
-
     let mut buf = vec![0u8; NAR_STREAM_CHUNK];
     loop {
-        let mut read = tokio::select! {
+        let read = tokio::select! {
             () = sender.closed() => {
                 return Err(TransferError::Unavailable(format!(
                     "Bao verifier stopped before the wire ended for {content}"
@@ -1216,36 +1214,7 @@ where
             }
             read = tokio::time::timeout(body_idle_timeout, reader.read(&mut buf)) => read,
         };
-        // Deliver immediately whenever the verifier has room. Only amortize
-        // handoffs while the one-slot queue is full. Stop at four reads, a
-        // pending read or a terminal result, whichever comes first.
-        let mut filled = 0;
-        if let Ok(Ok(first)) = &read {
-            filled = *first;
-            for _ in 1..4 {
-                if filled == 0
-                    || filled == buf.len()
-                    || sender.sender.capacity() > 0
-                    || sender.sender.is_closed()
-                {
-                    break;
-                }
-                match reader.read(&mut buf[filled..]).now_or_never() {
-                    None => break,
-                    Some(end @ (Ok(0) | Err(_))) => {
-                        read = Ok(end);
-                        break;
-                    }
-                    Some(Ok(n)) => filled += n,
-                }
-            }
-        }
-        if filled > 0 && sender.send(buf[..filled].to_vec()).await.is_err() {
-            return Err(TransferError::Unavailable(format!(
-                "Bao verifier stopped before the wire ended for {content}"
-            )));
-        }
-        match read {
+        let n = match read {
             Ok(Ok(0)) => {
                 sender.finish().await.map_err(|()| {
                     TransferError::Unavailable(format!(
@@ -1254,7 +1223,7 @@ where
                 })?;
                 break;
             }
-            Ok(Ok(_)) => {}
+            Ok(Ok(n)) => n,
             Ok(Err(error)) => {
                 sender
                     .fail(io::Error::new(error.kind(), error.to_string()))
@@ -1274,6 +1243,11 @@ where
                     "NAR transfer for {content} stalled: no bytes for {body_idle_timeout:?}"
                 )));
             }
+        };
+        if sender.send(buf[..n].to_vec()).await.is_err() {
+            return Err(TransferError::Unavailable(format!(
+                "Bao verifier stopped before the wire ended for {content}"
+            )));
         }
     }
     Ok(())
@@ -4562,7 +4536,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ready_wire_fragments_share_bounded_verifier_handoffs() {
+    async fn ready_wire_fragments_reach_verifier_without_read_ahead() {
         use futures::TryStreamExt;
 
         for size in [4096, 8192, 16384, NAR_STREAM_CHUNK] {
@@ -4598,7 +4572,7 @@ mod tests {
             let (result, count) =
                 tokio::join!(pump_bao_wire(&mut reader, sink, IDLE, &content), drain);
             result.unwrap();
-            let expected = raw.len().div_ceil((4 * size).min(NAR_STREAM_CHUNK));
+            let expected = raw.len().div_ceil(size);
             assert_eq!(count, expected, "ready fragment size {size}");
         }
     }
@@ -4622,18 +4596,18 @@ mod tests {
         let pump = pump_bao_wire(&mut reader, sink, IDLE, &content);
         tokio::pin!(pump);
         assert!(futures::poll!(&mut pump).is_pending());
-        // The idle verifier receives the first 4 KiB without waiting for
-        // another read. Only the next, backpressured handoff may coalesce.
+        // One queued fragment plus one blocked on handoff. Extra reads
+        // consume bandwidth even when the verifier cannot make progress.
         assert_eq!(
             reads.load(Ordering::Relaxed),
-            5,
-            "idle verifier waited for speculative reads"
+            2,
+            "stalled verifier allowed speculative reads"
         );
         let mut rx = rx;
         assert!(matches!(rx.try_recv(), Ok(BaoWireItem::Data(bytes)) if bytes.len() == 4096));
         drop(rx);
         assert!(pump.await.is_err());
-        assert_eq!(reads.load(Ordering::Relaxed), 5);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

@@ -607,7 +607,11 @@ pkgs.testers.runNixOSTest {
         if arm == "half":
             settle_ms[arm] = peer_holds(half)
         elif arm == "full":
-            settle_ms[arm] = peer_holds([p for p in order if p not in set(half)])
+            settle_ms[arm] = peer_holds(order)
+            peer.succeed("nix-store --check-validity " + " ".join(order))
+            missing = set(order) - published_paths()
+            assert not missing, f"Full peer missing {len(missing)} announcements"
+            print(f"Full peer verified {len(order)} paths and publications")
         with subtest(f"arm {arm}"):
             cold, warm, paired = [], [], []
             def direct_cold():
