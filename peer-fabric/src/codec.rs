@@ -1,7 +1,5 @@
-//! Transport-agnostic peer-LINK compression codec (TASK-99): negotiated zstd with a
-//! MANDATORY raw fallback, living BELOW the peer-fabric seam so every backend
-//! ([`fabric-libp2p`], and any future one) shares one implementation and
-//! one set of integrity bites.
+//! Negotiation of raw, Zstd and LZ4 peer transfers. Every fetcher offers raw.
+//! The transport implements the per-leaf wire format.
 //!
 //! # Compress the LINK, not the content
 //!
@@ -51,6 +49,11 @@ use zstd::stream::raw::{DParameter, Decoder, Encoder, Operation, OutBuffer};
 pub const CODEC_RAW: u8 = 0;
 /// Wire byte selecting zstd carrier framing. Frame boundaries are defined by the carrier.
 pub const CODEC_ZSTD: u8 = 1;
+/// Independent LZ4 blocks, one per Bao leaf, without embedded raw sizes.
+pub const CODEC_LZ4: u8 = 2;
+/// LZ4 is strictly opt-in, so legacy senders can still select raw.
+pub const ACCEPT_LZ4: u8 = 1 << CODEC_LZ4;
+pub const ACCEPT_RAW_AND_LZ4: u8 = ACCEPT_RAW | ACCEPT_LZ4;
 
 /// `accept` bitmask bit for RAW. A compliant fetcher ALWAYS sets it: raw is the mandatory
 /// fallback every peer can decode, so negotiation can never leave a pair with no common
@@ -84,14 +87,15 @@ pub const ZSTD_WINDOW_LOG_MAX: u32 = 27;
 /// (raw is always available). NOT frozen (unsigned transport policy).
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
-/// A negotiated wire codec. The enclosing transport defines how raw bytes or zstd frames
-/// are delimited; raw is the mandatory floor and zstd is the negotiated win.
+/// A negotiated wire codec. The enclosing transport defines its framing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireCodec {
     /// The carrier transmits raw bytes without zstd transformation.
     Raw,
     /// The carrier transmits one or more explicitly delimited zstd framing units.
     Zstd,
+    /// A length-delimited LZ4 block per authenticated leaf.
+    Lz4,
 }
 
 impl WireCodec {
@@ -100,6 +104,7 @@ impl WireCodec {
         match self {
             WireCodec::Raw => CODEC_RAW,
             WireCodec::Zstd => CODEC_ZSTD,
+            WireCodec::Lz4 => CODEC_LZ4,
         }
     }
 
@@ -109,6 +114,7 @@ impl WireCodec {
         match byte {
             CODEC_RAW => Some(WireCodec::Raw),
             CODEC_ZSTD => Some(WireCodec::Zstd),
+            CODEC_LZ4 => Some(WireCodec::Lz4),
             _ => None,
         }
     }
@@ -121,6 +127,8 @@ pub enum CodecChoiceReason {
     /// The fetcher offered zstd, the server has it enabled, and the nar is worth
     /// compressing: zstd chosen.
     ZstdNegotiated,
+    /// Fast LAN block compression negotiated.
+    Lz4Negotiated,
     /// The fetcher did not offer the zstd bit: raw (its mandatory floor).
     ClientDidNotOfferZstd,
     /// The server has zstd disabled by policy: raw.
@@ -132,6 +140,7 @@ pub enum CodecChoiceReason {
 impl std::fmt::Display for CodecChoiceReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            CodecChoiceReason::Lz4Negotiated => "LZ4 fast negotiated",
             CodecChoiceReason::ZstdNegotiated => "zstd negotiated (client offered, server enabled)",
             CodecChoiceReason::ClientDidNotOfferZstd => "raw fallback: client did not offer zstd",
             CodecChoiceReason::ServerZstdDisabled => "raw fallback: server zstd disabled by policy",
@@ -147,7 +156,9 @@ impl std::fmt::Display for CodecChoiceReason {
 /// two. All integer fields; no float ever enters the decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServeCodecPolicy {
-    /// Whether this server will ever compress (raw always remains available).
+    /// Enable LZ4 for fetchers offering it.
+    pub lz4_enabled: bool,
+    /// Enable Zstd for fetchers offering it.
     pub zstd_enabled: bool,
     /// The zstd level it compresses at.
     pub level: i32,
@@ -159,6 +170,7 @@ pub struct ServeCodecPolicy {
 impl Default for ServeCodecPolicy {
     fn default() -> Self {
         ServeCodecPolicy {
+            lz4_enabled: true,
             zstd_enabled: true,
             level: DEFAULT_ZSTD_LEVEL,
             // Below a zstd frame's own overhead there is nothing to win; 1 KiB is a safe
@@ -207,6 +219,9 @@ pub fn negotiate_serve_codec(
     let offers_raw = accept & ACCEPT_RAW != 0;
     let offers_zstd = accept & ACCEPT_ZSTD != 0;
 
+    if accept & ACCEPT_LZ4 != 0 && policy.lz4_enabled && raw_len >= policy.min_compress_bytes {
+        return Ok((WireCodec::Lz4, CodecChoiceReason::Lz4Negotiated));
+    }
     // zstd is chosen only when the fetcher OFFERED it, the server has it enabled, and the nar
     // clears the compress threshold.
     if offers_zstd && policy.zstd_enabled && raw_len >= policy.min_compress_bytes {
@@ -635,6 +650,18 @@ mod tests {
             decoder.push(piece)?;
         }
         decoder.finish()
+    }
+
+    #[test]
+    fn fast_lan_offer_selects_lz4_and_retains_legacy_choices() {
+        let policy = ServeCodecPolicy::default();
+        let select = |mask, size| negotiate_serve_codec(mask, &policy, size).unwrap().0.wire();
+        assert_eq!(select(0b101, 65536), 2);
+        assert_eq!(select(0b101, 512), CODEC_RAW);
+        assert_eq!(select(ACCEPT_RAW, 65536), CODEC_RAW);
+        assert_eq!(select(ACCEPT_RAW_AND_ZSTD, 65536), CODEC_ZSTD);
+        assert_eq!(WireCodec::from_wire(2).unwrap().wire(), 2);
+        assert!(WireCodec::from_wire(3).is_none());
     }
 
     #[test]
@@ -1125,6 +1152,7 @@ mod tests {
     fn codec_wire_bytes_round_trip() {
         assert_eq!(WireCodec::from_wire(CODEC_RAW), Some(WireCodec::Raw));
         assert_eq!(WireCodec::from_wire(CODEC_ZSTD), Some(WireCodec::Zstd));
+        assert_eq!(WireCodec::from_wire(CODEC_LZ4), Some(WireCodec::Lz4));
         assert_eq!(WireCodec::from_wire(0xff), None);
         assert_eq!(WireCodec::Raw.wire(), CODEC_RAW);
         assert_eq!(WireCodec::Zstd.wire(), CODEC_ZSTD);
@@ -1575,6 +1603,7 @@ mod kani_proofs {
         let raw_len: u64 = kani::any();
 
         let policy = ServeCodecPolicy {
+            lz4_enabled: kani::any(),
             zstd_enabled,
             level,
             min_compress_bytes,
@@ -1583,8 +1612,14 @@ mod kani_proofs {
             && policy.zstd_enabled
             && raw_len >= policy.min_compress_bytes;
 
+        let fast = accept & ACCEPT_LZ4 != 0 && policy.lz4_enabled && raw_len >= min_compress_bytes;
         match negotiate_serve_codec(accept, &policy, raw_len) {
+            Ok((WireCodec::Lz4, reason)) => {
+                assert!(fast);
+                assert_eq!(reason, CodecChoiceReason::Lz4Negotiated);
+            }
             Ok((WireCodec::Zstd, reason)) => {
+                assert!(!fast);
                 assert!((accept & ACCEPT_ZSTD) != 0);
                 assert!(policy.zstd_enabled);
                 assert!(raw_len >= policy.min_compress_bytes);
@@ -1592,7 +1627,7 @@ mod kani_proofs {
             }
             Ok((WireCodec::Raw, reason)) => {
                 assert!((accept & ACCEPT_RAW) != 0);
-                assert!(!zstd_eligible);
+                assert!(!fast && !zstd_eligible);
                 if !policy.zstd_enabled {
                     assert_eq!(reason, CodecChoiceReason::ServerZstdDisabled);
                 } else if (accept & ACCEPT_ZSTD) == 0 {
@@ -1604,7 +1639,7 @@ mod kani_proofs {
             Err(err) => {
                 assert_eq!(err.accept, accept);
                 assert_eq!(accept & ACCEPT_RAW, 0);
-                assert!(!zstd_eligible);
+                assert!(!fast && !zstd_eligible);
             }
         }
     }
@@ -1623,7 +1658,7 @@ mod kani_proofs {
         let byte: u8 = kani::any();
         match WireCodec::from_wire(byte) {
             Some(codec) => assert_eq!(codec.wire(), byte),
-            None => assert!(byte != CODEC_RAW && byte != CODEC_ZSTD),
+            None => assert!(byte != CODEC_RAW && byte != CODEC_ZSTD && byte != CODEC_LZ4),
         }
     }
 }

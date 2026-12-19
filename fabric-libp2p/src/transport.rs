@@ -38,7 +38,7 @@ use crate::swarm::{
     AuthorizedConnection, FetchOutcome, NarFetchRequest, NarStreamOutcome, SwarmHandle,
 };
 
-/// Smallest ping RTT up to which a provider is asked for raw NARs instead of zstd: a LAN
+/// Smallest ping RTT up to which a provider is offered LZ4 fast plus raw instead of zstd: a LAN
 /// segment, as opposed to a WireGuard-like or wider link. zstd level 3 compresses ~120 MB/s
 /// per core and the holder runs it once per stream, so under Nix's 16 parallel downloads it
 /// was the holder's bottleneck at a 1 ms LAN (1-24 MB/s per stream against the 9 MB/s
@@ -51,6 +51,14 @@ pub const RAW_NAR_MAX_RTT: Duration = Duration::from_millis(5);
 /// a pinged LAN peer) keeps zstd, the safe choice on a slow link.
 pub fn offer_zstd(min_rtt: Option<Duration>) -> bool {
     min_rtt.is_none_or(|rtt| rtt > RAW_NAR_MAX_RTT)
+}
+
+fn nar_accept(min_rtt: Option<Duration>) -> u8 {
+    if offer_zstd(min_rtt) {
+        peer_fabric::ACCEPT_RAW_AND_ZSTD
+    } else {
+        peer_fabric::ACCEPT_RAW_AND_LZ4
+    }
 }
 
 /// The libp2p [`NarTransfer`]. Holds a [`SwarmHandle`] to drive the shared swarm's NAR
@@ -239,7 +247,7 @@ impl NarTransfer for Libp2pTransport {
                         expected_size,
                         stream_budget,
                         body_idle_timeout,
-                        offer_zstd(self.handle.lan_min_rtt(&peer)),
+                        nar_accept(self.handle.lan_min_rtt(&peer)),
                     ),
                 )
                 .await?
@@ -441,7 +449,7 @@ impl Libp2pTransport {
                         fetch.expected_size,
                         stream_budget,
                         fetch.body_idle_timeout,
-                        offer_zstd(self.handle.lan_min_rtt(&fetch.peer)),
+                        nar_accept(self.handle.lan_min_rtt(&fetch.peer)),
                     ),
                     Arc::clone(&fetch.meter),
                     fetch.transfer_deadline,
@@ -582,6 +590,15 @@ mod tests {
 
     #[test]
     fn raw_nars_only_on_a_low_rtt_lan() {
+        assert_eq!(nar_accept(None), peer_fabric::ACCEPT_RAW_AND_ZSTD);
+        assert_eq!(
+            nar_accept(Some(RAW_NAR_MAX_RTT)),
+            peer_fabric::ACCEPT_RAW_AND_LZ4
+        );
+        assert_eq!(
+            nar_accept(Some(RAW_NAR_MAX_RTT + Duration::from_nanos(1))),
+            peer_fabric::ACCEPT_RAW_AND_ZSTD
+        );
         assert!(offer_zstd(None), "unknown RTT keeps zstd");
         assert!(!offer_zstd(Some(Duration::from_millis(1))));
         assert!(!offer_zstd(Some(RAW_NAR_MAX_RTT)));

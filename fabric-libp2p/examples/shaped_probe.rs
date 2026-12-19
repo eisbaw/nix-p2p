@@ -161,6 +161,7 @@ fn serve_observation_line(observation: &ServeObservation) -> String {
     let selected_codec = match observation.selected_codec {
         peer_fabric::WireCodec::Raw => "raw",
         peer_fabric::WireCodec::Zstd => "zstd",
+        peer_fabric::WireCodec::Lz4 => "lz4",
     };
     format!(
         "PROVIDE_DONE content={} selected_codec={selected_codec} pass1_bytes={} pass2_bytes={} \
@@ -382,6 +383,7 @@ async fn fetch(args: &[String]) {
     let selected_codec = match fetched.selected_codec {
         peer_fabric::WireCodec::Raw => "raw",
         peer_fabric::WireCodec::Zstd => "zstd",
+        peer_fabric::WireCodec::Lz4 => "lz4",
     };
 
     let byte_identical = bytes == expected;

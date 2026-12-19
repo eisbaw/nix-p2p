@@ -439,7 +439,7 @@ mod tests {
                         None,
                         timeout,
                         timeout,
-                        false,
+                        peer_fabric::ACCEPT_RAW,
                     ),
                     Arc::new(peer_fabric::InflightMeter::new()),
                     tokio::time::Instant::now() + timeout,
