@@ -5029,6 +5029,113 @@ mod tests {
     use proc_supervisor::TaskSupervisor;
     use std::ffi::OsString;
     use std::path::PathBuf;
+    #[test]
+    fn security_egress_sec89_identify_cannot_bypass_admission() {
+        let key = libp2p::identity::Keypair::generate_ed25519().public();
+        assert_eq!(
+            build_identify_config("scope".into(), key, false).cache_size(),
+            0
+        );
+    }
+
+    #[test]
+    fn security_egress_sec89_public_identify_only_seeds_public_routes() {
+        let public: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+        let private: Multiaddr = "/ip4/127.0.0.1/tcp/22".parse().unwrap();
+        assert_eq!(
+            identify_admitted_addresses(false, "scope", "scope", [private, public.clone()]),
+            vec![public]
+        );
+    }
+
+    #[tokio::test]
+    async fn security_egress_sec90_relay_cannot_trigger_loopback_hole_punch() {
+        use libp2p::{
+            multiaddr::Protocol,
+            swarm::{FromSwarm, NetworkBehaviour, behaviour::NewExternalAddrCandidate},
+        };
+        #[derive(NetworkBehaviour)]
+        struct Client {
+            relay: relay::client::Behaviour,
+            dcutr: dcutr::Behaviour,
+        }
+        fn client(candidate: &Multiaddr) -> libp2p::Swarm<Client> {
+            let mut swarm = libp2p::SwarmBuilder::with_new_identity()
+                .with_tokio()
+                .with_tcp(
+                    tcp::Config::default(),
+                    noise::Config::new,
+                    yamux::Config::default,
+                )
+                .unwrap()
+                .with_relay_client(noise::Config::new, yamux::Config::default)
+                .unwrap()
+                .with_behaviour(|key, relay| Client {
+                    relay,
+                    dcutr: dcutr::Behaviour::new(key.public().to_peer_id()),
+                })
+                .unwrap()
+                .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(30)))
+                .build();
+            swarm
+                .behaviour_mut()
+                .dcutr
+                .on_swarm_event(FromSwarm::NewExternalAddrCandidate(
+                    NewExternalAddrCandidate { addr: candidate },
+                ));
+            swarm
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let relay = Node::start(NodeConfig::new([173; 32])).unwrap();
+            relay
+                .handle
+                .listen("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+                .await
+                .unwrap();
+            let addr = loop {
+                if let Some(a) = relay.handle.listen_addrs().await.into_iter().next() {
+                    break a;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            relay.handle.add_external_address(addr.clone()).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = format!(
+                "/ip4/127.0.0.1/tcp/{}",
+                listener.local_addr().unwrap().port()
+            )
+            .parse()
+            .unwrap();
+            let mut dst = client(&target);
+            let mut src = client(&target);
+            let circuit = addr
+                .with(Protocol::P2p(relay.peer_id))
+                .with(Protocol::P2pCircuit);
+            dst.listen_on(circuit.clone()).unwrap();
+            while !matches!(
+                dst.select_next_some().await,
+                SwarmEvent::NewListenAddr { .. }
+            ) {}
+            src.dial(circuit.with(Protocol::P2p(*dst.local_peer_id())))
+                .unwrap();
+            loop {
+                tokio::select! {
+                    biased;
+                    result = listener.accept() => panic!("DCUtR reached loopback: {result:?}"),
+                    event = dst.select_next_some() => {
+                        if let SwarmEvent::Behaviour(ClientEvent::Dcutr(event)) = event {
+                            assert!(event.result.is_err());
+                            assert!(dst.is_connected(src.local_peer_id()));
+                            break;
+                        }
+                    }
+                    _ = src.select_next_some() => {}
+                }
+            }
+        })
+        .await
+        .expect("expected DCUtR to finish over a live relay");
+    }
 
     #[test]
     fn security_sec86_rejected_referral_cannot_erase_a_prior_route() {
