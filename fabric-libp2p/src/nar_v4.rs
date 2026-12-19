@@ -351,6 +351,39 @@ fn parent_hash(
     }
 }
 
+/// Verify all cached proof branches against the requested root before a hit.
+/// The encoder separately authenticates each fresh leaf as it arrives.
+pub(crate) fn valid_cached_pairs(proof: &PreOrderOutboard<Vec<u8>>) -> bool {
+    let mut expected = vec![proof.root];
+    for item in ResponseIter::new(proof.tree, ChunkRanges::all()) {
+        let Some(wanted) = expected.pop() else {
+            return false;
+        };
+        if let BaoChunk::Parent {
+            node,
+            is_root,
+            left,
+            right,
+            ..
+        } = item
+        {
+            let Ok(Some((l, r))) = proof.load(node) else {
+                return false;
+            };
+            if parent_hash(&l, &r, is_root) != wanted {
+                return false;
+            }
+            if right {
+                expected.push(r);
+            }
+            if left {
+                expected.push(l);
+            }
+        }
+    }
+    expected.is_empty()
+}
+
 fn parse_hash_pair(pair: &[u8; 64]) -> (bao_tree::blake3::Hash, bao_tree::blake3::Hash) {
     let mut left = [0u8; 32];
     let mut right = [0u8; 32];

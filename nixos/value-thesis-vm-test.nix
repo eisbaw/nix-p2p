@@ -321,13 +321,13 @@ pkgs.testers.runNixOSTest {
         return (int(out) if out.isdigit() else 0) * 1_000_000
 
     def serve_wire_bytes(nar_size):
-        # The provider's OWN /nar/4 serve-completion line carries pass1_bytes=<raw NarSize>
+        # The provider's OWN /nar/4 serve-completion line carries pass2_bytes=<raw NarSize>
         # AND response_protocol_bytes=<wire bytes> together. Each cohort NarSize is distinct,
-        # so grep the line by pass1_bytes and read the wire bytes. tail -1 = the latest serve
+        # so grep the line by pass2_bytes and read the wire bytes. tail -1 = the latest serve
         # (identical across serves; the /nar/4 wire byte count is deterministic per content).
         out = provider.succeed(
             "journalctl -u nix-p2p-daemon --no-pager | "
-            f"grep -F 'pass1_bytes={nar_size}' | grep -F 'response_protocol_bytes=' | "
+            f"grep -E '(^|[[:space:]])pass2_bytes={nar_size}([[:space:]]|$)' | grep -F 'response_protocol_bytes=' | "
             "grep -oE 'response_protocol_bytes=[0-9]+' | grep -oE '[0-9]+' | tail -1 || true"
         ).strip()
         return int(out) if out.isdigit() else None
@@ -387,10 +387,10 @@ pkgs.testers.runNixOSTest {
             )
 
             # THE value-thesis quantity: the REAL /nar/4 wire bytes the provider emitted for
-            # THIS content (correlated by pass1_bytes == this path's distinct NarSize).
+            # THIS content (correlated by pass2_bytes == this path's distinct NarSize).
             wire = serve_wire_bytes(nar_size)
             assert wire is not None, (
-                f"no /nar/4 serve-completion line with pass1_bytes={nar_size} in the "
+                f"no /nar/4 serve-completion line with pass2_bytes={nar_size} in the "
                 f"provider journal for {name} -- cannot measure peer wire transport"
             )
             assert wire > 0, f"non-positive peer wire bytes for {name}"

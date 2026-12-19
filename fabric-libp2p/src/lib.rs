@@ -116,6 +116,7 @@ pub mod metadata;
 mod nar;
 mod nar_v4;
 mod persist;
+mod proof_cache;
 mod server;
 mod swarm;
 mod transport;
