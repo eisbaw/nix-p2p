@@ -1,10 +1,10 @@
 ---
 id: TASK-281
 title: Transport-level pre-connect LAN dial filter (pre-Noise egress; libp2p 0.56)
-status: To Do
+status: Done
 assignee: []
-created_date: '2026-08-20 11:55'
-updated_date: '2026-08-20 14:34'
+created_date: 2026-08-20 11:55
+updated_date: '2026-12-19T17:04:00Z'
 labels:
   - hardening
   - follow-up
@@ -28,4 +28,6 @@ LOW: default-safe at HEAD (no public swarm; DHT cannot self-bootstrap) and the l
 
 <!-- SECTION:NOTES:BEGIN -->
 codex 280-core GO residual #1: stock libp2p-mdns has the SAME internal-ingestion shape as identify — it stores every discovered address + emits NewExternalAddrOfPeer (mdns behaviour.rs:339/225), so a malicious GLOBAL mDNS address stays a dial candidate. Does NOT break 280-core (the first-declared LanDialGuard rejects it before any sibling handler / kad/nar substream), but it IS the accepted post-upgrade metadata exposure this task addresses. When implementing the pre-connect filter, also neutralize the mdns internal cache (parity with identify's cache_size(0)) so no global address is ever a dial candidate at all.
+
+Reconfirmed before fixing in MR !57. Red GitLab job 37512 reproduced mixed explicit lists and public addresses returned from sibling resolution. Reject mixed explicit dials and filter the combined pending result including Kademlia and mDNS before transport. Focused and namespace tests passed on c62e8cce in job 37515.
 <!-- SECTION:NOTES:END -->

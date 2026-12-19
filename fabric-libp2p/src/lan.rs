@@ -137,36 +137,10 @@ pub fn multiaddr_lan_provenance(addr: &Multiaddr) -> bool {
 /// behaviour-initiated dial UNIFORMLY — including kad's autonomous by-`PeerId` dials of addresses it
 /// learned from query responses, which never pass through `add_address`.
 ///
-/// # Why the veto lives in `handle_established_outbound_connection`, not (only) the pending hook
+/// Explicit dial candidates are immutable, so the pending hook rejects a mixed
+/// list as a whole. DialPolicy filters combined sibling results before they
+/// reach the transport. The established hook provides a final endpoint check.
 ///
-/// The brief's stated mechanism — veto in `handle_pending_outbound_connection` — is INSUFFICIENT
-/// for kad-internal dials, and this was verified against the shipped libp2p sources rather than
-/// assumed (0.56; re-checked for 0.57 / kad 0.49 / swarm-derive 0.36 in TASK-265):
-///   * `libp2p-kad` 0.48/0.49 dials a discovered peer with `DialOpts::peer_id(peer).build()` — NO
-///     addresses in the `DialOpts`. It supplies the peer's addresses from its k-buckets AND its
-///     in-flight query responses through its OWN `handle_pending_outbound_connection` RETURN value.
-///   * The `#[derive(NetworkBehaviour)]` macro (libp2p-swarm-derive 0.35/0.36) passes every field the
-///     SAME original `addresses` slice (empty for a by-`PeerId` dial) and merely CONCATENATES their
-///     returns; it never re-feeds one field's supplied addresses to another. So a sibling guard's
-///     `handle_pending_outbound_connection` sees an EMPTY slice for a kad dial and cannot veto by
-///     address there.
-///
-/// `handle_established_outbound_connection` IS called once per CONCRETE address the swarm actually
-/// dials, and the derive chains every field's impl with `?`, so THIS is the one place a sibling
-/// behaviour sees kad's chosen address and can deny it. Denying here aborts the connection BEFORE its
-/// `ConnectionHandler` is built — before `ConnectionEstablished` is delivered to any behaviour, so no
-/// application substream ever opens: kad never exchanges a message over it, identify never runs, and
-/// no NAR stream opens. HONEST RESIDUAL (corrected, codex #5): the swarm calls this hook only AFTER
-/// the transport is upgraded, so by the time the deny fires a non-LAN dial has already completed a
-/// NOISE SESSION — the remote learns our peer-id and observes our source address (and we learn its
-/// peer-id). No kad/identify/nar application substream ever opens on it (the handler is never built),
-/// so no record, membership, or content byte crosses; the leak is the connection metadata of one
-/// dropped session. A pre-connect (pre-Noise) filter would need a transport-level dial predicate,
-/// which the pinned libp2p 0.57 phased `SwarmBuilder` (`.with_tcp/.with_quic/.with_relay_client`)
-/// exposes no hook for; the guard is ordered FIRST in the `Behaviour` derive so it denies before any
-/// sibling can act on the connection. The pending hook below ALSO vetoes when the swarm already holds
-/// explicit non-LAN candidate addresses, denying those pre-transport (defense in depth for direct
-/// `dial(addr)` calls).
 ///
 /// `pub` (not `pub(crate)`) only to satisfy the `#[derive(NetworkBehaviour)]` field-visibility rule
 /// on the crate-internal (never re-exported) [`crate::swarm::Behaviour`]; the `lan` module is
@@ -209,16 +183,12 @@ impl NetworkBehaviour for LanDialGuard {
                 "LAN peer {peer} is not answering pings; not dialling it for now"
             )));
         }
-        // Pre-transport veto for dials that ALREADY carry explicit candidate addresses (a direct
-        // `dial(addr)`): if every candidate is non-LAN, deny before any SYN. A by-`PeerId` kad dial
-        // arrives here with an EMPTY slice (see the type doc) — allow it through so it reaches the
-        // per-address veto below, never allow-by-default a populated non-LAN set.
-        if !addresses.is_empty() && !addresses.iter().any(multiaddr_lan_provenance) {
+        if let Some(addr) = addresses
+            .iter()
+            .find(|addr| !multiaddr_lan_provenance(addr))
+        {
             return Err(ConnectionDenied::new(format!(
-                "lan-share confinement: refusing outbound dial — none of the {} candidate \
-                 address(es) has LAN provenance (first non-LAN: {})",
-                addresses.len(),
-                addresses[0]
+                "lan-share confinement: refusing non-LAN dial candidate {addr}"
             )));
         }
         Ok(vec![])
@@ -441,10 +411,6 @@ mod tests {
 
     #[test]
     fn dial_guard_pending_hook_denies_all_non_lan_but_passes_empty() {
-        // The pre-transport hook denies EXPLICIT-address dials whose every candidate is non-LAN, and
-        // passes an EMPTY slice through (a by-PeerId kad dial supplies addresses elsewhere; the
-        // per-address hook vetoes those). MUTATION: drop the `!addresses.is_empty()` guard clause or
-        // the `any(..)` check and the respective assertion flips.
         let mut guard = LanDialGuard {
             liveness: Default::default(),
         };
@@ -461,7 +427,7 @@ mod tests {
                 .is_err(),
             "the pending hook must DENY an all-non-LAN explicit dial pre-transport"
         );
-        // At least one LAN candidate -> allowed.
+        // A mixed list could still dial the public candidate.
         assert!(
             guard
                 .handle_pending_outbound_connection(
@@ -470,10 +436,10 @@ mod tests {
                     &[ma("/ip4/8.8.8.8/tcp/1"), ma("/ip4/192.168.0.9/tcp/1")],
                     Endpoint::Dialer,
                 )
-                .is_ok(),
-            "the pending hook must ALLOW a dial that has a LAN candidate"
+                .is_err(),
+            "a mixed explicit list cannot be filtered in place"
         );
-        // Empty slice (by-PeerId dial) -> allowed here, vetoed later per-address.
+        // Empty slice (by-PeerId dial) -> allowed here, filtered after sibling resolution.
         assert!(
             guard
                 .handle_pending_outbound_connection(

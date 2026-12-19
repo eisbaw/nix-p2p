@@ -28,3 +28,6 @@ SEC-51 keeps outbound Kademlia payloads within the configured decoder limit.
 Oversized replies preserve the record and prioritize providers over closer
 peers. Address selection accounts for protobuf length prefixes. Oversized
 requests and records that cannot fit on their own fail locally.
+
+SEC-89 exposes the existing connection provenance to the Identify receive
+handler. The lookup requires the exact live peer and connection ID.

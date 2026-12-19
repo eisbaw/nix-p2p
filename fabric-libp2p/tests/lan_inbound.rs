@@ -117,3 +117,63 @@ async fn security_sec12_scoped_kad_checks_inbound_source() {
         .unwrap_or_else(|_| panic!("missing Kademlia outcome from {source}, confined={confined}"));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires source routes from just referral-canaries"]
+async fn security_sec92_autonat_cannot_redirect_dial_back_to_loopback() {
+    use libp2p::autonat::{
+        Behaviour, Config, Event, OutboundProbeError, OutboundProbeEvent, ResponseError,
+    };
+    assert_eq!(std::env::var("ISOLATED_CANARIES").as_deref(), Ok("1"));
+    let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = canary.local_addr().unwrap().port();
+    let server = Node::start(NodeConfig::new([89; 32])).unwrap();
+    server
+        .handle
+        .listen("/ip4/10.77.0.2/tcp/0".parse().unwrap())
+        .await
+        .unwrap();
+    let addr = server.handle.listen_addrs().await.remove(0);
+    let mut client = SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default(),
+            noise::Config::new,
+            yamux::Config::default,
+        )
+        .unwrap()
+        .with_behaviour(|key| {
+            Behaviour::new(
+                key.public().to_peer_id(),
+                Config {
+                    boot_delay: Duration::from_millis(100),
+                    ..Config::default()
+                },
+            )
+        })
+        .unwrap()
+        .build();
+    client
+        .behaviour_mut()
+        .add_server(server.peer_id, Some(addr));
+    client.behaviour_mut().probe_address(
+        format!("/ip4/10.77.0.3/ip4/127.0.0.1/tcp/{port}")
+            .parse()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                biased;
+                result = canary.accept() => panic!("AutoNAT reached loopback: {result:?}"),
+                event = client.select_next_some() => {
+                    if let SwarmEvent::Behaviour(Event::OutboundProbe(OutboundProbeEvent::Error {peer,error,..})) = event {
+                        assert_eq!(peer, Some(server.peer_id));
+                        assert!(matches!(error, OutboundProbeError::Response(ResponseError::DialError)), "{error:?}");
+                        return;
+                    }
+                }
+            }
+        }
+    }).await.expect("missing AutoNAT dial-back response");
+}

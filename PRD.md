@@ -621,7 +621,7 @@ oracle that is not peak RSS.
     LAN-scoped. TASK-280 then closes the *transitive* egress leg codex found —
     a dual-homed same-`v1` peer bridging the LAN provider to the public DHT —
     with THREE composed mitigations, all gated on the no-allowlist lan-share
-    path only (public-share / consume-only are unchanged):
+    path only (public-share and consume-only skip LAN confinement).
 
     - **egress dial VETO** — a swarm-level `LanDialGuard` (`fabric-libp2p`,
       ordered FIRST in the behaviour so it denies before any sibling can act)
@@ -630,17 +630,11 @@ oracle that is not peak RSS.
       TCP/QUIC-v1 + an optional terminal `/p2p/<id>`; a COMPOUND address with a
       second public hop is rejected — the terminal pair is what the transport
       dials), including kad's autonomous by-`PeerId` dials of query-learned
-      addresses (the per-address `handle_established_outbound_connection` hook is
-      the real chokepoint; the `add_address` callsites are gated too, as k-bucket
-      hygiene). Honest residual (corrected): because the swarm calls that hook
-      only AFTER the transport upgrade, a non-LAN dial COMPLETES A NOISE SESSION
-      before the deny — the remote learns our peer-id and observes our source
-      address — but NO kad/identify/nar application substream ever opens on it
-      (the connection handler is never built), so no record, membership, or
-      content byte crosses. A pre-Noise (transport-level) filter would need a
-      dial predicate the pinned libp2p 0.57 phased `SwarmBuilder`
-      (`.with_tcp/.with_quic/.with_relay_client`) exposes no hook for; the leak
-      is the connection metadata of one dropped session (disclosed residual).
+      addresses. Before transport setup, the pending hook rejects an explicit
+      list containing any non-LAN address. The enclosing behaviour filters
+      addresses returned by all sibling behaviours, including Kademlia and
+      mDNS. The established hook checks the endpoint again before any
+      application protocol runs.
     - **serve PROVENANCE (per CONNECTION)** — a lan-share node serves `/nar`
       only over the EXACT connection a stream arrived on AND only if THAT
       connection has recorded LAN provenance. Keying on `(PeerId, ConnectionId)`

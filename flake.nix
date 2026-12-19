@@ -43,6 +43,7 @@
       # its dependant `mainline-rendezvous`).
       mainlinePatchSource = craneLib.cleanCargoSource ./vendor/mainline;
       # SEC-34 also patches a transitive crate whose API libp2p needs.
+      dcutrPatchSource = craneLib.cleanCargoSource ./vendor/libp2p-dcutr;
       kadPatchSource = craneLib.cleanCargoSource ./vendor/libp2p-kad;
       mdnsPatchSource = craneLib.cleanCargoSource ./vendor/libp2p-mdns;
 
@@ -82,7 +83,7 @@
           || (builtins.match ".*/tests/real-corpus/.*\\.narinfo$" path != null)
           || (builtins.match ".*/artifacts/profile-budget-v1\\.json$" path != null)
           || (builtins.match ".*/vendor/libp2p-stream/(README\\.md|LICENSE)$" path != null)
-          || (builtins.match ".*/vendor/libp2p-(mdns|kad)/(README\\.md|LICENSE|\\.cargo_vcs_info\\.json)$" path != null)
+          || (builtins.match ".*/vendor/libp2p-(mdns|kad|dcutr)/(README\\.md|LICENSE|\\.cargo_vcs_info\\.json)$" path != null)
           # TASK-284: keep the client-only mainline patch's provenance (README, upstream
           # README/CHANGELOG, MIT license, vcs info) in the sandboxed source tree.
           || (builtins.match ".*/vendor/mainline/(README\\.md|UPSTREAM-README\\.md|CHANGELOG\\.md|LICENSE|\\.cargo_vcs_info\\.json)$" path != null)
@@ -97,7 +98,9 @@
         inherit src;
         extraDummyScript = ''
           mkdir -p "$out/vendor"
+          rm -rf "$out/vendor/libp2p-dcutr"
           rm -rf "$out/vendor/libp2p-kad"
+          cp -R --no-preserve=mode,ownership "${dcutrPatchSource}" "$out/vendor/libp2p-dcutr"
           cp -R --no-preserve=mode,ownership "${kadPatchSource}" "$out/vendor/libp2p-kad"
           rm -rf "$out/vendor/libp2p-mdns"
           cp -R --no-preserve=mode,ownership "${mdnsPatchSource}" "$out/vendor/libp2p-mdns"
