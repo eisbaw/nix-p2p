@@ -4618,11 +4618,14 @@ mod tests {
         let pump = pump_bao_wire(&mut reader, sink, IDLE, &content);
         tokio::pin!(pump);
         assert!(futures::poll!(&mut pump).is_pending());
-        // One queued batch plus one blocked on handoff.
-        assert_eq!(reads.load(Ordering::Relaxed), 8);
+        // The idle verifier receives the first 4 KiB without waiting for
+        // another read. Only the next, backpressured handoff may coalesce.
+        assert_eq!(reads.load(Ordering::Relaxed), 5, "idle verifier waited for speculative reads");
+        let mut rx = rx;
+        assert!(matches!(rx.try_recv(), Ok(BaoWireItem::Data(bytes)) if bytes.len() == 4096));
         drop(rx);
         assert!(pump.await.is_err());
-        assert_eq!(reads.load(Ordering::Relaxed), 8);
+        assert_eq!(reads.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]
