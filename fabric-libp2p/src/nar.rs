@@ -3119,6 +3119,7 @@ pub struct ServeGate {
     /// admit time. Distinct from `declined_busy` (the in-flight uncompressed-NAR-BYTE ceiling) so the
     /// operator surface — and the biting test — honestly names WHICH bound fired.
     declined_concurrency: AtomicU64,
+    pub(crate) proof_dir: Option<PathBuf>,
     inline_pass1_buffer_max: Option<u64>,
     observations: Option<tokio::sync::mpsc::Sender<ServeObservation>>,
 }
@@ -3161,6 +3162,7 @@ impl ServeGate {
             refused_amplification: AtomicU64::new(0),
             refused_upload_rate: AtomicU64::new(0),
             declined_concurrency: AtomicU64::new(0),
+            proof_dir: None,
             inline_pass1_buffer_max: Some(INLINE_PASS1_BUFFER_MAX),
             observations: None,
         }
@@ -6067,6 +6069,59 @@ mod tests {
         accept: u8,
         inline_buffer_max: Option<u64>,
     ) -> ProcessServeProbe {
+        process_serve_in(
+            announced,
+            pass1,
+            pass2,
+            nonzero_pass,
+            close_completion_race,
+            fail_after_response_bytes,
+            accept,
+            inline_buffer_max,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn persisted_outboard_survives_new_gate_and_skips_first_dump() {
+        let dir = unique_temp("bao-restart");
+        std::fs::create_dir(&dir).unwrap();
+        let body = vec![31; 131073];
+        let serve = || {
+            process_serve_in(
+                &body,
+                &body,
+                &body,
+                None,
+                false,
+                None,
+                peer_fabric::ACCEPT_RAW_AND_LZ4,
+                Some(65536),
+                Some(dir.clone()),
+            )
+        };
+        let cold = serve().await;
+        let warm = serve().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(cold.invocations, 2);
+        assert_eq!(warm.invocations, 1, "warm serve repeated proof dump");
+        assert_eq!(cold.wire, warm.wire);
+        assert_eq!(warm.observations[0].pass1_bytes, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_serve_in(
+        announced: &[u8],
+        pass1: &[u8],
+        pass2: &[u8],
+        nonzero_pass: Option<u64>,
+        close_completion_race: bool,
+        fail_after_response_bytes: Option<usize>,
+        accept: u8,
+        inline_buffer_max: Option<u64>,
+        proof_dir: Option<PathBuf>,
+    ) -> ProcessServeProbe {
         let counter = unique_temp("nar4-pass-counter");
         let pass1_path = unique_temp("nar4-pass1");
         let pass2_path = unique_temp("nar4-pass2");
@@ -6102,19 +6157,19 @@ mod tests {
         let supervisor = TaskSupervisor::new();
         let (observation_tx, mut observation_rx) = tokio::sync::mpsc::channel(2);
         let max_nar = (announced.len() as u64).max(1 << 20);
-        let gate = Arc::new(
-            ServeGate::new(
-                ServeBudget {
-                    max_nar_bytes_uncompressed_nar: max_nar,
-                    max_inflight_bytes_uncompressed_nar: 1 << 30,
-                    max_serve_duration: TWO_PASS_SERVE_DEADLINE,
-                },
-                Arc::new(CatalogNarSupplier::new(probe, "unused-helper")),
-                supervisor.handle(),
-            )
-            .with_inline_pass1_buffer_max(inline_buffer_max)
-            .with_observations(observation_tx),
-        );
+        let mut gate = ServeGate::new(
+            ServeBudget {
+                max_nar_bytes_uncompressed_nar: max_nar,
+                max_inflight_bytes_uncompressed_nar: 1 << 30,
+                max_serve_duration: TWO_PASS_SERVE_DEADLINE,
+            },
+            Arc::new(CatalogNarSupplier::new(probe, "unused-helper")),
+            supervisor.handle(),
+        )
+        .with_inline_pass1_buffer_max(inline_buffer_max)
+        .with_observations(observation_tx);
+        gate.proof_dir = proof_dir;
+        let gate = Arc::new(gate);
         let mut mock = RequestThenCapture::new(&content, accept);
         if close_completion_race {
             mock = mock.with_close_completion_race();
