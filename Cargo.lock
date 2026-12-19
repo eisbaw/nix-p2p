@@ -995,6 +995,7 @@ dependencies = [
  "bytes",
  "ed25519-dalek",
  "futures",
+ "libc",
  "libp2p",
  "libp2p-kad",
  "libp2p-mdns",
