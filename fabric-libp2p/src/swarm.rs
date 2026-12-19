@@ -4980,6 +4980,124 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
+    #[tokio::test]
+    async fn security_sec86_public_referrals_cannot_dial_internal_hosts() {
+        use libp2p::{core::Endpoint, swarm::NetworkBehaviour};
+        let canary = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        canary.set_nonblocking(true).unwrap();
+        let port = canary.local_addr().unwrap().port();
+        let internal: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap();
+        let public: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+        let mut kad = build_kad_behaviour(
+            PeerId::random(),
+            StreamProtocol::new("/test/kad"),
+            DEFAULT_KAD_QUERY_TIMEOUT,
+            true,
+            LocalLimits::default(),
+        );
+        let target = PeerId::random();
+        kad.concurrent_referrals_for_test(
+            target,
+            vec![vec![
+                internal.clone(),
+                public.clone(),
+                "/ip4/10.0.0.1/tcp/80".parse().unwrap(),
+                "/ip6/::ffff:127.0.0.1/tcp/80".parse().unwrap(),
+                "/dns4/localhost/tcp/80".parse().unwrap(),
+                "/ip4/8.8.8.8/tcp/1/ip4/127.0.0.1/tcp/80".parse().unwrap(),
+            ]],
+        );
+        let candidates = |kad: &mut kad::Behaviour<ReservedStore>| {
+            kad.handle_pending_outbound_connection(
+                ConnectionId::new_unchecked(2),
+                Some(target),
+                &[],
+                Endpoint::Dialer,
+            )
+            .unwrap()
+        };
+        let addresses = candidates(&mut kad);
+        // Only exercise the local canary. Never contact an external address.
+        let local = internal.clone().with_p2p(target).unwrap();
+        if addresses.contains(&local) {
+            let _probe = std::net::TcpStream::connect(canary.local_addr().unwrap()).unwrap();
+        }
+        assert_eq!(
+            canary.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(addresses, vec![public.with_p2p(target).unwrap()]);
+        kad.add_address(&target, internal);
+        assert!(
+            candidates(&mut kad).contains(&local),
+            "explicit bootstrap was lost"
+        );
+    }
+
+    #[tokio::test]
+    async fn security_sec87_rejection_warnings_are_bounded_per_reason() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tracing_subscriber::prelude::*;
+        struct Warnings(Arc<AtomicU64>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let warnings = Arc::new(AtomicU64::new(0));
+        let subscriber = tracing_subscriber::registry().with(Warnings(warnings.clone()));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let peer = PeerId::random();
+        let good = ConnectionId::new_unchecked(1);
+        let bad = ConnectionId::new_unchecked(2);
+        let map: LanServeConns = Arc::new(Mutex::new(HashMap::new()));
+        map.lock().unwrap().entry(peer).or_default().insert(good);
+        let bounded = Arc::new(
+            Arc::try_unwrap(unbounded_test_serve_gate())
+                .ok()
+                .unwrap()
+                .with_serve_concurrency(1, Arc::new(AtomicU64::new(1))),
+        );
+        let healthy = unbounded_test_serve_gate();
+        let mut count = 0;
+        let served = Arc::new(AtomicU64::new(0));
+        let sink = served.clone();
+        let items = (0..256)
+            .flat_map(|_| [(peer, bad, ()), (peer, good, ())])
+            .chain([(peer, good, ())]);
+        accept_loop_core(
+            futures::stream::iter(items),
+            Some(map),
+            || {
+                count += 1;
+                Some(if count <= 256 {
+                    bounded.clone()
+                } else {
+                    healthy.clone()
+                })
+            },
+            move |_, _, _, _, _| {
+                sink.fetch_add(1, Ordering::Relaxed);
+                async {}
+            },
+        )
+        .await;
+        tokio::task::yield_now().await;
+        assert_eq!(bounded.counters().declined_concurrency, 256);
+        assert_eq!(served.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            warnings.load(Ordering::Relaxed),
+            2,
+            "one warning per rejection class"
+        );
+    }
+
     fn probe_inbound<const ESTABLISH: bool, const SAME_PEER: bool>(behaviour: &mut Behaviour) {
         use libp2p::swarm::{FromSwarm, NetworkBehaviour, behaviour::ConnectionEstablished};
         let local: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();

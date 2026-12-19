@@ -3858,6 +3858,15 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn security_sec85_one_trailing_byte_terminates_request() {
+        // Finite, always ready input makes the old drain loop fail without hanging CI.
+        let mut tail = futures::io::Cursor::new(vec![1; 65536]);
+        consumer_hung_up(&mut tail).await;
+        assert_eq!(tail.position(), 1, "unexpected request bytes were drained");
+        consumer_hung_up(&mut futures::io::Cursor::new(Vec::<u8>::new())).await;
+    }
+
     #[test]
     fn security_sec64_gate_replacement_preserves_peer_and_global_limits() {
         let total = Arc::new(AtomicU64::new(0));
