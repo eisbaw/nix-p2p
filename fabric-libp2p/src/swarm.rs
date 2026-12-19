@@ -3773,7 +3773,10 @@ async fn accept_loop_core<St, T, G, F, Fut>(
                 cause: nar::DeclineCause::CeilingFull,
             } => {
                 if let Some(rejected) = capacity_warnings.record(Instant::now()) {
-                    tracing::warn!(rejected, "concurrent-serve ceiling full — declining NAR streams");
+                    tracing::warn!(
+                        rejected,
+                        "concurrent-serve ceiling full — declining NAR streams"
+                    );
                 }
                 drop(item);
             }
