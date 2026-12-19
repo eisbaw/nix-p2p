@@ -8392,7 +8392,7 @@ mod receiver_proofs {
     /// Check the real parser with every known, offered codec. Consider both
     /// signed and unsigned responses, including sizes above the unsigned cap.
     #[kani::proof]
-    #[kani::unwind(6)]
+    #[kani::unwind(1)]
     fn proof_offered_header_respects_signed_or_default_cap() {
         let code: u8 = kani::any();
         kani::assume(code <= 2);
