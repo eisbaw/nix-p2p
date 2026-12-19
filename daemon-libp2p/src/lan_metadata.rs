@@ -2833,13 +2833,12 @@ fn delegated_not_found() -> UpstreamResponse {
 }
 
 fn validate_lan_metadata(bytes: &[u8], hash: &StoreHash, keys: &TrustedNarKeys) -> Option<Vec<u8>> {
-    let proof = daemon_core::public_allowlist::prove_public(bytes, keys)
-        .map_err(|_| tracing::warn!("LAN metadata rejected"))
-        .ok()?;
-    if proof.store_hash != hash.as_str() {
-        return None;
-    }
-    Some(daemon_core::rewrite::to_raw(bytes).ok()?.body)
+    let raw = daemon_core::rewrite::to_raw(bytes).ok()?.body;
+    let proof =
+        daemon_core::public_allowlist::prove_public_with_output_limit(bytes, keys, raw.len())
+            .map_err(|_| tracing::warn!("LAN metadata rejected"))
+            .ok()?;
+    (proof.store_hash == hash.as_str()).then_some(raw)
 }
 
 struct VerificationDeadline(std::time::Instant);
@@ -3292,7 +3291,7 @@ mod tests {
 
     #[tokio::test]
     async fn security_sec88_shortening_must_not_declassify_private_metadata() {
-        let (fixture, source, origin) = authority_fixture(181, OriginReply::Status(404)).await;
+        let (fixture, source, origin) = authority_fixture(183, OriginReply::Status(404)).await;
         let local = &fixture.metadata;
         let dir = format!("/{}", "s".repeat(1200));
         let name = format!("{AUTHORITY_HASH}-example");

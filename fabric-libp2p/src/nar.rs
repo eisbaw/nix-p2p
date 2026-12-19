@@ -1776,23 +1776,14 @@ where
     Ok((pass2_bytes, wire))
 }
 
-/// Resolve once the CONSUMER hung up: after sending its 32-byte request the requester keeps
-/// its write half OPEN for the whole transfer, so a read on the server's read half PENDS
-/// while the consumer is still there and yields EOF/error the moment it drops or resets the
-/// stream. The server races this against off-loop production so an abandoned request REAPS
-/// the supervised producer instead of running a `nix-store --dump` to completion for nobody.
+/// After the complete request the consumer keeps its write half open and silent.
+/// EOF, a reset, or even one trailing byte invalidates the exchange. Return to
+/// the caller to cancel and reap producers without draining a hostile stream.
 async fn consumer_hung_up<R>(reader: &mut R)
 where
     R: AsyncRead + Unpin,
 {
-    let mut scratch = [0u8; 1];
-    loop {
-        match reader.read(&mut scratch).await {
-            Ok(0) => return,   // EOF: the consumer closed/reset the stream - gone.
-            Ok(_) => continue, // The protocol sends nothing after the request; ignore + watch.
-            Err(_) => return,  // A read error is also "gone".
-        }
-    }
+    let _ = reader.read(&mut [0u8; 1]).await;
 }
 
 enum AdmittedServe {

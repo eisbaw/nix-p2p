@@ -390,6 +390,17 @@ pub fn prove_public(
     narinfo: &[u8],
     trusted: &TrustedNarKeys,
 ) -> Result<VerifiedPublicNar, PublicProofReject> {
+    prove_public_with_output_limit(narinfo, trusted, narinfo.len())
+}
+
+/// A transport rewrite may shorten the unsigned URL. Apply the tighter of the
+/// two expansion budgets to the original signed fields so the rewritten answer
+/// remains verifiable by the private-routing classifier.
+pub fn prove_public_with_output_limit(
+    narinfo: &[u8],
+    trusted: &TrustedNarKeys,
+    output_len: usize,
+) -> Result<VerifiedPublicNar, PublicProofReject> {
     if trusted.is_empty() {
         return Err(PublicProofReject::UntrustedKey(String::new()));
     }
@@ -446,7 +457,7 @@ pub fn prove_public(
     // Fingerprint over the CANONICAL spelling (parsed hash, decimal size, sorted refs), so
     // a leading-zero size or reordered references cannot change what the signature must
     // cover. The recorded identity is precisely what the trusted signature bound.
-    check_fingerprint_budget(store_path, references, narinfo.len())?;
+    check_fingerprint_budget(store_path, references, narinfo.len().min(output_len))?;
     let fp = fingerprint(store_path, &nar_hash.to_string(), nar_size, references);
     #[cfg(test)]
     tests::FINGERPRINT_BYTES.set(fp.len());

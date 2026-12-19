@@ -106,7 +106,11 @@ pub struct Behaviour<TStore> {
 
     external_addresses: ExternalAddresses,
 
-    connections: HashMap<ConnectionId, PeerId>,
+    // The source is classified per transport connection, never by a peer's
+    // advertised addresses. A peer can have simultaneous local and public links.
+    connections: HashMap<ConnectionId, (PeerId, bool)>,
+    local_source: fn(&Multiaddr) -> bool,
+    public_destination: fn(&Multiaddr) -> bool,
 
     /// See [`Config::caching`].
     caching: Caching,
@@ -509,6 +513,8 @@ where
             external_addresses: Default::default(),
             local_peer_id: id,
             connections: Default::default(),
+            local_source: |_| false,
+            public_destination: |_| true,
             mode: Mode::Client,
             auto_mode: true,
             no_events_waker: None,
@@ -1107,6 +1113,17 @@ where
         id
     }
 
+    /// Require non-local query responses to name only public destinations.
+    /// Install before the first connection. Explicit routing entries are independent.
+    pub fn set_referral_policy(
+        &mut self,
+        local_source: fn(&Multiaddr) -> bool,
+        public_destination: fn(&Multiaddr) -> bool,
+    ) {
+        self.local_source = local_source;
+        self.public_destination = public_destination;
+    }
+
     /// Set the [`Mode`] in which we should operate.
     ///
     /// By default, we are in [`Mode::Client`] and will swap into [`Mode::Server`] as soon as we
@@ -1155,7 +1172,7 @@ where
             .extend(
                 self.connections
                     .iter()
-                    .map(|(conn_id, peer_id)| ToSwarm::NotifyHandler {
+                    .map(|(conn_id, (peer_id, _))| ToSwarm::NotifyHandler {
                         peer_id: *peer_id,
                         handler: NotifyHandler::One(*conn_id),
                         event: HandlerIn::ReconfigureMode {
@@ -1218,13 +1235,25 @@ where
     // Mirror the limits of find_closest_local_peers and provider_peers independently.
     // Parallelism only limits simultaneous dials. A sequence of immediate failures
     // otherwise walks every identity in the packet, even after K failures.
-    fn bounded_referrals(&self, peers: Vec<KadPeer>, limit: usize) -> Vec<KadPeer> {
+    fn bounded_referrals(
+        &self,
+        connection: ConnectionId,
+        peers: Vec<KadPeer>,
+        limit: usize,
+    ) -> Vec<KadPeer> {
+        let from_local = self.connections.get(&connection).is_some_and(|(_, local)| *local);
         let local = self.kbuckets.local_key().preimage();
         let mut seen = HashSet::new();
         peers
             .into_iter()
             .filter(|peer| &peer.node_id != local && seen.insert(peer.node_id))
             .take(limit)
+            .map(|mut peer| {
+                if !from_local {
+                    peer.multiaddrs.retain(self.public_destination);
+                }
+                peer
+            })
             .collect()
     }
 
@@ -2183,9 +2212,14 @@ where
             peer_id,
             failed_addresses,
             other_established,
+            connection_id,
+            endpoint,
             ..
         }: ConnectionEstablished,
     ) {
+        if let Some((_, local)) = self.connections.get_mut(&connection_id) {
+            *local = (self.local_source)(endpoint.get_remote_address());
+        }
         for addr in failed_addresses {
             self.address_failed(peer_id, addr);
         }
@@ -2202,9 +2236,13 @@ where
             peer_id: peer,
             old,
             new,
+            connection_id,
             ..
         }: AddressChange,
     ) {
+        if let Some((_, local)) = self.connections.get_mut(&connection_id) {
+            *local = (self.local_source)(new.get_remote_address());
+        }
         let (old, new) = (old.get_remote_address(), new.get_remote_address());
 
         // Update routing table.
@@ -2326,7 +2364,7 @@ where
         connection_id: ConnectionId,
         peer: PeerId,
     ) {
-        self.connections.insert(connection_id, peer);
+        self.connections.insert(connection_id, (peer, false));
         // Queue events for sending pending RPCs to the connected peer.
         // There can be only one pending RPC for a particular peer and query per definition.
         for (_peer_id, event) in self.queries.iter_mut().filter_map(|q| {
@@ -2493,7 +2531,7 @@ where
                 closer_peers,
                 query_id,
             } => {
-                let closer_peers = self.bounded_referrals(closer_peers, K_VALUE.get());
+                let closer_peers = self.bounded_referrals(connection, closer_peers, K_VALUE.get());
                 self.discovered(&query_id, &source, closer_peers.iter());
             }
 
@@ -2527,8 +2565,9 @@ where
                 provider_peers,
                 query_id,
             } => {
-                let closer_peers = self.bounded_referrals(closer_peers, K_VALUE.get());
+                let closer_peers = self.bounded_referrals(connection, closer_peers, K_VALUE.get());
                 let provider_peers = self.bounded_referrals(
+                    connection,
                     provider_peers,
                     self.queries.config().replication_factor.get(),
                 );
@@ -2671,7 +2710,7 @@ where
                     }
                 }
 
-                let closer_peers = self.bounded_referrals(closer_peers, K_VALUE.get());
+                let closer_peers = self.bounded_referrals(connection, closer_peers, K_VALUE.get());
                 self.discovered(&query_id, &source, closer_peers.iter());
             }
 

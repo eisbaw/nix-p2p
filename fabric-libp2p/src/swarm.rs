@@ -3693,6 +3693,28 @@ fn lan_serve_permitted(
     }
 }
 
+/// One fixed-size window per rejection reason, independent of peer churn.
+/// The next warning reports all rejections since the previous warning.
+#[derive(Default)]
+struct RejectionWarnings {
+    last: Option<Instant>,
+    rejected: u64,
+}
+
+impl RejectionWarnings {
+    fn record(&mut self, now: Instant) -> Option<u64> {
+        self.rejected = self.rejected.saturating_add(1);
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(30))
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.rejected))
+    }
+}
+
 /// The PRODUCTION accept-loop body, generic over the stream ITEM so a unit test can drive the EXACT
 /// control flow with sentinel items (a real `libp2p_swarm::Stream` cannot be constructed off a live
 /// connection, so the earlier test called `lan_serve_permitted` in isolation — deleting the gate here
@@ -3721,17 +3743,16 @@ async fn accept_loop_core<St, T, G, F, Fut>(
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     let peer_counts = nar::PeerServeCounts::default();
+    let mut provenance_warnings = RejectionWarnings::default();
+    let mut capacity_warnings = RejectionWarnings::default();
     while let Some((peer, connection, item)) = incoming.next().await {
         // LAN-confinement serve gate: see `lan_serve_permitted`. The gate keys on the EXACT
         // connection the stream arrived on, so a non-LAN connection of an otherwise LAN-connected
         // peer is refused.
         if !lan_serve_permitted(&lan_serve_conns, &peer, connection) {
-            tracing::warn!(
-                %peer,
-                %connection,
-                "fabric-libp2p: lan-share confinement REFUSING NAR serve — this connection has no \
-                 recorded LAN provenance (serving only same-LAN connections; dropping stream)"
-            );
+            if let Some(rejected) = provenance_warnings.record(Instant::now()) {
+                tracing::warn!(rejected, "NAR stream rejected without LAN provenance");
+            }
             drop(item);
             continue;
         }
@@ -3751,12 +3772,9 @@ async fn accept_loop_core<St, T, G, F, Fut>(
             nar::StreamAdmission::Decline {
                 cause: nar::DeclineCause::CeilingFull,
             } => {
-                tracing::warn!(
-                    %peer,
-                    %connection,
-                    "fabric-libp2p: concurrent-serve ceiling full — declining accepted NAR stream \
-                     pre-admission (dropping; bounded to the profile concurrent_serves_count)"
-                );
+                if let Some(rejected) = capacity_warnings.record(Instant::now()) {
+                    tracing::warn!(rejected, "concurrent-serve ceiling full — declining NAR streams");
+                }
                 drop(item);
             }
             // No serve gate installed. Normal on a never-serving node and triggerable by any peer,
@@ -4568,6 +4586,34 @@ pub mod abort {
     }
 }
 
+/// A public referral may contain one literal public destination, one transport
+/// and an optional terminal peer ID. Never resolve DNS or accept compound hops.
+fn public_kad_destination(addr: &Multiaddr) -> bool {
+    use libp2p::multiaddr::Protocol;
+    let mut parts = addr.iter();
+    match parts.next() {
+        Some(Protocol::Ip4(ip)) if crate::ipv4_is_public(ip) => {}
+        Some(Protocol::Ip6(ip)) => {
+            // Global unicast only. Exclude transition, special-use and documentation ranges.
+            let [first, second, ..] = ip.segments();
+            if first & 0xe000 != 0x2000
+                || first == 0x2002
+                || (first == 0x2001 && (second < 0x200 || second == 0xdb8))
+                || (first == 0x3fff && second < 0x1000)
+            {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    match parts.next() {
+        Some(Protocol::Tcp(1..)) => {}
+        Some(Protocol::Udp(1..)) if matches!(parts.next(), Some(Protocol::QuicV1)) => {}
+        _ => return false,
+    }
+    matches!(parts.next(), None | Some(Protocol::P2p(_))) && parts.next().is_none()
+}
+
 /// Build the shipped node's Kademlia behaviour: the PRIVATE, scope-namespaced kad DHT.
 ///
 /// This is the SINGLE construction site for the node's `kad::Behaviour`, called by
@@ -4603,6 +4649,7 @@ fn build_kad_behaviour(
     // (~600ms one-way) peers. See `DEFAULT_KAD_QUERY_TIMEOUT` for the default's justification.
     kad_config.set_query_timeout(kad_query_timeout);
     let mut kad = kad::Behaviour::with_config(peer_id, store, kad_config);
+    kad.set_referral_policy(multiaddr_lan_provenance, public_kad_destination);
     // TASK-120 fix A: the kad MODE derives from the operator's participation profile.
     //   * SERVER: this node STORES records and ANSWERS queries for others - a PROVIDER
     //     participates in the DHT infrastructure (needed for a decentralized directory).
@@ -5080,6 +5127,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn security_sec87_reports_suppressed_rejections_in_next_window() {
+        let start = Instant::now();
+        let mut warnings = RejectionWarnings::default();
+        assert_eq!(warnings.record(start), Some(1));
+        assert_eq!(warnings.record(start), None);
+        assert_eq!(warnings.record(start + Duration::from_secs(29)), None);
+        assert_eq!(warnings.record(start + Duration::from_secs(30)), Some(3));
+    }
+
     #[tokio::test]
     async fn security_sec87_rejection_warnings_are_bounded_per_reason() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -5105,8 +5162,7 @@ mod tests {
         let map: LanServeConns = Arc::new(Mutex::new(HashMap::new()));
         map.lock().unwrap().entry(peer).or_default().insert(good);
         let bounded = Arc::new(
-            Arc::try_unwrap(unbounded_test_serve_gate())
-                .ok()
+            Arc::into_inner(unbounded_test_serve_gate())
                 .unwrap()
                 .with_serve_concurrency(1, Arc::new(AtomicU64::new(1))),
         );
