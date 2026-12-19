@@ -1216,14 +1216,18 @@ where
             }
             read = tokio::time::timeout(body_idle_timeout, reader.read(&mut buf)) => read,
         };
-        // A transport frame can be much smaller than a Bao leaf. Amortize the
-        // blocking verifier wakeup over at most four immediately ready reads.
-        // Never wait to fill the buffer or poll past a terminal result.
+        // Deliver immediately whenever the verifier has room. Only amortize
+        // handoffs while the one-slot queue is full. Stop at four reads, a
+        // pending read or a terminal result, whichever comes first.
         let mut filled = 0;
         if let Ok(Ok(first)) = &read {
             filled = *first;
             for _ in 1..4 {
-                if filled == 0 || filled == buf.len() || sender.sender.is_closed() {
+                if filled == 0
+                    || filled == buf.len()
+                    || sender.sender.capacity() > 0
+                    || sender.sender.is_closed()
+                {
                     break;
                 }
                 match reader.read(&mut buf[filled..]).now_or_never() {
@@ -4620,7 +4624,11 @@ mod tests {
         assert!(futures::poll!(&mut pump).is_pending());
         // The idle verifier receives the first 4 KiB without waiting for
         // another read. Only the next, backpressured handoff may coalesce.
-        assert_eq!(reads.load(Ordering::Relaxed), 5, "idle verifier waited for speculative reads");
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            5,
+            "idle verifier waited for speculative reads"
+        );
         let mut rx = rx;
         assert!(matches!(rx.try_recv(), Ok(BaoWireItem::Data(bytes)) if bytes.len() == 4096));
         drop(rx);
