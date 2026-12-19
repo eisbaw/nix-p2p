@@ -1271,8 +1271,12 @@ where
                     query=?query_id,
                     "Peer reported by source in query"
                 );
-                let addrs = peer.multiaddrs.iter().cloned().collect();
-                query.peers.addresses.insert(peer.node_id, addrs);
+                // An identity is useful for query progress even if its entire
+                // address list was rejected. It cannot revoke an earlier route.
+                if !peer.multiaddrs.is_empty() {
+                    let addrs = peer.multiaddrs.iter().cloned().collect();
+                    query.peers.addresses.insert(peer.node_id, addrs);
+                }
             }
             query.on_success(source, peers.map(|kp| kp.node_id))
         }
