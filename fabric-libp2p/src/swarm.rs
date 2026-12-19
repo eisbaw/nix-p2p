@@ -3099,28 +3099,18 @@ impl Worker {
             }
             SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
                 peer_id,
+                connection_id,
                 info,
-                ..
             })) => {
-                // Identify tells us a peer's real listen addresses; feed them into kad
-                // routing so iterative lookups can reach it. Under LAN confinement (TASK-280),
-                // admit ONLY LAN-provenance addresses into the k-buckets (hygiene): the dial
-                // VETO is the real chokepoint (it also stops query-learned addresses that never
-                // reach `add_address`), but keeping non-LAN addresses out of routing avoids
-                // wasted denied-dial churn.
                 let confined = self.lan_serve_conns.is_some();
-                // TASK-280 #4 (cross-scope identify): identify negotiates the FIXED /ipfs/id/1.0.0
-                // name, so a cross-scope (e.g. public v1) peer completes identify with us even though
-                // it can never complete our SCOPED kad/nar handshakes. The scope rides only in the
-                // `protocol_version` METADATA. The COMPLETE gate — the cross-scope protocol_version
-                // REJECT and the per-address LAN-provenance FILTER — lives in the pure
-                // `identify_admitted_addresses`; this handler only APPLIES its result (adds exactly
-                // the returned addresses to kad routing), so it holds NO gate logic of its own and a
-                // mutation of EITHER sub-gate is caught by the unit test that drives that function
-                // (codex TEST-QUALITY: the earlier test was a string-equality on the protocol_version
-                // predicate and never exercised the address filter / production apply at all).
+                let local = self
+                    .swarm
+                    .behaviour()
+                    .kad
+                    .is_local_connection(peer_id, connection_id);
                 let admitted = identify_admitted_addresses(
                     confined,
+                    local,
                     &info.protocol_version,
                     &self.id_protocol,
                     info.listen_addrs.iter().cloned(),
@@ -3531,67 +3521,13 @@ impl Worker {
     }
 }
 
-/// The inbound-serve accept loop (TASK-157): pull each inbound NAR substream the
-/// [`libp2p_stream::Control`] accepts and hand it to a spawned per-stream task. This runs
-/// entirely OFF the swarm poll loop, so a large or slow serve never stalls kad / identify.
-/// Reads the CURRENT serve gate from the shared slot per stream, so an install/uninstall
-/// between requests takes effect without racing the poll loop. The loop ends when the swarm
-/// shuts down (the behaviour drops, closing `incoming`).
-///
-/// Task-count backpressure: each spawned [`nar::serve_stream_with_permit`] is itself DEADLINE-BOUND in
-/// every phase (it self-terminates within the serve deadline), and inbound substreams are
-/// capped per connection by yamux. On TOP of those transport-level bounds, TASK-303 acquires a
-/// per-profile concurrent-serve COUNT permit ([`ServeGate::admit_accepted_stream`]) BEFORE spawning
-/// each per-stream task, so at most `concurrent_serves_count` accepted streams run at once — a
-/// stricter, operator-declared cap that also bounds PRE-admission streams (a peer that opens a
-/// stream but never sends an admissible request), not just parsed+admitted serves.
-/// The LAN-confinement SERVE gate (TASK-280 mitigation #2). `true` = this stream may be served:
-///   * off the lan-share path (`lan_serve_conns` is `None`) every stream is permitted (public-share
-///     serves per its allowlist; a consumer never serves);
-///   * on the lan-share path the stream must have arrived on THIS EXACT connection AND that
-///     connection must be recorded as LAN-provenance by the worker. Gating on the exact
-///     `(PeerId, ConnectionId)` — not "the peer has SOME LAN connection" (codex CRITICAL #2) — closes
-///     the connection-confusion leg: a peer with one LAN connection AND a second connection over a
-///     non-LAN address (e.g. an OUTBOUND connection we opened to it, or a relay circuit) cannot be
-///     served over the non-LAN connection, because that connection's id is absent from the LAN set.
-///     FAIL-CLOSED: an unrecorded connection is denied (a genuine LAN stream whose
-///     `ConnectionEstablished` has not yet been processed simply retries — within the "a peer costs a
-///     retry" TCB). Extracted as a pure function so the gate is unit-mutation-provable.
-///
-/// The libp2p-identify default per-peer address cache size (libp2p-identify 0.47, `Config::new`
-/// installs `cache_size: 100`). Named here so [`identify_cache_size`] returns the SAME value on the
-/// unconfined path rather than a magic literal, and so the mutation test can assert the confined
-/// path differs from it.
-const IDENTIFY_DEFAULT_CACHE_SIZE: usize = 100;
-
-/// TASK-280 mitigation #4 — the identify INTERNAL address-cache leg (distinct from the
-/// receive-gate below). libp2p-identify 0.47 internally caches every advertised listen address
-/// (default 100) and, for each, emits a `ToSwarm::NewExternalAddrOfPeer` our event handler cannot
-/// cancel — seeding the swarm address book so a cross-scope peer's GLOBAL address survives as a
-/// dial candidate the app-level receive-gate never sees. Under LAN confinement the cache is DISABLED
-/// (size 0, `PeerCache::disabled`) so the internal cache never fires; off the confined path we keep
-/// the library default so public nodes still learn peers' addresses via identify. SINGLE SOURCE used
-/// by BOTH [`build_identify_config`] (production) and its mutation test, so reverting the
-/// `if lan_confinement { 0 }` reddens `identify_config_disables_address_cache_under_confinement`.
-fn identify_cache_size(lan_confinement: bool) -> usize {
-    if lan_confinement {
-        0
-    } else {
-        IDENTIFY_DEFAULT_CACHE_SIZE
-    }
-}
-
-/// Build the node's [`identify::Config`], applying the confinement address-cache mitigation via the
-/// single-source [`identify_cache_size`]. Extracted from the swarm-builder closure (was an inline
-/// `.with_cache_size(0)` with NO test, so deleting it stayed green — codex TASK-282 (a)) so the
-/// mutation test can inspect the REAL config it produces via `identify::Config::cache_size()`.
+/// Identify otherwise caches unfiltered listen addresses and supplies them
+/// directly to pending dials before our receive policy can intervene.
 fn build_identify_config(
     id_protocol: String,
     public_key: libp2p::identity::PublicKey,
-    lan_confinement: bool,
 ) -> identify::Config {
-    identify::Config::new(id_protocol, public_key)
-        .with_cache_size(identify_cache_size(lan_confinement))
+    identify::Config::new(id_protocol, public_key).with_cache_size(0)
 }
 
 /// TASK-280 #4 (cross-scope identify receive-gate). Whether a peer's identify-advertised addresses
@@ -3605,18 +3541,11 @@ fn identify_protocol_version_admitted(confined: bool, advertised: &str, expected
     !confined || advertised == expected
 }
 
-/// The addresses from a peer's identify record that may seed our kad routing under the current
-/// confinement (TASK-280 #4). This is the COMPLETE identify address gate — BOTH the cross-scope
-/// `protocol_version` reject AND the per-address LAN-provenance filter — so the production handler is
-/// a thin `for addr in identify_admitted_addresses(...) { kad.add_address(...) }` with NO gate logic
-/// of its own; mutating either sub-gate reddens the unit test that drives THIS function:
-///   * off the lan-share path (`confined == false`): every advertised address is admitted (public
-///     participation — identify discovery is how public nodes learn each other's addresses);
-///   * under confinement: EMPTY if the advertised protocol_version is not our scoped id string (a
-///     cross-scope peer's addresses never seed routing); otherwise ONLY the LAN-provenance addresses
-///     (a same-scope peer that advertises a global address still cannot seed a non-LAN dial target).
+/// Confined nodes require the same scope and LAN destinations. Elsewhere,
+/// accept private advertisements only over a direct local connection.
 fn identify_admitted_addresses(
     confined: bool,
+    local_source: bool,
     advertised_protocol_version: &str,
     expected_protocol_version: &str,
     listen_addrs: impl IntoIterator<Item = Multiaddr>,
@@ -3630,7 +3559,13 @@ fn identify_admitted_addresses(
     }
     listen_addrs
         .into_iter()
-        .filter(|addr| !confined || multiaddr_lan_provenance(addr))
+        .filter(|addr| {
+            if confined {
+                multiaddr_lan_provenance(addr)
+            } else {
+                local_source || public_kad_destination(addr)
+            }
+        })
         .collect()
 }
 
@@ -3678,6 +3613,18 @@ fn oldest_addresses(addresses: &kad::Addresses, keep: usize) -> Vec<Multiaddr> {
         .collect()
 }
 
+/// The LAN-confinement SERVE gate (TASK-280 mitigation #2). `true` = this stream may be served:
+///   * off the lan-share path (`lan_serve_conns` is `None`) every stream is permitted (public-share
+///     serves per its allowlist; a consumer never serves);
+///   * on the lan-share path the stream must have arrived on THIS EXACT connection AND that
+///     connection must be recorded as LAN-provenance by the worker. Gating on the exact
+///     `(PeerId, ConnectionId)` — not "the peer has SOME LAN connection" (codex CRITICAL #2) — closes
+///     the connection-confusion leg: a peer with one LAN connection AND a second connection over a
+///     non-LAN address (e.g. an OUTBOUND connection we opened to it, or a relay circuit) cannot be
+///     served over the non-LAN connection, because that connection's id is absent from the LAN set.
+///     FAIL-CLOSED: an unrecorded connection is denied (a genuine LAN stream whose
+///     `ConnectionEstablished` has not yet been processed simply retries — within the "a peer costs a
+///     retry" TCB). Extracted as a pure function so the gate is unit-mutation-provable.
 fn lan_serve_permitted(
     lan_serve_conns: &Option<LanServeConns>,
     peer: &PeerId,
@@ -3715,6 +3662,20 @@ impl RejectionWarnings {
     }
 }
 
+/// The inbound-serve accept loop (TASK-157): pull each inbound NAR substream the
+/// [`libp2p_stream::Control`] accepts and hand it to a spawned per-stream task. This runs
+/// entirely OFF the swarm poll loop, so a large or slow serve never stalls kad / identify.
+/// Reads the CURRENT serve gate from the shared slot per stream, so an install/uninstall
+/// between requests takes effect without racing the poll loop. The loop ends when the swarm
+/// shuts down (the behaviour drops, closing `incoming`).
+///
+/// Task-count backpressure: each spawned [`nar::serve_stream_with_permit`] is itself DEADLINE-BOUND in
+/// every phase (it self-terminates within the serve deadline), and inbound substreams are
+/// capped per connection by yamux. On TOP of those transport-level bounds, TASK-303 acquires a
+/// per-profile concurrent-serve COUNT permit ([`ServeGate::admit_accepted_stream`]) BEFORE spawning
+/// each per-stream task, so at most `concurrent_serves_count` accepted streams run at once — a
+/// stricter, operator-declared cap that also bounds PRE-admission streams (a peer that opens a
+/// stream but never sends an admissible request), not just parsed+admitted serves.
 /// The PRODUCTION accept-loop body, generic over the stream ITEM so a unit test can drive the EXACT
 /// control flow with sentinel items (a real `libp2p_swarm::Stream` cannot be constructed off a live
 /// connection, so the earlier test called `lan_serve_permitted` in isolation — deleting the gate here
@@ -4589,6 +4550,12 @@ pub mod abort {
     }
 }
 
+/// A relayed peer can supply arbitrary hole-punch targets. Check every
+/// candidate before the transport starts a dial, even on a local relay.
+fn build_dcutr(peer: PeerId) -> dcutr::Behaviour {
+    dcutr::Behaviour::new(peer).with_remote_address_filter(public_kad_destination)
+}
+
 /// A public referral may contain one literal public destination, one transport
 /// and an optional terminal peer ID. Never resolve DNS or accept compound hops.
 fn public_kad_destination(addr: &Multiaddr) -> bool {
@@ -4833,27 +4800,8 @@ impl Node {
                         kad_server,
                         local_limits,
                     );
-                    // TASK-280 #4 (codex fix-review BLOCKER): the identify RECEIVE-gate below only
-                    // suppresses the app's explicit `kad.add_address`, but libp2p-identify 0.47
-                    // INTERNALLY caches every advertised listen address (default cache 100) and emits
-                    // `ToSwarm::NewExternalAddrOfPeer` (queued alongside the Received event) as a swarm
-                    // event our handler cannot cancel — seeding the
-                    // swarm address book so a cross-scope peer's GLOBAL address stays a dial candidate
-                    // for a later kad by-PeerId dial (the dial VETO denies it, but only AFTER a
-                    // transport connect). Under LAN confinement, build identify with `cache_size(0)`
-                    // (`PeerCache::disabled`): the internal cache never fires, so a mismatched-scope
-                    // peer's advertised address is never a dial candidate at all. Off the lan-share
-                    // path we keep the library default (public nodes rely on identify address
-                    // discovery for connectivity). The receive-gate is KEPT as defence in depth.
-                    // TASK-280 #4 + TASK-282 (a): the identify config (protocol_version + the
-                    // confinement address-cache mitigation) is built by the single-source
-                    // `build_identify_config`, so `identify_config_disables_address_cache_under_confinement`
-                    // bites the REAL config a revert of `.with_cache_size(0)` would produce.
-                    let identify = identify::Behaviour::new(build_identify_config(
-                        id_protocol,
-                        key.public(),
-                        lan_confinement,
-                    ));
+                    let identify =
+                        identify::Behaviour::new(build_identify_config(id_protocol, key.public()));
                     // The RAW-STREAM NAR byte-transfer substrate (TASK-157): opened and
                     // accepted through a Control on tasks OFF this poll loop. It is
                     // protocol-agnostic here; the concrete `/nar/4` name is registered on the
@@ -4873,7 +4821,7 @@ impl Node {
                     let relay: Toggle<relay::Behaviour> = relay_server_enabled
                         .then(|| relay::Behaviour::new(peer_id, relay_server_config()))
                         .into();
-                    let dcutr = dcutr::Behaviour::new(peer_id);
+                    let dcutr = build_dcutr(peer_id);
                     // LAN peer-ADDRESS discovery (TASK-257): install the mDNS behaviour ONLY
                     // when opted in. Off = `Toggle::from(None)`: the behaviour is absent, so no
                     // multicast socket is opened and ZERO mDNS packets are emitted (the default,
@@ -5032,10 +4980,7 @@ mod tests {
     #[test]
     fn security_egress_sec89_identify_cannot_bypass_admission() {
         let key = libp2p::identity::Keypair::generate_ed25519().public();
-        assert_eq!(
-            build_identify_config("scope".into(), key, false).cache_size(),
-            0
-        );
+        assert_eq!(build_identify_config("scope".into(), key).cache_size(), 0);
     }
 
     #[test]
@@ -5043,7 +4988,7 @@ mod tests {
         let public: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
         let private: Multiaddr = "/ip4/127.0.0.1/tcp/22".parse().unwrap();
         assert_eq!(
-            identify_admitted_addresses(false, "scope", "scope", [private, public.clone()]),
+            identify_admitted_addresses(false, false, "scope", "scope", [private, public.clone()]),
             vec![public]
         );
     }
@@ -5072,7 +5017,7 @@ mod tests {
                 .unwrap()
                 .with_behaviour(|key, relay| Client {
                     relay,
-                    dcutr: dcutr::Behaviour::new(key.public().to_peer_id()),
+                    dcutr: build_dcutr(key.public().to_peer_id()),
                 })
                 .unwrap()
                 .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(30)))
@@ -5118,23 +5063,75 @@ mod tests {
             ) {}
             src.dial(circuit.with(Protocol::P2p(*dst.local_peer_id())))
                 .unwrap();
-            loop {
-                tokio::select! {
+            let mut denied = [false; 2];
+            while !denied.iter().all(|d| *d) {
+                let (side, event) = tokio::select! {
                     biased;
                     result = listener.accept() => panic!("DCUtR reached loopback: {result:?}"),
-                    event = dst.select_next_some() => {
-                        if let SwarmEvent::Behaviour(ClientEvent::Dcutr(event)) = event {
-                            assert!(event.result.is_err());
-                            assert!(dst.is_connected(src.local_peer_id()));
-                            break;
-                        }
-                    }
-                    _ = src.select_next_some() => {}
+                    event = dst.select_next_some() => (0, event),
+                    event = src.select_next_some() => (1, event),
+                };
+                if let SwarmEvent::Behaviour(ClientEvent::Dcutr(event)) = event {
+                    assert!(event.result.unwrap_err().no_destination());
+                    denied[side] = true;
                 }
             }
+            assert!(dst.is_connected(src.local_peer_id()));
+            assert!(src.is_connected(dst.local_peer_id()));
         })
         .await
         .expect("expected DCUtR to finish over a live relay");
+    }
+
+    #[test]
+    fn security_egress_sec91_attempt_cleanup() {
+        dcutr::sec91_failed_attempts_and_relay_teardown_release_state();
+    }
+
+    #[test]
+    fn security_egress_sec93_inbound_budget() {
+        dcutr::sec93_inbound_budget();
+    }
+
+    #[tokio::test]
+    async fn security_egress_sec92_compound_autonat_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // AutoNAT replaces the first IP with the observed source. TCP consumes
+        // the trailing IP and port. Use the resulting dial options verbatim.
+        let address = format!(
+            "/ip4/1.1.1.1/ip4/127.0.0.1/tcp/{}",
+            listener.local_addr().unwrap().port()
+        )
+        .parse::<Multiaddr>()
+        .unwrap();
+        let peer = PeerId::random();
+        let mut swarm = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|_| crate::admission::Admission::default())
+            .unwrap()
+            .build();
+        let opts = DialOpts::peer_id(peer)
+            .condition(PeerCondition::Always)
+            .addresses(vec![address.with_p2p(peer).unwrap()])
+            .allocate_new_port()
+            .build();
+        match swarm.dial(opts) {
+            Err(libp2p::swarm::DialError::Denied { .. }) => {}
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(()) => {
+                tokio::select! {
+                    result = listener.accept() => panic!("compound dial reached loopback: {result:?}"),
+                    event = swarm.select_next_some() => panic!("dial passed admission: {event:?}"),
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("dial passed admission"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -5696,9 +5693,13 @@ mod tests {
         let mut admission = MdnsAdmission::new(4, Duration::from_secs(30), Instant::now());
         for port in 1..=128 {
             if port % 2 == 0 {
-                for addr in
-                    identify_admitted_addresses(true, "scope", "scope", [discovered_address(port)])
-                {
+                for addr in identify_admitted_addresses(
+                    true,
+                    true,
+                    "scope",
+                    "scope",
+                    [discovered_address(port)],
+                ) {
                     add_discovered_address(&mut kad, &peer, addr);
                 }
             } else {
@@ -6834,37 +6835,10 @@ mod tests {
 
     #[test]
     fn identify_config_disables_address_cache_under_confinement() {
-        // codex TASK-282 (a): the `.with_cache_size(0)` confinement mitigation (the identify INTERNAL
-        // address cache leg — separate from the receive-gate) had NO test, so reverting the real
-        // construction stayed green. This drives the PRODUCTION `build_identify_config` (the swarm
-        // builder calls exactly this) and inspects the REAL config via `identify::Config::cache_size()`.
-        // MUTATION: delete `if lan_confinement { 0 }` in `identify_cache_size` (or drop the
-        // `.with_cache_size(...)` in `build_identify_config`) -> the confined config keeps the library
-        // default 100 -> the `== 0` assertion reddens. Restore -> GREEN.
-        let public_key = libp2p::identity::Keypair::generate_ed25519().public();
-        let id_protocol = "/nix-p2p/lan-share.v1/id/1.0.0".to_string();
-
-        let confined = build_identify_config(id_protocol.clone(), public_key.clone(), true);
+        let key = libp2p::identity::Keypair::generate_ed25519().public();
         assert_eq!(
-            confined.cache_size(),
-            0,
-            "a LAN-confined node DISABLES the identify internal address cache (with_cache_size(0)) so a \
-             cross-scope peer's advertised global address never becomes a NewExternalAddrOfPeer dial \
-             candidate"
-        );
-
-        let unconfined = build_identify_config(id_protocol, public_key, false);
-        assert_eq!(
-            unconfined.cache_size(),
-            IDENTIFY_DEFAULT_CACHE_SIZE,
-            "off the confined path the library default cache is kept (public nodes rely on identify \
-             address discovery); IDENTIFY_DEFAULT_CACHE_SIZE tracks libp2p-identify's own default"
-        );
-        // Non-vacuity: the two paths are actually DIFFERENT, so the mitigation is load-bearing.
-        assert_ne!(
-            identify_cache_size(true),
-            identify_cache_size(false),
-            "the confinement branch must change the cache size, else the mitigation is a no-op"
+            build_identify_config("/nix-p2p/lan-share.v1/id/1.0.0".into(), key).cache_size(),
+            0
         );
     }
 
@@ -7557,18 +7531,18 @@ mod tests {
         let global: Multiaddr = "/ip4/8.8.8.8/tcp/4001".parse().unwrap();
         let addrs = || vec![lan.clone(), global.clone()];
 
-        // Off the lan-share path: every advertised address is admitted (public participation),
+        // On an unconfined local connection every advertised address is admitted (public participation),
         // regardless of protocol_version.
         assert_eq!(
-            identify_admitted_addresses(false, "/nix-p2p/v1/id/1.0.0", expected, addrs()),
+            identify_admitted_addresses(false, true, "/nix-p2p/v1/id/1.0.0", expected, addrs()),
             addrs(),
-            "unconfined: all identify addresses are admitted"
+            "unconfined local: all identify addresses are admitted"
         );
 
         // Confined + SAME scope: ONLY the LAN-provenance address is admitted; the global one is
         // filtered out (mutation: drop the LAN filter -> `global` appears -> reddens).
         assert_eq!(
-            identify_admitted_addresses(true, expected, expected, addrs()),
+            identify_admitted_addresses(true, true, expected, expected, addrs()),
             vec![lan.clone()],
             "confined same-scope: only the LAN-provenance address seeds routing"
         );
@@ -7577,7 +7551,8 @@ mod tests {
         // because the whole record is rejected on protocol_version (mutation: always-admit the
         // protocol_version -> returns [lan] -> reddens).
         assert!(
-            identify_admitted_addresses(true, "/nix-p2p/v1/id/1.0.0", expected, addrs()).is_empty(),
+            identify_admitted_addresses(true, true, "/nix-p2p/v1/id/1.0.0", expected, addrs())
+                .is_empty(),
             "confined cross-scope: NO addresses admitted (record rejected on protocol_version)"
         );
     }

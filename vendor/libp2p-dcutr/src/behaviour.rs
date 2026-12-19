@@ -58,8 +58,17 @@ pub struct Error {
     inner: InnerError,
 }
 
+impl Error {
+    /// Whether all remote destinations failed the configured address policy.
+    pub fn no_destination(&self) -> bool {
+        matches!(self.inner, InnerError::NoDestination)
+    }
+}
+
 #[derive(Debug, Error)]
 enum InnerError {
+    #[error("No admissible hole-punch destination")]
+    NoDestination,
     #[error("Giving up after {0} dial attempts")]
     AttemptsExceeded(u8),
     #[error("Inbound stream error: {0}")]
@@ -76,6 +85,7 @@ pub struct Behaviour {
     direct_connections: HashMap<PeerId, HashSet<ConnectionId>>,
 
     address_candidates: Candidates,
+    remote_address_filter: fn(&Multiaddr) -> bool,
 
     direct_to_relayed_connections: HashMap<ConnectionId, ConnectionId>,
 
@@ -90,9 +100,16 @@ impl Behaviour {
             queued_events: Default::default(),
             direct_connections: Default::default(),
             address_candidates: Candidates::new(local_peer_id),
+            remote_address_filter: |_| true,
             direct_to_relayed_connections: Default::default(),
             outgoing_direct_connection_attempts: Default::default(),
         }
+    }
+
+    /// Apply a local destination policy before either side starts a direct dial.
+    pub fn with_remote_address_filter(mut self, filter: fn(&Multiaddr) -> bool) -> Self {
+        self.remote_address_filter = filter;
+        self
     }
 
     fn observed_addresses(&self) -> Vec<Multiaddr> {
@@ -253,7 +270,7 @@ impl NetworkBehaviour for Behaviour {
         &mut self,
         event_source: PeerId,
         connection_id: ConnectionId,
-        handler_event: THandlerOutEvent<Self>,
+        mut handler_event: THandlerOutEvent<Self>,
     ) {
         let relayed_connection_id = match handler_event.as_ref() {
             Either::Left(_) => connection_id,
@@ -266,6 +283,22 @@ impl NetworkBehaviour for Behaviour {
                 Some(relayed_connection_id) => *relayed_connection_id,
             },
         };
+
+        if let Either::Left(
+            handler::relayed::Event::InboundConnectNegotiated { remote_addrs }
+            | handler::relayed::Event::OutboundConnectNegotiated { remote_addrs },
+        ) = &mut handler_event
+        {
+            remote_addrs.retain(self.remote_address_filter);
+            if remote_addrs.is_empty() {
+                self.outgoing_direct_connection_attempts.remove(&(relayed_connection_id, event_source));
+                self.queued_events.push_back(ToSwarm::GenerateEvent(Event {
+                    remote_peer_id: event_source,
+                    result: Err(Error { inner: InnerError::NoDestination }),
+                }));
+                return;
+            }
+        }
 
         match handler_event {
             Either::Left(handler::relayed::Event::InboundConnectNegotiated { remote_addrs }) => {
@@ -387,15 +420,15 @@ fn is_relayed(addr: &Multiaddr) -> bool {
     addr.iter().any(|p| p == Protocol::P2pCircuit)
 }
 
-#[cfg(test)]
-mod security_egress {
+#[cfg(any(test, feature = "test-injection"))]
+pub mod security_egress {
     use super::*;
     use libp2p_swarm::DialError;
 
-    #[test]
-    fn sec91_failed_attempts_and_relay_teardown_release_state() {
-        let peer = PeerId::random();
-        let mut behaviour = Behaviour::new(PeerId::random());
+    #[cfg_attr(test, test)]
+    pub fn sec91_failed_attempts_and_relay_teardown_release_state() {
+        let peer = PeerId::from_bytes(&[0, 1, 42]).unwrap();
+        let mut behaviour = Behaviour::new(PeerId::from_bytes(&[0, 1, 43]).unwrap());
         let relay = ConnectionId::new_unchecked(1);
         let endpoint = ConnectedPoint::Listener {
             local_addr: "/memory/1/p2p-circuit".parse().unwrap(),

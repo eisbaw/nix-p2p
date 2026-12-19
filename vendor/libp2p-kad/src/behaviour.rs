@@ -1232,6 +1232,11 @@ where
         }
     }
 
+    /// Classify only the exact live connection which supplied an advertisement.
+    pub fn is_local_connection(&self, peer: PeerId, connection: ConnectionId) -> bool {
+        self.connections.get(&connection) == Some(&(peer, true))
+    }
+
     // Mirror the limits of find_closest_local_peers and provider_peers independently.
     // Parallelism only limits simultaneous dials. A sequence of immediate failures
     // otherwise walks every identity in the packet, even after K failures.

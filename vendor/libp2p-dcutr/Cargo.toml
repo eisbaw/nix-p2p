@@ -135,3 +135,6 @@ priority = -1
 
 [lints.rust]
 unreachable_pub = "warn"
+
+[features]
+test-injection = []

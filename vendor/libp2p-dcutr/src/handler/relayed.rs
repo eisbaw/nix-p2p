@@ -303,3 +303,15 @@ impl ConnectionHandler for Handler {
         }
     }
 }
+
+#[cfg(feature = "test-injection")]
+pub fn sec93_inbound_budget() {
+    let mut handler = Handler::new(ConnectedPoint::Dialer {
+        address: "/memory/1/p2p-circuit".parse().unwrap(),
+        role_override: libp2p_core::Endpoint::Dialer,
+        port_use: libp2p_core::transport::PortUse::New,
+    }, vec![]);
+    assert!(handler.listen_protocol().upgrade().is_left());
+    handler.attempts = MAX_NUMBER_OF_UPGRADE_ATTEMPTS;
+    assert!(handler.listen_protocol().upgrade().is_right());
+}

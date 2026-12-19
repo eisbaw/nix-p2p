@@ -41,3 +41,10 @@ pub mod inbound {
 pub mod outbound {
     pub use crate::protocol::outbound::ProtocolViolation;
 }
+
+#[cfg(feature = "test-injection")]
+#[doc(hidden)]
+pub use behaviour::security_egress::*;
+#[cfg(feature = "test-injection")]
+#[doc(hidden)]
+pub use handler::relayed::sec93_inbound_budget;

@@ -30,6 +30,7 @@ exclude = ["vendor/libp2p-dcutr", "vendor/mainline", "vendor/libp2p-mdns", "vend
 # provenance in vendor/libp2p-stream/README.md) with a narrow exact-open method and matching
 # sender cleanup so a signature-authorized route cannot be substituted or reused after closure.
 [patch.crates-io]
+libp2p-dcutr = { path = "vendor/libp2p-dcutr" }
 libp2p-kad = { path = "vendor/libp2p-kad" }
 libp2p-mdns = { path = "vendor/libp2p-mdns" }
 libp2p-stream = { path = "vendor/libp2p-stream" }
