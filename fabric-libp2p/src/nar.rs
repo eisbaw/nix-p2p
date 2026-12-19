@@ -6141,6 +6141,7 @@ mod tests {
     struct RequestThenBudgetedWrite {
         request: [u8; 33],
         read_pos: usize,
+        tail: Option<tokio::sync::oneshot::Receiver<u8>>,
         write_budget: usize,
         written: Arc<std::sync::Mutex<Vec<u8>>>,
         write_blocked: Arc<AtomicBool>,
@@ -6154,6 +6155,7 @@ mod tests {
             Self {
                 request,
                 read_pos: 0,
+                tail: None,
                 write_budget,
                 written: Arc::new(std::sync::Mutex::new(Vec::new())),
                 write_blocked: Arc::new(AtomicBool::new(false)),
@@ -6164,7 +6166,7 @@ mod tests {
     impl AsyncRead for RequestThenBudgetedWrite {
         fn poll_read(
             mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            cx: &mut Context<'_>,
             buf: &mut [u8],
         ) -> Poll<io::Result<usize>> {
             if self.read_pos < self.request.len() && !buf.is_empty() {
@@ -6173,6 +6175,11 @@ mod tests {
                 buf[..count].copy_from_slice(&self.request[start..start + count]);
                 self.read_pos += count;
                 Poll::Ready(Ok(count))
+            } else if let Some(rx) = &mut self.tail {
+                let byte = std::task::ready!(std::future::Future::poll(Pin::new(rx), cx)).unwrap();
+                self.tail = None;
+                buf[0] = byte;
+                Poll::Ready(Ok(1))
             } else {
                 Poll::Pending
             }
@@ -7102,6 +7109,26 @@ mod tests {
             &[pass2_pid, pass2_grandchild],
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn security_sec85_trailing_byte_reaps_backpressured_producer() {
+        let fixture = backpressured_process_fixture(Duration::from_secs(30), "0");
+        let proof_bytes = bao_tree::BaoTree::new(fixture.raw_size as u64, nar_v4::BAO_BLOCK_SIZE)
+            .outboard_size() as usize;
+        let mut mock =
+            RequestThenBudgetedWrite::new(&fixture.content, 10 + proof_bytes + (64 * 1024));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        mock.tail = Some(rx);
+        let blocked = Arc::clone(&mock.write_blocked);
+        let serve = tokio::spawn(serve_stream(mock, Arc::clone(&fixture.gate), test_peer()));
+        let (pid, child) = observe_backpressured_pass2(&fixture, &blocked).await;
+        tx.send(1).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("producer still running after malformed request")
+            .unwrap();
+        wait_for_process_cleanup(&fixture.supervisor, &fixture.gate, &[pid, child]).await;
     }
 
     #[tokio::test]
