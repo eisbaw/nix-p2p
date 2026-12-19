@@ -409,8 +409,7 @@ e2e-vm target="vm-test":
 # separate product gap. A PACKAGE; needs /dev/kvm.
 # HEAVY (boots 6 QEMU VMs: gwa, gwb, nodea, nodeb, relay, zboot).
 # Run the NAT-traversal NixOS VM test (relay circuit-v2 over real NAT).
-e2e-nat-vm: _headroom
-    nix build -L --no-link .#nat-vm-test
+e2e-nat-vm: _headroom (e2e-vm "nat-vm-test")
 
 # TASK-282 AC#3 / TASK-298 -- the value-thesis measurement, a BROAD opt-in tier, NEVER the
 # fast loop. It measures the REAL peer-vs-CDN TRANSPORT: the peer's ACTUAL /nar/4 zstd wire

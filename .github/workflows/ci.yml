@@ -11,8 +11,8 @@
 # Not proven on GitHub: e2e needs rootless podman, packet capture and netns work
 # whose caps on github-hosted runners are unverified; if it is unreliable there,
 # move it to a self-hosted runner rather than making it continue-on-error.
-# The broader VM truth layers run only on a manual workflow_dispatch on a
-# KVM-capable self-hosted runner: an explicit exclusion from the push/PR gate.
+# The broader VM tests use the same hosted KVM environment as upstream-routing.
+# They remain manual because each job boots several NixOS guests.
 
 name: CI
 
@@ -227,9 +227,9 @@ jobs:
       - run: nix develop -c just e2e-vm upstream-routing-vm-test
 
   vm:
-    name: ${{ matrix.recipe }} (KVM - self-hosted, on-demand only)
+    name: ${{ matrix.recipe }} (KVM, on-demand only)
     if: github.event_name == 'workflow_dispatch'
-    runs-on: [self-hosted, kvm]
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
