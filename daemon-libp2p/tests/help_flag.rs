@@ -50,3 +50,17 @@ fn help_and_short_h_exit_zero_and_print_usage_to_stdout() {
         "-h and --help must print identical help output"
     );
 }
+
+#[test]
+fn version_reports_the_workspace_release_without_starting_the_daemon() {
+    let output = Command::new(env!("CARGO_BIN_EXE_daemon-libp2p"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        concat!("daemon-libp2p ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+}
