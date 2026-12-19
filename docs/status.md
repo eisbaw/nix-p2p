@@ -38,7 +38,7 @@ real `nix build`, multi-provider fail-over, and a clean upstream fallback on a m
 - **Proactive whole-store publication** — there is no inventory broadcast beyond a `lan-share` pool's holdings list. Opt-in custom sharing resolves a named local path on demand, including outputs built after daemon startup; static provisions and announce-after-fetch remain available.
 - **Authenticated private pools** — LAN custom signing adds an explicit metadata authority, not pool membership or a confidentiality boundary against other LAN peers.
 - **A compressed-NAR cache** (compress once, serve many) — the lever that would push peer transport bytes below on-the-fly zstd-3, toward the CDN's ratio; measured-but-deferred.
-- **A settled public-WAN speed thesis** — on a local LAN (`lan-share`), speed is measured and gated on real NixOS VM closures (`mpv`, 182 paths: 48–59% of direct with a full peer, 99–102% with no/frozen peer). The transport-**bytes** half is measured (peers supplement at near-parity; see [Does this help?](overview.md#does-this-help)); **public-WAN** speed still needs nix's *parallel* CDN throughput and stays caveated.
+- **Public-WAN performance** remains open. The [LAN measurements](../README.md#lan-performance) compare a same-pin peer with a shaped upstream. See the [transport byte measurements](overview.md#does-this-help) for the separate comparison of bandwidth use.
 
 The full inventory follows.
 

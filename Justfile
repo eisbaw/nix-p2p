@@ -463,18 +463,29 @@ vm-tournament variant="" flake="." evidence="evidence/task-340": _headroom
     set -euo pipefail
     attr=vm-tournament{{ if variant == "" { "" } else { "-" + variant } }}
     load_before=$(cat /proc/loadavg)
+    if [[ "$attr" == vm-tournament-lan-sample ]]; then
+        # Always measure a fresh sample, pinned to a committed daemon.
+        export NIX_P2P_VM_RUN="lan-$(date -u +%s%N)-$$"
+        export NIX_P2P_LAN_SAMPLE=1
+    else
+        export NIX_P2P_LAN_SAMPLE=0
+    fi
     if [[ -n "${NIX_P2P_VM_RUN:-}" ]]; then
         # A distinct loadNote forces fresh timing samples without removing any
         # shared store paths. The comparison job runs the default mpv workload.
-        [[ "$attr" == vm-tournament ]]
-        export TOURNAMENT_FLAKE="{{ flake }}"
+        [[ "$attr" == vm-tournament || "$attr" == vm-tournament-lan-sample ]]
+        export TOURNAMENT_FLAKE={{quote(flake)}}
+        if [[ "$TOURNAMENT_FLAKE" == . ]]; then
+            export TOURNAMENT_FLAKE="git+file://$PWD?rev=$(git rev-parse HEAD)"
+        fi
         out=$(nix build -L --no-link --print-out-paths --impure --expr '
             let
               f = builtins.getFlake (builtins.getEnv "TOURNAMENT_FLAKE");
               system = "x86_64-linux";
             # Use one measurement harness for both revisions, including fixes
             # to the probe that the older revision does not yet contain.
-            in import ./nixos/vm-tournament-test.nix {
+              sample = builtins.getEnv "NIX_P2P_LAN_SAMPLE" == "1";
+            in import ./nixos/vm-tournament-test.nix ({
               pkgs = import f.inputs.nixpkgs {
                 inherit system;
                 overlays = [ (import f.inputs.rust-overlay) ];
@@ -482,7 +493,10 @@ vm-tournament variant="" flake="." evidence="evidence/task-340": _headroom
               daemonLibp2p = f.packages.${system}.daemon-libp2p;
               loadNote = builtins.getEnv "NIX_P2P_VM_RUN";
               probeLinks = true;
-            }')
+            } // (if sample then {
+              arms = [ "direct" "none" "full" ];
+              runs = 1;
+            } else {}))')
     else
         out=$(nix build -L --no-link --print-out-paths "{{ flake }}#${attr}")
     fi

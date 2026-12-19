@@ -66,7 +66,7 @@ Details: `docs/task-282-value-thesis.md`; numbers in `evidence/task-282/verdict.
 | `publicsuffix-list` | 337,752 | 96,382 | 93,902 | **~1.03×** |
 | `miscfiles` | 5,599,296 | 1,662,811 | 1,625,672 | **~1.02×** |
 
-**Speed — not settled, and deliberately not claimed.** Whether a peer is *faster* hinges on
+**Public-WAN speed remains open.** See the [LAN measurements](../README.md#lan-performance) for the shaped VM comparison. Whether a peer is *faster* hinges on
 the CDN's real throughput, which we have **not** measured the way nix actually fetches. An
 earlier baseline put `cache.nixos.org` at ~16 Mbps on a 1 Gbps line — but that is a
 **single-stream** sample, and nix downloads from substituters with **parallel connections +

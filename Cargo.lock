@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "daemon-libp2p"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "fabric-libp2p"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "bao-tree",
@@ -2437,7 +2437,7 @@ dependencies = [
 
 [[package]]
 name = "mainline-rendezvous"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "futures-lite",
@@ -2824,7 +2824,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "peer-fabric"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2984,7 +2984,7 @@ dependencies = [
 
 [[package]]
 name = "proc-supervisor"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "rustix",
  "tokio",
@@ -3865,7 +3865,7 @@ dependencies = [
 
 [[package]]
 name = "testproxy"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "native-tls",
  "rcgen 0.14.8",

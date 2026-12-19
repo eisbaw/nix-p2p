@@ -14,7 +14,35 @@ One mechanism, three uses: trustless CDN offload, a LAN cache with no server, an
 
 ![How one store path is substituted: Nix asks the localhost daemon; the narinfo comes from cache.nixos.org with its signed fields kept; the NAR comes from a peer found on the libp2p-kad DHT, verified per leaf with BLAKE3/Bao, or from cache.nixos.org on a miss; Nix checks the signature and NarHash itself](docs/assets/fetch.svg)
 
-> **Research prototype.** No public internet peer network yet; NAT and relay are proven only on container and VM NAT. On a **local LAN** (`lan-share`), speed is measured and gated on real NixOS VM closures (`mpv`, 182 paths): a full LAN peer finishes in **48–59% of direct** (1.7–2× faster), a half-held peer in **73–76%**, and cold/warm no-peer or frozen-peer arms stay at parity (**99–102%**). On transport bytes, peers supplement the CDN at near-parity (~1.02×); public-WAN speed remains open. Details: [docs/overview.md](docs/overview.md#does-this-help).
+> **Research preview.** LAN sharing is opt-in. NAT and relay tests use containers and VMs. Performance on a public internet swarm remains unmeasured.
+
+## LAN performance
+
+A full LAN peer gave a **1.70–1.86× warm speedup** in two NixOS VM runs of the same 182-path `mpv` closure at `ad298ad9`. Each factor is direct upstream time divided by time with nix-p2p in the same run. Higher is better.
+
+| Paths on the LAN peer | Cold consumer | Warm consumer |
+| --- | ---: | ---: |
+| Direct upstream baseline | 1.00× | 1.00× |
+| Empty (0 of 182) | 0.95–0.97× | 0.99–1.01× |
+| Full (182 of 182) | 1.40–1.43× | 1.70–1.86× |
+
+**Cold** clears the consumer's Nix and daemon metadata caches. **Warm** retains them. Both runs fetch the NAR bodies again. A full peer can still trigger upstream fallback. The two full-peer runs made 31 and 2 upstream NAR requests cold, and 2 and 0 warm.
+
+The test shapes upstream to [46 ms RTT and 9.26 MB/s](nixos/vm-tournament/cdn-link.json) and uses a 1 ms LAN RTT. Host load affects results. These factors describe this workload and link, with direct traffic going through the same shaped upstream.
+
+<details>
+<summary>Reproduce the comparison on x86_64 Linux with KVM</summary>
+
+From a clean checkout, run the following twice for two fresh samples. The command pins the daemon to the measured revision and uses the checkout's [VM harness](nixos/vm-tournament-test.nix). Omit the flake argument to measure the current commit.
+
+```sh
+rev=$(git rev-parse ad298ad9^{commit})
+nix develop -c just vm-tournament lan-sample "git+file://$PWD?rev=$rev"
+```
+
+Each invocation forces a new VM run. Under `evidence/task-340/`, open the new sample's `results.json` and compare `arms.direct` with `arms.none` and `arms.full` using `cold_median_ms` and `warm_median_ms`. Check `upstream_gets.nar` in each run for fallbacks. See [the transport measurements](docs/overview.md#does-this-help) for the separate question of bytes transferred.
+
+</details>
 
 ## Quick start
 
@@ -28,6 +56,7 @@ just e2e-scenario s7-libp2p     # containers discover a peer over the DHT and se
 Run the daemon as your substituter, with cache.nixos.org as the fallback:
 
 ```sh
+nix run .#daemon-libp2p -- --version
 nix run .#daemon-libp2p -- --listen 127.0.0.1:8082 --upstream https://cache.nixos.org
 ```
 
@@ -44,6 +73,8 @@ fallback = true
 The default profile, in front of cache.nixos.org. Real output, trimmed at "…":
 
 ```console
+$ nix run .#daemon-libp2p -- --version
+daemon-libp2p 0.1.0
 $ nix run .#daemon-libp2p -- --listen 127.0.0.1:18090 --upstream https://cache.nixos.org
 daemon-libp2p: UPSTREAM-ONLY started - pure HTTP fallback, NO libp2p swarm (no DHT participation: …)
 daemon-libp2p: listening on 127.0.0.1:18090 -> upstream https://cache.nixos.org
@@ -82,9 +113,10 @@ services.nix-p2p = {
 ```
 
 - `upstream-only`: no serving, no announcing, no DHT, no discovery traffic.
-- `lan-share`: serve LAN peers and find theirs; mDNS on (`libp2p.mdns = false` declines). Peers exchange holdings over the LAN so absent paths delegate straight to Nix's upstream substituter in RAM, and plain key-less peers offload compressed public NARs with zero origin NAR bytes.
+- `lan-share`: serve LAN peers and find theirs; mDNS on (`libp2p.mdns = false` declines). Peers exchange holdings over the LAN so absent paths delegate straight to Nix's upstream substituter in RAM, and key-less peers can offload public NARs. Upstream fallback remains available.
 - A profile that contradicts an explicit flag fails closed at startup.
-- Serving costs no disk: a NAR is regenerated from `/nix/store` on demand.
+- Store-backed serving regenerates NARs on demand. A configured state directory can retain Bao proofs on disk.
+- With custom builds enabled, the configured upstream sees requested store hashes. Only an upstream 404 permits a LAN answer signed by a configured key. Keep signing keys on trusted builders and leave Nix signature checks enabled.
 
 More: [docs/usage.md](docs/usage.md), [custom builds](docs/lan-custom-builds.md), [LAN holdings](docs/lan-holdings.md).
 
