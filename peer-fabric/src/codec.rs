@@ -1662,3 +1662,58 @@ mod kani_proofs {
         }
     }
 }
+
+#[cfg(kani)]
+mod capability_proofs {
+    use super::*;
+    fn policy() -> ServeCodecPolicy {
+        ServeCodecPolicy {
+            lz4_enabled: kani::any(),
+            zstd_enabled: kani::any(),
+            level: kani::any(),
+            min_compress_bytes: kani::any(),
+        }
+    }
+
+    #[kani::proof]
+    fn proof_unknown_bits_never_change_codec_or_reason() {
+        let mask: u8 = kani::any();
+        let size = kani::any();
+        let config = policy();
+        // Pin the original on-wire bits independently of the implementation.
+        assert_eq!(
+            negotiate_serve_codec(mask, &config, size).ok(),
+            negotiate_serve_codec(mask & 0b111, &config, size).ok()
+        );
+    }
+
+    #[kani::proof]
+    fn proof_legacy_masks_are_independent_of_fast_codec() {
+        let size = kani::any();
+        let mask: u8 = if kani::any() { 1 } else { 3 };
+        let config = policy();
+        let (codec, _) = negotiate_serve_codec(mask, &config, size).unwrap();
+        let expected = if mask == 3 && config.zstd_enabled && size >= config.min_compress_bytes {
+            1
+        } else {
+            0
+        };
+        assert_eq!(codec.wire(), expected);
+    }
+
+    #[kani::proof]
+    fn proof_wire_code_and_accept_bit_are_bijective() {
+        let byte: u8 = kani::any();
+        let codec = WireCodec::from_wire(byte);
+        assert_eq!(codec.is_some(), byte <= 2);
+        if let Some(codec) = codec {
+            let bit = match codec {
+                WireCodec::Raw => ACCEPT_RAW,
+                WireCodec::Zstd => ACCEPT_ZSTD,
+                WireCodec::Lz4 => ACCEPT_LZ4,
+            };
+            assert_eq!(bit, 1u8 << byte);
+            assert_eq!(codec.wire(), byte);
+        }
+    }
+}

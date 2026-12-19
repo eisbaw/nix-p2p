@@ -8377,3 +8377,84 @@ mod tests {
 #[cfg(test)]
 #[path = "nar_framing_fuzz.rs"]
 mod framing_fuzz;
+
+#[cfg(kani)]
+mod receiver_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_unknown_decline_never_reports_busy() {
+        let byte: u8 = kani::any();
+        let reason = DeclineReason::from_wire(byte);
+        assert_eq!(reason.wire(), if byte <= 3 { byte } else { 2 });
+    }
+
+    /// Check the real parser with every known, offered codec. Consider both
+    /// signed and unsigned responses, including sizes above the unsigned cap.
+    #[kani::proof]
+    #[kani::unwind(1)]
+    fn proof_offered_header_respects_signed_or_default_cap() {
+        let code: u8 = kani::any();
+        kani::assume(code <= 2);
+        let mask: u8 = kani::any();
+        kani::assume(mask & (1u8 << code) != 0);
+        let size: u64 = kani::any();
+        let signed: bool = kani::any();
+        let over: bool = kani::any();
+        let expected = signed.then_some(SignedNarSize::from_verified_narinfo(size));
+        let limit = if signed { size } else { MAX_NAR_RESPONSE_BYTES };
+        let raw_size = if over {
+            limit.saturating_add(1)
+        } else if signed {
+            size
+        } else {
+            size.min(limit)
+        };
+        let mut header = [0; 9];
+        header[0] = code;
+        header[1..].copy_from_slice(&raw_size.to_le_bytes());
+        let content = Blake3Digest::from_bytes([0; 32]);
+        let result = parse_nar_status_header(header, expected, &content, mask);
+        match result {
+            Ok(valid) => {
+                assert!(raw_size <= limit);
+                assert_eq!(valid.codec.wire(), code);
+                assert_eq!(valid.raw_size, raw_size);
+            }
+            Err(TransferError::TooLarge {
+                limit: cap,
+                streamed,
+            }) => {
+                assert!(raw_size > limit);
+                assert_eq!(cap, limit);
+                assert_eq!(streamed, raw_size);
+            }
+            Err(_) => panic!("unexpected rejection of offered codec"),
+        }
+    }
+
+    /// Two arbitrarily split reads of a four-byte symbolic payload. Capturing
+    /// a bounded prefix must neither swallow the overrun nor duplicate bytes.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_inline_capture_preserves_stream_and_caps_prefix() {
+        use std::io::Read;
+        let payload: [u8; 4] = kani::any();
+        let split: usize = kani::any();
+        let limit: usize = kani::any();
+        kani::assume(split <= 4);
+        kani::assume(limit <= 5);
+        let mut reader = BoundedCaptureReader::new(&payload[..], limit);
+        let mut output = [0; 4];
+        assert_eq!(reader.read(&mut output[..split]).unwrap(), split);
+        assert_eq!(reader.captured.len(), limit.min(split));
+        assert_eq!(reader.read(&mut output[split..]).unwrap(), 4 - split);
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        assert_eq!(output, payload);
+        let prefix = reader.into_captured();
+        assert_eq!(prefix.len(), limit.min(4));
+        for i in 0..prefix.len() {
+            assert_eq!(prefix[i], payload[i]);
+        }
+    }
+}

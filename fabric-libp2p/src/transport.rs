@@ -895,3 +895,27 @@ mod tests {
         .expect("supervised child exits cleanly");
     }
 }
+
+#[cfg(kani)]
+mod offer_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn proof_lan_offers_keep_raw_and_only_one_compressor() {
+        let nanos: u32 = kani::any();
+        kani::assume(nanos < 1_000_000_000);
+        let seconds: u64 = kani::any();
+        let known: bool = kani::any();
+        let rtt = known.then_some(Duration::new(seconds, nanos));
+        let mask = nar_accept(rtt);
+        assert_eq!(
+            mask,
+            if known && seconds == 0 && nanos <= 5_000_000 {
+                0b101
+            } else {
+                0b011
+            }
+        );
+        assert_ne!(mask & peer_fabric::ACCEPT_RAW, 0);
+    }
+}
