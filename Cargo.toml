@@ -43,7 +43,7 @@ libp2p-stream = { path = "vendor/libp2p-stream" }
 mainline = { path = "vendor/mainline" }
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 
 [workspace.lints.rust]

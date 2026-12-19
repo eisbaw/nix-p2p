@@ -587,6 +587,7 @@ fn format_flag_line(entry: &FlagHelp) -> String {
 fn render_help() -> String {
     let mut out = String::new();
     out.push_str("Usage: daemon-libp2p [OPTIONS]\n");
+    out.push_str("       daemon-libp2p --version\n");
     out.push_str("       daemon-libp2p --status <addr> | --metrics <addr>\n\n");
     out.push_str("Options:\n");
     for entry in DAEMON_FLAGS {
@@ -2699,6 +2700,13 @@ async fn bind_http(
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--version")])
+    {
+        println!("daemon-libp2p {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     // Internal process-isolation boundary for raw-file supply, handled before configuration:
     // the parent owns this process group, caps stdout, and kills/reaps it on cancel/shutdown.
     if let Some(code) = run_raw_nar_helper() {
