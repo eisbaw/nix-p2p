@@ -1925,6 +1925,24 @@ where
 
     #[cfg(feature = "test-injection")]
     #[doc(hidden)]
+    pub fn repeated_referral_for_test(
+        &mut self,
+        target: PeerId,
+        first: Multiaddr,
+        second: Multiaddr,
+    ) -> Vec<Multiaddr> {
+        let id = self.get_closest_peers(target);
+        for address in [first, second] {
+            let peer = KadPeer::from_wire_addresses(target, vec![address.to_vec()]).unwrap();
+            let peers = self.bounded_referrals(ConnectionId::new_unchecked(2), vec![peer], 1);
+            self.discovered(&id, &PeerId::random(), peers.iter());
+        }
+        self.queries.get_mut(&id).unwrap().peers.addresses
+            .get(&target).cloned().unwrap_or_default().to_vec()
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
     pub fn concurrent_referrals_for_test(&mut self, peer: PeerId, batches: Vec<Vec<Multiaddr>>) {
         self.referrals_from_for_test(peer, batches, "/ip4/192.0.2.1/tcp/9000".parse().unwrap());
     }

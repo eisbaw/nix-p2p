@@ -5030,6 +5030,22 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
+    #[test]
+    fn security_sec86_rejected_referral_cannot_erase_a_prior_route() {
+        let mut kad = build_kad_behaviour(
+            PeerId::random(),
+            StreamProtocol::new("/test/kad"),
+            DEFAULT_KAD_QUERY_TIMEOUT,
+            true,
+            LocalLimits::default(),
+        );
+        let target = PeerId::random();
+        let public: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
+        let blocked = "/ip4/127.0.0.1/tcp/80".parse().unwrap();
+        let retained = kad.repeated_referral_for_test(target, public.clone(), blocked);
+        assert_eq!(retained, vec![public.with_p2p(target).unwrap()]);
+    }
+
     #[tokio::test]
     async fn security_sec86_public_referrals_cannot_dial_internal_hosts() {
         use libp2p::{core::Endpoint, swarm::NetworkBehaviour};
