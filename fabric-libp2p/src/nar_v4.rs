@@ -1872,4 +1872,68 @@ mod kani_proofs {
             assert_eq!(acc.validate_checked(), Ok(()));
         }
     }
+
+    /// Independent widened arithmetic oracle for the accounting constructor.
+    /// This checks the accounting domain only. Payload validity is verified separately.
+    #[kani::proof]
+    fn proof_wire_accounting_acceptance_is_exact() {
+        let size: u64 = kani::any();
+        let wire: u64 = kani::any();
+        let codec = any_codec();
+        let last = u128::from(size.saturating_sub(1)) >> 16;
+        let pairs = last * 64;
+        let framed = u128::from(wire);
+        let geometry_ok = match codec {
+            WireCodec::Raw => framed == pairs + u128::from(size),
+            WireCodec::Zstd | WireCodec::Lz4 => framed >= pairs + 4 * (last + 1),
+        };
+        let report = NarV4WireAccounting::from_framed_bao_bytes_checked(size, codec, wire);
+        assert_eq!(
+            report.is_ok(),
+            geometry_ok && framed + 47 <= u128::from(u64::MAX)
+        );
+        if let Ok(report) = report {
+            assert_eq!(u128::from(report.proof_bytes), pairs);
+            assert_eq!(u128::from(report.exchange_protocol_bytes), framed + 47);
+        }
+    }
+
+    #[kani::proof]
+    fn proof_accounting_rejects_any_single_corrupt_total() {
+        let size = kani::any();
+        let wire = kani::any();
+        let Ok(mut report) =
+            NarV4WireAccounting::from_framed_bao_bytes_checked(size, any_codec(), wire)
+        else {
+            return;
+        };
+        let delta: u64 = kani::any();
+        kani::assume(delta != 0);
+        let field: u8 = kani::any();
+        match field {
+            0 => report.request_protocol_bytes ^= delta,
+            1 => report.response_header_bytes ^= delta,
+            2 => report.proof_bytes ^= delta,
+            3 => report.leaf_length_prefix_bytes ^= delta,
+            4 => report.encoded_leaf_bytes ^= delta,
+            5 => report.complete_marker_bytes ^= delta,
+            6 => report.response_body_bytes ^= delta,
+            7 => report.response_protocol_bytes ^= delta,
+            _ => report.exchange_protocol_bytes ^= delta,
+        }
+        assert!(report.validate_checked().is_err());
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn proof_leaf_decoder_window_is_smallest_legal_fit() {
+    let size: usize = kani::any();
+    kani::assume(size <= 65536);
+    let log = leaf_window_log_max(size);
+    assert!((10..=16).contains(&log));
+    assert!(size <= 1usize << log);
+    if log > 10 {
+        assert!(size > 1usize << (log - 1));
+    }
 }
