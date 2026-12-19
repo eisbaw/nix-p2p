@@ -60,6 +60,16 @@ impl Admission {
     }
 }
 
+/// AutoNAT v1 substitutes the first IP with the observed source. The TCP
+/// transport uses the terminal IP. A second IP would bypass that binding.
+pub(crate) fn unambiguous_destination(addr: &Multiaddr) -> bool {
+    use libp2p::multiaddr::Protocol;
+    !addr
+        .iter()
+        .skip(1)
+        .any(|p| matches!(p, Protocol::Ip4(_) | Protocol::Ip6(_)))
+}
+
 impl NetworkBehaviour for Admission {
     type ConnectionHandler = dummy::ConnectionHandler;
     type ToSwarm = std::convert::Infallible;
@@ -77,9 +87,12 @@ impl NetworkBehaviour for Admission {
         &mut self,
         id: ConnectionId,
         _: Option<PeerId>,
-        _: &[Multiaddr],
+        addresses: &[Multiaddr],
         _: Endpoint,
     ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
+        if !addresses.iter().all(unambiguous_destination) {
+            return Err(ConnectionDenied::new("ambiguous multiaddr destination"));
+        }
         reserve(&mut self.outgoing, id)?;
         Ok(Vec::new())
     }
@@ -213,5 +226,36 @@ mod tests {
                 .insert(ConnectionId::new_unchecked(i), (PeerId::random(), false));
         }
         assert!(guard.check(peer, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod egress_tests {
+    use super::*;
+    use libp2p::multiaddr::Protocol;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn security_egress_sec92_rejects_embedded_ips(
+            source in any::<std::net::IpAddr>(),
+            destination in any::<std::net::IpAddr>(),
+            port in 1u16..=u16::MAX,
+            quic in any::<bool>(),
+        ) {
+            let mut addr = Multiaddr::from(source);
+            let mut direct = Multiaddr::from(destination);
+            addr.push(Protocol::from(destination));
+            for candidate in [&mut addr, &mut direct] {
+                if quic {
+                    candidate.push(Protocol::Udp(port));
+                    candidate.push(Protocol::QuicV1);
+                } else {
+                    candidate.push(Protocol::Tcp(port));
+                }
+            }
+            prop_assert!(unambiguous_destination(&direct));
+            prop_assert!(!unambiguous_destination(&addr));
+        }
     }
 }

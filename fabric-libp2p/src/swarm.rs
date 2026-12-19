@@ -4,6 +4,9 @@
 //! is the standard rust-libp2p driver shape; it keeps the async capability traits free
 //! of the swarm's single-threaded ownership.
 
+mod dial_policy;
+use dial_policy::DialPolicy;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -310,21 +313,9 @@ fn retain_bounded_provider(
 /// discovery substitutes (LAN-multicast / central-tracker / pubsub-flooding behaviours).
 #[derive(libp2p::swarm::NetworkBehaviour)]
 pub struct Behaviour {
-    /// The outbound-dial VETO that confines a no-allowlist `lan-share` node's egress to LAN peer
-    /// addresses (TASK-280 mitigation #1), wrapped in a [`Toggle`] so it is DEFAULT OFF: disabled =
-    /// `Toggle::from(None)`, the guard is ABSENT and dialing is unrestricted (public-share /
-    /// consume-only). Enabled ([`NodeConfig::with_lan_confinement`]), the derived `NetworkBehaviour`
-    /// runs its `handle_established_outbound_connection` on EVERY behaviour-initiated dial — including
-    /// kad's autonomous by-`PeerId` dials of query-learned addresses, which never pass through
-    /// `add_address` — and denies any concrete address without LAN provenance. See [`LanDialGuard`]
-    /// for why the per-address (established) hook, not (only) the pending hook, is the real chokepoint.
-    ///
-    /// ORDER IS LOAD-BEARING (TASK-280 #5): this field is declared FIRST, so the `#[derive]`-generated
-    /// `handle_established_outbound_connection` calls the guard BEFORE any sibling (kad/identify/nar
-    /// stream) can build a handler for the connection — the derive chains fields in declaration order
-    /// with `?`, so a first-field deny short-circuits the rest. It cannot suppress the pre-deny Noise
-    /// session (the swarm upgrades the transport before ANY behaviour hook runs), but it guarantees no
-    /// sibling behaviour ever acts on a non-LAN connection.
+    /// First so explicit non-LAN dials fail before any sibling allocates state.
+    /// DialPolicy filters the additional addresses resolved by siblings. The
+    /// established hook rechecks the endpoint before any protocol handler runs.
     pub lan_dial_guard: Toggle<LanDialGuard>,
     pub admission: crate::admission::Admission,
     pub kad: kad::Behaviour<ReservedStore>,
@@ -2207,7 +2198,7 @@ impl MdnsAdmission {
 /// oneshot the command carried. The NAR byte transfer is NOT here (TASK-157): it runs on
 /// the accept loop + per-stream tasks through the [`libp2p_stream::Control`], off this loop.
 struct Worker {
-    swarm: Swarm<Behaviour>,
+    swarm: Swarm<DialPolicy>,
     commands: mpsc::Receiver<Command>,
     /// The LOSSLESS query-cancel channel (TASK-154 B3): abandoned-query [`kad::QueryId`]s from
     /// dropped [`CancelOnDrop`] guards. Drained every loop iteration and routed to
@@ -2234,7 +2225,7 @@ struct Worker {
     /// Its presence is the SINGLE source of truth for LAN confinement in the worker — it both (a)
     /// gates the `identify`/`mDNS` `add_address` callsites to LAN-only addresses (k-bucket hygiene)
     /// and (b) records each connection's LAN provenance for the accept loop's serve gate. `None` for
-    /// every other profile (unrestricted dialing + serving).
+    /// every other profile (no LAN confinement).
     lan_serve_conns: Option<LanServeConns>,
     /// LAN peer liveness, fed by ping events here and read by the fabric (TASK-337).
     liveness: Arc<crate::liveness::PeerLiveness>,
@@ -3955,7 +3946,7 @@ pub const DEFAULT_KAD_SERVER: bool = true;
 pub const DEFAULT_MDNS_ENABLED: bool = false;
 
 /// Whether a node confines its egress + serving to LAN peers by default (TASK-280). `false`: the
-/// [`LanDialGuard`] is ABSENT and dialing/serving are unrestricted. The composition root sets it
+/// [`LanDialGuard`] is absent and LAN confinement is off. The composition root sets it
 /// `true` ([`NodeConfig::with_lan_confinement`]) ONLY for a no-allowlist `lan-share` node, whose
 /// public-isolation guarantee it holds end-to-end.
 pub const DEFAULT_LAN_CONFINEMENT: bool = false;
@@ -4267,7 +4258,7 @@ const _: () = assert!(
 pub struct NodeConfig {
     local_limits: LocalLimits,
     #[cfg(test)]
-    admission_probe: Option<fn(&mut Behaviour)>,
+    admission_probe: Option<fn(&mut DialPolicy)>,
     /// The 32-byte ed25519 secret that IS this node's identity and record-signing key.
     pub identity_seed: [u8; 32],
     /// The kad/identify protocol suffix scope (in-process tests isolate networks by
@@ -4351,7 +4342,7 @@ pub struct NodeConfig {
     /// addresses), (2) gates the `identify`/`mDNS` `add_address` callsites to LAN-only addresses,
     /// and (3) refuses to serve NAR bytes over any connection lacking LAN provenance (closing the
     /// bidirectional-serve leg). Defaults to [`DEFAULT_LAN_CONFINEMENT`] (`false`): every other
-    /// profile dials and serves unrestricted. Set by the composition root ONLY for a
+    /// profile skips LAN confinement. Set by the composition root ONLY for a
     /// [`PublicationPlan::Lan`](../../daemon_libp2p/enum.PublicationPlan.html)-equivalent
     /// `lan-share` node; `public-share` (allowlist-gated) and `consume-only` never set it.
     pub lan_confinement: bool,
@@ -4434,7 +4425,7 @@ impl NodeConfig {
     }
 
     /// Confine this node's egress + serving to LAN peers (TASK-280, builder style). Default is
-    /// `false` ([`DEFAULT_LAN_CONFINEMENT`]): dialing and serving are unrestricted. Pass `true`
+    /// `false` ([`DEFAULT_LAN_CONFINEMENT`]): LAN confinement is off. Pass `true`
     /// ONLY for a no-allowlist `lan-share` node — it installs the [`LanDialGuard`] outbound-dial
     /// veto, gates the `identify`/`mDNS` `add_address` callsites to LAN-only addresses, and refuses
     /// to serve NAR bytes over any non-LAN-provenance connection. See [`NodeConfig::lan_confinement`].
@@ -4785,7 +4776,7 @@ impl Node {
             .with_behaviour(
                 |key,
                  relay_client|
-                 -> Result<Behaviour, Box<dyn std::error::Error + Send + Sync>> {
+                 -> Result<DialPolicy, Box<dyn std::error::Error + Send + Sync>> {
                     let peer_id = key.public().to_peer_id();
                     // The node's Kademlia behaviour is built by the SINGLE shared constructor
                     // `build_kad_behaviour` (see its doc): the PRIVATE, scope-namespaced
@@ -4841,14 +4832,14 @@ impl Node {
                     .into();
                     // LAN confinement (TASK-280): install the outbound-dial VETO ONLY on the
                     // no-allowlist `lan-share` path. Off = `Toggle::from(None)`: the guard is absent
-                    // and dialing is unrestricted. On, the derived `NetworkBehaviour` runs its
+                    // and LAN confinement is off. On, the derived `NetworkBehaviour` runs its
                     // per-address veto on every behaviour-initiated dial (see [`LanDialGuard`]).
                     let lan_dial_guard: Toggle<LanDialGuard> = lan_confinement
                         .then(|| LanDialGuard {
                             liveness: guard_liveness.clone(),
                         })
                         .into();
-                    Ok(Behaviour {
+                    Ok(DialPolicy(Behaviour {
                         admission: crate::admission::Admission::default(),
                         kad,
                         identify,
@@ -4866,7 +4857,7 @@ impl Node {
                                     .with_timeout(crate::liveness::PING_TIMEOUT),
                             )
                         })),
-                    })
+                    }))
                 },
             )
             .map_err(|e| NodeError::Build(e.to_string()))?
@@ -5086,13 +5077,21 @@ mod tests {
     #[tokio::test]
     async fn security_egress_task281_confined_resolution_filters_sibling_addresses() {
         use libp2p::{core::Endpoint, swarm::NetworkBehaviour};
-        check_admission(|behaviour| {
+        let config = NodeConfig::new([221; 32])
+            .with_lan_confinement(true)
+            .with_mdns(true);
+        check_configured_admission(config, |behaviour| {
             let peer = PeerId::random();
             let local: Multiaddr = "/ip4/192.168.1.1/tcp/443".parse().unwrap();
             let global: Multiaddr = "/ip4/8.8.8.8/tcp/443".parse().unwrap();
             for addr in [local.clone(), global] {
                 behaviour.kad.add_address(&peer, addr);
             }
+            behaviour.mdns.as_mut().unwrap().inject_discovery(
+                peer,
+                "/ip4/1.1.1.1/tcp/443".parse().unwrap(),
+                Instant::now() + Duration::from_secs(30),
+            );
             let resolved = behaviour
                 .handle_pending_outbound_connection(
                     ConnectionId::new_unchecked(1),
@@ -5364,7 +5363,7 @@ mod tests {
         );
     }
 
-    fn probe_inbound<const ESTABLISH: bool, const SAME_PEER: bool>(behaviour: &mut Behaviour) {
+    fn probe_inbound<const ESTABLISH: bool, const SAME_PEER: bool>(behaviour: &mut DialPolicy) {
         use libp2p::swarm::{FromSwarm, NetworkBehaviour, behaviour::ConnectionEstablished};
         let local: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
         let repeated = PeerId::random();
@@ -5412,11 +5411,11 @@ mod tests {
         );
     }
 
-    fn check_admission(probe: fn(&mut Behaviour)) {
+    fn check_admission(probe: fn(&mut DialPolicy)) {
         check_configured_admission(NodeConfig::new([221; 32]).with_lan_confinement(true), probe);
     }
 
-    fn check_configured_admission(mut config: NodeConfig, probe: fn(&mut Behaviour)) {
+    fn check_configured_admission(mut config: NodeConfig, probe: fn(&mut DialPolicy)) {
         config.admission_probe = Some(probe);
         assert!(
             matches!(Node::start(config), Err(NodeError::Build(reason)) if reason == "admission probe finished")

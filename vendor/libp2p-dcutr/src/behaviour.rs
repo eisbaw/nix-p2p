@@ -130,25 +130,27 @@ impl Behaviour {
 
         let Some(relayed_connection_id) = self
             .direct_to_relayed_connections
-            .get(&failed_direct_connection)
+            .remove(&failed_direct_connection)
         else {
             return;
         };
 
         let Some(attempt) = self
             .outgoing_direct_connection_attempts
-            .get(&(*relayed_connection_id, peer_id))
+            .get(&(relayed_connection_id, peer_id))
         else {
             return;
         };
 
         if *attempt < MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
             self.queued_events.push_back(ToSwarm::NotifyHandler {
-                handler: NotifyHandler::One(*relayed_connection_id),
+                handler: NotifyHandler::One(relayed_connection_id),
                 peer_id,
                 event: Either::Left(handler::relayed::Command::Connect),
             })
         } else {
+            self.outgoing_direct_connection_attempts
+                .remove(&(relayed_connection_id, peer_id));
             self.queued_events.extend([ToSwarm::GenerateEvent(Event {
                 remote_peer_id: peer_id,
                 result: Err(Error {
@@ -167,7 +169,12 @@ impl Behaviour {
             ..
         }: ConnectionClosed,
     ) {
-        if !connected_point.is_relayed() {
+        if connected_point.is_relayed() {
+            self.outgoing_direct_connection_attempts
+                .remove(&(connection_id, peer_id));
+            self.direct_to_relayed_connections
+                .retain(|_, relay| *relay != connection_id);
+        } else {
             let connections = self
                 .direct_connections
                 .get_mut(&peer_id)
@@ -247,7 +254,8 @@ impl NetworkBehaviour for Behaviour {
             .insert(connection_id);
 
         // Whether this is a connection requested by this behaviour.
-        if let Some(&relayed_connection_id) = self.direct_to_relayed_connections.get(&connection_id)
+        if let Some(relayed_connection_id) =
+            self.direct_to_relayed_connections.remove(&connection_id)
         {
             if role_override == Endpoint::Listener {
                 assert!(
@@ -291,10 +299,13 @@ impl NetworkBehaviour for Behaviour {
         {
             remote_addrs.retain(self.remote_address_filter);
             if remote_addrs.is_empty() {
-                self.outgoing_direct_connection_attempts.remove(&(relayed_connection_id, event_source));
+                self.outgoing_direct_connection_attempts
+                    .remove(&(relayed_connection_id, event_source));
                 self.queued_events.push_back(ToSwarm::GenerateEvent(Event {
                     remote_peer_id: event_source,
-                    result: Err(Error { inner: InnerError::NoDestination }),
+                    result: Err(Error {
+                        inner: InnerError::NoDestination,
+                    }),
                 }));
                 return;
             }
@@ -324,6 +335,8 @@ impl NetworkBehaviour for Behaviour {
                 }));
             }
             Either::Left(handler::relayed::Event::OutboundConnectFailed { error }) => {
+                self.outgoing_direct_connection_attempts
+                    .remove(&(relayed_connection_id, event_source));
                 self.queued_events.push_back(ToSwarm::GenerateEvent(Event {
                     remote_peer_id: event_source,
                     result: Err(Error {
@@ -435,11 +448,13 @@ pub mod security_egress {
             send_back_addr: "/memory/2".parse().unwrap(),
         };
         for attempt in 1..=MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
-            behaviour.on_connection_handler_event(peer, relay, Either::Left(
-                handler::relayed::Event::OutboundConnectNegotiated {
+            behaviour.on_connection_handler_event(
+                peer,
+                relay,
+                Either::Left(handler::relayed::Event::OutboundConnectNegotiated {
                     remote_addrs: vec!["/ip4/8.8.8.8/tcp/443".parse().unwrap()],
-                }
-            ));
+                }),
+            );
             let Some(ToSwarm::Dial { opts }) = behaviour.queued_events.pop_front() else {
                 panic!("expected direct dial");
             };
@@ -452,9 +467,27 @@ pub mod security_egress {
             if attempt < MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
                 assert!(matches!(next, ToSwarm::NotifyHandler { .. }));
             } else {
-                assert!(matches!(next, ToSwarm::GenerateEvent(Event { result: Err(_), .. })));
+                assert!(matches!(
+                    next,
+                    ToSwarm::GenerateEvent(Event { result: Err(_), .. })
+                ));
             }
         }
+        assert!(behaviour.direct_to_relayed_connections.is_empty());
+        assert!(behaviour.outgoing_direct_connection_attempts.is_empty());
+
+        // The relay can close while the next session has a dial in flight.
+        let relay = ConnectionId::new_unchecked(2);
+        behaviour.on_connection_handler_event(
+            peer,
+            relay,
+            Either::Left(handler::relayed::Event::OutboundConnectNegotiated {
+                remote_addrs: vec!["/ip4/8.8.8.8/tcp/443".parse().unwrap()],
+            }),
+        );
+        let Some(ToSwarm::Dial { opts }) = behaviour.queued_events.pop_front() else {
+            panic!("expected direct dial");
+        };
         behaviour.on_swarm_event(FromSwarm::ConnectionClosed(ConnectionClosed {
             peer_id: peer,
             connection_id: relay,
@@ -462,7 +495,18 @@ pub mod security_egress {
             cause: None,
             remaining_established: 0,
         }));
-        assert_eq!((behaviour.direct_to_relayed_connections.len(),
-                    behaviour.outgoing_direct_connection_attempts.len()), (0, 0));
+        behaviour.on_swarm_event(FromSwarm::DialFailure(DialFailure {
+            peer_id: Some(peer),
+            connection_id: opts.connection_id(),
+            error: &DialError::NoAddresses,
+        }));
+        assert!(behaviour.queued_events.is_empty());
+        assert_eq!(
+            (
+                behaviour.direct_to_relayed_connections.len(),
+                behaviour.outgoing_direct_connection_attempts.len()
+            ),
+            (0, 0)
+        );
     }
 }

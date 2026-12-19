@@ -108,6 +108,10 @@ impl Handler {
     ) {
         match output {
             future::Either::Left(stream) => {
+                // Multiple streams may have negotiated before listen_protocol changed.
+                if self.attempts >= MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
+                    return;
+                }
                 if self
                     .inbound_stream
                     .try_push(inbound::handshake(
@@ -188,6 +192,9 @@ impl ConnectionHandler for Handler {
     type InboundOpenInfo = ();
 
     fn listen_protocol(&self) -> SubstreamProtocol<Self::InboundProtocol> {
+        if self.attempts >= MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
+            return SubstreamProtocol::new(Either::Right(DeniedUpgrade), ());
+        }
         match self.endpoint {
             ConnectedPoint::Dialer { .. } => {
                 SubstreamProtocol::new(Either::Left(ReadyUpgrade::new(PROTOCOL_NAME)), ())
@@ -206,6 +213,9 @@ impl ConnectionHandler for Handler {
     fn on_behaviour_event(&mut self, event: Self::FromBehaviour) {
         match event {
             Command::Connect => {
+                if self.attempts >= MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
+                    return;
+                }
                 self.queued_events
                     .push_back(ConnectionHandlerEvent::OutboundSubstreamRequest {
                         protocol: SubstreamProtocol::new(ReadyUpgrade::new(PROTOCOL_NAME), ()),
@@ -306,11 +316,14 @@ impl ConnectionHandler for Handler {
 
 #[cfg(feature = "test-injection")]
 pub fn sec93_inbound_budget() {
-    let mut handler = Handler::new(ConnectedPoint::Dialer {
-        address: "/memory/1/p2p-circuit".parse().unwrap(),
-        role_override: libp2p_core::Endpoint::Dialer,
-        port_use: libp2p_core::transport::PortUse::New,
-    }, vec![]);
+    let mut handler = Handler::new(
+        ConnectedPoint::Dialer {
+            address: "/memory/1/p2p-circuit".parse().unwrap(),
+            role_override: libp2p_core::Endpoint::Dialer,
+            port_use: libp2p_core::transport::PortUse::New,
+        },
+        vec![],
+    );
     assert!(handler.listen_protocol().upgrade().is_left());
     handler.attempts = MAX_NUMBER_OF_UPGRADE_ATTEMPTS;
     assert!(handler.listen_protocol().upgrade().is_right());
