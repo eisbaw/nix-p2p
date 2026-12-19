@@ -434,7 +434,7 @@ fn is_relayed(addr: &Multiaddr) -> bool {
 }
 
 #[cfg(any(test, feature = "test-injection"))]
-pub mod security_egress {
+pub(crate) mod security_egress {
     use super::*;
     use libp2p_swarm::DialError;
 
