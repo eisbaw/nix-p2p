@@ -5017,21 +5017,67 @@ mod tests {
             .unwrap()
         };
         let addresses = candidates(&mut kad);
-        // Only exercise the local canary. Never contact an external address.
         let local = internal.clone().with_p2p(target).unwrap();
-        if addresses.contains(&local) {
-            let _probe = std::net::TcpStream::connect(canary.local_addr().unwrap()).unwrap();
-        }
-        assert_eq!(
-            canary.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
         assert_eq!(addresses, vec![public.with_p2p(target).unwrap()]);
         kad.add_address(&target, internal);
         assert!(
             candidates(&mut kad).contains(&local),
             "explicit bootstrap was lost"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated loopback and public test address from just referral-canaries"]
+    async fn security_sec86_real_swarm_referral_canary() {
+        assert_eq!(std::env::var("ISOLATED_CANARIES").as_deref(), Ok("1"));
+        for (source, destination, allowed) in [
+            ("127.0.0.1", "127.0.0.1", true),
+            ("8.8.8.8", "1.1.1.1", true),
+            ("8.8.8.8", "127.0.0.1", false),
+        ] {
+            let canary = tokio::net::TcpListener::bind((destination, 0))
+                .await
+                .unwrap();
+            let port = canary.local_addr().unwrap().port();
+            let mut swarm = libp2p::SwarmBuilder::with_new_identity()
+                .with_tokio()
+                .with_tcp(
+                    tcp::Config::default(),
+                    noise::Config::new,
+                    yamux::Config::default,
+                )
+                .unwrap()
+                .with_behaviour(|key| {
+                    build_kad_behaviour(
+                        key.public().to_peer_id(),
+                        StreamProtocol::new("/test/kad"),
+                        DEFAULT_KAD_QUERY_TIMEOUT,
+                        true,
+                        LocalLimits::default(),
+                    )
+                })
+                .unwrap()
+                .build();
+            let target = PeerId::random();
+            swarm.behaviour_mut().referrals_from_for_test(
+                target,
+                vec![vec![
+                    format!("/ip4/{destination}/tcp/{port}").parse().unwrap(),
+                ]],
+                format!("/ip4/{source}/tcp/9000").parse().unwrap(),
+            );
+            let connected = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    tokio::select! {
+                        result = canary.accept() => { result.unwrap(); break; }
+                        _ = swarm.select_next_some() => {}
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            assert_eq!(connected, allowed, "{source} referred {destination}");
+        }
     }
 
     #[tokio::test]

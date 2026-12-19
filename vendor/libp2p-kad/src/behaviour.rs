@@ -1897,9 +1897,30 @@ where
     #[cfg(feature = "test-injection")]
     #[doc(hidden)]
     pub fn concurrent_referrals_for_test(&mut self, peer: PeerId, batches: Vec<Vec<Multiaddr>>) {
+        self.referrals_from_for_test(peer, batches, "/ip4/192.0.2.1/tcp/9000".parse().unwrap());
+    }
+
+    #[cfg(feature = "test-injection")]
+    #[doc(hidden)]
+    pub fn referrals_from_for_test(
+        &mut self,
+        peer: PeerId,
+        batches: Vec<Vec<Multiaddr>>,
+        remote: Multiaddr,
+    ) {
         use crate::proto::{Message, MessageType, Peer};
         let seed = PeerId::random();
-        self.add_address(&seed, "/ip4/192.0.2.1/tcp/9000".parse().unwrap());
+        self.add_address(&seed, remote.clone());
+        let connection_id = ConnectionId::new_unchecked(1);
+        let local = "/ip4/127.0.0.1/tcp/9100".parse().unwrap();
+        let _handler = self.handle_established_inbound_connection(connection_id, seed, &local, &remote).unwrap();
+        self.on_connection_established(ConnectionEstablished {
+            peer_id: seed,
+            connection_id,
+            endpoint: &ConnectedPoint::Listener { local_addr: local, send_back_addr: remote },
+            failed_addresses: &[],
+            other_established: 0,
+        });
         let ids: Vec<_> = (0..batches.len())
             .map(|n| self.get_closest_peers(n.to_be_bytes().to_vec()))
             .collect();
