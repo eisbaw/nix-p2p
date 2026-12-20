@@ -761,6 +761,10 @@ lan-overhead *ARGS: _headroom _python
 live-overhead *ARGS: _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/live_overhead.py {{ARGS}}
 
+# TASK-545 runs against the Git index. Stage local changes before testing.
+security-mutations profile="full": _toolchain _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/security_mutations.py {{profile}}
+
 # Check the lifecycle oracle against a disposable authorization regression.
 fuzz-lifecycle-control:
     nix develop .#fuzz -c bash scripts/fuzz_lifecycle_control.sh
@@ -793,3 +797,18 @@ security-capability: _toolchain
     trap 'rm -f -- "$log"' EXIT
     timeout 10m cargo test --locked --release --manifest-path security/capability/Cargo.toml --test cache -- --nocapture --test-threads=1 | tee "$log"
     grep -Fq '3 passed; 0 failed; 0 ignored' "$log"
+
+# TASK-548. Change only the final VM check derivation for each scheduled run.
+security-fairness:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export FAIRNESS_RUN="${CI_PIPELINE_ID:-local}"
+    nix build -L --no-link --impure .#security-fairness-vm
+
+# Isolated nightly driver and synthetic inputs only.
+security-flows:
+    nix develop .#flows -c bash security/flows/run.sh
+
+# Block on the actual disclosure behavior without running graph extraction.
+security-disclosure-oracle:
+    nix develop .#flows -c bash security/flows/run.sh oracle

@@ -46,13 +46,8 @@ seeds_for() {
 
 rc=0
 for target in "${targets[@]}"; do
-    # Build first (cached after the first target) so compile time is never charged
-    # to the fuzzing time box.
-    if ! cargo fuzz build --fuzz-dir fuzz "${target}"; then
-        echo "FUZZ BUILD FAIL: ${target}" >&2
-        rc=1
-        continue
-    fi
+    # cargo fuzz run builds before launching libFuzzer. Its -max_total_time
+    # starts in the fuzzer. A separate build queues again on CI's shared cache.
     gen="fuzz/corpus-gen/${target}"
     seeds="$(seeds_for "${target}")"
     mkdir -p "${gen}" "${seeds}"
@@ -62,7 +57,7 @@ for target in "${targets[@]}"; do
         -timeout="${per_input_timeout}" \
         -rss_limit_mb="${rss_limit}" \
         -print_final_stats=1; then
-        echo "FUZZ FAIL: ${target} - reproducer in fuzz/artifacts/${target}/ (see fuzz/README.md)" >&2
+        echo "FUZZ FAIL: ${target} - check build output or fuzz/artifacts/${target}/ (see fuzz/README.md)" >&2
         rc=1
     fi
 done

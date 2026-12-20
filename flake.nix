@@ -358,6 +358,10 @@
           fixtures = fixtureWorkload;
         };
 
+        security-fairness-vm = import ./nixos/security-fairness.nix {
+          inherit pkgs craneLib commonArgs workspaceArtifacts;
+        };
+
         upstream-routing-vm-test = import ./nixos/upstream-routing-vm-test.nix {
           inherit pkgs daemonLibp2p;
         };
@@ -659,6 +663,7 @@
             pythonEnv
             pkgs.ruff
             pkgs.cargo-deny
+            pkgs.cargo-mutants
             pkgs.hyperfine
             pkgs.iproute2
             pkgs.util-linux
@@ -741,6 +746,16 @@
               export CARGO_TARGET_DIR="''${NIX_P2P_FUZZ_TARGET_DIR:-$HOME/.cache/nix-p2p-fuzz-target}"
             '';
           };
+        flows = pkgs.mkShell {
+          packages = [
+            (pkgs.rust-bin.nightly."2026-04-20".default.override { extensions = [ "rustc-dev" "rust-src" ]; })
+            pkgs.python3 pkgs.git pkgs.pkg-config pkgs.openssl
+          ];
+          PARALEGAL_ARCHIVE = pkgs.fetchurl {
+            url = "https://codeload.github.com/brownsys/paralegal/tar.gz/4f8e7587eef0a22e20fc669bc5a182d10c7e38fc";
+            hash = "sha256-QuJEPpmFjJvp95XDIAT/EEt27Mz4WOGFIrQqzrEY9Mw=";
+          };
+        };
         alloy = pkgs.mkShell { packages = [ pkgs.alloy6 pkgs.python3 ]; };
 
         # Kani formal-verification shell: exposes the pinned Kani 0.68.0 model

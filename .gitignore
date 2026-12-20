@@ -58,4 +58,6 @@ __pycache__/
 /artifacts/threat-model/
 /kani-summary.json
 /artifacts/release-audit.json
+/artifacts/security-mutations.json
 /artifacts/alloy/
+/artifacts/disclosure.txt
