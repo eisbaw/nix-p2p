@@ -473,8 +473,12 @@ fuzz-proptest:
 # Coverage-guided cargo-fuzz targets (libFuzzer + ASan on the isolated nightly of
 # `nix develop .#fuzz`, which `just fuzz` enters), registry: fuzz/Cargo.toml [[bin]].
 # Each target fuzzes for FUZZ_SECONDS after its build.
+# The shell runner shares one ASan target directory. cargo-fuzz builds and
+# reacquires Cargo's lock to run. Queue both matrices outside the job timeout
+# so another checkout cannot invalidate the build between those two phases.
 fuzz-libfuzzer:
   extends: .fuzz
+  resource_group: cargo-fuzz
   variables:
     FUZZ_SECONDS: "120"
   parallel:
@@ -495,6 +499,7 @@ fuzz-libfuzzer:
 # Keep the lifecycle matrix separate so schedules need no duplicate target list.
 fuzz-stateful:
   extends: .fuzz
+  resource_group: cargo-fuzz
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "lifecycle"'
       variables:
