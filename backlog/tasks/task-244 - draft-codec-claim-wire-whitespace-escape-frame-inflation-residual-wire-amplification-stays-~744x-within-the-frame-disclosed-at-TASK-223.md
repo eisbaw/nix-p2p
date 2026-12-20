@@ -3,10 +3,10 @@ id: TASK-244
 title: >-
   draft-codec claim-wire whitespace/escape frame-inflation residual (wire
   amplification stays ~744x within the frame; disclosed at TASK-223)
-status: In Progress
+status: Done
 assignee: []
 created_date: 2026-08-17 14:19
-updated_date: '2026-12-20T20:08:00Z'
+updated_date: '2026-12-20T23:26:00Z'
 labels:
   - daemon-core
   - claim-wire
@@ -26,4 +26,6 @@ Disclosed at TASK-223. The per-offer byte cap (MAX_OFFER_WIRE_BYTES=2 KiB) bound
 
 <!-- SECTION:NOTES:BEGIN -->
 Chose the draft whitespace gate. On the pre-fix tree with the new tests, GitLab job 39648 rejected the baseline for accepting full-frame whitespace padding, while the literal content and required escape control passed. This is a decoder acceptance bound. A hostile sender can still send up to 64 KiB before rejection.
+
+Verified both regression cases green in jobs 39684 and 41161. The integration in !67 passed all 128 automatic jobs on pipeline 1714 and merged as 83059b99. All five decoders reject outside whitespace and redundant escapes. External clients must send compact frames. The accepted format is not a full canonicalization of JSON numbers.
 <!-- SECTION:NOTES:END -->
