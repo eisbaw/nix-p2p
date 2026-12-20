@@ -4961,6 +4961,14 @@ impl Node {
     }
 }
 
+#[cfg(feature = "fuzzing")]
+#[path = "lifecycle_fuzz.rs"]
+pub(crate) mod lifecycle_fuzz;
+
+#[cfg(test)]
+#[path = "fairness_vm.rs"]
+mod fairness_vm;
+
 #[cfg(test)]
 mod tests {
     use super::*;

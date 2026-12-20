@@ -25,7 +25,7 @@ workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "advisories" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG'
-    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE =~ /^(proofs|resources|mutations)$/'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE =~ /^(proofs|resources|lifecycle|loom|fairness|flows|mutations)$/'
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
@@ -320,6 +320,58 @@ threat-model:
     expire_in: 7 days
     paths: [artifacts/threat-model/]
 
+security-capability:
+  stage: test
+  needs: []
+  timeout: 20m
+  variables:
+    CARGO_BUILD_JOBS: "2"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_TAG == null'
+      changes:
+        - .gitlab-ci.yml
+        - Justfile
+        - security/capability/**/*
+        - daemon-core/src/narinfo_cache.rs
+        - daemon-core/src/narinfo_cache/**/*
+  script:
+    - nix develop -c just security-capability
+
+security-alloy:
+  stage: test
+  needs: []
+  rules: *regular
+  timeout: 15m
+  script:
+    - nix develop -c just security-alloy
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [artifacts/alloy/]
+
+security-loom:
+  stage: test
+  needs: []
+  timeout: 15m
+  variables:
+    CARGO_BUILD_JOBS: "2"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "loom"'
+      variables:
+        DEPTH: deep
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - security/concurrency/**/*
+        - fabric-libp2p/src/nar.rs
+        - daemon-core/src/prefetch.rs
+        - proc-supervisor/src/task_supervisor.rs
+        - Justfile
+        - .gitlab-ci.yml
+      variables:
+        DEPTH: mr
+  script:
+    - nix develop -c just security-loom "$DEPTH"
+
 kani-full:
   stage: test
   needs: []
@@ -439,6 +491,31 @@ fuzz-libfuzzer:
           - fuzz_lan_provenance
   script:
     - nix develop -c just fuzz "$FUZZ_TARGET"
+
+# Keep the lifecycle matrix separate so schedules need no duplicate target list.
+fuzz-stateful:
+  extends: .fuzz
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "lifecycle"'
+      variables:
+        FUZZ_SECONDS: "900"
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_TAG == null'
+      variables:
+        FUZZ_SECONDS: "120"
+  parallel:
+    matrix:
+      - FUZZ_TARGET: [peer_lifecycle, relay_sessions]
+  script:
+    - nix develop -c just fuzz "$FUZZ_TARGET"
+
+fuzz-lifecycle-control:
+  extends: .fuzz
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "lifecycle"'
+  variables:
+    CARGO_BUILD_JOBS: "3"
+  script:
+    - nix develop -c just fuzz-lifecycle-control
 
 # Rust `prop_*` properties at a free seed and 1024 cases (cargo-test runs the same
 # properties at a fixed seed); list: `just prop-crates`.
@@ -612,6 +689,28 @@ vm-tournament:
     paths:
       - evidence/tournament/
 
+security-fairness:
+  stage: vm
+  needs: []
+  timeout: 90m
+  resource_group: security-fairness
+  tags: [linux/nix, kvm]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "fairness"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - nixos/security-fairness.nix
+        - fabric-libp2p/src/fairness_vm.rs
+        - fabric-libp2p/src/nar.rs
+        - fabric-libp2p/src/swarm.rs
+        - fabric-libp2p/src/metadata.rs
+        - fabric-libp2p/src/holdings.rs
+        - flake.nix
+        - Justfile
+        - .gitlab-ci.yml
+  script:
+    - nix develop -c just security-fairness
+
 upstream-routing:
   rules: *regular
   stage: vm
@@ -651,3 +750,26 @@ e2e-nat-vm:
       allow_failure: true
   script:
     - nix develop -c just e2e-nat-vm
+
+security-flows:
+  stage: test
+  needs: []
+  allow_failure: true
+  timeout: 30m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "flows"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - security/flows/**/*
+        - daemon-core/src/operator.rs
+        - peer-fabric/src/content.rs
+        - flake.nix
+        - flake.lock
+        - Justfile
+        - .gitlab-ci.yml
+  script:
+    - nix develop -c just security-flows
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths: [artifacts/disclosure.txt]
