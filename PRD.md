@@ -1041,15 +1041,13 @@ TASK-120 prerequisite. For every supported arm/profile:
   structural invariant independent of the frame — with a ~2016 B single-locator
   payload budget (2 KiB minus the ~32 B JSON wrapper), generous over every plausible
   locator (iroh ticket ~400 B, multiaddr ~150 B, typical URL ≤ ~512 B; a maximum-length
-  ~2048 B URL would **not** fit and is not claimed to). This is **not** a
-  wire-amplification closure: raw-JSON whitespace/escape padding normalizes away under
-  the compact cap and is threat-equivalent (unknown bodies are never re-emitted), so
-  the raw **wire** stays frame-bounded at ~**744×** — within the frame-bounded /
-  cost-a-retry guarantee and tracked as **TASK-244**. The cap's value is what makes the
-  future binary codec (where whitespace vanishes) actually per-offer-bounded; loosening
-  it for a future large-locator transport is a coordinated network-wide rollout (an
-  over-cap offer hard-rejects the whole response and the resolver skips that peer — no
-  per-exchange self-heal). The single-key hold-query cell is supported for training on
+  ~2048 B URL would **not** fit and is not claimed to). TASK-244 requires compact draft JSON in all five
+  decoders. Third-party encoders must omit inter-token whitespace, trailing
+  newlines, escaped slashes and unnecessary Unicode escapes. Preserve UTF-8
+  text and required JSON string escapes. Existing encoder output is unchanged.
+  A hostile peer can still send a 64 KiB frame before rejection. This check
+  limits accepted padding, without guaranteeing a bandwidth ratio or a
+  unique serialization of every number or object. The single-key hold-query cell is supported for training on
   the same terms as the batch path.
 - **Privacy:** `upstream_only` emits zero P2P publication/query/serve records;
   `consume_only` emits zero publication and serve records and reports each
@@ -1086,9 +1084,8 @@ training, not values this document may guess:
   identity-shaped **string** can still ride via the tag, an extra field name, or
   the value. That **TEXT residual is owned by TASK-227** — distinct from **TASK-223
   (landed)**, whose per-offer 2 KiB serialized-byte cap bounds the DECODED offer
-  CONTENT (≤ 4 × 2 KiB), not the raw wire (whitespace/escape padding keeps the wire
-  frame-bounded at ~744×, tracked as **TASK-244**): a byte cap does not eliminate
-  identity naming, since one accepted unasked identity is already the defect
+  CONTENT (≤ 4 × 2 KiB). TASK-244 rejects JSON padding independently.
+  Neither restriction eliminates identity naming, since one accepted unasked identity is already the defect
   regardless of its length. Per
   orchestrator arbitration the TEXT residual is format-cleanliness (a hostile
   responder naming fake identities is not an honest-peer-holdings leak), hence Low
