@@ -741,6 +741,8 @@
               export CARGO_TARGET_DIR="''${NIX_P2P_FUZZ_TARGET_DIR:-$HOME/.cache/nix-p2p-fuzz-target}"
             '';
           };
+        alloy = pkgs.mkShell { packages = [ pkgs.alloy6 pkgs.python3 ]; };
+
         # Kani formal-verification shell: exposes the pinned Kani 0.68.0 model
         # checker (with its own private nightly + CBMC) without putting any
         # nightly on PATH in the default dev shell. Uses its own target dir so

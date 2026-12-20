@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "nix-p2p-confinement-pilot"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+cap-std = "4"
+cap-fs-ext = "4"
+rustix = { version = "1", features = ["fs"] }
+tempfile = "3"

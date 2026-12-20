@@ -112,7 +112,10 @@
 //! least as many installs.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{Read, Write};
+use std::io::Write;
+
+mod bounded;
+use bounded::read_bounded;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1739,32 +1742,6 @@ pub fn is_well_formed_narinfo(body: &[u8]) -> bool {
 /// here rather than approximated with `[0-9a-z]` so the claim is exactly true.
 fn safe_key(store_hash: &str) -> Option<String> {
     is_valid_store_hash_bytes(store_hash.as_bytes()).then(|| store_hash.to_string())
-}
-
-/// Reject oversized files before allocation and cap the read itself in case
-/// the file grows or reports an inaccurate size. One extra byte detects overflow.
-fn read_bounded(path: &Path, bound: usize) -> std::io::Result<Option<Vec<u8>>> {
-    // NONBLOCK avoids waiting for a FIFO writer before we can check the type.
-    let file = std::fs::File::from(open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "expected a regular cache file",
-        ));
-    }
-    let len = metadata.len();
-    if len > bound as u64 {
-        return Ok(None);
-    }
-    let mut raw = Vec::with_capacity(len as usize);
-    file.take((bound as u64).saturating_add(1))
-        .read_to_end(&mut raw)?;
-    Ok((raw.len() <= bound).then_some(raw))
 }
 
 /// Evict the oldest entries (smallest `(fetched_at, store_hash)`) from `book`
