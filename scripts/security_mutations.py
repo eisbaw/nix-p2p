@@ -125,8 +125,6 @@ def exercise(root, key, full, preview):
         *args,
         "-o",
         output,
-        "-j",
-        "1",
         "--build-timeout",
         "900",
         "--timeout",
@@ -137,6 +135,10 @@ def exercise(root, key, full, preview):
         test,
     ]
     run = subprocess.run(cmd, cwd=root)
+    if not (output / "mutants.out" / "caught.txt").exists():
+        raise SystemExit(
+            f"cargo-mutants produced no results for {source}: {run.returncode}"
+        )
     results = check_results(output / "mutants.out", wanted)
     if run.returncode not in (0, 2, 3) or (
         run.returncode and set(results.values()) == {"caught"}
