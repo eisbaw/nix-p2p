@@ -3,10 +3,10 @@ id: TASK-407
 title: >-
   Migrate libp2p-peer-kill-mid-nar (and any public-provider rewrite scenario) to
   the lan-share profile
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-16T20:49:00Z'
-updated_date: '2026-12-20T08:33:00Z'
+updated_date: '2026-12-20T09:36:00Z'
 labels:
   - e2e
   - lan-share
@@ -26,6 +26,8 @@ The 2026-12-16 raw-serve pin (rewrite requires PUSHED holdings; a kad record alo
 Reopened on 023e590c. Pipeline 1616 job 38015 failed 16/18 with upstream.nar=1 in the positive control. The kill fired and integrity passed. This is the original observable symptom. Re-confirm on current HEAD before edits and capture sanitized consumer timing and provider state to distinguish a hedge from an unavailable peer. No evidence yet that the original cause recurred. Preserve zero positive-control egress and the kill-arm delta.
 
 Reproduced on retry 38297 and job 38303 (one failure among six parallel replicas). The consumer discovered the peer but hit the 4.437 s header hedge. Schedule both 110 MiB controls serially after other CI work. Keep production thresholds and the zero-egress and kill assertions unchanged. Other projects may still load the runner.
+
+Reconfirmed on 023e590c and isolated a 4.437 s production header hedge under parallel load in job 38303. Commit 61db2da8 schedules both large store controls after parallel jobs with one shared resource group. Jobs 38425 and 38426 passed in pipeline 1625, then 38672 and 38673 passed on master in 1627. Assertions and runtime behavior are unchanged. Other projects can still load the runner.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
