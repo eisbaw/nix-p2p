@@ -31,6 +31,18 @@ ThreadingHTTPServer(("127.0.0.1", 8081), Origin).serve_forever()
 """
 
 
+def published_paths(log):
+    """Include exact supply paths. Startup also backfills unrelated Nix dependencies."""
+    paths = set()
+    for line in log.splitlines():
+        if "LAN custom metadata published with verified store supply" in line:
+            path = re.search(r"(?:^|\s)path=(/nix/store/\S+)", line)
+            if not path:
+                raise ValueError("publication missing its store path")
+            paths.add(path.group(1))
+    return paths
+
+
 def scenario_lan_custom_private_bootstrap(ctx, expect):
     scenario_lan_custom(ctx, expect, private_bootstrap=True)
 
@@ -537,11 +549,11 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             "custom LAN: producer supply survives restart with warm Nix and daemon metadata",
             restored.stderr,
         )
+        restart_log = logs("producer")
         expect(
-            "LAN custom metadata published with verified store supply"
-            not in logs("producer"),
+            bool(restart_log) and output not in published_paths(restart_log),
             "custom LAN: restart realization uses persisted supply without regenerating metadata",
-            logs("producer"),
+            restart_log,
         )
         # Different store paths can contain byte-identical NARs. Admit both,
         # retain Nix's metadata, then restart A and GC its most recently admitted
@@ -578,11 +590,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             # A build completes before the quiet-store admission pass. Wait
             # for this exact path, since both aliases share a NAR hash.
             deadline = time.monotonic() + 60
-            while not any(
-                alias_out in line
-                and "LAN custom metadata published with verified store supply" in line
-                for line in logs("producer").splitlines()
-            ):
+            while alias_out not in published_paths(logs("producer")):
                 if time.monotonic() >= deadline:
                     raise RuntimeError(
                         f"alias {alias_out} was not published: {logs('producer')}"
@@ -620,11 +628,12 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             == marker + "_ALIAS\n" + bash_root + "\n",
             "custom LAN: surviving alias content is exact",
         )
+        restart_log = logs("producer")
         expect(
-            "LAN custom metadata published with verified store supply"
-            not in logs("producer"),
+            bool(restart_log)
+            and published_paths(restart_log).isdisjoint(path for _, path in aliases),
             "custom LAN: alias recovery uses durable supply with warm Nix metadata",
-            logs("producer"),
+            restart_log,
         )
         expect(
             any(
