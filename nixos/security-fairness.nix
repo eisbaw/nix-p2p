@@ -32,7 +32,7 @@ in pkgs.testers.runNixOSTest {
     lab.wait_for_unit("multi-user.target")
     args = "--ignored --exact swarm::fairness_vm::healthy_nar_during_abuse --nocapture"
     with subtest("A provider without the peer cap must exclude the healthy request"):
-        rc, output = lab.execute("timeout 60 weak " + args + " 2>&1")
+        rc, output = lab.execute("FAIRNESS_CONTROL=weak timeout 60 weak " + args + " 2>&1")
         print(output)
         assert rc == 101 and "healthy NAR excluded" in output and "occupied=32" in output, output
     with subtest("Healthy transfers during saturation, disconnect and redial"):
