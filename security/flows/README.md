@@ -28,31 +28,29 @@ The job is advisory.
 | Same-thread channel | queued_log | yes |
 | Async function and await | async_log | yes |
 
-## CodeQL decision
+## CodeQL pilot
 
-The [CLI terms](https://github.com/github/codeql-cli-binaries/blob/main/LICENSE.md#use-rights-scope-of-license)
-limit automated database creation. The active GitLab repository is private
-and includes changes absent from the GitHub release. No covering paid license
-has been established. Keep CodeQL disabled here. No database was created or
-uploaded and there are no CodeQL accuracy or timing measurements.
+Run `nix develop -c just security-codeql` on a licensed Linux x86-64 runner.
+The repository owner confirmed paid coverage under the
+[CLI terms](https://github.com/github/codeql-cli-binaries/blob/main/LICENSE.md#license-restrictions).
+The project MIT license alone does not establish those rights. The GitLab
+job is advisory and limited to same-project merge requests touching these
+inputs. Use of the CLI requires a suitable license for your environment.
 
-`Disclosure.ql` is an uncompiled candidate based on the
-[Rust data-flow API](https://codeql.github.com/docs/codeql-language-guides/analyzing-data-flow-in-rust/).
-It is scoped to the isolated crate. The default-only renderer is a barrier
-whose behavior the runtime test checks. Treating every renderer as a barrier
-would hide the trait leak. The independently proven input is public.
-The publication call itself is never a barrier.
+The checksum pins the Rust bundle to 2.27.7 and the embedded Rust library
+to 0.2.27. The Nix shell provides a dated nightly with Rust sources because
+the [extractor](https://github.com/github/codeql/blob/ddc0325ff08acb437bfaf503904ab96360fb169a/rust/extractor/src/toolchain.rs)
+selects another compiler for stable builds. Rustup auto-install is disabled.
+Build mode none still uses Cargo for macros and build scripts.
 
-If licensed, pin a compatible Linux x86-64 Rust bundle and query pack before
-testing on the private runner. Run the same generated crate and oracle, check
-that all three sources and seven sink calls resolve. Require a positive
-control path from proven_hash to publish_verified. Exclude that control
-from private findings and compare distinct
-reported sink names against the table. Count misses out of five and false
-alarms out of two. Record extraction and query time separately. Keep database,
-graph, paths, source text and raw diagnostics out of artifacts. Retain only
-case names, booleans and elapsed times. Use the runtime check as the baseline
-until an analyzer demonstrates useful coverage.
+The query only applies to the isolated crate. It explicitly propagates
+taint through discovery key derivation and treats the default-only renderer
+as a barrier. The runtime test checks that assumption. General renderers
+may expose the original value. The scorer requires three source functions
+and seven sink functions to resolve, and requires a path from the proven
+hash to the authorized sink. Only synthetic case labels, counts and timings
+go into the 14-day report. The temporary database and raw query outputs
+are deleted on exit.
 
 ## Adoption decision
 

@@ -61,3 +61,4 @@ __pycache__/
 /artifacts/security-mutations.json
 /artifacts/alloy/
 /artifacts/disclosure.txt
+/artifacts/codeql-disclosure.txt
