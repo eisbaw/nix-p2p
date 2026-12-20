@@ -2340,6 +2340,70 @@ mod tests {
     }
 
     #[test]
+    fn task244_rejects_padding_in_every_envelope() {
+        fn check(bytes: Vec<u8>, accepts: impl Fn(&[u8]) -> bool) {
+            assert!(accepts(&bytes));
+            let mut padded = bytes.clone();
+            padded.resize(MAX_CLAIM_WIRE_BYTES, b' ');
+            assert!(!accepts(&padded), "accepted full-frame whitespace padding");
+            let mut inner = bytes.clone();
+            inner.insert(1, b'\n');
+            assert!(!accepts(&inner));
+            let escaped = String::from_utf8(bytes).unwrap().replacen(
+                "schema_version",
+                r"\u0073chema_version",
+                1,
+            );
+            assert!(!accepts(escaped.as_bytes()), "accepted unnecessary escape");
+        }
+        check(encode_claim(&sample_claim()).unwrap(), |b| {
+            decode_claim(b).is_ok()
+        });
+        check(
+            encode_hold_query(&HoldQuery {
+                schema_version: QUERY_SCHEMA_VERSION,
+                key: key(),
+            })
+            .unwrap(),
+            |b| decode_hold_query(b).is_ok(),
+        );
+        check(
+            encode_hold_response(&HoldResponse {
+                schema_version: QUERY_SCHEMA_VERSION,
+                answer: HoldAnswer::Absent,
+            })
+            .unwrap(),
+            |b| decode_hold_response(b).is_ok(),
+        );
+        check(
+            encode_batch_hold_query(&BatchHoldQuery {
+                schema_version: QUERY_SCHEMA_VERSION,
+                keys: distinct_keys(1),
+            })
+            .unwrap(),
+            |b| decode_batch_hold_query(b).is_ok(),
+        );
+        check(
+            encode_batch_hold_response(&BatchHoldResponse {
+                schema_version: QUERY_SCHEMA_VERSION,
+                answers: vec![BatchHoldAnswer::Absent {}],
+                offers: vec![],
+            })
+            .unwrap(),
+            |b| decode_batch_hold_response(b, 1).is_ok(),
+        );
+    }
+
+    #[test]
+    fn task244_keeps_string_contents_and_required_escapes() {
+        let mut future: serde_json::Value =
+            serde_json::from_slice(&future_variant_claim_bytes()).unwrap();
+        future["transports"][1]["url"] =
+            serde_json::json!("space and ☃ \" \\u0061 \u{0}\t\n\r\u{1f}");
+        assert!(decode_claim(&serde_json::to_vec(&future).unwrap()).is_ok());
+    }
+
+    #[test]
     fn unknown_kind_is_tolerated_inert_and_not_carried() {
         // task-37 AC#1 ("parses and is ignored, not an error") - now WITHOUT the
         // lossless clause. Decode succeeds; the unknown payload is inert (no
