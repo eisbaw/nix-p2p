@@ -57,3 +57,4 @@ __pycache__/
 /artifacts/resource-lifecycle/
 /artifacts/threat-model/
 /kani-summary.json
+/artifacts/release-audit.json
