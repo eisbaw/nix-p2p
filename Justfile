@@ -800,3 +800,7 @@ security-fairness:
     set -euo pipefail
     export FAIRNESS_RUN="${CI_PIPELINE_ID:-local}"
     nix build -L --no-link --impure .#security-fairness-vm
+
+# Isolated nightly driver and synthetic inputs only.
+security-flows:
+    nix develop .#flows -c bash security/flows/run.sh

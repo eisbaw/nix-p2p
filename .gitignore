@@ -59,3 +59,4 @@ __pycache__/
 /kani-summary.json
 /artifacts/release-audit.json
 /artifacts/alloy/
+/artifacts/disclosure.txt
