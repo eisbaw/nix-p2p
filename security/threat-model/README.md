@@ -58,3 +58,34 @@ stay in the temporary directory.
 The model checks declared flows. It cannot prove the runtime follows
 them, check the timing of an authorization decision, or detect side
 channels. Preserve the Rust tests, proofs and isolated network checks.
+
+## Initial review of the 42 baseline matches
+
+These are prompts for review. Keep the IDs stable so a newly affected
+asset requires a fresh decision even when counts stay constant.
+
+- The six browser scripting and request-forgery matches concern machine
+  protocols. There is no browser session or administrative UI in the
+  model. Revisit if an HTML viewer or cookie-based endpoint is added.
+- The thirteen authentication and second-factor matches include public
+  caches and automated clients. Peer identity does not authorize metadata.
+  Check the origin and signer policy above. Discovery records, including
+  DHT addresses (one registry-poisoning match), are untrusted hints.
+  Keep isolated referral canaries and content verification enabled.
+- Three traversal matches and one file-validation match depend on direct
+  store children, validated cache keys and no-follow staging. Review
+  `daemon-core/src/narinfo_cache.rs` and store handling in
+  `daemon-libp2p/src/lib.rs` if these boundaries change. The configured
+  cache root and log destination remain operator-controlled.
+- The origin request-forgery match depends on configured connection and Host
+  targets in `daemon-core/src/upstream.rs`. Use a dedicated cache origin.
+  Other GET paths can reach that origin. Avoid aliases back to the proxy.
+- One cleartext local channel uses loopback. The NixOS module protects
+  listener ownership, tested by `nixos/upstream-routing-vm-test.nix`.
+  Local callers can query the service. Nine asset-encryption matches
+  remain deployment concerns. Do not assume store paths, logs or peer
+  metadata are confidential on disk.
+- Seven build, cloud, host, vault and firewall matches cover infrastructure
+  outside this runtime model. Review runner access, builder key isolation,
+  host permissions and upstream controls with the deployment owner.
+  The model cannot attest to any of them.

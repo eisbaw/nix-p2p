@@ -172,6 +172,10 @@ script name *args: _toolchain _python
 audit:
     cargo deny check
 
+# Check locked dependencies against a fresh, isolated RustSec snapshot.
+release-audit: _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/release_audit.py
+
 # CI-side mirror of the local .git/hooks/commit-msg guard (TASK-230): so a hook
 # bypassed with `git commit --no-verify` is still caught on the remote. The regex
 # is kept byte-identical to the hook. RANGE defaults to the tip commit; CI passes

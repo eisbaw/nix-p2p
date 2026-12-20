@@ -21,8 +21,8 @@ all-features = true
 version = 2
 yanked = "deny"
 unmaintained = "workspace"
-# No blanket ignores. Add a specific `ID = "..."` here ONLY with a filed
-# follow-up task explaining why the advisory does not apply to our usage.
+# Only reviewed, expiring advisory exceptions with a follow-up task are
+# permitted. See docs/development.md for the required reason format.
 # None is needed today: RUSTSEC-2026-0118/-0119 (hickory-proto 0.25) were ignored
 # until TASK-265 moved libp2p to 0.57 (hickory-proto 0.26.4); RUSTSEC-2026-0258
 # was fixed by bumping h2 (TASK-260).

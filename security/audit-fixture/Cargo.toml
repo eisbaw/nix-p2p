@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "audit-negative-control"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "empty.rs"
+
+[dependencies]
+rustsec-example-crate = "=0.0.1"

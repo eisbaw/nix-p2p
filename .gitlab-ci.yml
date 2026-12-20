@@ -23,6 +23,8 @@ workflow:
   auto_cancel:
     on_new_commit: interruptible
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "advisories" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE =~ /^(proofs|resources)$/'
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
@@ -51,7 +53,7 @@ stages:
 # inherit this restriction through .fuzz and .e2e.
 .regular:
   rules: &regular
-    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_TAG == null'
 
 # ---- lint ----
 
@@ -142,6 +144,7 @@ lint-script:
           - check-nixos-substituters
           - check-ci-scenarios --self-test
           - check-ci-scenarios
+          - check-release-audit
           - check-ci-fuzz --self-test
           - check-ci-fuzz
           - check-proptest-cases --self-test
@@ -158,6 +161,29 @@ check-commit-msg:
   script:
     # The recipe falls back to HEAD when the base is absent (first push, new branch).
     - nix develop -c just check-commit-msg "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-$CI_COMMIT_BEFORE_SHA}..HEAD"
+
+release-audit:
+  rules:
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "advisories" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - .gitlab-ci.yml
+        - Justfile
+        - scripts/release_audit.py
+        - scripts/check-release-audit.py
+        - security/audit-fixture/*
+        - deny.toml
+  stage: lint
+  needs: []
+  timeout: 15m
+  script:
+    - nix develop -c just release-audit
+    - test -s artifacts/release-audit.json
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths: [artifacts/release-audit.json]
 
 audit:
   rules: *regular
@@ -237,7 +263,7 @@ resource-lifecycle:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "resources"'
       variables:
         PROFILE: stress
-    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_TAG == null'
       variables:
         PROFILE: mr
   script:
@@ -502,7 +528,7 @@ discovery-latency:
   variables:
     SCENARIO: measure-discovery-latency
   rules:
-    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_TAG == null'
       when: manual
       allow_failure: true
 
@@ -511,7 +537,7 @@ bench-stream:
   needs: []
   timeout: 30m
   rules:
-    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_TAG == null'
       when: manual
       allow_failure: true
   script:
@@ -531,7 +557,7 @@ vm-tournament:
     - linux/nix
     - kvm
   rules:
-    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_TAG == null'
       when: manual
       allow_failure: true
   variables:
@@ -571,7 +597,7 @@ e2e-vm:
     - linux/nix
     - kvm
   rules:
-    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_TAG == null'
       when: manual
       allow_failure: true
   script:
@@ -585,7 +611,7 @@ e2e-nat-vm:
     - linux/nix
     - kvm
   rules:
-    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_TAG == null'
       when: manual
       allow_failure: true
   script:

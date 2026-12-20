@@ -39,8 +39,38 @@ just profile-ram # dhat allocation profile
 `nix flake check` re-runs build, clippy, rustfmt, ruff, the source guards and cargo
 tests in the Nix sandbox. CI runs `nix develop -c just <recipe>` jobs on a self-hosted
 GitLab (`.gitlab-ci.yml`, mirrored in `.github/workflows/ci.yml`): every lint, test and
-e2e-scenario job, the commit-message policy and an upstream-routing VM test block;
-`just audit` is informational.
+e2e-scenario job, the commit-message policy and an upstream-routing VM test block.
+The general `just audit` job is informational.
+
+## GitLab release audit
+
+Before publishing, require a **successful** `release-audit` job for the exact tag
+and commit. Tag creation itself remains possible without a passing job. Never
+skip CI on a release commit or tag push. A missing, canceled or skipped job
+leaves the release unverified. GitLab also runs this job on changes to its
+implementation and on the default branch schedule with
+`SECURITY_SUITE=advisories`.
+
+Run `nix develop -c just release-audit` on the same checkout. The job fetches a
+fresh RustSec database in a temporary directory, rejects a head older than
+14 days or more than one hour ahead, then freezes it for both scans.
+RustSec's empty test crate must trigger RUSTSEC-2019-0024. The workspace
+scan must pass with the locked dependency graph. Neither scan builds crates.
+Investigate data or network failures before retrying. Do not treat them as
+clearance. The receipt in `artifacts/release-audit.json` records timing,
+status, policy and lock hashes, advisory IDs and the database revision.
+For historical diagnosis, check out that revision in a separate cargo-deny
+advisory cache and run `cargo deny --locked check --disable-fetch advisories`
+in the pinned development shell. Registry yank state can change independently.
+Only a fresh run counts for publication.
+
+Prefer upgrading the dependency. If the advisory cannot apply, record the
+reachability analysis, reviewer and removal plan in a backlog task. Require
+review of the corresponding `deny.toml` change. Each `advisories.ignore` entry
+must be an inline table of the form
+`{ id = "RUSTSEC-YYYY-NNNN", reason = "TASK-123 until YYYY-MM-DD explanation" }`.
+Expiry is exclusive at midnight UTC, at most 30 days ahead. The job checks
+format and expiry. Reviewers verify the justification and task.
 
 ## Testing
 
