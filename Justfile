@@ -760,3 +760,7 @@ lan-overhead *ARGS: _headroom _python
 # Measure the deployed daemon's overhead vs cache.nixos.org (e.g. `just live-overhead narinfo`).
 live-overhead *ARGS: _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/live_overhead.py {{ARGS}}
+
+# TASK-545 runs against the Git index. Stage local changes before testing.
+security-mutations profile="full": _toolchain _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/security_mutations.py {{profile}}

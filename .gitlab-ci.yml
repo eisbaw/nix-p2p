@@ -25,7 +25,7 @@ workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "advisories" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG'
-    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE =~ /^(proofs|resources)$/'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE =~ /^(proofs|resources|mutations)$/'
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
@@ -272,6 +272,41 @@ resource-lifecycle:
     when: always
     expire_in: 7 days
     paths: [artifacts/resource-lifecycle/]
+
+security-mutations:
+  stage: test
+  needs: []
+  timeout: 55m
+  resource_group: security-mutations
+  variables:
+    CARGO_PROFILE_TEST_DEBUG: "0"
+    CARGO_INCREMENTAL: "0"
+    CARGO_BUILD_JOBS: "3"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "mutations"'
+      variables:
+        PROFILE: full
+        LIMIT: 48m
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - .gitlab-ci.yml
+        - Justfile
+        - flake.nix
+        - flake.lock
+        - scripts/security_mutations.py
+        - fabric-libp2p/src/lan.rs
+        - fabric-libp2p/src/nar.rs
+        - daemon-core/src/public_allowlist.rs
+        - daemon-libp2p/src/lan_metadata.rs
+      variables:
+        PROFILE: mr
+        LIMIT: 35m
+  script:
+    - timeout --kill-after=30s "$LIMIT" nix develop -c just security-mutations "$PROFILE"
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [artifacts/security-mutations.json]
 
 threat-model:
   stage: test

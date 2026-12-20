@@ -659,6 +659,7 @@
             pythonEnv
             pkgs.ruff
             pkgs.cargo-deny
+            pkgs.cargo-mutants
             pkgs.hyperfine
             pkgs.iproute2
             pkgs.util-linux
