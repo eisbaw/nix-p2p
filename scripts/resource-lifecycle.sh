@@ -60,6 +60,8 @@ if [[ $mode == mutation ]]; then
     git archive HEAD | tar -x -C "$tmp/source"
     (
         cd "$tmp/source"
+        # Cargo can reuse a newer mutant binary when the restored sources are older.
+        export CARGO_TARGET_DIR="$tmp/mutant-target"
         file="fabric-libp2p/src/nar.rs"
         line='self.serves.fetch_sub(1, Ordering::AcqRel);'
         [[ $(grep -Fc "$line" "$file") == 1 ]]
