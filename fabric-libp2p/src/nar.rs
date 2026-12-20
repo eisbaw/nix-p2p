@@ -3858,6 +3858,84 @@ mod tests {
         consumer_hung_up(&mut futures::io::Cursor::new(Vec::<u8>::new())).await;
     }
 
+    // The test runner supplies both the seed and the case budget. All live
+    // partial headers are polled at the same virtual instant, so one tick
+    // past the five-second deadline must release the entire cohort.
+    proptest::proptest! {
+        #[test]
+        #[ignore = "run via scripts/resource-lifecycle.sh"]
+        fn resource_lifecycle_streams(
+            steps in proptest::collection::vec((0u8..6, 0usize..3, 1usize..35), 1..48)
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time().start_paused(true).build().unwrap();
+            rt.block_on(async move {
+                let peers = [PeerId::random(), PeerId::random(), PeerId::random()];
+                let total = Arc::new(AtomicU64::new(0));
+                let counts = PeerServeCounts::default();
+                let new_gate = || Arc::new(ServeGate::new(
+                    budget(1024, 4096),
+                    Arc::new(MemoryNarSupplier::new([b"unused".to_vec()])),
+                    TaskSupervisorHandle::disconnected(),
+                ).with_serve_concurrency(32, total.clone()));
+                let mut gate = new_gate();
+                let mut live: Vec<(usize, futures::future::LocalBoxFuture<'static, ()>)> = Vec::new();
+                // Force peer saturation then global saturation before generated churn.
+                for (action, index, n) in [(0, 0, 26), (0, 1, 8)]
+                    .into_iter().chain(steps).chain([(2, 0, 1)])
+                {
+                    let peer = peers[index];
+                    match action {
+                        0 | 1 | 5 => for _ in 0..n {
+                            let allowed = live.len() < 32 && live.iter().filter(|(i, _)| *i == index).count() < 25;
+                            let admission = counts.admit(Some(gate.clone()), peer);
+                            let StreamAdmission::Spawn { gate, permit: Some(permit) } = admission else {
+                                assert!(!allowed, "retry lost capacity");
+                                continue;
+                            };
+                            assert!(allowed, "exceeded peer or global budget");
+                            let permit = Some(Arc::new(permit));
+                            if action == 5 {
+                                // EOF before the digest is complete.
+                                let stream = futures::io::Cursor::new(Vec::<u8>::new());
+                                serve_stream_with_permit(stream, gate, peer, permit).await;
+                            } else {
+                                let (stream, _) = captured_request(b"unused", true);
+                                let mut task = Box::pin(serve_stream_with_permit(stream, gate, peer, permit));
+                                if action == 0 {
+                                    assert!(futures::poll!(&mut task).is_pending());
+                                    live.push((index, task));
+                                }
+                                // Otherwise cancel before the first poll.
+                            }
+                        },
+                        2 => {
+                            tokio::time::advance(Duration::from_secs(6)).await;
+                            for (_, mut task) in live.drain(..) {
+                                assert!(futures::poll!(&mut task).is_ready(), "expired stream still live");
+                            }
+                        }
+                        3 => {
+                            for _ in 0..n.min(live.len()) {
+                                drop(live.swap_remove(index % live.len()));
+                            }
+                        }
+                        _ => gate = new_gate(),
+                    }
+                    assert_eq!(total.load(Ordering::Acquire), live.len() as u64, "serve reservation mismatch");
+                    let actual = counts.0.lock().unwrap();
+                    for (i, id) in peers.iter().enumerate() {
+                        let expected = live.iter().filter(|(j, _)| *j == i).count() as u64;
+                        assert_eq!(actual.get(id).copied().unwrap_or_default(), expected);
+                    }
+                    if live.is_empty() {
+                        assert!(actual.is_empty());
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn security_sec64_gate_replacement_preserves_peer_and_global_limits() {
         let total = Arc::new(AtomicU64::new(0));

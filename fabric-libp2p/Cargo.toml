@@ -116,7 +116,7 @@ libc = "0.2"
 libp2p-dcutr = { version = "=0.15.0", features = ["test-injection"] }
 libp2p-kad = { version = "=0.49.0", features = ["test-injection"] }
 libp2p-mdns = { version = "=0.49.0", features = ["test-injection"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "test-util"] }
 tracing-subscriber = "0.3"
 # The multi-node test signs ProviderRecords with the SAME ed25519 the node identity is
 # built from (self-serve); ed25519-dalek "3" matches peer-fabric's, so SigningKey is

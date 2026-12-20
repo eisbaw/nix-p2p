@@ -5123,6 +5123,16 @@ mod tests {
         });
     }
 
+    proptest::proptest! {
+        #[test]
+        #[ignore = "run via scripts/resource-lifecycle.sh"]
+        fn resource_lifecycle_relays(
+            attempts in proptest::collection::vec(0u8..=3, 1..24)
+        ) {
+            dcutr::check_relay_cleanup(&attempts);
+        }
+    }
+
     #[test]
     fn security_egress_sec91_attempt_cleanup() {
         dcutr::sec91_failed_attempts_and_relay_teardown_release_state();
