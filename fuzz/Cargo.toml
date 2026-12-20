@@ -5,7 +5,7 @@
 # root workspace `exclude`s this directory, it has its OWN Cargo.lock, and it is
 # built only inside `nix develop .#fuzz` by `just fuzz` - never by `just test`,
 # `just lint`, `nix build` or `nix flake check`. Targets call only the crates'
-# PUBLIC decode entry points, so no production API is widened for fuzzing.
+# public decoders and fuzz-only hooks. Production profiles exclude the hooks.
 [package]
 name = "nix-p2p-fuzz"
 version = "0.0.0"
@@ -24,6 +24,7 @@ daemon-core = { path = "../daemon-core", features = ["fuzzing"] }
 peer-fabric = { path = "../peer-fabric" }
 fabric-libp2p = { path = "../fabric-libp2p", features = ["fuzzing"] }
 libp2p = { version = "0.57", default-features = false }
+libp2p-dcutr = { version = "=0.15.0", features = ["test-injection"] }
 
 # Its own workspace root: keeps this nightly-only crate out of the stable workspace.
 [workspace]
@@ -99,6 +100,20 @@ bench = false
 [[bin]]
 name = "fuzz_lan_provenance"
 path = "fuzz_targets/fuzz_lan_provenance.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_lifecycle"
+path = "fuzz_targets/peer_lifecycle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_sessions"
+path = "fuzz_targets/relay_sessions.rs"
 test = false
 doc = false
 bench = false

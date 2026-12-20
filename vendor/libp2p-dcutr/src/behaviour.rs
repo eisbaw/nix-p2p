@@ -446,6 +446,7 @@ pub(crate) mod security_egress {
     /// Replay multiple sessions through one behaviour. Zero exhausts all retries,
     /// otherwise close the relay during the specified direct dial.
     pub fn check_relay_cleanup(close_during: &[u8]) {
+        assert_eq!(MAX_NUMBER_OF_UPGRADE_ATTEMPTS, 3, "review the DCUtR retry budget");
         let peer = PeerId::from_bytes(&[0, 1, 42]).unwrap();
         let mut behaviour = Behaviour::new(PeerId::from_bytes(&[0, 1, 43]).unwrap());
         let endpoint = ConnectedPoint::Listener {
