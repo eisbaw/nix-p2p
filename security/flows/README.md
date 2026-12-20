@@ -52,7 +52,17 @@ hash to the authorized sink. Only synthetic case labels, counts and timings
 go into the 14-day report. The temporary database and raw query outputs
 are deleted on exit.
 
-## Adoption decision
+The initial CodeQL query in GitLab job 41607 found the DHT leak, missed
+all four log leaks and raised no false alarms. Extraction took 251.747 s,
+query and decoding took 271.017 s and the script took 553 s. The revised
+query models string conversions, unwrap, rendering, async forwarding and
+await, plus a send and receive whose variables come from the same channel
+tuple. These assumptions are specific to the probes. The channel model
+does not handle clones, reassignment, delivery order or arbitrary queues.
+Scores after adding these rules measure the custom model on its training
+cases. They cannot establish accuracy on unseen daemon paths.
+
+## Paralegal adoption decision
 
 GitLab job 40098 ran the seven cases on revision 280a4d1a. Paralegal
 reported four of five planted leaks, missing the same-thread channel. It

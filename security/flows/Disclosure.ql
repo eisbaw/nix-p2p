@@ -26,6 +26,37 @@ predicate sinkNode(string label, DataFlow::Node node) {
   exists(Call call | named(call, label) and node.asExpr() = call.getPositionalArgument(0))
 }
 
+// Only connect the two endpoints bound by the SAME channel constructor.
+// The pilot does not track cloned handles, reassignment, or delivery order.
+predicate channelStep(Expr input, Expr output) {
+  exists(LetStmt binding, TuplePat pair, MethodCallExpr send, MethodCallExpr receive |
+    named(binding.getInitializer().(Call), "channel") and
+    pair = binding.getPat() and pair.getTupleArity() = 2 and
+    send.getIdentifier().getText() = "send" and receive.getIdentifier().getText() = "recv" and
+    send.getReceiver().(VariableAccess).getVariable().getPat() = pair.getField(0) and
+    receive.getReceiver().(VariableAccess).getVariable().getPat() = pair.getField(1) and
+    input = send.getPositionalArgument(0) and output = receive
+  )
+}
+
+// Summaries are specific to the isolated probe crate. Do not treat
+// arbitrary renderers, futures or Result values as identity functions.
+predicate transform(Expr input, Expr output) {
+  exists(MethodCallExpr method |
+    method.getIdentifier().getText() = ["to_owned", "to_string", "unwrap"] and
+    input = method.getReceiver() and output = method
+  )
+  or
+  exists(Call call |
+    named(call, ["derive_from_signed_nar_hash", "store_path", "render", "forward"]) and
+    input = call.getAPositionalArgument() and output = call
+  )
+  or
+  exists(AwaitExpr awaited | input = awaited.getExpr() and output = awaited)
+  or
+  channelStep(input, output)
+}
+
 module DisclosureConfig implements DataFlow::ConfigSig {
   predicate isSource(DataFlow::Node node) { sourceNode(_, node) }
 
@@ -37,12 +68,8 @@ module DisclosureConfig implements DataFlow::ConfigSig {
     exists(Call call | named(call, "default_render") and node.asExpr() = call)
   }
 
-  // A deterministic discovery key can reveal membership.
   predicate isAdditionalFlowStep(DataFlow::Node before, DataFlow::Node after) {
-    exists(Call call |
-      named(call, "derive_from_signed_nar_hash") and
-      before.asExpr() = call.getPositionalArgument(0) and after.asExpr() = call
-    )
+    transform(before.asExpr(), after.asExpr())
   }
 }
 
