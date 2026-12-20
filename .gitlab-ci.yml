@@ -3,8 +3,8 @@
 # Every gate step is `nix develop -c just <recipe>` and nothing else, so a CI failure
 # reproduces locally with the identical command. Each recipe does one thing and each
 # runs as its own job: this file is the list of what gates a change. No job consumes
-# another's output, so every job has `needs: []` and they all fan out over the
-# runner's slots at once; stages only group them for reading.
+# another job’s output. Most jobs fan out immediately with `needs: []`.
+# The store controls wait for earlier stages to reduce CPU contention.
 #
 # Runner: the instance runner `ci-nix` (tags nix, linux/nix, kvm), a shell executor
 # with the host's Nix store and podman, shared with other projects. No image to pin;
@@ -45,6 +45,7 @@ stages:
   - fuzz
   - e2e
   - vm
+  - store-controls
 
 # Scheduled pipelines run one selected security suite. Normal matrix jobs
 # inherit this restriction through .fuzz and .e2e.
@@ -396,7 +397,6 @@ prop:
 .e2e:
   rules: *regular
   stage: e2e
-  needs: []
   variables:
     # Names this job's podman objects; after_script cleans exactly these.
     NIX_P2P_E2E_RUN_ID: "$CI_JOB_ID"
@@ -418,6 +418,7 @@ prop:
 # full fan-out, which already includes building the e2e image.
 e2e:
   extends: .e2e
+  needs: []
   timeout: 60m
   parallel:
     matrix:
@@ -458,6 +459,19 @@ e2e:
           - libp2p-leech
           - libp2p-concurrency-soak
           - libp2p-dead-holder
+
+# Both positive controls need a 110 MiB store dump before the production
+# header hedge. Parallel E2E and VM work can exhaust that budget (TASK-407).
+# Use stage ordering here. Other scenarios start immediately.
+store-controls:
+  extends: .e2e
+  stage: store-controls
+  dependencies: []
+  resource_group: store-controls
+  timeout: 60m
+  parallel:
+    matrix:
+      - SCENARIO:
           - libp2p-peer-kill-mid-nar
           - libp2p-peer-stall-mid-body
 
@@ -466,6 +480,7 @@ e2e:
 # timeout covers that queue with room for a few pipelines at once.
 e2e-address-plan:
   extends: .e2e
+  needs: []
   timeout: 120m
   parallel:
     matrix:
@@ -482,6 +497,7 @@ e2e-address-plan:
 # (docs/profiling.md). Uses the fixed-subnet mDNS topology. Manual only.
 discovery-latency:
   extends: .e2e
+  needs: []
   timeout: 120m
   variables:
     SCENARIO: measure-discovery-latency
