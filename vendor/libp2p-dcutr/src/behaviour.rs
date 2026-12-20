@@ -440,73 +440,61 @@ pub(crate) mod security_egress {
 
     #[cfg_attr(test, test)]
     pub fn sec91_failed_attempts_and_relay_teardown_release_state() {
+        check_relay_cleanup(&[0, 1]);
+    }
+
+    /// Replay multiple sessions through one behaviour. Zero exhausts all retries,
+    /// otherwise close the relay during the specified direct dial.
+    pub fn check_relay_cleanup(close_during: &[u8]) {
         let peer = PeerId::from_bytes(&[0, 1, 42]).unwrap();
         let mut behaviour = Behaviour::new(PeerId::from_bytes(&[0, 1, 43]).unwrap());
-        let relay = ConnectionId::new_unchecked(1);
         let endpoint = ConnectedPoint::Listener {
             local_addr: "/memory/1/p2p-circuit".parse().unwrap(),
             send_back_addr: "/memory/2".parse().unwrap(),
         };
-        for attempt in 1..=MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
-            behaviour.on_connection_handler_event(
-                peer,
-                relay,
-                Either::Left(handler::relayed::Event::OutboundConnectNegotiated {
-                    remote_addrs: vec!["/ip4/8.8.8.8/tcp/443".parse().unwrap()],
-                }),
-            );
-            let Some(ToSwarm::Dial { opts }) = behaviour.queued_events.pop_front() else {
-                panic!("expected direct dial");
-            };
-            behaviour.on_swarm_event(FromSwarm::DialFailure(DialFailure {
-                peer_id: Some(peer),
-                connection_id: opts.connection_id(),
-                error: &DialError::NoAddresses,
-            }));
-            let next = behaviour.queued_events.pop_front().unwrap();
-            if attempt < MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
-                assert!(matches!(next, ToSwarm::NotifyHandler { .. }));
-            } else {
-                assert!(matches!(
-                    next,
-                    ToSwarm::GenerateEvent(Event { result: Err(_), .. })
-                ));
+        for (session, &close_at) in close_during.iter().enumerate() {
+            let relay = ConnectionId::new_unchecked(session + 1);
+            for attempt in 1..=MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
+                behaviour.on_connection_handler_event(
+                    peer,
+                    relay,
+                    Either::Left(handler::relayed::Event::OutboundConnectNegotiated {
+                        remote_addrs: vec!["/ip4/8.8.8.8/tcp/443".parse().unwrap()],
+                    }),
+                );
+                let Some(ToSwarm::Dial { opts }) = behaviour.queued_events.pop_front() else {
+                    panic!("expected direct dial");
+                };
+                if attempt == close_at {
+                    behaviour.on_swarm_event(FromSwarm::ConnectionClosed(ConnectionClosed {
+                        peer_id: peer,
+                        connection_id: relay,
+                        endpoint: &endpoint,
+                        cause: None,
+                        remaining_established: 0,
+                    }));
+                }
+                behaviour.on_swarm_event(FromSwarm::DialFailure(DialFailure {
+                    peer_id: Some(peer),
+                    connection_id: opts.connection_id(),
+                    error: &DialError::NoAddresses,
+                }));
+                assert!(behaviour.direct_to_relayed_connections.is_empty());
+                if attempt == close_at {
+                    break;
+                }
+                let next = behaviour.queued_events.pop_front().unwrap();
+                if attempt < MAX_NUMBER_OF_UPGRADE_ATTEMPTS {
+                    assert!(matches!(next, ToSwarm::NotifyHandler { .. }));
+                } else {
+                    assert!(matches!(
+                        next,
+                        ToSwarm::GenerateEvent(Event { result: Err(_), .. })
+                    ));
+                }
             }
+            assert!(behaviour.queued_events.is_empty());
+            assert!(behaviour.outgoing_direct_connection_attempts.is_empty());
         }
-        assert!(behaviour.direct_to_relayed_connections.is_empty());
-        assert!(behaviour.outgoing_direct_connection_attempts.is_empty());
-
-        // The relay can close while the next session has a dial in flight.
-        let relay = ConnectionId::new_unchecked(2);
-        behaviour.on_connection_handler_event(
-            peer,
-            relay,
-            Either::Left(handler::relayed::Event::OutboundConnectNegotiated {
-                remote_addrs: vec!["/ip4/8.8.8.8/tcp/443".parse().unwrap()],
-            }),
-        );
-        let Some(ToSwarm::Dial { opts }) = behaviour.queued_events.pop_front() else {
-            panic!("expected direct dial");
-        };
-        behaviour.on_swarm_event(FromSwarm::ConnectionClosed(ConnectionClosed {
-            peer_id: peer,
-            connection_id: relay,
-            endpoint: &endpoint,
-            cause: None,
-            remaining_established: 0,
-        }));
-        behaviour.on_swarm_event(FromSwarm::DialFailure(DialFailure {
-            peer_id: Some(peer),
-            connection_id: opts.connection_id(),
-            error: &DialError::NoAddresses,
-        }));
-        assert!(behaviour.queued_events.is_empty());
-        assert_eq!(
-            (
-                behaviour.direct_to_relayed_connections.len(),
-                behaviour.outgoing_direct_connection_attempts.len()
-            ),
-            (0, 0)
-        );
     }
 }

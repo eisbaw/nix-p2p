@@ -748,6 +748,7 @@
         kani = pkgs.mkShell {
           packages = [
             kani
+            pkgs.python3
             rustToolchain
             pkgs.just
             pkgs.pkg-config

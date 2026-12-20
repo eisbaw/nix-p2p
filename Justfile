@@ -126,6 +126,11 @@ kani package="" harness="":
         cargo-kani kani --lib -p "$pkg" "${args[@]}"
     done
 
+# Run inside nix develop .#kani so all packages use the same verifier.
+kani-full:
+    python3 scripts/kani_full.py --self-test
+    python3 scripts/kani_full.py
+
 # Ruff lint over scripts/: the gate scripts are safety-critical and the repo gates at -D warnings.
 ruff-check: _python
     ruff check scripts
@@ -214,23 +219,15 @@ security-listeners: _headroom _toolchain _python
     cargo build --locked --bin daemon-libp2p --bin testproxy
     "${NIX_P2P_PYTHON}/bin/python3" scripts/test_security_listeners.py -v
 
-# Test Mainline referrals in a private namespace with no external network.
+# Require all network sentinels in a namespace with no external interfaces.
 referral-canaries: _toolchain _headroom
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cargo test --locked -p daemon-libp2p --lib --no-run
-    cargo test --locked -p fabric-libp2p --test lan_inbound --lib --no-run
-    unshare -Urn bash -eu -c '
-      ip link set lo up
-      for ip in 10.77.0.2 10.77.0.3 10.77.0.4 169.254.77.2 1.1.1.1; do
-        ip addr add "$ip/32" dev lo
-      done
-      ISOLATED_CANARIES=1 cargo test --offline --locked -p daemon-libp2p --lib mainline_bootstrap::tests::security_sec -- --include-ignored
-      ISOLATED_CANARIES=1 cargo test --offline --locked -p fabric-libp2p --lib security_sec86_real_swarm_referral_canary -- --ignored
-      ip route replace local 10.77.0.2/32 dev lo src 1.1.1.1 table local
-      ip route replace local 10.77.0.4/32 dev lo src 10.77.0.3 table local
-      ISOLATED_CANARIES=1 cargo test --offline --locked -p fabric-libp2p --test lan_inbound -- --ignored
-    '
+    bash scripts/referral-canaries.sh
+
+resource-lifecycle profile="mr": _toolchain
+    bash scripts/resource-lifecycle.sh {{quote(profile)}}
+
+threat-model: _python
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/threat_model.py
 
 # Real nix accepts the daemon's rewritten narinfo + raw nar (none/xz/zstd) and
 # rejects a signed-field mutation. Depends on `build` for the daemon-libp2p

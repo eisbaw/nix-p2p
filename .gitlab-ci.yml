@@ -3,8 +3,8 @@
 # Every gate step is `nix develop -c just <recipe>` and nothing else, so a CI failure
 # reproduces locally with the identical command. Each recipe does one thing and each
 # runs as its own job: this file is the list of what gates a change. No job consumes
-# another's output, so every job has `needs: []` and they all fan out over the
-# runner's slots at once; stages only group them for reading.
+# another job’s output. Most jobs fan out immediately with `needs: []`.
+# The store controls wait for earlier stages to reduce CPU contention.
 #
 # Runner: the instance runner `ci-nix` (tags nix, linux/nix, kvm), a shell executor
 # with the host's Nix store and podman, shared with other projects. No image to pin;
@@ -23,6 +23,9 @@ workflow:
   auto_cancel:
     on_new_commit: interruptible
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE =~ /^(proofs|resources)$/'
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_PIPELINE_SOURCE == "web"'
@@ -42,10 +45,18 @@ stages:
   - fuzz
   - e2e
   - vm
+  - store-controls
+
+# Scheduled pipelines run one selected security suite. Normal matrix jobs
+# inherit this restriction through .fuzz and .e2e.
+.regular:
+  rules: &regular
+    - if: '$CI_PIPELINE_SOURCE != "schedule"'
 
 # ---- lint ----
 
 build:
+  rules: *regular
   stage: lint
   needs: []
   timeout: 60m
@@ -53,6 +64,7 @@ build:
     - nix develop -c just build
 
 clippy:
+  rules: *regular
   stage: lint
   needs: []
   timeout: 60m
@@ -60,6 +72,7 @@ clippy:
     - nix develop -c just clippy
 
 fmt-check:
+  rules: *regular
   stage: lint
   needs: []
   timeout: 60m
@@ -67,6 +80,7 @@ fmt-check:
     - nix develop -c just fmt-check
 
 fuzz-check:
+  rules: *regular
   stage: lint
   needs: []
   timeout: 60m
@@ -74,6 +88,7 @@ fuzz-check:
     - nix develop -c just fuzz-check
 
 ruff-check:
+  rules: *regular
   stage: lint
   needs: []
   timeout: 60m
@@ -81,6 +96,7 @@ ruff-check:
     - nix develop -c just ruff-check
 
 ruff-format-check:
+  rules: *regular
   stage: lint
   needs: []
   timeout: 60m
@@ -88,6 +104,7 @@ ruff-format-check:
     - nix develop -c just ruff-format-check
 
 mainline-client-only-oracle:
+  rules: *regular
   stage: lint
   needs: []
   timeout: 60m
@@ -97,6 +114,7 @@ mainline-client-only-oracle:
 # Source-policy guards. A `--self-test` entry proves its guard bites; the bare entry
 # runs the real scan. Rationale for each lives in the script's docstring.
 lint-script:
+  rules: *regular
   stage: lint
   needs: []
   timeout: 60m
@@ -133,6 +151,7 @@ lint-script:
     - nix develop -c just script $SCRIPT
 
 check-commit-msg:
+  rules: *regular
   stage: lint
   needs: []
   timeout: 60m
@@ -141,6 +160,7 @@ check-commit-msg:
     - nix develop -c just check-commit-msg "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-$CI_COMMIT_BEFORE_SHA}..HEAD"
 
 audit:
+  rules: *regular
   stage: lint
   needs: []
   timeout: 60m
@@ -153,6 +173,7 @@ audit:
 # ---- test ----
 
 cargo-test:
+  rules: *regular
   stage: test
   needs: []
   timeout: 60m
@@ -172,6 +193,7 @@ cargo-test:
     - CARGO_TARGET_DIR="$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID" nix develop -c just cargo-test
 
 security-listeners:
+  rules: *regular
   stage: test
   needs: []
   timeout: 60m
@@ -185,7 +207,73 @@ security-listeners:
     - '[[ "$CI_PROJECT_ID" =~ ^[0-9]+$ ]]'
     - CARGO_TARGET_DIR="$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID" nix develop -c just security-listeners
 
+.security-cargo:
+  stage: test
+  needs: []
+  timeout: 60m
+  resource_group: workspace-cargo-test
+  variables:
+    CARGO_PROFILE_TEST_DEBUG: "0"
+    CARGO_PROFILE_TEST_STRIP: "debuginfo"
+    CARGO_INCREMENTAL: "0"
+    CARGO_BUILD_JOBS: "3"
+  before_script:
+    - '[[ "$CI_PROJECT_ID" =~ ^[0-9]+$ ]]'
+    - export CARGO_TARGET_DIR="$HOME/.cache/nix-p2p-workspace-tests-$CI_PROJECT_ID"
+
+referral-canaries:
+  extends: .security-cargo
+  rules: *regular
+  script:
+    - nix develop -c just referral-canaries
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [artifacts/referral-canaries.txt]
+
+resource-lifecycle:
+  extends: .security-cargo
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "resources"'
+      variables:
+        PROFILE: stress
+    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+      variables:
+        PROFILE: mr
+  script:
+    - nix develop -c just resource-lifecycle "$PROFILE"
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [artifacts/resource-lifecycle/]
+
+threat-model:
+  stage: test
+  needs: []
+  rules: *regular
+  timeout: 20m
+  script:
+    - nix develop -c just threat-model
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [artifacts/threat-model/]
+
+kani-full:
+  stage: test
+  needs: []
+  timeout: 2h
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "proofs"'
+  script:
+    - nix develop .#kani -c just kani-full
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [kani-summary.json]
+
 kani-holdings:
+  rules: *regular
   stage: test
   needs: []
   timeout: 60m
@@ -196,6 +284,7 @@ kani-holdings:
     - nix develop .#kani -c just kani daemon-libp2p proof_metadata_limit_preserves_shorter_caller_deadline
 
 rewrite-realnix:
+  rules: *regular
   stage: test
   needs: []
   timeout: 60m
@@ -206,6 +295,7 @@ rewrite-realnix:
 # self-tests (each proves its oracle bites by mutation). Every entry gets the
 # fixture tier, which is cheap when warm, rather than tracking which ones read it.
 test-script:
+  rules: *regular
   stage: test
   needs: []
   timeout: 60m
@@ -241,6 +331,7 @@ test-script:
 # crate has no job here, or has two.
 
 .fuzz:
+  rules: *regular
   stage: fuzz
   needs: []
   timeout: 60m
@@ -304,8 +395,8 @@ prop:
 # ---- e2e: one job per scenario ----
 
 .e2e:
+  rules: *regular
   stage: e2e
-  needs: []
   variables:
     # Names this job's podman objects; after_script cleans exactly these.
     NIX_P2P_E2E_RUN_ID: "$CI_JOB_ID"
@@ -327,6 +418,7 @@ prop:
 # full fan-out, which already includes building the e2e image.
 e2e:
   extends: .e2e
+  needs: []
   timeout: 60m
   parallel:
     matrix:
@@ -367,6 +459,19 @@ e2e:
           - libp2p-leech
           - libp2p-concurrency-soak
           - libp2p-dead-holder
+
+# Both positive controls need a 110 MiB store dump before the production
+# header hedge. Parallel E2E and VM work can exhaust that budget (TASK-407).
+# Use stage ordering here. Other scenarios start immediately.
+store-controls:
+  extends: .e2e
+  stage: store-controls
+  dependencies: []
+  resource_group: store-controls
+  timeout: 60m
+  parallel:
+    matrix:
+      - SCENARIO:
           - libp2p-peer-kill-mid-nar
           - libp2p-peer-stall-mid-body
 
@@ -375,6 +480,7 @@ e2e:
 # timeout covers that queue with room for a few pipelines at once.
 e2e-address-plan:
   extends: .e2e
+  needs: []
   timeout: 120m
   parallel:
     matrix:
@@ -391,29 +497,22 @@ e2e-address-plan:
 # (docs/profiling.md). Uses the fixed-subnet mDNS topology. Manual only.
 discovery-latency:
   extends: .e2e
+  needs: []
   timeout: 120m
   variables:
     SCENARIO: measure-discovery-latency
   rules:
-    - when: manual
+    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+      when: manual
       allow_failure: true
-
-referral-canaries:
-  stage: test
-  needs: []
-  timeout: 45m
-  rules:
-    - when: manual
-      allow_failure: true
-  script:
-    - nix develop -c just referral-canaries
 
 bench-stream:
   stage: test
   needs: []
   timeout: 30m
   rules:
-    - when: manual
+    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+      when: manual
       allow_failure: true
   script:
     - nix develop -c just bench-stream
@@ -432,7 +531,8 @@ vm-tournament:
     - linux/nix
     - kvm
   rules:
-    - when: manual
+    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+      when: manual
       allow_failure: true
   variables:
     TOURNAMENT_BASE: "08175d69fab9fc3b56647103404986c712bc3e7d"
@@ -452,6 +552,7 @@ vm-tournament:
       - evidence/tournament/
 
 upstream-routing:
+  rules: *regular
   stage: vm
   needs: []
   timeout: 60m
@@ -470,7 +571,8 @@ e2e-vm:
     - linux/nix
     - kvm
   rules:
-    - when: manual
+    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+      when: manual
       allow_failure: true
   script:
     - nix develop -c just e2e-vm
@@ -483,7 +585,8 @@ e2e-nat-vm:
     - linux/nix
     - kvm
   rules:
-    - when: manual
+    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+      when: manual
       allow_failure: true
   script:
     - nix develop -c just e2e-nat-vm

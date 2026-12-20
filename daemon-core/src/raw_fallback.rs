@@ -2780,6 +2780,48 @@ mod tests {
         (upstream, files)
     }
 
+    proptest::proptest! {
+        #[test]
+        #[ignore = "run via scripts/resource-lifecycle.sh"]
+        fn resource_lifecycle_decoders(
+            actions in proptest::collection::vec(0u8..3, 1..10)
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let raw = b"decoder reservation lifecycle".to_vec();
+                let (upstream, files) = zstd_feed(&raw);
+                let key = raw_key_for(&raw);
+                let size = Some(SignedNarSize::from_verified_narinfo(raw.len() as u64));
+                for action in actions.into_iter().chain([2]) {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(1);
+                    *files.body.lock().unwrap() = Some(rx);
+                    let response = upstream.resolve(&key, size).await.unwrap();
+                    assert_eq!(response.status, 200);
+                    assert_eq!(upstream.decoders.available_permits(), MAX_RAW_DECODERS - 1);
+                    match action {
+                        0 => {
+                            drop(response);
+                            tokio::time::timeout(Duration::from_secs(5), tx.closed()).await.unwrap();
+                        }
+                        1 => {
+                            drop(tx);
+                            body_of(response).await.expect_err("premature EOF");
+                        }
+                        _ => {
+                            tx.send(Ok(Bytes::from(zstd_of(&raw)))).await.unwrap();
+                            drop(tx);
+                            assert_eq!(body_of(response).await.unwrap(), raw);
+                        }
+                    }
+                    let all = tokio::time::timeout(Duration::from_secs(5), upstream.decoders.clone()
+                        .acquire_many_owned(MAX_RAW_DECODERS as u32)).await
+                        .expect("decoder reservation leak").unwrap();
+                    drop(all);
+                }
+            });
+        }
+    }
+
     #[tokio::test]
     async fn security_sec58_empty_zstd_frames_cannot_pin_decoders() {
         let raw = nar();

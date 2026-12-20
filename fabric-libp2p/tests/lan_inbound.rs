@@ -177,3 +177,31 @@ async fn security_sec92_autonat_cannot_redirect_dial_back_to_loopback() {
         }
     }).await.expect("missing AutoNAT dial-back response");
 }
+
+#[tokio::test]
+#[ignore = "requires isolated loopback and public test address from just referral-canaries"]
+async fn task281_confined_dial_stays_on_lan() {
+    assert_eq!(std::env::var("ISOLATED_CANARIES").as_deref(), Ok("1"));
+    let node = Node::start(NodeConfig::new([81; 32]).with_lan_confinement(true)).unwrap();
+    // Reject the public address synchronously. Then prove the same node is
+    // actively polling and can reach a LAN socket on this isolated interface.
+    let public = TcpListener::bind("1.1.1.1:0").await.unwrap();
+    let local = TcpListener::bind("10.77.0.4:0").await.unwrap();
+    let address = |socket: &TcpListener| {
+        let addr = socket.local_addr().unwrap();
+        format!("/ip4/{}/tcp/{}", addr.ip(), addr.port())
+            .parse()
+            .unwrap()
+    };
+    assert!(node.handle.dial(address(&public)).await.is_err());
+    node.handle.dial(address(&local)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), local.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), public.accept())
+            .await
+            .is_err()
+    );
+}

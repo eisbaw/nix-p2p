@@ -1,0 +1,262 @@
+threagile_version: 1.0.0
+title: Nix peer cache
+author: {name: Project maintainers}
+business_criticality: important
+tags_available: []
+shared_runtimes: {}
+security_requirements:
+  Lookup: The configured origin may learn the requested store hash even for custom paths.
+  Authority: Only an authoritative non-delegated origin 404 permits LAN metadata. Fail closed on timeout.
+  Signature: A configured LAN signer may sign custom metadata. Serving a file grants no signing authority.
+  Publication: Public serving requires explicit public sharing and an upstream allowlist grant.
+  Integrity: Validate transferred bytes against the signed metadata independently of the serving peer.
+  Retention: External retention is unknown. Local paths follow store GC, caches follow eviction and redacted events follow journal policy.
+
+data_assets:
+  Requested hash: &data
+    id: query
+    description: Potentially identifying lookup
+    usage: business
+    origin: Nix
+    owner: Operator
+    quantity: many
+    confidentiality: restricted
+    integrity: important
+    availability: operational
+  Origin response:
+    <<: *data
+    id: authority
+    description: Authoritative signed metadata or miss
+    origin: Origin
+    confidentiality: public
+    integrity: critical
+  Custom metadata:
+    <<: *data
+    id: custom
+    description: LAN path identity and signed metadata
+    origin: LAN signer
+    integrity: critical
+  Custom content:
+    <<: *data
+    id: private
+    description: LAN build payload
+    integrity: critical
+  Public content:
+    <<: *data
+    id: public
+    description: Publicly cacheable payload
+    confidentiality: public
+    integrity: critical
+  Public availability:
+    <<: *data
+    id: advert
+    description: Approved public content keys
+    confidentiality: public
+  Relay envelope:
+    <<: *data
+    id: envelope
+    description: Encrypted public peer traffic and visible traffic metadata
+    confidentiality: internal
+  Diagnostic event:
+    <<: *data
+    id: event
+    description: Redacted event without identifiers
+    confidentiality: internal
+
+technical_assets:
+  Nix client: &node
+    id: client
+    description: Verifies the final signed substitution
+    type: process
+    usage: business
+    used_as_client_by_human: true
+    out_of_scope: false
+    size: application
+    technology: client-system
+    internet: false
+    machine: virtual
+    encryption: none
+    owner: Operator
+    confidentiality: restricted
+    integrity: critical
+    availability: important
+    multi_tenant: false
+    redundant: false
+    custom_developed_parts: false
+    data_assets_processed: [query, authority, custom, public, private]
+    data_assets_stored: []
+    data_formats_accepted: [file]
+    communication_links:
+      Local substitution: &link
+        target: daemon
+        description: Local substitution
+        protocol: http
+        authentication: none
+        authorization: none
+        vpn: false
+        ip_filtered: true
+        readonly: true
+        usage: business
+        data_assets_sent: [query]
+        data_assets_received: [authority, custom, public, private]
+      Install verified bytes:
+        <<: *link
+        target: store
+        description: Local installation
+        protocol: local-file-access
+        readonly: false
+        data_assets_sent: [public, private]
+        data_assets_received: []
+
+  Cache daemon:
+    <<: *node
+    id: daemon
+    description: Enforces authority and publication policies
+    used_as_client_by_human: false
+    technology: reverse-proxy
+    custom_developed_parts: true
+    data_assets_processed: [query, authority, custom, private, public, advert, envelope, event]
+    data_assets_stored: [query, authority, custom]
+    communication_links:
+      Origin lookup:
+        <<: *link
+        target: origin
+        description: Mandatory hash lookup and optional public fallback
+        protocol: https
+        ip_filtered: false
+        data_assets_received: [authority, public]
+      LAN exchange:
+        <<: *link
+        target: lan-peer
+        description: Custom metadata accepted only after authoritative miss and trusted signature
+        protocol: binary-encrypted
+        readonly: false
+        data_assets_sent: [query, custom, private, public]
+        data_assets_received: [custom, private, public]
+      Public discovery:
+        <<: *link
+        target: dht
+        description: Public lookups and authorized announcements
+        protocol: binary-encrypted
+        readonly: false
+        ip_filtered: false
+        data_assets_sent: [advert]
+        data_assets_received: [advert]
+      Public exchange:
+        <<: *link
+        target: peer
+        description: Public transfers subject to publication policy
+        protocol: binary-encrypted
+        readonly: false
+        ip_filtered: false
+        data_assets_sent: [public, advert]
+        data_assets_received: [public]
+      Relayed traffic:
+        <<: *link
+        target: relay
+        description: Public circuit traffic with observable endpoints and timing
+        protocol: binary-encrypted
+        ip_filtered: false
+        data_assets_sent: [envelope]
+        data_assets_received: [envelope]
+      Read store:
+        <<: *link
+        target: store
+        description: Local supply
+        protocol: local-file-access
+        data_assets_received: [public, private]
+      Write logs:
+        <<: *link
+        target: logs
+        description: Redacted diagnostics
+        protocol: local-file-access
+        readonly: false
+        data_assets_sent: [event]
+        data_assets_received: []
+
+  Nix store: &disk
+    <<: *node
+    id: store
+    description: Local content
+    used_as_client_by_human: false
+    type: datastore
+    technology: local-file-system
+    data_assets_processed: [query, public, private]
+    data_assets_stored: [public, private]
+    communication_links: {}
+  Journal:
+    <<: *disk
+    id: logs
+    description: Local operational events
+    data_assets_processed: [event]
+    data_assets_stored: [event]
+  LAN signer: &external
+    <<: *node
+    id: signer
+    description: Configured custom signing authority
+    type: external-entity
+    used_as_client_by_human: false
+    technology: application-server
+    data_assets_processed: [custom]
+    communication_links: {}
+  LAN peer:
+    <<: *external
+    id: lan-peer
+    description: Content supplier without inherent signing authority
+    data_assets_processed: [query, custom, private, public]
+    data_assets_stored: [custom, private, public]
+    communication_links:
+      Signed build:
+        <<: *link
+        target: signer
+        description: Receives signed metadata
+        protocol: binary-encrypted
+        data_assets_sent: []
+        data_assets_received: [custom]
+  Public origin: &remote
+    <<: *external
+    id: origin
+    description: Public metadata authority
+    internet: true
+    data_assets_processed: [query, authority, public]
+  Public peer:
+    <<: *remote
+    id: peer
+    description: Untrusted byte supplier
+    data_assets_processed: [advert, public]
+  Public DHT:
+    <<: *remote
+    id: dht
+    description: Public discovery
+    technology: service-registry
+    data_assets_processed: [advert]
+    data_assets_stored: [advert]
+  Circuit relay:
+    <<: *remote
+    id: relay
+    description: Public forwarding service
+    data_assets_processed: [envelope]
+
+trust_boundaries:
+  Local host: &zone
+    id: host-zone
+    description: Client and local persistence
+    type: network-on-prem
+    technical_assets_inside: [client, daemon, store, logs]
+    trust_boundaries_nested: []
+  LAN peers:
+    <<: *zone
+    id: lan-zone
+    description: Private network
+    technical_assets_inside: [lan-peer]
+  Signing authority:
+    <<: *zone
+    id: signer-zone
+    description: Trusted key holder
+    technical_assets_inside: [signer]
+  Origin service:
+    <<: *zone
+    id: origin-zone
+    description: Configured cache
+    type: network-cloud-provider
+    technical_assets_inside: [origin]
