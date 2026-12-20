@@ -358,6 +358,10 @@
           fixtures = fixtureWorkload;
         };
 
+        security-fairness-vm = import ./nixos/security-fairness.nix {
+          inherit pkgs craneLib commonArgs workspaceArtifacts;
+        };
+
         upstream-routing-vm-test = import ./nixos/upstream-routing-vm-test.nix {
           inherit pkgs daemonLibp2p;
         };

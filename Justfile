@@ -793,3 +793,10 @@ security-capability: _toolchain
     trap 'rm -f -- "$log"' EXIT
     timeout 10m cargo test --locked --release --manifest-path security/capability/Cargo.toml --test cache -- --nocapture --test-threads=1 | tee "$log"
     grep -Fq '3 passed; 0 failed; 0 ignored' "$log"
+
+# TASK-548. Change only the final VM check derivation for each scheduled run.
+security-fairness:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export FAIRNESS_RUN="${CI_PIPELINE_ID:-local}"
+    nix build -L --no-link --impure .#security-fairness-vm
