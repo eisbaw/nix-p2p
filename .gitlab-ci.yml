@@ -25,7 +25,7 @@ workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "advisories" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG'
-    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE =~ /^(proofs|resources)$/'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE =~ /^(proofs|resources|lifecycle)$/'
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
@@ -404,6 +404,31 @@ fuzz-libfuzzer:
           - fuzz_lan_provenance
   script:
     - nix develop -c just fuzz "$FUZZ_TARGET"
+
+# Keep the lifecycle matrix separate so schedules need no duplicate target list.
+fuzz-stateful:
+  extends: .fuzz
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "lifecycle"'
+      variables:
+        FUZZ_SECONDS: "900"
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_TAG == null'
+      variables:
+        FUZZ_SECONDS: "120"
+  parallel:
+    matrix:
+      - FUZZ_TARGET: [peer_lifecycle, relay_sessions]
+  script:
+    - nix develop -c just fuzz "$FUZZ_TARGET"
+
+fuzz-lifecycle-control:
+  extends: .fuzz
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "lifecycle"'
+  variables:
+    CARGO_BUILD_JOBS: "3"
+  script:
+    - nix develop -c just fuzz-lifecycle-control
 
 # Rust `prop_*` properties at a free seed and 1024 cases (cargo-test runs the same
 # properties at a fixed seed); list: `just prop-crates`.

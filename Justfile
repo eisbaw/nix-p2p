@@ -760,3 +760,7 @@ lan-overhead *ARGS: _headroom _python
 # Measure the deployed daemon's overhead vs cache.nixos.org (e.g. `just live-overhead narinfo`).
 live-overhead *ARGS: _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/live_overhead.py {{ARGS}}
+
+# Check the lifecycle oracle against a disposable authorization regression.
+fuzz-lifecycle-control:
+    nix develop .#fuzz -c bash scripts/fuzz_lifecycle_control.sh

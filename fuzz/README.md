@@ -4,7 +4,7 @@ This directory holds the **seed corpora**, this runbook, and the coverage-guided
 **cargo-fuzz crate** (`Cargo.toml`, `fuzz_targets/`). The structured proptest
 targets live **next to the code they exercise** (as `#[cfg(test)]` `src/fuzz.rs` /
 `nar_framing_fuzz.rs` modules), so they can reach `pub(crate)` parse functions
-without widening any production API; the libFuzzer targets use public APIs only.
+without widening any production API; the lifecycle targets also use hooks enabled only in fuzz or test builds.
 
 This work **folds and supersedes TASK-113** (coverage-guided fuzzing): see
 "Relationship to TASK-113" below for what carries over and what changed.
@@ -18,7 +18,7 @@ This work **folds and supersedes TASK-113** (coverage-guided fuzzing): see
 
 Both are BROAD/SLOW: neither is part of `just cargo-test` or `nix flake check`.
 GitLab CI runs both, plus `just prop`, as ONE JOB PER TARGET (stage `fuzz`: jobs
-`fuzz-proptest`, `fuzz-libfuzzer`, `prop`, each a parallel matrix with `needs: []`),
+`fuzz-proptest`, `fuzz-libfuzzer`, `fuzz-stateful`, `prop`, each a parallel matrix with `needs: []`),
 so the targets spread over the runners instead of queueing in one job. Every
 pipeline explores at a fresh seed; a failing job keeps its reproducer as an
 artifact (`<crate>/proptest-regressions/`, `fuzz/artifacts/<target>/`).
@@ -195,3 +195,25 @@ TASK-113 (coverage-guided fuzzing) is **folded into this work**:
 - **Preserved (AC#5):** the existing TASK-13/112 seeded loops (narinfo_cache
   `safe_key`, testproxy `cache.rs`, the narinfo-identity fuzz) are untouched and
   still run in `just cargo-test`; this adds targets, it does not replace them.
+
+## Stateful peer tests (TASK-549)
+
+Run `nix develop -c just fuzz peer_lifecycle relay_sessions`. GitLab runs
+120 seconds per target on MRs and 900 seconds with the `lifecycle` schedule.
+The five tracked seed files contain synthetic event bytes only. Preserve
+minimized event sequences here when fixing a failure.
+
+- `peer_lifecycle` feeds at most 64 events into the production identify
+  filter, remote store and exact dial transitions. Two slots share a peer.
+  Check address scope, refresh/expiry, late establishment, cancellation,
+  relay permission, disconnects and reconnects. The driver models worker
+  events without live sockets or network scheduling.
+- `relay_sessions` drives up to 32 DCUtR sessions through one behaviour.
+  Each byte modulo four selects retry exhaustion or the attempt at which
+  to close the relay. The oracle checks retry count and retained state.
+
+Run `nix develop -c just fuzz-lifecycle-control` on a staged tree to verify
+the unknown-relay regression. The scheduled job changes the route decision
+only in a disposable copy. It requires the planted failure, replays the
+two-byte dial/unknown-relay trace, checks each one-byte deletion, restores
+the implementation and repeats both positive runs.

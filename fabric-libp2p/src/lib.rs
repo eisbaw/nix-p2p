@@ -182,6 +182,7 @@ pub mod fuzz_support {
     use std::io;
 
     pub use crate::persist::sweep_and_cap_seqs;
+    pub use crate::swarm::lifecycle_fuzz::peer_lifecycle;
     use peer_fabric::{SignedNarSize, TransferError, WireCodec};
 
     pub fn parse_nar_v4_header(
