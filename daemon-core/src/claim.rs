@@ -589,7 +589,7 @@ fn reject_enumeration_shaped_unknown_offer(value: &Value) -> Result<(), String> 
 /// cap, so this never refuses a legitimate emitted offer (the golden vectors are
 /// unaffected). Returns `Err(reason)` for an over-cap offer; the caller turns it
 /// into a hard decode error. See [`MAX_OFFER_WIRE_BYTES`] for the freeze rationale
-/// and the honest scope (whitespace/escape inflation is NOT bounded here).
+/// and the separate framing and content limits.
 fn offer_within_byte_cap(value: &Value) -> Result<(), String> {
     // Serialization of a `Value` cannot fail (it is already valid JSON), but do not
     // `unwrap` on the wire path: on the impossible error, treat the offer as
@@ -632,8 +632,7 @@ fn offer_within_byte_cap(value: &Value) -> Result<(), String> {
 /// the single string value. The DECODED CONTENT volume of each element is bounded
 /// here too (TASK-223, [`offer_within_byte_cap`]): every element - known or unknown -
 /// is refused if its serialized size exceeds [`MAX_OFFER_WIRE_BYTES`]. This bounds
-/// decoded offer content, NOT the raw wire (whitespace/escape padding normalizes away
-/// and stays frame-bounded, TASK-244 - see [`MAX_OFFER_WIRE_BYTES`]). The identical
+/// decoded offer content. TASK-244 separately rejects wire padding. The identical
 /// rules guard [`deserialize_transport_slots`] (the shared hold-response path); the
 /// two are kept in step by `the_slot_and_drop_transport_decoders_agree`.
 fn deserialize_known_transports<'de, D>(deserializer: D) -> Result<Vec<KnownTransport>, D::Error>
@@ -807,10 +806,7 @@ pub struct HoldQuery {
 /// [`MAX_OFFER_WIRE_BYTES`]) refuses any offer whose serialized size exceeds the cap,
 /// which bounds the DECODED offer CONTENT a one-key `Have` can carry to at most
 /// `MAX_OFFERS_PER_ANSWER * MAX_OFFER_WIRE_BYTES` (<= 4 * 2 KiB = 8 KiB), a FIXED
-/// constant independent of the frame, identical on the batch path. This is NOT a
-/// wire-amplification closure: raw-JSON whitespace/escape padding normalizes away
-/// under the compact cap, so the RAW WIRE stays frame-bounded (~744x) - a separate,
-/// frame-bounded, draft-codec-only residual tracked as TASK-244. See
+/// constant independent of the frame, identical on the batch path. See
 /// [`MAX_OFFER_WIRE_BYTES`] for what the cap does and does not deliver.
 ///
 /// NOTE THE MISSING `Deserialize` (same reason as [`BatchHoldResponse`]): the
@@ -967,37 +963,12 @@ pub const MAX_OFFERS_PER_ANSWER: usize = 4;
 /// via [`deserialize_known_transports`]; the single-key AND batch hold-response
 /// offer dictionaries via [`deserialize_transport_slots`]).
 ///
-/// ## What this ACTUALLY delivers (read this before citing a number)
-/// This is NOT a WIRE-amplification closure, and this doc must never say it is (that
-/// was the TASK-110 claim-honesty trap, re-flagged by codex+mped on the first cut of
-/// TASK-223). The cap measures the COMPACT re-serialization of each offer, so raw
-/// JSON inter-token WHITESPACE and `\uXXXX` escapes NORMALIZE AWAY and do not count:
-/// a mostly-whitespace 64 KiB response carrying <= 4 tiny offers passes this cap and
-/// every other gate, so the RAW WIRE amplification stays ~744x (64 KiB frame / an
-/// ~88 B query), exactly as before. And because an unknown offer body is never
-/// retained or re-emitted (it is dropped after counting), whitespace padding is
-/// THREAT-EQUIVALENT to a padded scalar - the peer spends the same bytes to the same
-/// non-effect - so bounding the offer's content does not reduce the wire threat.
-/// That residual wire padding is WITHIN the project guarantee (a hostile peer's
-/// oversize-but-under-frame response is frame-bounded and costs at most a retry) and
-/// is tracked separately as TASK-244.
-///
-/// What the cap DOES buy, precisely:
-///  1. A FIXED DECODED offer-CONTENT bound. Each accepted offer carries at most this
-///     many canonical bytes, so a single-key `Have`'s decoded offer content is at
-///     most `MAX_OFFERS_PER_ANSWER * MAX_OFFER_WIRE_BYTES` (<= 4 * 2 KiB = 8 KiB),
-///     INDEPENDENT of the 64 KiB frame. That is a real structural invariant on how
-///     much offer content one answer can carry - not a wire-byte claim. (Measured in
-///     DECODED offer-content bytes: 8 KiB / an 88 B query. Do NOT restate this as a
-///     wire-amplification ratio; the wire is whitespace-padded to the frame per the
-///     paragraph above.)
-///  2. FORWARD-PORTABILITY. Under the planned binary codec (see the module `Codec`
-///     note) whitespace/escape inflation VANISHES, so this per-offer cap becomes the
-///     BINDING wire constraint on offer size. Freezing the value now is what makes
-///     the future binary wire actually bounded per offer.
-///  3. DEFENSE-IN-DEPTH. It removes the "one fat offer" affordance at the JSON layer
-///     even though the frame gate already bounds the total, so a single offer can
-///     never be the whole message's bulk.
+/// ## Scope
+/// This cap measures compact offer content. A single-key answer contains
+/// at most four offers or 8 KiB of decoded offer content. TASK-244 rejects
+/// inter-token whitespace and unnecessarily long string escapes at the wire
+/// boundary, including in otherwise tiny responses. The 64 KiB receive bound
+/// still matters because hostile bytes can arrive before decoding fails.
 ///
 /// Pinned by `a_padded_unknown_kind_have_is_rejected_by_the_per_offer_byte_cap`
 /// (an over-cap offer is refused) and the exact-boundary vectors
@@ -1038,10 +1009,8 @@ pub const MAX_OFFERS_PER_ANSWER: usize = 4;
 /// per-offer bound is not).
 ///
 /// ## What this does NOT bound (honest scope)
-/// (a) RAW WIRE bytes - inter-token WHITESPACE and `\uXXXX` escapes normalize away
-/// and are frame-bounded only; UNIVERSAL (a hostile peer can whitespace-pad ANY
-/// message, even an `Absent` one), carrying no content, and gone under the binary
-/// codec. Tracked as TASK-244. (b) The identity-NAMING residual - ONE short
+/// The frame gate separately rejects unnecessary escapes and whitespace.
+/// A short
 /// identity-shaped string can still ride in the tag/field-name/value; owned by
 /// TASK-227 and NOT dischargeable by any byte cap (one accepted identity is already
 /// the defect, regardless of length).
@@ -1098,8 +1067,7 @@ pub struct BatchHoldQuery {
 /// [`offer_within_byte_cap`] / [`MAX_OFFER_WIRE_BYTES`]): every element, known or
 /// unknown, whose serialized size is over the cap is refused, bounding the DECODED
 /// offer CONTENT on both the batch and single-key hold-response paths (both decode
-/// through here). This bounds decoded content, NOT the raw wire (whitespace/escape
-/// padding is frame-bounded only, TASK-244).
+/// through here). The shared frame check also rejects JSON padding.
 /// Proven identical across the batch and single-key paths (and the claim path) by
 /// `an_unknown_kind_offer_cannot_name_content_ids_on_the_wire_on_both_paths` and
 /// `the_slot_and_drop_transport_decoders_agree`.
@@ -1537,18 +1505,15 @@ fn compact_offer_slots(
 ///    ([`MAX_OFFER_WIRE_BYTES`] = 2 KiB), applied in the slot deserializers before
 ///    this count check runs, bounds the DECODED offer CONTENT a single-key `Have` can
 ///    carry to at most `MAX_OFFERS_PER_ANSWER * MAX_OFFER_WIRE_BYTES` (<= 8 KiB, a
-///    fixed constant independent of the frame). It is NOT a wire-amplification
-///    closure: raw-JSON whitespace/escape padding normalizes away under the compact
-///    cap, so the RAW WIRE stays frame-bounded (~744x) - a separate residual tracked
-///    as TASK-244. Pinned by
+///    fixed constant independent of the frame). Pinned by
 ///    `a_padded_unknown_kind_have_is_rejected_by_the_per_offer_byte_cap`. The cap is
 ///    deliberately GENEROUS (a future transport's legitimate locator may be large;
 ///    loosening it later is a coordinated network-wide rollout, NOT a per-exchange
 ///    retry - see [`MAX_OFFER_WIRE_BYTES`]). Distinct concerns, distinct owners:
 ///    TASK-224 closes naming a LIST (structure); TASK-227 owns eliminating
 ///    identity-shaped TEXT in the one remaining scalar (tag/field-name/value);
-///    TASK-223 bounds the DECODED offer-content VOLUME; TASK-244 owns the raw-wire
-///    whitespace residual. A byte cap (223) does not discharge 227: one accepted
+///    TASK-223 bounds decoded offer content and TASK-244 rejects padding.
+///    A byte cap (223) does not discharge 227: one accepted
 ///    short identity is already the defect, whatever its length.
 ///
 /// The COUNT/kind rule is this task's scope, matching the batch path's SEMANTIC
@@ -1794,16 +1759,50 @@ impl<'de> Deserialize<'de> for NoDuplicateKeys {
     }
 }
 
-/// Reject a wire input containing a repeated key at ANY object level, so the
+/// TASK-244. Run on a size-bounded, syntactically valid JSON frame. Require
+/// compact spelling without changing object order, collapsing duplicate fields
+/// or reserializing away unknown variants. Spaces inside strings are data.
+fn reject_wire_padding(bytes: &[u8]) -> Result<(), ClaimCodecError> {
+    let invalid = || ClaimCodecError::Malformed("noncompact draft JSON frame".into());
+    let mut quoted = false;
+    let mut input = bytes.iter();
+    while let Some(&byte) = input.next() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b' ' | b'\n' | b'\r' | b'\t' if !quoted => return Err(invalid()),
+            b'\\' if quoted => match input.next().copied() {
+                // Consume escaped quotes and backslashes as one token.
+                Some(b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't') => {}
+                Some(b'u') => {
+                    // Only controls without a shorter JSON escape need four hex digits.
+                    let digits = input.as_slice().get(..4).ok_or_else(invalid)?;
+                    let value = std::str::from_utf8(digits)
+                        .ok()
+                        .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+                        .ok_or_else(invalid)?;
+                    if value >= 32 || matches!(value, 8..=10 | 12 | 13) {
+                        return Err(invalid());
+                    }
+                    input.nth(3);
+                }
+                _ => return Err(invalid()),
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Reject padding and repeated keys at any object level, so the
 /// input has exactly one canonical parse (see [`NoDuplicateKeys`]). Runs after the
 /// size gate, before the typed parse.
-fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), ClaimCodecError> {
+fn validate_wire(bytes: &[u8]) -> Result<(), ClaimCodecError> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
     NoDuplicateKeys::deserialize(&mut de).map_err(|e| ClaimCodecError::Malformed(e.to_string()))?;
     // No trailing tokens after the single value, matching `from_slice`'s contract.
     de.end()
         .map_err(|e| ClaimCodecError::Malformed(e.to_string()))?;
-    Ok(())
+    reject_wire_padding(bytes)
 }
 
 /// Decode + VALIDATE a claim. Parsing alone is not acceptance: the input is
@@ -1813,7 +1812,7 @@ fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), ClaimCodecError> {
 /// error.
 pub fn decode_claim(bytes: &[u8]) -> Result<Claim, ClaimCodecError> {
     check_size(bytes.len())?;
-    reject_duplicate_keys(bytes)?;
+    validate_wire(bytes)?;
     let claim: Claim =
         serde_json::from_slice(bytes).map_err(|e| ClaimCodecError::Malformed(e.to_string()))?;
     check_version(claim.schema_version, CLAIM_SCHEMA_VERSION)?;
@@ -1828,7 +1827,7 @@ pub fn encode_hold_query(query: &HoldQuery) -> Result<Vec<u8>, ClaimCodecError> 
 /// Decode + validate a hold query (size-, duplicate-key- and version-checked).
 pub fn decode_hold_query(bytes: &[u8]) -> Result<HoldQuery, ClaimCodecError> {
     check_size(bytes.len())?;
-    reject_duplicate_keys(bytes)?;
+    validate_wire(bytes)?;
     let query: HoldQuery =
         serde_json::from_slice(bytes).map_err(|e| ClaimCodecError::Malformed(e.to_string()))?;
     check_version(query.schema_version, QUERY_SCHEMA_VERSION)?;
@@ -1860,7 +1859,7 @@ pub fn encode_hold_response(response: &HoldResponse) -> Result<Vec<u8>, ClaimCod
 /// tolerated-but-inert as before.
 pub fn decode_hold_response(bytes: &[u8]) -> Result<HoldResponse, ClaimCodecError> {
     check_size(bytes.len())?;
-    reject_duplicate_keys(bytes)?;
+    validate_wire(bytes)?;
     let wire: HoldResponseWire =
         serde_json::from_slice(bytes).map_err(|e| ClaimCodecError::Malformed(e.to_string()))?;
     check_version(wire.schema_version, QUERY_SCHEMA_VERSION)?;
@@ -1901,7 +1900,7 @@ pub fn encode_batch_hold_query(query: &BatchHoldQuery) -> Result<Vec<u8>, ClaimC
 /// actually holds, which is a silent wrong answer rather than a loud refusal.
 pub fn decode_batch_hold_query(bytes: &[u8]) -> Result<BatchHoldQuery, ClaimCodecError> {
     check_size(bytes.len())?;
-    reject_duplicate_keys(bytes)?;
+    validate_wire(bytes)?;
     let query: BatchHoldQuery =
         serde_json::from_slice(bytes).map_err(|e| ClaimCodecError::Malformed(e.to_string()))?;
     check_version(query.schema_version, QUERY_SCHEMA_VERSION)?;
@@ -1963,7 +1962,7 @@ pub fn decode_batch_hold_response(
             cap: MAX_BATCH_HOLD_KEYS,
         });
     }
-    reject_duplicate_keys(bytes)?;
+    validate_wire(bytes)?;
     let wire: BatchHoldResponseWire =
         serde_json::from_slice(bytes).map_err(|e| ClaimCodecError::Malformed(e.to_string()))?;
     check_version(wire.schema_version, QUERY_SCHEMA_VERSION)?;
@@ -2340,6 +2339,70 @@ mod tests {
     }
 
     #[test]
+    fn task244_rejects_padding_in_every_envelope() {
+        fn check(bytes: Vec<u8>, accepts: impl Fn(&[u8]) -> bool) {
+            assert!(accepts(&bytes));
+            let mut padded = bytes.clone();
+            padded.resize(MAX_CLAIM_WIRE_BYTES, b' ');
+            assert!(!accepts(&padded), "accepted full-frame whitespace padding");
+            let mut inner = bytes.clone();
+            inner.insert(1, b'\n');
+            assert!(!accepts(&inner));
+            let escaped = String::from_utf8(bytes).unwrap().replacen(
+                "schema_version",
+                r"\u0073chema_version",
+                1,
+            );
+            assert!(!accepts(escaped.as_bytes()), "accepted unnecessary escape");
+        }
+        check(encode_claim(&sample_claim()).unwrap(), |b| {
+            decode_claim(b).is_ok()
+        });
+        check(
+            encode_hold_query(&HoldQuery {
+                schema_version: QUERY_SCHEMA_VERSION,
+                key: key(),
+            })
+            .unwrap(),
+            |b| decode_hold_query(b).is_ok(),
+        );
+        check(
+            encode_hold_response(&HoldResponse {
+                schema_version: QUERY_SCHEMA_VERSION,
+                answer: HoldAnswer::Absent,
+            })
+            .unwrap(),
+            |b| decode_hold_response(b).is_ok(),
+        );
+        check(
+            encode_batch_hold_query(&BatchHoldQuery {
+                schema_version: QUERY_SCHEMA_VERSION,
+                keys: distinct_keys(1),
+            })
+            .unwrap(),
+            |b| decode_batch_hold_query(b).is_ok(),
+        );
+        check(
+            encode_batch_hold_response(&BatchHoldResponse {
+                schema_version: QUERY_SCHEMA_VERSION,
+                answers: vec![BatchHoldAnswer::Absent {}],
+                offers: vec![],
+            })
+            .unwrap(),
+            |b| decode_batch_hold_response(b, 1).is_ok(),
+        );
+    }
+
+    #[test]
+    fn task244_keeps_string_contents_and_required_escapes() {
+        let mut future: serde_json::Value =
+            serde_json::from_slice(&future_variant_claim_bytes()).unwrap();
+        future["transports"][1]["url"] =
+            serde_json::json!("space and ☃ \" \\u0061 \u{0}\t\n\r\u{1f}");
+        assert!(decode_claim(&serde_json::to_vec(&future).unwrap()).is_ok());
+    }
+
+    #[test]
     fn unknown_kind_is_tolerated_inert_and_not_carried() {
         // task-37 AC#1 ("parses and is ignored, not an error") - now WITHOUT the
         // lossless clause. Decode succeeds; the unknown payload is inert (no
@@ -2692,8 +2755,7 @@ mod tests {
         // `an_unknown_kind_offer_cannot_name_content_ids_on_the_wire_on_both_paths`).
         // Residuals remain DISTINCT from this count bound: the TEXT residual -
         // a single identity-shaped string via tag/field-name/value (TASK-227,
-        // `an_unknown_kind_offer_text_residual_is_documented_not_closed`); and the raw
-        // WIRE padding via whitespace/escapes, still frame-bounded ~744x (TASK-244).
+        // `an_unknown_kind_offer_text_residual_is_documented_not_closed`).
         // The per-offer byte cap (TASK-223,
         // `a_padded_unknown_kind_have_is_rejected_by_the_per_offer_byte_cap`) bounds
         // DECODED offer CONTENT (<= 4 * 2 KiB), NOT the raw wire.
@@ -2732,10 +2794,7 @@ mod tests {
         // scalar string, admitted by task-224) had a byte-unbounded scalar, so a
         // single dropped offer's CONTENT could reach the 64 KiB frame. The per-offer
         // cap (`offer_within_byte_cap`, `MAX_OFFER_WIRE_BYTES` = 2 KiB) now REFUSES
-        // that offer, bounding DECODED offer CONTENT (this is NOT a wire-amplification
-        // fix: whitespace/escape padding keeps the raw wire frame-bounded ~744x,
-        // TASK-244). It errors the whole decode rather than accepting-then-dropping a
-        // content-fat offer.
+        // that offer before it can be dropped as an unknown kind.
         //
         // BITE (AC#1): removing the `offer_within_byte_cap` call in the slot
         // deserializer re-admits this wire (it decodes, dropping the unknown kind,
@@ -2764,8 +2823,7 @@ mod tests {
         // The per-offer BYTE cap REJECTS it - decode returns Err, so no
         // `HoldAnswer::Have` (empty or otherwise) is ever handed back. This bounds the
         // DECODED offer CONTENT one offer may carry (the CONTENT-fat offer is refused);
-        // it is NOT a wire-amplification closure (whitespace/escape padding keeps the
-        // raw wire frame-bounded ~744x, TASK-244).
+        // compact spelling is checked separately by the shared wire gate.
         assert!(
             matches!(
                 decode_hold_response(&wire),
@@ -2779,9 +2837,7 @@ mod tests {
         // still allows (up to 2 KiB), e.g. a delimiter-crammed
         // "blake3:a,blake3:b,...", remains accepted-then-dropped - the TEXT residual
         // owned by TASK-227, distinct from byte VOLUME and not closable by any byte
-        // cap (one accepted identity is already the defect). And raw-JSON
-        // whitespace/escape inflation is a separate frame-bounded, draft-codec
-        // residual (see MAX_OFFER_WIRE_BYTES). This test bites the BYTE VOLUME only.
+        // cap (one accepted identity is already the defect). This checks volume.
     }
 
     #[test]
@@ -2829,8 +2885,7 @@ mod tests {
         // per-offer byte cap bounds BOTH. This pins the batch path directly: a batch
         // response whose one referenced offer is an over-cap unknown-kind slot is
         // REJECTED, identical to the single-key path - so a single offer's DECODED
-        // CONTENT is bounded on the batch path too (raw-wire whitespace padding is a
-        // separate frame-bounded residual, TASK-244).
+        // CONTENT is bounded on the batch path too.
         //
         // BITE (AC#3): removing the shared `offer_within_byte_cap` call re-admits this
         // batch wire (proving the batch path is bounded by the SAME code, not a copy
@@ -4579,11 +4634,9 @@ mod properties {
 
     // --- P5: whitespace-inflated and adversarial claim-wire frames ---------
 
-    /// Whitespace-inflated valid claims round-trip losslessly whenever the total frame fits
-    /// within `MAX_CLAIM_WIRE_BYTES`, and are strictly rejected as soon as whitespace padding
-    /// pushes the frame past `MAX_CLAIM_WIRE_BYTES`.
+    /// Compact claims round-trip. Both in-frame and oversized padding fail.
     #[test]
-    fn prop_whitespace_inflated_claim_respects_wire_cap_and_roundtrips() {
+    fn prop_whitespace_inflated_claim_is_rejected() {
         let ws_byte = prop_oneof![Just(b' '), Just(b'\t'), Just(b'\n'), Just(b'\r')];
         let strategy = (
             a_claim(),
@@ -4597,17 +4650,18 @@ mod properties {
                     .map_err(|e| TestCaseError::fail(format!("encode: {e}")))?;
                 prop_assert!(compact.len() <= MAX_CLAIM_WIRE_BYTES);
 
-                // In-cap whitespace-inflated frame: lossless round-trip.
+                // Even one padding byte inside the frame limit must fail.
                 if compact.len() + lead_ws.len() + trail_ws.len() <= MAX_CLAIM_WIRE_BYTES {
                     let mut padded =
                         Vec::with_capacity(lead_ws.len() + compact.len() + trail_ws.len());
                     padded.extend_from_slice(&lead_ws);
                     padded.extend_from_slice(&compact);
                     padded.extend_from_slice(&trail_ws);
-                    let decoded = decode_claim(&padded).map_err(|e| {
-                        TestCaseError::fail(format!("in-cap whitespace decode failed: {e}"))
-                    })?;
-                    prop_assert_eq!(&decoded, &claim);
+                    if lead_ws.is_empty() && trail_ws.is_empty() {
+                        prop_assert_eq!(decode_claim(&padded).unwrap(), claim);
+                    } else {
+                        prop_assert!(decode_claim(&padded).is_err());
+                    }
                 }
 
                 // Pure whitespace inflation past MAX_CLAIM_WIRE_BYTES: rejected by every decoder.

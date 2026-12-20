@@ -125,3 +125,25 @@ defines what "good" and "bad" observably mean.
 - **`docs/task-282-value-thesis.md`** — the peer-vs-CDN bytes measurement.
 - **`TESTING.md`** — what "good" and "bad" observably mean; the oracles the gates enforce.
 - **`backlog/`** — the task tracker (use the `backlog` CLI, not direct edits).
+
+## Security mutations
+
+Run `nix develop -c just security-mutations list` to validate the selectors
+or `nix develop -c just security-mutations full` to run eight mutations.
+Stage edits first. The runner copies the Git index to a temporary directory
+with a private Cargo target. Each group first runs the unmodified tests.
+
+Merge requests changing a covered source file exercise its critical guards.
+Changes to the pilot itself exercise all four. This is file-level selection,
+with a 35-minute limit. A schedule with `SECURITY_SUITE=mutations` exercises
+both mutations per group within 48 minutes. The selected tests must reject
+relaxed LAN address checks, granting publication without an allowlist entry,
+acceptance without verified signers and broken serve admission. The deeper
+run also changes the opposite decisions, signature rejection and permit cleanup.
+
+Review `artifacts/security-mutations.json` for caught, survived, timed-out
+and unbuildable cases. Each selected mutation must be caught. A missing
+selector, timeout or failed build leaves coverage unverified and blocks the
+job. Replay survivors locally and strengthen the relevant test. Review any
+change to the inventory against the production guard and its test before
+accepting it. These samples do not measure a workspace-wide mutation score.
