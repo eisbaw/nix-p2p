@@ -808,3 +808,7 @@ security-fairness:
 # Isolated nightly driver and synthetic inputs only.
 security-flows:
     nix develop .#flows -c bash security/flows/run.sh
+
+# Block on the actual disclosure behavior without running graph extraction.
+security-disclosure-oracle:
+    nix develop .#flows -c bash security/flows/run.sh oracle

@@ -53,3 +53,19 @@ alarms out of two. Record extraction and query time separately. Keep database,
 graph, paths, source text and raw diagnostics out of artifacts. Retain only
 case names, booleans and elapsed times. Use the runtime check as the baseline
 until an analyzer demonstrates useful coverage.
+
+## Adoption decision
+
+GitLab job 40098 ran the seven cases on revision 280a4d1a. Paralegal
+reported four of five planted leaks, missing the same-thread channel. It
+flagged one of two safe cases, the redacted path. The independently proven
+hash reached the authorized sink without private taint. Graph analysis took
+5.475 seconds. The script took 125 seconds including compilation, excluding
+Nix setup. These counts apply only to these seven probes.
+
+Keep the analyzer manual on merge requests. Rerun it when evaluating changes
+to the tool or its models. The pilot continues to fail on any discrepancy.
+Use `nix develop -c just security-disclosure-oracle` as the required check on
+changes to the inputs. It demonstrates that a deliberately exposed StorePath
+fails before testing the restored methods. Neither result certifies all
+publication or logging call sites.

@@ -20,8 +20,9 @@ parts = [section(content, "pub const " + name + ":", ";")
 parts += [section(content, "pub struct ContentKey(", ");"),
           "impl ContentKey {",
           section(content, "    pub fn derive_from_signed_nar_hash(", "\n    }"),
-          "}", "#[derive(Default)]",
-          section(operator, "pub struct PrivacyPolicy {", "\n}"),
+          "}",
+          section(operator, "#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]\n"
+                  "pub struct PrivacyPolicy {", "\n}"),
           "impl PrivacyPolicy {",
           section(operator, "    pub fn store_path(&self, full:", "\n    }"), "}"]
 here = Path(__file__).parent

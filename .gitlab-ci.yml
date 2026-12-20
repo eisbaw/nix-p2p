@@ -759,7 +759,7 @@ security-flows:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "flows"'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      changes:
+      changes: &disclosure_inputs
         - security/flows/**/*
         - daemon-core/src/operator.rs
         - peer-fabric/src/content.rs
@@ -767,9 +767,20 @@ security-flows:
         - flake.lock
         - Justfile
         - .gitlab-ci.yml
+      when: manual
   script:
     - nix develop -c just security-flows
   artifacts:
     when: always
     expire_in: 14 days
     paths: [artifacts/disclosure.txt]
+
+security-disclosure-oracle:
+  stage: test
+  needs: []
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: *disclosure_inputs
+  script:
+    - nix develop -c just security-disclosure-oracle

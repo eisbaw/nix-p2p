@@ -128,7 +128,11 @@ mod tests {
         for value in [forbidden_log(), trait_boundary(), channel_boundary()] {
             assert_eq!(value, lan_path());
         }
-        assert_eq!(default_log(), "<redacted-store-path>");
+        assert_eq!(
+            default_log(),
+            "<redacted-store-path>",
+            "default rendering exposed the synthetic path"
+        );
         assert_eq!(
             forbidden_publication(),
             blake3::derive_key(CONTENT_KEY_CONTEXT, &lan_hash())
