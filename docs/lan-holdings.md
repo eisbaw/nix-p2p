@@ -113,14 +113,13 @@ and custom fingerprints, derived on each tick from `LocalLanMetadata`'s index an
 answer map, never stored twice. Covering the whole store is what makes a peer's
 "not held" trustworthy for ABSENCE once its store is quiet.
 
-A lan-share peer with a serve-able store but NO custom signing key publishes too
-(`StoreBackedHoldings`): the same full store index plus the NAR fingerprints of the
-availability index's provisions — exactly the paths it verified, announced and
-serves — so its compressed PUBLIC NARs are offloaded from the LAN (the consumer
-verifies the bytes against the upstream-signed narinfo's NarHash; the custom key was
-only ever needed for custom-path narinfos). The publisher is gated on having a store
-to serve, not on the signing key; the `custom` set stays empty — a key-less peer never
-claims a custom path.
+With announce-after-fetch enabled, a keyless LAN provider uses the same
+bounded store scan, verification and renewal as a signing provider. A public
+path needs a valid upstream signature. Relaying existing custom signatures
+requires an explicit [relay opt-in](lan-custom-builds.md). Keyless peers
+cannot certify holdings as builders. The consumer checks the authority's
+metadata and uses the signed NarHash to verify bytes. Static-only providers
+continue to advertise their explicitly configured store provisions.
 
 A receiver bounds what it retains: one peer's stored sets at
 `MAX_HOLDINGS_BYTES_PER_PEER` (4 MiB: sized for a desktop store of ~150k servable

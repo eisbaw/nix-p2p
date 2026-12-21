@@ -1692,9 +1692,9 @@ pub fn lan_serving_disclosures(
     listen_addrs: &[Multiaddr],
 ) -> Vec<String> {
     let served_scope = if announce_after_fetch {
-        "The paths you chose to share, plus ELIGIBLE, successfully-verified paths this node fetches \
-         while running — up to the configured announce budget, NOT every fetched path \
-         (announce-after-fetch) — may be announced and served; no holdings are listed."
+        "The paths you chose to share, plus eligible, successfully-verified paths already in the store \
+         or added later — up to the configured announce budget, NOT every fetched path \
+         (announce-after-fetch) — may be announced and served. LAN peers receive holdings fingerprints."
     } else {
         "Only paths you chose to share are served; no holdings are listed."
     };

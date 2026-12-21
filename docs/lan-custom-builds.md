@@ -41,11 +41,13 @@ services.nix-p2p.libp2p = {
 };
 ```
 
-Consumers set `customBuilds.trustedPublicKeys` but leave `customBuilds.enable`
-false and `signingKeyFile` unset. Even with announce-after-fetch enabled, these
-consumers do not re-share custom outputs; their fetched supply requires a
-cache.nixos.org signature. Enabling custom sharing authorizes both locally built
-and fetched custom outputs. The module adds those public keys to Nix's
+Consumers can set `customBuilds.trustedPublicKeys` with `customBuilds.enable`
+false and `signingKeyFile` unset. This permits downloading trusted custom outputs.
+To serve them too, set both `announceAfterFetch = true;` and
+`customBuilds.relaySigned = true;` (CLI `--libp2p-announce-after-fetch` and
+`--lan-relay-signed`). A relay verifies the original signatures and carries
+them intact. It cannot sign an unsigned output. Only a builder needs the
+secret signing key. The module adds those public keys to Nix's
 existing `trusted-public-keys`, preserving the public cache key. It passes the
 producer secret through a systemd credential rather than copying it into the
 Nix store. Custom sharing requires the default LAN scope and cannot be combined
@@ -203,11 +205,12 @@ alias's supply. Known paths are refreshed
 periodically, and surviving aliases remain available across restart. The same owner handles optional
 announce-after-fetch, avoiding competing dynamic publication lifecycles.
 Static seeds/provisions retain their existing owners and remain explicit operator
-sharing choices. With custom sharing disabled but LAN trust configured, the
-automatic fetched-output gate recognizes cache.nixos.org signatures only. Its
-public-proof set is in memory: after a daemon restart, an output requested only
-through Nix's warm metadata cache is not re-shared until its public metadata is
-seen again. This does not prevent consuming that output.
+sharing choices. Keyless LAN providers with announce-after-fetch enabled also scan
+the store for paths signed by the configured upstream. They verify the
+signatures even if Nix downloaded the NAR directly. The state directory
+retains a separate supply journal for each set of trusted relay and upstream
+keys. On restart the daemon checks the original signatures before opening
+the network supplier. A missing state directory requires background backfill.
 
 Consumer metadata and URL correlation use a versioned disk-cache namespace
 derived from the upstream URL, upstream authority keys and LAN public keys.

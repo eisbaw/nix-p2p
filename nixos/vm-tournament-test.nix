@@ -149,7 +149,10 @@ let
       + lib.optionalString (parity != null) ",fabric_libp2p::holdings=debug";
     services.nix-p2p = {
       enable = true;
-      package = daemonLibp2p;
+      # Path-specific readiness diagnostics stay inside the disposable supplier.
+      package = if parity != null && n == 2 then pkgs.writeShellScriptBin "daemon-libp2p" ''
+        exec ${lib.getExe daemonLibp2p} --diagnostics "$@"
+      '' else daemonLibp2p;
       upstream = upstreamUrl;
       libp2p = {
         enable = true;
@@ -195,7 +198,7 @@ let
     runs = runs;
     min_fetched = minFetched;
     inherit arms parity;
-    probe_links = probeLinks;
+    probe_links = probeLinks && parity == null;
     paired_cold = pairedCold;
     holdings_encoding = holdingsEncoding;
     load_note = loadNote;
@@ -582,9 +585,9 @@ pkgs.testers.runNixOSTest {
 
     def published_paths():
         out = peer.succeed(
-            "journalctl -u nix-p2p-daemon -o cat --no-pager | grep 'LAN custom metadata published' || true"
+            "journalctl -u nix-p2p-daemon -o cat --no-pager | grep -E 'LAN (custom|verified) metadata published' || true"
         )
-        return set(re.findall(r"path=(/nix/store/[^ ]+)", out))
+        return set(re.findall(r"path=(/nix/store/\S+)", out))
 
     def invalid_on_peer(paths):
         out = peer.succeed(

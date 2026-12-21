@@ -44,8 +44,10 @@ services.nix-p2p = {
   port = 8082;                        # loopback only; it is a substituter, not a service
   libp2p.enable = true;
   libp2p.profile = "lan-share";       # serve your LAN peers and discover theirs (mDNS on)
-};                                    # profiles: upstream-only (default) | consume-only
-                                      #           | lan-share | public-share | router
+  libp2p.listen = [ "/ip4/192.168.1.20/tcp/4001" ]; # use your LAN address
+  libp2p.announceAfterFetch = true;
+  libp2p.stateDir = "/var/lib/nix-p2p/state";
+};
 ```
 
 **A fresh install gives nothing away.** The default profile is `upstream-only`: no

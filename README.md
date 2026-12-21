@@ -102,21 +102,52 @@ copying path '/nix/store/9lmc8ad19psaj2cpwav6a0yzjqlrn00j-hello-2.12.3' from 'ht
 
 ## Sharing profiles
 
-On NixOS:
+### Upstream-only (default)
+
+With just `services.nix-p2p.enable = true;`, peer sharing is a no-op. The daemon
+never joins a swarm, discovers peers, advertises paths or serves other machines.
+It still proxies Nix requests to the configured cache and caches narinfo metadata.
+NAR bodies still come from upstream.
+
+- **Isolation.** If you restrict a LAN daemon to LAN interfaces, set
+  `services.nix-p2p.upstreamRelay.enable = true;` to send its upstream requests
+  through a separate `upstream-only` process on loopback. The relay uses normal
+  host routing and has no peer transport, signing credentials or persistent cache.
+  Configure the interface restrictions separately. Nix retains its direct fallback.
+- **Monitoring.** On NixOS, follow the daemon with `journalctl -fu nix-p2p-daemon`.
+  When running the daemon directly, add `--status-listen 127.0.0.1:9090` to expose
+  `/nix-p2p/status` and `/nix-p2p/metrics` locally. The module leaves this listener
+  off by default. Requests that bypass the daemon also bypass its monitoring.
+
+### Opt into LAN sharing
+
+Replace the example address with this machine's private LAN address.
 
 ```nix
 services.nix-p2p = {
   enable = true;
   libp2p.enable = true;
-  libp2p.profile = "lan-share";   # upstream-only (default) | consume-only | lan-share | public-share | router
+  libp2p.profile = "lan-share";
+  libp2p.listen = [ "/ip4/192.168.1.20/tcp/4001" ];
+  libp2p.announceAfterFetch = true;
+  libp2p.stateDir = "/var/lib/nix-p2p/state";
 };
 ```
 
-- `upstream-only`: no serving, no announcing, no DHT, no discovery traffic.
+This example needs no private cache signing key. It shares verified upstream-signed
+paths already in the store and newly installed paths, including direct downloads.
+The state directory retains the node identity and verified supply across restarts.
+Without it, the daemon rebuilds the index in the background. The default budget
+covers 256 paths. Increase `libp2p.announceBudget` for larger working sets.
+
 - `lan-share`: serve LAN peers and find theirs; mDNS on (`libp2p.mdns = false` declines). Peers exchange holdings over the LAN so absent paths delegate straight to Nix's upstream substituter in RAM, and key-less peers can offload public NARs. Upstream fallback remains available.
 - A profile that contradicts an explicit flag fails closed at startup.
 - Store-backed serving regenerates NARs on demand. A configured state directory can retain Bao proofs on disk.
 - With custom builds enabled, the configured upstream sees requested store hashes. Only an upstream 404 permits a LAN answer signed by a configured key. Keep signing keys on trusted builders and leave Nix signature checks enabled.
+
+To relay custom outputs, explicitly enable `libp2p.customBuilds.relaySigned` and
+configure `libp2p.customBuilds.trustedPublicKeys`. A relay preserves the builder's
+original signatures. Trusting a builder for downloads alone leaves relaying off.
 
 More: [docs/usage.md](docs/usage.md), [custom builds](docs/lan-custom-builds.md), [LAN holdings](docs/lan-holdings.md).
 

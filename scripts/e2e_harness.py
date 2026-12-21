@@ -3180,7 +3180,16 @@ class Libp2pLanShareServeTopology:
         seed_args = []
         for s in self.provider_seeds:
             seed_args += ["--libp2p-seed-nar", f"{s.nar_hash}=/srv/seed/{s.filename}"]
-        warm_args = ["--libp2p-announce-after-fetch"] if self.warm_target else []
+        warm_args = (
+            [
+                "--libp2p-announce-after-fetch",
+                "--lan-upstream-public-key",
+                self.ctx.fixtures.public_key,
+                "--diagnostics",
+            ]
+            if self.warm_target
+            else []
+        )
         run(
             [
                 pm,
@@ -3307,7 +3316,7 @@ class Libp2pLanShareServeTopology:
     def warm_server_store(self, targets, keys, window_s=90.0):
         """Realise `targets` INSIDE A's container, substituting ONLY from A's own daemon
         (loopback), so the paths land in A's /nix/store. A's plain lan-share announce-after-
-        fetch then verifies + announces them (the LIBP2P-ANNOUNCE-AFTER-FETCH line is awaited)
+        fetch then verifies + announces them (wait for the exact target paths)
         and its store-backed holdings publisher pushes them to the LAN. A's own origin
         egress does not matter (the scenario resets the counters before B fetches)."""
         script = _format_client_script(
@@ -3328,8 +3337,12 @@ class Libp2pLanShareServeTopology:
         deadline = time.time() + window_s
         while time.time() < deadline:
             log = self.logs("lp-server")
-            n_announced = len(re.findall(r"LIBP2P-ANNOUNCE-AFTER-FETCH ", log))
-            if n_announced >= len(targets):
+            announced = set(
+                re.findall(
+                    r"LAN verified metadata published path=(/nix/store/[^\s]+)", log
+                )
+            )
+            if set(targets) <= announced:
                 return
             time.sleep(0.5)
         self._dump_logs()

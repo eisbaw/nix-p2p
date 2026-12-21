@@ -455,8 +455,6 @@ vm-tournament-lock *ARGS: _python
 vm-tournament-measure: _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/vm_tournament_cdn.py measure
 
-# `variant`: `wg` = 20 ms LAN, `small`/`large` = other closures, `bloom` suffixes = Bloom
-# holdings. `flake` pins the code, e.g. "git+file://$PWD?rev=<sha>" for an older commit.
 # Fresh signed and keyless full-store measurements, including a provider restart.
 vm-lan-parity: _headroom
     #!/usr/bin/env bash
@@ -474,7 +472,10 @@ vm-lan-parity: _headroom
               daemonLibp2p = f.packages.${system}.daemon-libp2p;
               loadNote = builtins.getEnv "LAN_RUN";
               parity = builtins.getEnv "LAN_PROFILE";
-              arms = [ "direct" "full" "restarted" ];
+              probeLinks = true;
+              arms = if builtins.getEnv "LAN_SMOKE" == "1"
+                then [ "direct" "full" "restarted" ]
+                else [ "direct" "none" "half" "full" "restarted" "frozen" ];
               runs = if builtins.getEnv "LAN_SMOKE" == "1" then 1 else 3;
             }')
         dest="evidence/lan-parity/$LAN_RUN/$profile"
@@ -483,6 +484,8 @@ vm-lan-parity: _headroom
         cat "$dest/results.txt"
     done
 
+# `variant`: `wg` = 20 ms LAN, `small`/`large` = other closures, `bloom` suffixes = Bloom
+# holdings. `flake` pins the code, e.g. "git+file://$PWD?rev=<sha>" for an older commit.
 # Run the nix-p2p vs direct KVM tournament and keep results in `evidence`.
 vm-tournament variant="" flake="." evidence="evidence/task-340": _headroom
     #!/usr/bin/env bash
