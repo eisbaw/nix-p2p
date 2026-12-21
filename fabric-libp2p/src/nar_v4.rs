@@ -1465,12 +1465,16 @@ mod tests {
         let raw = vec![6u8; 32];
         let (outboard, _) = encoded(&raw, WireCodec::Zstd);
 
-        let bomb = compress_zstd(&vec![0u8; 64 * 1024], 3).unwrap();
-        let mut bomb_body = (bomb.len() as u32).to_le_bytes().to_vec();
-        bomb_body.extend_from_slice(&bomb);
-        bomb_body.extend_from_slice(COMPLETE_MARKER);
-        let error = decode_fails(bomb_body, outboard.root, raw.len() as u64, WireCodec::Zstd);
-        assert!(error.to_string().contains("decompression bomb"), "{error}");
+        // A 32-byte leaf allows the minimum 1 KiB window. A larger single-segment
+        // frame fails the window check first. At 1 KiB the output cap must bite.
+        for (size, reason) in [(64 * 1024, "too much memory"), (1024, "decompression bomb")] {
+            let bomb = compress_zstd(&vec![0u8; size], 3).unwrap();
+            let mut bomb_body = (bomb.len() as u32).to_le_bytes().to_vec();
+            bomb_body.extend_from_slice(&bomb);
+            bomb_body.extend_from_slice(COMPLETE_MARKER);
+            let error = decode_fails(bomb_body, outboard.root, raw.len() as u64, WireCodec::Zstd);
+            assert!(error.to_string().contains(reason), "{error}");
+        }
 
         let mut two_frames = compress_zstd(&raw, 3).unwrap();
         two_frames.extend_from_slice(&compress_zstd(b"trailing", 3).unwrap());

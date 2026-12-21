@@ -551,6 +551,12 @@ impl BoundedZstdDecoder {
             .take()
             .ok_or_else(|| DecodeError::Zstd("decoder already failed/finished".to_string()))?;
 
+        // An empty push after completion must not start a second frame.
+        if compressed.is_empty() {
+            self.decoder = Some(decoder);
+            return Ok(());
+        }
+
         let mut offset = 0usize;
         loop {
             // A COMPLETE frame followed by more input is a framing violation: reject rather
@@ -560,12 +566,22 @@ impl BoundedZstdDecoder {
                     trailing: (compressed.len() - offset) as u64,
                 });
             }
-            let status = match decoder.run_on_buffers(&compressed[offset..], &mut self.scratch) {
+            // Feed at most the four-byte magic on the first step. A split header
+            // selects libzstd's streaming path, which enforces WindowLogMax.
+            // Its single-pass shortcut can otherwise skip that check when the
+            // complete frame and decoded output fit in one call (TASK-553).
+            let input = &compressed[offset..];
+            let step = if self.started {
+                input
+            } else {
+                &input[..input.len().min(4)]
+            };
+            let status = match decoder.run_on_buffers(step, &mut self.scratch) {
                 Ok(status) => status,
                 Err(error) => return Err(DecodeError::Zstd(error.to_string())),
             };
             offset += status.bytes_read;
-            self.started = true;
+            self.started |= status.bytes_read != 0;
             Self::append_capped(
                 &mut self.buf,
                 self.output_cap,
@@ -650,6 +666,47 @@ mod tests {
             decoder.push(piece)?;
         }
         decoder.finish()
+    }
+
+    #[test]
+    fn oversized_zstd_window_rejected_for_every_chunk_size() {
+        // TASK-553, GitLab 43713. The small RLE payload fits in one output block.
+        let mut frame = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x40, 0xa9, 0, 1, 0, 0, 0, 3, 0x10, 0, 0x1c,
+        ];
+        let cap = 1 + 4 * 0xebe8;
+        for chunk in 1..=frame.len() {
+            assert!(matches!(
+                decode_all(&frame, cap, chunk),
+                Err(DecodeError::Zstd(_))
+            ));
+        }
+        // Window descriptor 0x38 means 128 KiB. One step higher is 144 KiB.
+        frame[5] = 0x38;
+        let mut exact = BoundedZstdDecoder::with_window_log_max(cap, 17).unwrap();
+        exact.push(&frame).unwrap();
+        assert_eq!(exact.finish().unwrap(), vec![0x1c; 512]);
+        frame[5] += 1;
+        let mut over = BoundedZstdDecoder::with_window_log_max(cap, 17).unwrap();
+        over.push(&[]).unwrap();
+        assert!(matches!(over.push(&frame), Err(DecodeError::Zstd(_))));
+        assert!(over.finish().is_err());
+    }
+
+    #[test]
+    fn empty_push_preserves_zstd_frame_boundary() {
+        let frame = compress_zstd(b"nar", DEFAULT_ZSTD_LEVEL).unwrap();
+        let complete = || {
+            let mut decoder = BoundedZstdDecoder::new(1024).unwrap();
+            decoder.push(&frame).unwrap();
+            decoder.push(&[]).unwrap();
+            decoder
+        };
+        assert!(matches!(
+            complete().push(&frame),
+            Err(DecodeError::TrailingInput { .. })
+        ));
+        assert_eq!(complete().finish().unwrap(), b"nar");
     }
 
     #[test]
@@ -1052,8 +1109,7 @@ mod tests {
     #[test]
     fn window_bound_bites() {
         // 2 MiB of HIGH-ENTROPY data (splitmix64): big enough that zstd emits a MULTI-block
-        // frame with a real window descriptor (a small single-segment frame decodes in place and
-        // bypasses the window-log check), and high-entropy so the encoder cannot shrink the
+        // frame with a real window descriptor, and high-entropy so the encoder cannot shrink the
         // window. The frame's window log is ~21 - above the tight 2^17 (128 KiB) ceiling below.
         let mut state: u64 = 0x0BADC0DE_DEADBEEF;
         let raw: Vec<u8> = (0..2 * 1024 * 1024u32)
