@@ -4402,10 +4402,9 @@ mod tests {
         std::fs::write(fixture.first.as_path(), bytes).unwrap();
         let new = NarHashKey::from_raw_nar(bytes);
         // A regular file as the parent directory forces persistence to fail.
-        let file = std::mem::replace(
-            &mut aliases.file,
-            Some(fixture.first.as_path().join("aliases.json")),
-        );
+        let file = aliases
+            .file
+            .replace(fixture.first.as_path().join("aliases.json"));
         let replace = |aliases: &LanAliases| {
             aliases.admit(
                 &index,

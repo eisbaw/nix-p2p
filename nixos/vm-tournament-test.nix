@@ -631,13 +631,15 @@ pkgs.testers.runNixOSTest {
         if arm == "half":
             settle_ms[arm] = peer_holds(half)
         elif arm == "restarted":
+            restart_start = time.monotonic_ns()
             peer.succeed("systemctl restart nix-p2p-daemon.service")
-            peer.succeed("nix-store --check-validity " + " ".join(order))
             peer.wait_until_succeeds(
                 "id=$(systemctl show -p InvocationID --value nix-p2p-daemon.service); "
                 "journalctl _SYSTEMD_INVOCATION_ID=$id -o cat --no-pager "
                 "| grep -F 'LAN store index built'", timeout=180
             )
+            settle_ms[arm] = (time.monotonic_ns() - restart_start) // 1_000_000
+            peer.succeed("nix-store --check-validity " + " ".join(order))
         elif arm == "full":
             settle_ms[arm] = peer_holds(order)
             peer.succeed("nix-store --check-validity " + " ".join(order))
