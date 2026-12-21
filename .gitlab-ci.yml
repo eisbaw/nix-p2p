@@ -25,7 +25,7 @@ workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "advisories" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG'
-    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE =~ /^(proofs|resources|lifecycle|loom|fairness|flows|mutations)$/'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE =~ /^(proofs|resources|lifecycle|loom|fairness|flows|mutations|lan-parity)$/'
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
       when: never
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
@@ -659,6 +659,21 @@ bench-stream:
       allow_failure: true
   script:
     - nix develop -c just bench-stream
+
+vm-lan-parity:
+  stage: vm
+  needs: []
+  timeout: 2h
+  resource_group: vm-tournament
+  tags: [linux/nix, kvm]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $SECURITY_SUITE == "lan-parity"'
+  script:
+    - nix develop -c just vm-lan-parity
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths: [evidence/lan-parity/]
 
 # ---- vm ----
 

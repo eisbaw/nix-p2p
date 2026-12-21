@@ -1,10 +1,10 @@
 ---
 id: TASK-343
 title: 'LAN holdings: admit store paths that existed before the daemon started'
-status: Done
+status: In Progress
 assignee: []
 created_date: '2026-12-04T18:12:00Z'
-updated_date: '2026-12-17T01:54:00Z'
+updated_date: '2026-12-21T14:28:00Z'
 labels:
   - lan-share
 dependencies: []
@@ -23,6 +23,12 @@ TASK-335: paths present in /nix/store before the daemon started are admitted to 
 - [ ] #2 Startup admission is rate-limited and its CPU cost measured
 - [ ] #3 Test: a path present before start is listed after start
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reopened on 4495ff1c. Reconfirm current HEAD before fixing. GitLab 42494 and 42515 reproduce zero peer serves for the full keyless store with direct downloads or after restart. Extend shared admission without creating signing authority.
+<!-- SECTION:NOTES:END -->
 
 ## Final Summary
 
