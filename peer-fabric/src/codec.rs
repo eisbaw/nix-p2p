@@ -653,6 +653,29 @@ mod tests {
     }
 
     #[test]
+    fn oversized_zstd_window_rejected_for_every_chunk_size() {
+        // TASK-553, GitLab 43713. The small RLE payload fits in one output block.
+        let mut frame = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x40, 0xa9, 0, 1, 0, 0, 0, 3, 0x10, 0, 0x1c,
+        ];
+        let cap = 1 + 4 * 0xebe8;
+        for chunk in 1..=frame.len() {
+            assert!(matches!(
+                decode_all(&frame, cap, chunk),
+                Err(DecodeError::Zstd(_))
+            ));
+        }
+        // Window descriptor 0x38 means 128 KiB. One step higher is 144 KiB.
+        frame[5] = 0x38;
+        let mut exact = BoundedZstdDecoder::with_window_log_max(cap, 17).unwrap();
+        exact.push(&frame).unwrap();
+        assert_eq!(exact.finish().unwrap(), vec![0x1c; 512]);
+        frame[5] += 1;
+        let mut over = BoundedZstdDecoder::with_window_log_max(cap, 17).unwrap();
+        assert!(matches!(over.push(&frame), Err(DecodeError::Zstd(_))));
+    }
+
+    #[test]
     fn fast_lan_offer_selects_lz4_and_retains_legacy_choices() {
         let policy = ServeCodecPolicy::default();
         let select = |mask, size| negotiate_serve_codec(mask, &policy, size).unwrap().0.wire();
