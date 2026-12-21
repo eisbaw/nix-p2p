@@ -16,6 +16,8 @@ One mechanism, three uses: trustless CDN offload, a LAN cache with no server, an
 
 > **Research preview.** LAN sharing is opt-in. NAT and relay tests use containers and VMs. Performance on a public internet swarm remains unmeasured.
 
+**[v0.2.0 release notes](CHANGELOG.md#v020)** · LAN peers can serve verified store paths without a cache signing key, including after a restart. If you already use `lan-share` with `announceAfterFetch`, review the expanded sharing scope before upgrading.
+
 ## LAN performance
 
 A full **keyless** LAN peer delivered a **1.83–1.91× warm speedup** over direct upstream. After restarting the peer with persistent state, it delivered **1.86–1.91×**. Public paths keep their upstream signatures. The supplier needs no builder signing key.
@@ -50,6 +52,12 @@ Each invocation creates fresh [VM runs](nixos/vm-tournament-test.nix). Under `ev
 
 ## Quick start
 
+Try the tagged daemon without cloning the repository.
+
+```sh
+nix run github:eisbaw/nix-p2p/v0.2.0#daemon-libp2p -- --version
+```
+
 From a clone of this repository:
 
 ```sh
@@ -78,7 +86,7 @@ The default profile, in front of cache.nixos.org. Real output, trimmed at "…":
 
 ```console
 $ nix run .#daemon-libp2p -- --version
-daemon-libp2p 0.1.0
+daemon-libp2p 0.2.0
 $ nix run .#daemon-libp2p -- --listen 127.0.0.1:18090 --upstream https://cache.nixos.org
 daemon-libp2p: UPSTREAM-ONLY started - pure HTTP fallback, NO libp2p swarm (no DHT participation: …)
 daemon-libp2p: listening on 127.0.0.1:18090 -> upstream https://cache.nixos.org
@@ -144,12 +152,13 @@ The state directory retains the node identity and verified supply across restart
 Without it, the daemon rebuilds the index in the background. The default budget
 covers 256 paths. Increase `libp2p.announceBudget` for larger working sets.
 
-- `lan-share`: serve LAN peers and find theirs; mDNS on (`libp2p.mdns = false` declines). Peers exchange holdings over the LAN so absent paths delegate straight to Nix's upstream substituter in RAM, and key-less peers can offload public NARs. Upstream fallback remains available.
+- `lan-share`: serve LAN peers and find theirs; mDNS on (`libp2p.mdns = false` declines). Peers exchange holdings over the LAN so absent paths delegate straight to Nix's upstream substituter in RAM, and keyless peers can offload public NARs. Upstream fallback remains available.
 - A profile that contradicts an explicit flag fails closed at startup.
 - Store-backed serving regenerates NARs on demand. A configured state directory can retain Bao proofs on disk.
 - With custom builds enabled, the configured upstream sees requested store hashes. Only an upstream 404 permits a LAN answer signed by a configured key. Keep signing keys on trusted builders and leave Nix signature checks enabled.
 
-To relay custom outputs, explicitly enable `libp2p.customBuilds.relaySigned` and
+To relay custom outputs without a signing key, keep `libp2p.announceAfterFetch` enabled,
+enable `libp2p.customBuilds.relaySigned` and
 configure `libp2p.customBuilds.trustedPublicKeys`. A relay preserves the builder's
 original signatures. Trusting a builder for downloads alone leaves relaying off.
 
@@ -158,7 +167,7 @@ More: [docs/usage.md](docs/usage.md), [custom builds](docs/lan-custom-builds.md)
 ## Status
 
 - Works across containers and VMs: kad discovery, address resolution with nothing injected, Bao-authenticated streaming transfer, byte-identical delivery to a real `nix build`, multi-provider fail-over, mid-transfer peer kill/stall continuation from upstream, and upstream fallback on a miss.
-- Works: zero-config same-pin LAN sharing (including key-less compressed public offload), LAN custom-build sharing, the sharing profiles, a NixOS module, VM tournaments (`just vm-tournament`), and the fail-closed LAN overhead gate (`just lan-overhead`).
+- Works: automatic LAN discovery for configured peers (including keyless compressed public offload), LAN custom-build sharing, the sharing profiles, a NixOS module, VM tournaments (`just vm-tournament`), and the fail-closed LAN overhead gate (`just lan-overhead`).
 - Not yet: a public internet swarm at scale, residential NAT hole-punching, authenticated private pools.
 
 Full inventory: [docs/status.md](docs/status.md).
