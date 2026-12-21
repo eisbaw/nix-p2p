@@ -31,6 +31,46 @@ ThreadingHTTPServer(("127.0.0.1", 8081), Origin).serve_forever()
 """
 
 
+# Closing the listener is not an exit signal. The supply writer can still
+# hold its lock, and container init may leave the exited child as a zombie.
+STOP_DAEMON = """
+import errno, fcntl, os, select, signal, socket, time
+from pathlib import Path
+
+pid = int(Path("/tmp/daemon.pid").read_text())
+fd = os.pidfd_open(pid)
+deadline = time.monotonic() + 60
+try:
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+    signal.pidfd_send_signal(fd, signal.SIGTERM)
+    if not poller.poll(60000):
+        raise TimeoutError("daemon did not exit")
+finally:
+    os.close(fd)
+
+# A forked store worker may hold a copy of the descriptor until exec.
+try:
+    lock = open("/tmp/peer-state/lan-custom-supply.lock", "r+b")
+except FileNotFoundError:
+    pass  # Consumer-only roles need no supply writer.
+else:
+    with lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("supply writer still locked after daemon exit")
+                time.sleep(0.05)
+with socket.socket() as sock:
+    sock.settimeout(3)
+    if sock.connect_ex(("127.0.0.1", 8082)) != errno.ECONNREFUSED:
+        raise RuntimeError("daemon listener did not close")
+"""
+
+
 def published_paths(log):
     """Include exact supply paths. Startup also backfills unrelated Nix dependencies."""
     paths = set()
@@ -168,28 +208,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         raise RuntimeError(f"{role} failed startup: {logs(role)}")
 
     def stop_daemon(role):
-        execute(role, "bash", "-c", 'kill "$(cat /tmp/daemon.pid)"')
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            status = execute(
-                role,
-                "bash",
-                "-c",
-                'kill -0 "$(cat /tmp/daemon.pid)" 2>/dev/null',
-                check=False,
-            )
-            # The container init may retain a zombie, but the listener must close.
-            probe = execute(
-                role,
-                "python3",
-                "-c",
-                "import socket; s=socket.socket(); s.settimeout(10); s.connect(('127.0.0.1',8082))",
-                check=False,
-            )
-            if status.returncode != 0 or probe.returncode != 0:
-                return
-            time.sleep(0.1)
-        raise RuntimeError(f"{role} did not stop")
+        execute(role, "python3", "-c", STOP_DAEMON, timeout=75)
 
     def realize(role, drv, key, cache_name="default"):
         return execute(

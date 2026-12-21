@@ -812,3 +812,7 @@ security-flows:
 # Block on the actual disclosure behavior without running graph extraction.
 security-disclosure-oracle:
     nix develop .#flows -c bash security/flows/run.sh oracle
+
+# Licensed GitLab pilot, restricted to the generated disclosure crate.
+security-codeql:
+    nix develop .#codeql -c bash security/flows/codeql.sh

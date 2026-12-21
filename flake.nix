@@ -746,12 +746,25 @@
               export CARGO_TARGET_DIR="''${NIX_P2P_FUZZ_TARGET_DIR:-$HOME/.cache/nix-p2p-fuzz-target}"
             '';
           };
+        codeql = pkgs.mkShell {
+          packages = [
+            (pkgs.rust-bin.nightly."2026-08-07".minimal.override { extensions = [ "rust-src" ]; })
+            pkgs.rustup pkgs.python3 pkgs.patchelf pkgs.zstd
+          ];
+          CODEQL_LOADER = pkgs.stdenv.cc.bintools.dynamicLinker;
+          CODEQL_ARCHIVE = pkgs.fetchurl {
+            url = "https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.7/codeql-bundle-rust-linux64.tar.zst";
+            hash = "sha256-3SbCs6w1WCtgAbZ6VRZfwzX5Z4ygFjS/BQaI0/TtXtk=";
+          };
+          PARALEGAL_ARCHIVE = self.devShells.${system}.flows.PARALEGAL_ARCHIVE;
+        };
         flows = pkgs.mkShell {
           packages = [
             (pkgs.rust-bin.nightly."2026-04-20".default.override { extensions = [ "rustc-dev" "rust-src" ]; })
             pkgs.python3 pkgs.git pkgs.pkg-config pkgs.openssl
           ];
           PARALEGAL_ARCHIVE = pkgs.fetchurl {
+            name = "para.tar.gz";
             url = "https://codeload.github.com/brownsys/paralegal/tar.gz/4f8e7587eef0a22e20fc669bc5a182d10c7e38fc";
             hash = "sha256-QuJEPpmFjJvp95XDIAT/EEt27Mz4WOGFIrQqzrEY9Mw=";
           };
