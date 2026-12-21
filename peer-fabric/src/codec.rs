@@ -551,6 +551,12 @@ impl BoundedZstdDecoder {
             .take()
             .ok_or_else(|| DecodeError::Zstd("decoder already failed/finished".to_string()))?;
 
+        // An empty push after completion must not start a second frame.
+        if compressed.is_empty() {
+            self.decoder = Some(decoder);
+            return Ok(());
+        }
+
         let mut offset = 0usize;
         loop {
             // A COMPLETE frame followed by more input is a framing violation: reject rather
