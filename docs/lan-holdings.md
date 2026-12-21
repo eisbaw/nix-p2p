@@ -228,9 +228,12 @@ per-path and per-NarHash locks instead of one global lock. A path `nix path-info
 does not report valid yet (it returns `null`) is retried up to 10 times. So a
 holder serves what it holds without a first slow lookup.
 
-At startup the daemon restores metadata for persisted aliases, keeping
-existing signatures. Pre-existing valid
-store paths not yet in the alias registry are also backfilled in the background
+Set `libp2p.stateDir` for fast restarts. A keyless supplier checks persisted
+aliases against the current store and trusted signatures before opening the
+network service. It retains the original signatures. Without persistent state
+the supplier must rebuild its index.
+
+Pre-existing valid store paths missing from the alias registry are backfilled in the background
 after the initial scan: ordered newest-mtime first (skipping `.drv` and invalid
 entries), strictly one verification at a time (always leaving one of the two work
 slots open for live LAN requests), yielding when fresh store arrivals are queued,

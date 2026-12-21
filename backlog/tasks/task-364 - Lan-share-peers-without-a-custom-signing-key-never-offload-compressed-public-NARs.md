@@ -3,10 +3,10 @@ id: TASK-364
 title: >-
   Lan-share peers without a custom signing key never offload compressed public
   NARs
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-14T23:39:00Z'
-updated_date: '2026-12-21T14:28:00Z'
+updated_date: '2026-12-21T17:13:00Z'
 labels:
   - performance
   - lan-share
@@ -23,8 +23,8 @@ Found by the 2026-12-14 multi-model review at a48e003 (Astra 6.2 #4). daemon-lib
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 Unknown holdings (peer never pushed) are distinguished from known absence
-- [ ] #2 e2e: xz/zstd public path, custom signing off, served by the LAN peer with zero origin NAR bytes
+- [x] #1 Unknown holdings (peer never pushed) are distinguished from known absence
+- [x] #2 e2e: xz/zstd public path, custom signing off, served by the LAN peer with zero origin NAR bytes
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -37,6 +37,8 @@ Related TASK-387 (2026-12-15): unknown-vs-absent fixed on the NAR fetch path and
 2026-12-16 verification (no code change): STILL REPRODUCES. 4eea95b widened what lan_metadata peers push but the publisher gate is untouched (daemon-libp2p/src/main.rs ~1749: HoldingsSource built only from lan_metadata; a plain lan-share peer runs run_lan_holdings(None) - receive-only). The fix is bigger than 'push store holdings': may_hold_nar consults only the admitted-NAR set (admission needs the signing key), and a plain peer has no serve leg (AvailabilityIndex/CatalogNarSupplier are key-gated) - pushing positive holdings without a serve leg would advertise unreachable NARs. Also found doc drift: listed_holders doc claims never-pushed => None but code returns Some(empty). Left open, re-scoped: plain peers need an admission+serve path that does not require the custom key before any push.
 
 Reopened on 4495ff1c. Reconfirm current HEAD before fixing. GitLab 42494 and 42515 reproduce zero peer serves for the full keyless store with direct downloads or after restart. Extend shared admission without creating signing authority.
+
+GitLab 42925 reproduced 182 upstream fetches with a full keyless peer. At 3c8eea25 the existing unknown versus absent routing distinction remains. Job 43322 passed all six checks including the zstd metadata proxy and zero origin NAR bytes. The larger VM workload can still fall back per NAR.
 <!-- SECTION:NOTES:END -->
 
 ## Final Summary
