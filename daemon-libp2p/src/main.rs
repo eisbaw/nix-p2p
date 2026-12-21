@@ -6049,6 +6049,22 @@ mod lan_custom_config_tests {
     }
 
     #[test]
+    fn signed_relay_requires_explicit_opt_in_and_builder_trust() {
+        let flags = [
+            "--profile",
+            "lan-share",
+            "--libp2p-announce-after-fetch",
+            "--lan-relay-signed",
+            "--lan-trusted-public-key",
+            "lan-test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ];
+        assert!(config(&flags[..4]).is_err());
+        let relay = config(&flags).expect("keyless relay can carry trusted original signatures");
+        assert!(relay.lan_signing_key_file.is_none());
+        assert!(!relay.lan_share_custom_builds);
+    }
+
+    #[test]
     fn custom_sharing_defaults_off_and_requires_explicit_enable_and_key() {
         let cfg = config(&[]).unwrap();
         assert!(!cfg.lan_share_custom_builds);
