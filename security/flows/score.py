@@ -10,9 +10,11 @@ safe = {"publish_verified", "safe_log"}
 
 
 def score(rows):
-    expected = set(product(sources, leaks | safe))
+    expected = set(product(sources, leaks | safe | {"independent_log"}))
     hits = set()
-    for origin, destination, observed in rows:
+    for origin, destination, observed, channels in rows:
+        if channels != "3":
+            raise ValueError(f"expected three paired channel operations, got {int(channels)}")
         pair = origin, destination
         if pair not in expected or observed not in {"yes", "no"}:
             raise ValueError("unexpected CodeQL matrix row")
@@ -29,6 +31,7 @@ def score(rows):
     for dest in sorted(leaks | safe):
         print(f"sink={dest} expected_private={dest in leaks} observed_private={dest in private}")
     print(f"missed={len(leaks - private)}/5 false_alarms={len(safe & private)}/2")
+    print(f"independent_channel_alarm={'independent_log' in private}")
     intended = {("lan_hash", "publish"), ("proven_hash", "publish_verified")}
     intended.update(("lan_path", sink) for sink in leaks - {"publish"})
     print(f"missing_pairs={len(intended - hits)} unexpected_pairs={len(hits - intended)}")
@@ -38,6 +41,6 @@ def score(rows):
 if __name__ == "__main__":
     with Path(sys.argv[1]).open(newline="") as stream:
         reader = csv.reader(stream)
-        if next(reader) != ["origin", "destination", "observed"]:
+        if next(reader) != ["origin", "destination", "observed", "channels"]:
             raise ValueError("unexpected result schema")
         sys.exit(0 if score(reader) else 1)

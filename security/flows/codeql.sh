@@ -16,6 +16,7 @@ mkdir -p "$tmp/tool" "$tmp/query" "$tmp/home"
 tar -xzf "$PARALEGAL_ARCHIVE" --strip-components=1 -C "$tmp/tool"
 tar --zstd -xf "$CODEQL_ARCHIVE" -C "$tmp"
 python3 security/flows/prepare.py "$tmp/probes"
+cat security/flows/channel_control.rs >> "$tmp/probes/src/lib.rs"
 cp security/flows/Cargo.lock "$tmp/probes/"
 cp security/flows/{Disclosure.ql,qlpack.yml} "$tmp/query/"
 cd "$tmp"
@@ -32,8 +33,8 @@ rustup show active-toolchain
 rustup which cargo
 export PATH="$tmp/codeql:$PATH"
 export JAVA_TOOL_OPTIONS="-XX:ActiveProcessorCount=1"
-cargo test --locked --manifest-path probes/Cargo.toml --lib -- --exact tests::disclosure_oracle | tee oracle
-grep -q 'test result: ok. 1 passed;' oracle
+cargo test --locked --manifest-path probes/Cargo.toml --lib -- | tee oracle
+grep -q 'test result: ok. 2 passed;' oracle
 export CARGO_NET_OFFLINE=true
 codeql version
 start=$(date +%s%3N)

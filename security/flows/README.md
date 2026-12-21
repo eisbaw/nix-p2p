@@ -47,14 +47,19 @@ The query only applies to the isolated crate. It explicitly propagates
 taint through discovery key derivation and treats the default-only renderer
 as a barrier. The runtime test checks that assumption. General renderers
 may expose the original value. The scorer requires three source functions
-and seven sink functions to resolve, and requires a path from the proven
-hash to the authorized sink. Only synthetic case labels, counts and timings
+and eight sink functions to resolve, and requires a path from the proven
+hash to the authorized sink. The eighth sink is a separate precision control.
+Two channels use different senders and receivers. Logging the independent
+public message must stay clean. Exactly three channel pairs must resolve
+across all probes. Only synthetic case labels, counts and timings
 go into the 14-day report. The temporary database and raw query outputs
 are deleted on exit.
 
 The initial CodeQL query in GitLab job 41607 found the DHT leak, missed
 all four log leaks and raised no false alarms. Extraction took 251.747 s,
-query and decoding took 271.017 s and the script took 553 s. The revised
+query and decoding took 271.017 s and the script took 553 s. Job 41747
+found four of five leaks, missing the channel transfer, with no false
+alarms. The script took 465 s. The revised
 query models string conversions, unwrap, rendering, async forwarding and
 await, plus a send and receive whose variables come from the same channel
 tuple. These assumptions are specific to the probes. The channel model

@@ -14,7 +14,7 @@ predicate sourceLabel(string label) { label = ["lan_hash", "lan_path", "proven_h
 
 predicate sinkLabel(string label) {
   label = ["publish", "publish_verified", "diagnostic", "safe_log", "queued_log",
-    "trait_log", "async_log"]
+    "trait_log", "async_log", "independent_log"]
 }
 
 predicate sourceNode(string label, DataFlow::Node node) {
@@ -30,7 +30,15 @@ predicate sinkNode(string label, DataFlow::Node node) {
 // The pilot does not track cloned handles, reassignment, or delivery order.
 predicate channelStep(Expr input, Expr output) {
   exists(LetStmt binding, TuplePat pair, MethodCallExpr send, MethodCallExpr receive |
-    named(binding.getInitializer().(Call), "channel") and
+    // Resolve the explicit std path even when the external constructor
+    // has no static target in the extracted crate.
+    exists(Path path |
+      path = binding.getInitializer().(CallExpr).getFunction().(PathExpr).getPath() and
+      path.getText() = "channel" and path.getQualifier().getText() = "mpsc" and
+      path.getQualifier().getQualifier().getText() = "sync" and
+      path.getQualifier().getQualifier().getQualifier().getText() = "std" and
+      not path.getQualifier().getQualifier().getQualifier().hasQualifier()
+    ) and
     pair = binding.getPat() and pair.getTupleArity() = 2 and
     send.getIdentifier().getText() = "send" and receive.getIdentifier().getText() = "recv" and
     send.getReceiver().(VariableAccess).getVariable().getPat() = pair.getField(0) and
@@ -88,4 +96,5 @@ where
   sourceNode(origin, _) and sinkNode(destination, _) and
   exists(DataFlow::Node node | DisclosureConfig::isBarrier(node)) and
   (if reaches(origin, destination) then observed = "yes" else observed = "no")
-select origin, destination, observed
+select origin, destination, observed,
+  count(Expr input, Expr output | channelStep(input, output)) as channels
