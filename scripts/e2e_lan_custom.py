@@ -143,7 +143,13 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             raise RuntimeError(f"mDNS discovery did not become ready: {detail}")
 
     def start(
-        role, key, share=True, record_ttl=12, trace_publication=False, no_cache=False
+        role,
+        key,
+        share=True,
+        record_ttl=12,
+        trace_publication=False,
+        no_cache=False,
+        relay=False,
     ):
         argv = [
             "/bin/daemon-libp2p",
@@ -162,6 +168,8 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
             "--libp2p-record-ttl-secs",
             str(record_ttl),
         ]
+        if relay:
+            argv.append("--lan-relay-signed")
         if no_cache:
             argv.append("--no-narinfo-cache")
         if private_bootstrap:
@@ -812,6 +820,41 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
         )
         execute("untrusted", "test", "!", "-e", output)
         execute("untrusted", "test", "!", "-e", "/tmp/custom-builder-invoked")
+        # The builder is still disabled. Only an explicit relay may return
+        # this retained output, and only with the original builder signatures.
+        stop_daemon("consumer")
+        start("consumer", key, relay=True)
+        await_mdns("consumer", "untrusted")
+        relayed = execute(
+            "untrusted",
+            "python3",
+            "-c",
+            "import urllib.request; print(urllib.request.urlopen("
+            + repr(f"http://127.0.0.1:8082/{store_hash}.narinfo")
+            + ",timeout=60).read().decode(),end='')",
+        )
+        original_sigs = sorted(
+            line for line in warm.stdout.splitlines() if line.startswith("Sig: ")
+        )
+        relay_sigs = sorted(
+            line for line in relayed.stdout.splitlines() if line.startswith("Sig: ")
+        )
+        expect(
+            bool(original_sigs) and original_sigs == relay_sigs,
+            "custom LAN: keyless relay retained the builder signatures",
+            repr(relay_sigs),
+        )
+        replay = realize("untrusted", drv, key, cache_name="relay")
+        expect(
+            replay.returncode == 0
+            and execute("untrusted", "cat", output).stdout == expected_content,
+            "custom LAN: keyless relay supplied the original output while signing was disabled",
+            replay.stderr,
+        )
+        execute("untrusted", "nix-store", "--delete", output)
+        stop_daemon("consumer")
+        start("consumer", key)
+        await_mdns("consumer")
         execute("consumer", "nix-store", "--delete", output)
         disabled = realize("consumer", drv, key)
         expect(

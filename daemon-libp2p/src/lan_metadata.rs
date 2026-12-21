@@ -82,6 +82,7 @@ impl LanSigningKey {
 
     /// Sign unsigned local outputs only. A relay carries every original signature,
     /// even one with the same key name, so consumers can verify the original signer.
+    #[cfg(test)]
     fn sign(
         &self,
         path: &str,
@@ -90,6 +91,17 @@ impl LanSigningKey {
         refs: &[String],
         store_sigs: &[String],
     ) -> Vec<u8> {
+        Self::encode(Some(self), path, hash, size, refs, store_sigs).unwrap()
+    }
+
+    fn encode(
+        signer: Option<&Self>,
+        path: &str,
+        hash: NarHashKey,
+        size: u64,
+        refs: &[String],
+        store_sigs: &[String],
+    ) -> Option<Vec<u8>> {
         let references = refs
             .iter()
             .map(|p| p.rsplit('/').next().unwrap_or(p))
@@ -101,10 +113,11 @@ impl LanSigningKey {
             "StorePath: {path}\nURL: nar/{digest}.nar\nCompression: none\nFileHash: {hash}\nFileSize: {size}\nNarHash: {hash}\nNarSize: {size}\nReferences: {references}\n"
         );
         if store_sigs.is_empty() {
+            let signer = signer?;
             let fingerprint = format!("1;{path};{hash};{size};{}", refs.join(","));
-            let signature = self.key.sign(fingerprint.as_bytes());
+            let signature = signer.key.sign(fingerprint.as_bytes());
             let encoded = base64::engine::general_purpose::STANDARD.encode(signature.to_bytes());
-            text.push_str(&format!("Sig: {}:{encoded}\n", self.name));
+            text.push_str(&format!("Sig: {}:{encoded}\n", signer.name));
         } else {
             for sig in store_sigs {
                 text.push_str("Sig: ");
@@ -112,7 +125,7 @@ impl LanSigningKey {
                 text.push('\n');
             }
         }
-        text.into_bytes()
+        Some(text.into_bytes())
     }
 }
 
@@ -204,7 +217,7 @@ impl AliasMap {
 /// so losing that backing does not lose another admitted, still-live output.
 /// When full, valid new admissions evict the least-recently-used alias.
 struct LanAliases {
-    file: PathBuf,
+    file: Option<PathBuf>,
     limit: usize,
     // Commit workers hold this through disk sync. Async callers must yield
     // while waiting for the same transaction, including warm cache hits.
@@ -331,14 +344,18 @@ impl LanAliases {
         }
         let mut state = AliasMap::new(next_use, paths);
         state.journal = journal;
-        Ok(Self {
+        Ok(Self::from_state(Some(file), limit, state))
+    }
+
+    fn from_state(file: Option<PathBuf>, limit: usize, state: AliasMap) -> Self {
+        Self {
             file,
             limit,
             committed_len: std::sync::atomic::AtomicUsize::new(state.paths.len()),
             state: tokio::sync::Mutex::new(state),
             #[cfg(test)]
             after_commit: Mutex::default(),
-        })
+        }
     }
 
     fn snapshot(paths: &HashMap<String, VerifiedAlias>) -> Result<journal::Changes, String> {
@@ -354,11 +371,12 @@ impl LanAliases {
     }
 
     fn commit(&self, state: &mut AliasMap, changes: journal::Changes) -> Result<(), String> {
-        let _written = state
-            .journal
-            .commit(&self.file, changes, state.paths.len(), || {
-                Self::snapshot(&state.paths)
-            })?;
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        let _written = state.journal.commit(file, changes, state.paths.len(), || {
+            Self::snapshot(&state.paths)
+        })?;
         #[cfg(test)]
         ALIAS_RECORDS_WRITTEN.with(|n| n.set(n.get() + _written));
         Ok(())
@@ -685,7 +703,8 @@ impl LanAliases {
 
 /// All authority is supplied at construction by the LAN-only composition root.
 pub struct LocalLanMetadata {
-    pub signer: LanSigningKey,
+    pub signer: Option<LanSigningKey>,
+    pub relay_keys: TrustedNarKeys,
     pub diagnostics: bool,
     pub fabric: Arc<Libp2pFabric>,
     pub readiness: ProviderRelayReadiness,
@@ -705,6 +724,7 @@ pub struct LocalLanMetadata {
     path_locks: KeyedLocks<String>,
     ttl_secs: u64,
     excluded: HashSet<NarHashKey>,
+    static_nars: HashSet<u64>,
     /// Keys whose signature makes a held path public in the holdings (TASK-341).
     upstream_keys: TrustedNarKeys,
     work: Arc<tokio::sync::Semaphore>,
@@ -1230,6 +1250,37 @@ struct PathMeta {
     sigs: Vec<String>,
 }
 
+impl PathMeta {
+    /// Check authority before registering, and again before advertising a restored alias.
+    /// Keyless nodes may copy original signatures but cannot mint a replacement.
+    fn for_supply(
+        &self,
+        path: &str,
+        signer: Option<&LanSigningKey>,
+        upstream: &TrustedNarKeys,
+        relay: &TrustedNarKeys,
+    ) -> Option<Vec<u8>> {
+        let bytes = LanSigningKey::encode(
+            signer,
+            path,
+            self.nar_hash,
+            self.size,
+            &self.refs,
+            &self.sigs,
+        )?;
+        if bytes.len() > MAX_LAN_NARINFO {
+            return None;
+        }
+        if signer.is_none()
+            && daemon_core::public_allowlist::prove_public(&bytes, upstream).is_err()
+            && daemon_core::public_allowlist::prove_public(&bytes, relay).is_err()
+        {
+            return None;
+        }
+        Some(bytes)
+    }
+}
+
 fn parse_path_info(info: &serde_json::Value) -> Option<PathMeta> {
     let size = info.get("narSize")?.as_u64()?;
     let raw_hash = info.get("narHash")?.as_str()?;
@@ -1296,7 +1347,8 @@ fn indexed_path_hash(path: &std::path::Path) -> Option<&str> {
 }
 
 pub struct LocalLanMetadataConfig {
-    pub signer: LanSigningKey,
+    pub signer: Option<LanSigningKey>,
+    pub relay_keys: TrustedNarKeys,
     pub diagnostics: bool,
     pub fabric: Arc<Libp2pFabric>,
     pub readiness: ProviderRelayReadiness,
@@ -1308,7 +1360,7 @@ pub struct LocalLanMetadataConfig {
     pub announce_budget: AnnounceBudget,
     pub path_limit: usize,
     pub store_dir: PathBuf,
-    pub state_file: PathBuf,
+    pub state_file: Option<PathBuf>,
     pub ttl_secs: u64,
     pub excluded: HashSet<NarHashKey>,
     pub upstream_keys: TrustedNarKeys,
@@ -1318,6 +1370,7 @@ impl LocalLanMetadata {
     pub fn new(config: LocalLanMetadataConfig) -> Result<Self, String> {
         let LocalLanMetadataConfig {
             signer,
+            relay_keys,
             diagnostics,
             fabric,
             readiness,
@@ -1336,15 +1389,31 @@ impl LocalLanMetadata {
         } = config;
         use daemon_core::IndexStore;
         let path_limit = path_limit.min(MAX_LAN_SERVABLE_PATHS);
-        let registrations = BoundedLanStore::new(state_file.clone(), path_limit)
-            .load()
-            .map_err(|e| e.to_string())?;
-        let aliases = Arc::new(LanAliases::open(
-            state_file.with_extension("aliases.json"),
-            path_limit,
-            &registrations,
-            &excluded,
-        )?);
+        let (registrations, aliases) = if let Some(state_file) = state_file {
+            let registrations = BoundedLanStore::new(state_file.clone(), path_limit)
+                .load()
+                .map_err(|e| e.to_string())?;
+            let aliases = LanAliases::open(
+                state_file.with_extension("aliases.json"),
+                path_limit,
+                &registrations,
+                &excluded,
+            )?;
+            (registrations, aliases)
+        } else {
+            (
+                Vec::new(),
+                LanAliases::from_state(None, path_limit, AliasMap::new(1, HashMap::new())),
+            )
+        };
+        let aliases = Arc::new(aliases);
+        // A surviving, separately authorized alias may take over from a
+        // deleted backing during refresh. Static provisions keep their own owner.
+        let registered: HashSet<_> = index.registered_nar_hashes().into_iter().collect();
+        let static_nars = registered
+            .intersection(&excluded)
+            .map(|key| fabric_libp2p::holdings::nar_fingerprint(key.as_bytes()))
+            .collect();
         let owned = aliases.keys();
         // An interrupted initial admission can leave a chosen backing without a
         // committed alias. Only the durable alias registry owns dynamic supply.
@@ -1356,6 +1425,7 @@ impl LocalLanMetadata {
         let answer_limit = path_limit.saturating_add(excluded.len());
         Ok(Self {
             signer,
+            relay_keys,
             diagnostics,
             fabric,
             readiness,
@@ -1372,6 +1442,7 @@ impl LocalLanMetadata {
             path_locks: KeyedLocks::new(),
             ttl_secs,
             excluded,
+            static_nars,
             upstream_keys,
             work: Arc::new(tokio::sync::Semaphore::new(2)),
             answers: Arc::new(Mutex::new(AnswerCache::new(answer_limit))),
@@ -1453,19 +1524,19 @@ impl LocalLanMetadata {
     ) -> Result<Vec<u8>, &'static str> {
         let deadline = std::time::Instant::now() + LAN_METADATA_TIMEOUT;
         let path_text = path.to_str().ok_or("non-UTF-8 store path")?.to_owned();
-        let PathMeta {
-            nar_hash,
-            size,
-            refs,
-            sigs,
-        } = parse_path_info(info).ok_or("unusable nix path-info metadata")?;
+        let meta = parse_path_info(info).ok_or("unusable nix path-info metadata")?;
+        let PathMeta { nar_hash, size, .. } = meta;
         if size == 0 || size > self.serve_budget.max_nar_bytes_uncompressed_nar {
             return Err("NAR size outside the serve budget");
         }
-        let bytes = self.signer.sign(&path_text, nar_hash, size, &refs, &sigs);
-        if bytes.len() > MAX_LAN_NARINFO {
-            return Err("signed narinfo too large");
-        }
+        let bytes = meta
+            .for_supply(
+                &path_text,
+                self.signer.as_ref(),
+                &self.upstream_keys,
+                &self.relay_keys,
+            )
+            .ok_or("metadata lacks an authorized signature or exceeds the size limit")?;
         // Existing static supply has its own publication owner. Never refresh
         // or withdraw its claim from the local-output manager.
         if self.excluded.contains(&nar_hash) {
@@ -1554,13 +1625,15 @@ impl LocalLanMetadata {
         self.announce(&provisions)
             .await
             .ok_or("LAN publication failed")?;
-        tracing::info!(
-            path = %path_text,
-            size,
-            verified_ms,
-            announced_ms = started.elapsed().as_millis() as u64,
-            "LAN custom metadata published with verified store supply"
-        );
+        if self.signer.is_some() {
+            tracing::info!(
+                path = %path_text, size, verified_ms,
+                announced_ms = started.elapsed().as_millis() as u64,
+                "LAN custom metadata published with verified store supply"
+            );
+        } else if self.diagnostics {
+            println!("LAN verified metadata published path={path_text}");
+        }
         if !self
             .remember_alias_answer(hash, &path, nar_hash, &bytes)
             .await
@@ -1989,12 +2062,14 @@ impl LocalLanMetadata {
                 let Some(hash) = indexed_path_hash(std::path::Path::new(&path)) else {
                     continue;
                 };
-                let bytes =
-                    self.signer
-                        .sign(&path, meta.nar_hash, meta.size, &meta.refs, &meta.sigs);
-                if bytes.len() > MAX_LAN_NARINFO {
+                let Some(bytes) = meta.for_supply(
+                    &path,
+                    self.signer.as_ref(),
+                    &self.upstream_keys,
+                    &self.relay_keys,
+                ) else {
                     continue;
-                }
+                };
                 self.remember_alias_answer(
                     hash,
                     std::path::Path::new(&path),
@@ -2294,7 +2369,9 @@ impl fabric_libp2p::holdings::HoldingsSource for LocalLanMetadata {
             // Same lock order as `prune_answers`: the index, then the answers.
             self.names.with_names(|names| {
                 let answers = self.answers.lock().expect("LAN answer cache poisoned");
-                local_holdings(&answers, names, store_quiet)
+                let mut holdings = local_holdings(&answers, names, store_quiet);
+                holdings.nar.extend(&self.static_nars);
+                holdings
             })
         }))
     }
@@ -2903,6 +2980,82 @@ impl BoundedLanStore {
         Ok(store)
     }
 
+    /// Before exposing the catalog to the network, recheck the original
+    /// signature on each keyless backing. A cached digest alone is insufficient.
+    pub async fn revalidate_keyless(
+        file: PathBuf,
+        index: &AvailabilityIndex,
+        upstream: &TrustedNarKeys,
+        relay: &TrustedNarKeys,
+        excluded: &HashSet<NarHashKey>,
+    ) -> Result<(), String> {
+        use daemon_core::IndexStore;
+        let entries = Self::new(file.clone(), MAX_LAN_SERVABLE_PATHS)
+            .load()
+            .map_err(|e| e.to_string())?;
+        let aliases = LanAliases::open(
+            file.with_extension("aliases.json"),
+            MAX_LAN_SERVABLE_PATHS,
+            &entries,
+            excluded,
+        )?;
+        let paths = aliases.paths_snapshot();
+        let mut rejected = Vec::new();
+        for chunk in paths.chunks(PATH_INFO_BATCH) {
+            let names: Vec<_> = chunk.iter().filter_map(|path| path.to_str()).collect();
+            let infos: HashMap<_, _> =
+                tokio::time::timeout(LAN_METADATA_TIMEOUT, path_info_many(&names))
+                    .await
+                    .map_err(|_| "timed out verifying LAN supply authority")?
+                    .into_iter()
+                    .collect();
+            let state = aliases.state.lock().await;
+            for path in chunk {
+                let name = path.to_str().ok_or("invalid LAN store path")?;
+                let hash = indexed_path_hash(path).ok_or("invalid LAN alias")?;
+                let alias = state.paths.get(hash).ok_or("missing LAN alias")?;
+                if !infos
+                    .get(name)
+                    .and_then(parse_path_info)
+                    .is_some_and(|meta| {
+                        meta.nar_hash == alias.key
+                            && meta.size == alias.derived.nar_size_uncompressed_nar
+                            && meta.for_supply(name, None, upstream, relay).is_some()
+                    })
+                {
+                    rejected.push(hash.to_owned());
+                }
+            }
+        }
+        let mut state = aliases.state.lock().await;
+        if !rejected.is_empty() {
+            aliases.commit(
+                &mut state,
+                rejected.iter().map(|hash| (hash.clone(), None)).collect(),
+            )?;
+            for hash in rejected {
+                state.unlink(&hash);
+            }
+        }
+        for entry in entries {
+            if excluded.contains(&entry.key) {
+                continue;
+            }
+            // Orphaned backings and rejected aliases cannot enter the live supplier.
+            let authorized = indexed_path_hash(entry.store_path.as_path())
+                .and_then(|hash| state.paths.get(hash))
+                .is_some_and(|alias| {
+                    alias.key == entry.key
+                        && alias.path == entry.store_path
+                        && Some(alias.derived) == entry.derived
+                });
+            if !authorized {
+                index.unregister(&entry.key).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reserve the supply files before loading or registering static paths.
     /// The fabric takes its own directory lock later during network startup.
     pub fn open_writer(path: PathBuf, limit: usize) -> Result<Self, String> {
@@ -3087,6 +3240,9 @@ impl daemon_core::PostFetchAnnounce for LanAfterFetch {
             .and_then(|v| v.to_str())
         {
             self.0.index_path(name);
+            // The early hint can make the next scan see an unchanged entry.
+            // Queue it explicitly, still subject to the same quiet period and verification.
+            self.0.queue_new(vec![name.to_owned()]);
         }
     }
     fn budget_used(&self) -> Option<u64> {
@@ -3224,11 +3380,15 @@ mod tests {
         .await;
         let local = &fixture.metadata;
         let key = NarHashKey::from_raw_nar(b"private");
-        let bytes = local
-            .signer
-            .sign(&format!("/nix/store/{name}"), key, 7, &[], &[]);
+        let bytes =
+            local
+                .signer
+                .as_ref()
+                .unwrap()
+                .sign(&format!("/nix/store/{name}"), key, 7, &[], &[]);
         let hash = StoreHash::new(AUTHORITY_HASH);
-        let keys = TrustedNarKeys::from_lines([local.signer.public_key()]).unwrap();
+        let keys =
+            TrustedNarKeys::from_lines([local.signer.as_ref().unwrap().public_key()]).unwrap();
         assert!(validate_lan_metadata(&bytes, &hash, &keys).is_some());
         local.remember_answer(AUTHORITY_HASH, &local.store_dir.join(name), key, &bytes);
         let handle = local.fabric.handle().clone();
@@ -3243,8 +3403,14 @@ mod tests {
         handle.lan_holdings().apply_certified(
             peer,
             publisher.full(),
-            &local.signer.holdings_certificate(peer),
-            &[local.signer.key.verifying_key().to_bytes()],
+            &local.signer.as_ref().unwrap().holdings_certificate(peer),
+            &[local
+                .signer
+                .as_ref()
+                .unwrap()
+                .key
+                .verifying_key()
+                .to_bytes()],
         );
         assert!(handle.lan_holdings().known_custom_store(AUTHORITY_HASH));
         let origin = Arc::new(TestAuthority {
@@ -3299,9 +3465,12 @@ mod tests {
             .map(|i| format!("{dir}/{AUTHORITY_HASH}-ref{i:02}"))
             .collect();
         let key = NarHashKey::from_raw_nar(b"private");
-        let signed = local
-            .signer
-            .sign(&format!("{dir}/{name}"), key, 7, &refs, &[]);
+        let signed =
+            local
+                .signer
+                .as_ref()
+                .unwrap()
+                .sign(&format!("{dir}/{name}"), key, 7, &refs, &[]);
         let padded = String::from_utf8(signed)
             .unwrap()
             .replace("URL: nar/", &format!("URL: nar/{}", "a".repeat(4096)));
@@ -3566,6 +3735,45 @@ mod tests {
         assert!(lan_only_metadata(&only_lan, &lan_keys, &upstream_keys));
         assert!(!lan_only_metadata(&forged, &lan_keys, &upstream_keys));
         assert!(!lan_only_metadata(&carried, &lan_keys, &upstream_keys));
+    }
+
+    #[test]
+    fn keyless_supply_only_carries_authorized_original_signatures() {
+        let path = "/nix/store/00000000000000000000000000000000-output";
+        let hash = NarHashKey::from_raw_nar(b"x");
+        let origin = origin_signer();
+        let builder = LanSigningKey {
+            name: "builder".into(),
+            key: SigningKey::from_bytes(&[8; 32]),
+        };
+        let public = TrustedNarKeys::from_lines([origin.public_key()]).unwrap();
+        let custom = TrustedNarKeys::from_lines([builder.public_key()]).unwrap();
+        let none = TrustedNarKeys::empty();
+        let signature = |key: &LanSigningKey| {
+            let bytes = key.sign(path, hash, 1, &[], &[]);
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("Sig: "))
+                .unwrap()
+                .to_owned()
+        };
+        let mut meta = PathMeta {
+            nar_hash: hash,
+            size: 1,
+            refs: vec![],
+            sigs: vec![],
+        };
+        assert!(meta.for_supply(path, None, &public, &custom).is_none());
+        meta.sigs.push(signature(&builder));
+        assert!(meta.for_supply(path, None, &public, &none).is_none());
+        let carried = meta.for_supply(path, None, &public, &custom).unwrap();
+        assert_eq!(carried, builder.sign(path, hash, 1, &[], &[]));
+        meta.sigs.push(signature(&origin));
+        let both = meta.for_supply(path, None, &public, &none).unwrap();
+        assert_eq!(both, origin.sign(path, hash, 1, &[], &meta.sigs));
+        meta.size += 1;
+        assert!(meta.for_supply(path, None, &public, &custom).is_none());
     }
 
     #[test]
@@ -4194,10 +4402,9 @@ mod tests {
         std::fs::write(fixture.first.as_path(), bytes).unwrap();
         let new = NarHashKey::from_raw_nar(bytes);
         // A regular file as the parent directory forces persistence to fail.
-        let file = std::mem::replace(
-            &mut aliases.file,
-            fixture.first.as_path().join("aliases.json"),
-        );
+        let file = aliases
+            .file
+            .replace(fixture.first.as_path().join("aliases.json"));
         let replace = |aliases: &LanAliases| {
             aliases.admit(
                 &index,
@@ -5095,7 +5302,8 @@ mod tests {
             });
             let metadata = Arc::new(
                 LocalLanMetadata::new(LocalLanMetadataConfig {
-                    signer,
+                    signer: Some(signer),
+                    relay_keys: TrustedNarKeys::empty(),
                     diagnostics: false,
                     fabric,
                     readiness,
@@ -5107,7 +5315,7 @@ mod tests {
                     announce_budget: AnnounceBudget::default(),
                     path_limit,
                     store_dir: store_dir.0.clone(),
-                    state_file,
+                    state_file: Some(state_file),
                     ttl_secs: 3600,
                     excluded: HashSet::new(),
                     upstream_keys: TrustedNarKeys::empty(),

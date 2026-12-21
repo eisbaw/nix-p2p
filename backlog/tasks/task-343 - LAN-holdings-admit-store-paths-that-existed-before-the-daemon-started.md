@@ -4,7 +4,7 @@ title: 'LAN holdings: admit store paths that existed before the daemon started'
 status: Done
 assignee: []
 created_date: '2026-12-04T18:12:00Z'
-updated_date: '2026-12-17T01:54:00Z'
+updated_date: '2026-12-21T17:13:00Z'
 labels:
   - lan-share
 dependencies: []
@@ -19,10 +19,18 @@ TASK-335: paths present in /nix/store before the daemon started are admitted to 
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 After a daemon restart, existing valid store paths become listed in holdings without a LAN request, within a documented time
-- [ ] #2 Startup admission is rate-limited and its CPU cost measured
-- [ ] #3 Test: a path present before start is listed after start
+- [x] #1 After a daemon restart, existing valid store paths become listed in holdings without a LAN request, within a documented time
+- [x] #2 Startup admission is rate-limited and its CPU cost measured
+- [x] #3 Test: a path present before start is listed after start
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+Reopened on 4495ff1c. Reconfirm current HEAD before fixing. GitLab 42494 and 42515 reproduce zero peer serves for the full keyless store with direct downloads or after restart. Extend shared admission without creating signing authority.
+
+Reconfirmed in GitLab 42925. At 3c8eea25 both modes use the existing measured single-worker pacing for unindexed paths. Persisted keyless aliases are checked against current store metadata and trust before serving. Job 43334 saw index readiness 2.36 s after restart for 182 paths with persistent state and 181 median warm peer serves. This timing excludes reconnection and is workload specific. Startup tests passed in 43332. See docs/lan-holdings.md.
+<!-- SECTION:NOTES:END -->
 
 ## Final Summary
 

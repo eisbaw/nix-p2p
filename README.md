@@ -18,29 +18,33 @@ One mechanism, three uses: trustless CDN offload, a LAN cache with no server, an
 
 ## LAN performance
 
-A full LAN peer gave a **1.70–1.86× warm speedup** in two NixOS VM runs of the same 182-path `mpv` closure at `ad298ad9`. Each factor is direct upstream time divided by time with nix-p2p in the same run. Higher is better.
+A full **keyless** LAN peer delivered a **1.83–1.91× warm speedup** over direct upstream. After restarting the peer with persistent state, it delivered **1.86–1.91×**. Public paths keep their upstream signatures. The supplier needs no builder signing key.
 
-| Paths on the LAN peer | Cold consumer | Warm consumer |
-| --- | ---: | ---: |
-| Direct upstream baseline | 1.00× | 1.00× |
-| Empty (0 of 182) | 0.95–0.97× | 0.99–1.01× |
-| Full (182 of 182) | 1.40–1.43× | 1.70–1.86× |
+Each cell shows the range across two NixOS VM comparisons at `3c8eea25` using the same 182-path `mpv` closure. Each factor divides the median direct time by the median time with nix-p2p in that profile and run, with three samples per median. Higher is better.
 
-**Cold** clears the consumer's Nix and daemon metadata caches. **Warm** retains them. Both runs fetch the NAR bodies again. A full peer can still trigger upstream fallback. The two full-peer runs made 31 and 2 upstream NAR requests cold, and 2 and 0 warm.
+| LAN peer | Keyless cold | Keyless warm | Signing enabled cold | Signing enabled warm |
+| --- | ---: | ---: | ---: | ---: |
+| Direct upstream | 1.00× | 1.00× | 1.00× | 1.00× |
+| Empty | 0.96× | 1.00× | 0.93–0.95× | 1.00–1.01× |
+| Half (91 paths) | 1.19–1.46× | 1.55–1.62× | 1.47–1.51× | 1.59–1.60× |
+| Full (182 paths) | 1.56–1.64× | 1.83–1.91× | 1.56–1.59× | 1.67–1.70× |
+| Full after restart | 1.73–1.76× | 1.86–1.91× | 1.57–1.64× | 1.75–1.83× |
+| Frozen | 0.94–0.97× | 1.00× | 0.94–0.95× | 1.00× |
 
-The test shapes upstream to [46 ms RTT and 9.26 MB/s](nixos/vm-tournament/cdn-link.json) and uses a 1 ms LAN RTT. Host load affects results. These factors describe this workload and link, with direct traffic going through the same shaped upstream.
+**Cold** clears the consumer's Nix and daemon metadata caches. **Warm** retains them. Both fetch the NAR bodies again. Timings start after peer readiness checks. Restart to index readiness took an additional 2.36–2.39 seconds keyless and 1.39–1.40 seconds with signing enabled. The keyless supplier rechecks persisted aliases against current store metadata and trust.
+
+The test shapes upstream to [46 ms RTT and 9.26 MB/s](nixos/vm-tournament/cdn-link.json) with a 1 ms LAN RTT target. Results depend on host load and fallback decisions. In one cold sample after restart the consumer made 154 upstream NAR requests for the 182-path closure despite having a full keyless peer. In the repeat run the three cold samples made 0, 2 and 3 upstream requests.
 
 <details>
 <summary>Reproduce the comparison on x86_64 Linux with KVM</summary>
 
-From a clean checkout, run the following twice for two fresh samples. The command pins the daemon to the measured revision and uses the checkout's [VM harness](nixos/vm-tournament-test.nix). Omit the flake argument to measure the current commit.
+Run twice from a clean checkout of `3c8eea25` to reproduce the experiment, or use the current commit to measure that revision.
 
 ```sh
-rev=$(git rev-parse ad298ad9^{commit})
-nix develop -c just vm-tournament lan-sample "git+file://$PWD?rev=$rev"
+nix develop -c just vm-lan-parity
 ```
 
-Each invocation forces a new VM run. Under `evidence/task-340/`, open the new sample's `results.json` and compare `arms.direct` with `arms.none` and `arms.full` using `cold_median_ms` and `warm_median_ms`. Check `upstream_gets.nar` in each run for fallbacks. See [the transport measurements](docs/overview.md#does-this-help) for the separate question of bytes transferred.
+Each invocation creates fresh [VM runs](nixos/vm-tournament-test.nix). Under `evidence/lan-parity/<run>/{keyless,signed}/results.json`, compare each arm's `cold_median_ms` and `warm_median_ms` with `arms.direct`. Check `upstream_gets.nar` in individual samples for fallbacks and `peer_settle_ms.restarted` for restart time. See [the transport measurements](docs/overview.md#does-this-help) for the separate question of bytes transferred.
 
 </details>
 
@@ -102,21 +106,52 @@ copying path '/nix/store/9lmc8ad19psaj2cpwav6a0yzjqlrn00j-hello-2.12.3' from 'ht
 
 ## Sharing profiles
 
-On NixOS:
+### Upstream-only (default)
+
+With just `services.nix-p2p.enable = true;`, peer sharing is a no-op. The daemon
+never joins a swarm, discovers peers, advertises paths or serves other machines.
+It still proxies Nix requests to the configured cache and caches narinfo metadata.
+NAR bodies still come from upstream.
+
+- **Isolation.** If you restrict a LAN daemon to LAN interfaces, set
+  `services.nix-p2p.upstreamRelay.enable = true;` to send its upstream requests
+  through a separate `upstream-only` process on loopback. The relay uses normal
+  host routing and has no peer transport, signing credentials or persistent cache.
+  Configure the interface restrictions separately. Nix retains its direct fallback.
+- **Monitoring.** On NixOS, follow the daemon with `journalctl -fu nix-p2p-daemon`.
+  When running the daemon directly, add `--status-listen 127.0.0.1:9090` to expose
+  `/nix-p2p/status` and `/nix-p2p/metrics` locally. The module leaves this listener
+  off by default. Requests that bypass the daemon also bypass its monitoring.
+
+### Opt into LAN sharing
+
+Replace the example address with this machine's private LAN address.
 
 ```nix
 services.nix-p2p = {
   enable = true;
   libp2p.enable = true;
-  libp2p.profile = "lan-share";   # upstream-only (default) | consume-only | lan-share | public-share | router
+  libp2p.profile = "lan-share";
+  libp2p.listen = [ "/ip4/192.168.1.20/tcp/4001" ];
+  libp2p.announceAfterFetch = true;
+  libp2p.stateDir = "/var/lib/nix-p2p/state";
 };
 ```
 
-- `upstream-only`: no serving, no announcing, no DHT, no discovery traffic.
+This example needs no private cache signing key. It shares verified upstream-signed
+paths already in the store and newly installed paths, including direct downloads.
+The state directory retains the node identity and verified supply across restarts.
+Without it, the daemon rebuilds the index in the background. The default budget
+covers 256 paths. Increase `libp2p.announceBudget` for larger working sets.
+
 - `lan-share`: serve LAN peers and find theirs; mDNS on (`libp2p.mdns = false` declines). Peers exchange holdings over the LAN so absent paths delegate straight to Nix's upstream substituter in RAM, and key-less peers can offload public NARs. Upstream fallback remains available.
 - A profile that contradicts an explicit flag fails closed at startup.
 - Store-backed serving regenerates NARs on demand. A configured state directory can retain Bao proofs on disk.
 - With custom builds enabled, the configured upstream sees requested store hashes. Only an upstream 404 permits a LAN answer signed by a configured key. Keep signing keys on trusted builders and leave Nix signature checks enabled.
+
+To relay custom outputs, explicitly enable `libp2p.customBuilds.relaySigned` and
+configure `libp2p.customBuilds.trustedPublicKeys`. A relay preserves the builder's
+original signatures. Trusting a builder for downloads alone leaves relaying off.
 
 More: [docs/usage.md](docs/usage.md), [custom builds](docs/lan-custom-builds.md), [LAN holdings](docs/lan-holdings.md).
 

@@ -55,11 +55,12 @@
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
 , closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null
 , arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false
-, loadNote ? null, pairedCold ? false }:
+, loadNote ? null, pairedCold ? false, parity ? null }:
 
 let
   lib = pkgs.lib;
   module = ./nix-p2p.nix;
+  keyless = parity == "keyless";
 
   lock = lib.importJSON closureFile;
   cdn = lib.importJSON ./vm-tournament/cdn-link.json;
@@ -144,20 +145,25 @@ let
     # narinfo_race=debug: which source won each narinfo race (NARINFO-RACE);
     # request_timing=debug: per-phase timings of every request (upstream connect/reuse);
     # serve_decline=debug: which serve bound declined a peer's NAR request.
-    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info,narinfo_race=debug,request_timing=debug,serve_decline=debug,fabric_libp2p::metadata=debug";
+    systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info,narinfo_race=debug,request_timing=debug,serve_decline=debug,fabric_libp2p::metadata=debug"
+      + lib.optionalString (parity != null) ",fabric_libp2p::holdings=debug";
     services.nix-p2p = {
       enable = true;
-      package = daemonLibp2p;
+      # Path-specific readiness diagnostics stay inside the disposable supplier.
+      package = if parity != null && n == 2 then pkgs.writeShellScriptBin "daemon-libp2p" ''
+        exec ${lib.getExe daemonLibp2p} --diagnostics "$@"
+      '' else daemonLibp2p;
       upstream = upstreamUrl;
       libp2p = {
         enable = true;
         profile = "lan-share";
         # Above the default 256 paths, so the large closure (texliveSmall) fits.
-        announceBudget = 4096;
+        announceBudget = if parity == null then 4096 else null;
+        announceAfterFetch = parity != null;
         lanHoldingsEncoding = holdingsEncoding;
         stateDir = "/var/lib/nix-p2p/state";
         listen = [ "/ip4/${ipLan n}/tcp/4001" ];
-        customBuilds = {
+        customBuilds = lib.optionalAttrs (!keyless) {
           enable = true;
           signingKeyFile = "${lanKey}/secret";
           trustedPublicKeys = [ lanPublicKey ];
@@ -191,8 +197,8 @@ let
     lan_rtt_ms = lanRttMs;
     runs = runs;
     min_fetched = minFetched;
-    arms = arms;
-    probe_links = probeLinks;
+    inherit arms parity;
+    probe_links = probeLinks && parity == null;
     paired_cold = pairedCold;
     holdings_encoding = holdingsEncoding;
     load_note = loadNote;
@@ -418,12 +424,30 @@ pkgs.testers.runNixOSTest {
     canary = [0]
     REACHABLE_TIMEOUT_NS = 60 * 1_000_000_000
 
+    def wait_holdings():
+        """Require an accepted holdings exchange in this consumer invocation and a live LAN link."""
+        start = time.monotonic_ns()
+        check = (
+            "id=$(systemctl show -p InvocationID --value nix-p2p-daemon.service); "
+            "journalctl _SYSTEMD_INVOCATION_ID=$id -o cat --no-pager "
+            "| grep 'LAN holdings received' | grep -Eq 'ack=[1-9]' && "
+            "ss -Htn state established '( sport = :4001 or dport = :4001 )' "
+            "| grep -F '192.168.1.2:'"
+        )
+        while time.monotonic_ns() - start < 60_000_000_000:
+            if consumer.execute(check)[0] == 0:
+                return (time.monotonic_ns() - start) // 1_000_000
+            consumer.sleep(1)
+        return None
+
     def wait_peer_reachable():
         """ms until the consumer resolves a peer-only canary via the peer; None on timeout.
 
         The canary is a store path only the peer holds, so its narinfo can only come from
         the peer's LAN metadata. A fresh path per poll, because 404s are cached.
         """
+        if P["parity"]:
+            return wait_holdings()
         start = time.monotonic_ns()
         while time.monotonic_ns() - start < REACHABLE_TIMEOUT_NS:
             canary[0] += 1
@@ -561,9 +585,9 @@ pkgs.testers.runNixOSTest {
 
     def published_paths():
         out = peer.succeed(
-            "journalctl -u nix-p2p-daemon -o cat --no-pager | grep 'LAN custom metadata published' || true"
+            "journalctl -u nix-p2p-daemon -o cat --no-pager | grep -E 'LAN (custom|verified) metadata published' || true"
         )
-        return set(re.findall(r"path=(/nix/store/[^ ]+)", out))
+        return set(re.findall(r"path=(/nix/store/\S+)", out))
 
     def invalid_on_peer(paths):
         out = peer.succeed(
@@ -606,12 +630,23 @@ pkgs.testers.runNixOSTest {
     for arm in ARMS:
         if arm == "half":
             settle_ms[arm] = peer_holds(half)
+        elif arm == "restarted":
+            restart_start = time.monotonic_ns()
+            peer.succeed("systemctl restart nix-p2p-daemon.service")
+            peer.wait_until_succeeds(
+                "id=$(systemctl show -p InvocationID --value nix-p2p-daemon.service); "
+                "journalctl _SYSTEMD_INVOCATION_ID=$id -o cat --no-pager "
+                "| grep -F 'LAN store index built'", timeout=180
+            )
+            settle_ms[arm] = (time.monotonic_ns() - restart_start) // 1_000_000
+            peer.succeed("nix-store --check-validity " + " ".join(order))
         elif arm == "full":
             settle_ms[arm] = peer_holds(order)
             peer.succeed("nix-store --check-validity " + " ".join(order))
             missing = set(order) - published_paths()
-            assert not missing, f"Full peer missing {len(missing)} announcements"
-            print(f"Full peer verified {len(order)} paths and publications")
+            if not P["parity"]:
+                assert not missing, f"Full peer missing {len(missing)} announcements"
+            print(f"Full peer verified {len(order)} paths, {len(missing)} missing announcements")
         with subtest(f"arm {arm}"):
             cold, warm, paired = [], [], []
             def direct_cold():
@@ -632,7 +667,7 @@ pkgs.testers.runNixOSTest {
             consumer.succeed("test -n \"$(find /root/.cache/nix -name 'binary-cache-v*.sqlite')\"")
             for _ in range(RUNS):
                 warm.append(realise_once(arm))
-            if arm == "full":
+            if arm in ("full", "restarted"):
                 # Outside timed runs. Even when the LAN has every path,
                 # the origin's signatures must survive transport rewriting.
                 name = C["root"][11:43] + ".narinfo"
@@ -655,6 +690,15 @@ pkgs.testers.runNixOSTest {
                 results[arm]["paired_cold_pct"] = median(ratios)
                 print(f"arm {arm}: paired cold % of direct per round {ratios}, median {median(ratios)}")
             print(f"arm {arm}: {results[arm]}")
+
+    if P["parity"]:
+        failures = []
+        for arm in ("full", "restarted"):
+            for phase in ("cold_runs", "warm_runs"):
+                requests = [r["upstream_gets"]["nar"] for r in results[arm][phase]]
+                if median(requests) >= len(fetched) // 2:
+                    failures.append((arm, phase, requests))
+        assert not failures, f"full LAN store failed to offload a majority of NARs: {failures}"
 
     link_probe = None
     if P["probe_links"]:

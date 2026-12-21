@@ -64,6 +64,7 @@ struct Config {
     /// Proxy NARs sent upstream instead of redirecting Nix to them (`--no-nar-redirect`).
     no_nar_redirect: bool,
     lan_share_custom_builds: bool,
+    lan_relay_signed: bool,
     /// The LAN holdings encoding (`--lan-holdings-encoding exact|bloom`, TASK-335).
     lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding,
     /// A custom path is not fetched from LAN peers measured below this many bytes/s
@@ -319,6 +320,13 @@ const DAEMON_FLAGS: &[FlagHelp] = &[
         value: Some("<addr>"),
         default: "none",
         summary: "Dedicated admin listener for /nix-p2p/status and /nix-p2p/metrics",
+    },
+    FlagHelp {
+        flag: "--lan-relay-signed",
+        alias: None,
+        value: None,
+        default: "off",
+        summary: "Relay original signatures from trusted LAN builders without a signing key",
     },
     FlagHelp {
         flag: "--lan-share-custom-builds",
@@ -896,6 +904,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         no_narinfo_cache: false,
         no_nar_redirect: false,
         lan_share_custom_builds: false,
+        lan_relay_signed: false,
         lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
         lan_min_peer_bandwidth: 0,
         lan_signing_key_file: None,
@@ -969,6 +978,7 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
             "--narinfo-cache-dir" => cfg.narinfo_cache_dir = Some(value()?),
             "--no-narinfo-cache" => cfg.no_narinfo_cache = true,
             "--no-nar-redirect" => cfg.no_nar_redirect = true,
+            "--lan-relay-signed" => cfg.lan_relay_signed = true,
             "--lan-share-custom-builds" => cfg.lan_share_custom_builds = true,
             "--lan-holdings-encoding" => cfg.lan_holdings_encoding = value()?.parse()?,
             "--lan-min-peer-bandwidth" => {
@@ -1349,13 +1359,26 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         }
     }
 
-    if !cfg.lan_upstream_public_keys.is_empty() && cfg.lan_trusted_public_keys.is_empty() {
+    if cfg.lan_relay_signed
+        && (cfg.lan_trusted_public_keys.is_empty()
+            || cfg.lan_share_custom_builds
+            || !cfg.libp2p_announce_after_fetch)
+    {
+        return Err("--lan-relay-signed requires a trusted builder and announce-after-fetch without local signing".into());
+    }
+    if !cfg.lan_upstream_public_keys.is_empty()
+        && cfg.lan_trusted_public_keys.is_empty()
+        && !cfg.libp2p_announce_after_fetch
+    {
         return Err("--lan-upstream-public-key requires LAN metadata".into());
     }
     if cfg.lan_share_custom_builds != cfg.lan_signing_key_file.is_some() {
         return Err("custom build sharing requires BOTH --lan-share-custom-builds and --lan-signing-key-file".into());
     }
-    if cfg.lan_signing_key_file.is_some() || !cfg.lan_trusted_public_keys.is_empty() {
+    if cfg.lan_signing_key_file.is_some()
+        || !cfg.lan_trusted_public_keys.is_empty()
+        || !cfg.lan_upstream_public_keys.is_empty()
+    {
         if cfg.profile != SharingProfile::LanShare
             || cfg.libp2p_public_allowlist_path.is_some()
             || cfg.libp2p_scope.is_some()
@@ -1377,6 +1400,32 @@ fn parse_config<I: IntoIterator<Item = String>>(args: I) -> Result<Config, Strin
         }
     }
     Ok(cfg)
+}
+
+impl Config {
+    fn manages_lan_store(&self) -> bool {
+        self.lan_share_custom_builds
+            || (self.profile == SharingProfile::LanShare && self.libp2p_announce_after_fetch)
+    }
+
+    fn lan_supply_file(&self) -> Option<std::path::PathBuf> {
+        let dir = self.libp2p_state_dir.as_ref()?;
+        if self.lan_share_custom_builds {
+            return Some(dir.join("lan-custom-supply.json"));
+        }
+        // Never open a previous builder or relay catalog under narrower authority.
+        let mut keys = self.lan_upstream_public_keys.clone();
+        keys.sort();
+        let mut relay = if self.lan_relay_signed {
+            self.lan_trusted_public_keys.clone()
+        } else {
+            Vec::new()
+        };
+        relay.sort();
+        let policy = serde_json::to_vec(&(keys, relay)).expect("serializing public key lists");
+        let id = peer_fabric::Blake3Digest::from_raw_nar(&policy).to_hex();
+        Some(dir.join(format!("lan-verified-{id}.json")))
+    }
 }
 
 /// Distil the parsed [`Config`]'s give/consume flags into the transport-agnostic
@@ -1804,13 +1853,12 @@ fn build_provider_supply(
     {
         // NullStore/NullAnnounce: the provided set is the CLI SSOT (re-registered + re-verified each
         // boot); claims announce through the libp2p announcer, not the index's iroh sink.
-        let index_store: Arc<dyn daemon_core::IndexStore> = if cfg.lan_share_custom_builds {
+        let index_store: Arc<dyn daemon_core::IndexStore> = if cfg.manages_lan_store()
+            && let Some(file) = cfg.lan_supply_file()
+        {
             Arc::new(
                 daemon_libp2p::lan_metadata::BoundedLanStore::open_writer_with_provisions(
-                    cfg.libp2p_state_dir
-                        .as_ref()
-                        .expect("validated state directory")
-                        .join("lan-custom-supply.json"),
+                    file,
                     usize::try_from(cfg.libp2p_announce_budget).unwrap_or(usize::MAX),
                     cfg.libp2p_provide_store
                         .iter()
@@ -1948,6 +1996,31 @@ async fn install_provider(
         provisions,
         report,
     } = supply;
+
+    let relay_keys = if cfg.lan_relay_signed {
+        TrustedNarKeys::from_lines(&cfg.lan_trusted_public_keys).map_err(|e| e.to_string())?
+    } else {
+        TrustedNarKeys::empty()
+    };
+    let excluded: std::collections::HashSet<_> = cfg
+        .libp2p_seed_nar
+        .iter()
+        .chain(cfg.libp2p_provide_store.iter())
+        .map(|(hash, _)| *hash)
+        .collect();
+    if cfg.manages_lan_store()
+        && !cfg.lan_share_custom_builds
+        && let (Some(file), Some(store)) = (cfg.lan_supply_file(), index.as_ref())
+    {
+        daemon_libp2p::lan_metadata::BoundedLanStore::revalidate_keyless(
+            file,
+            store,
+            &lan_upstream_keys(&cfg.lan_upstream_public_keys),
+            &relay_keys,
+            &excluded,
+        )
+        .await?;
+    }
 
     // The supplier can answer direct requests as soon as the serve gate opens.
     // Check both static legs before handing either one to a networked node.
@@ -2140,7 +2213,7 @@ async fn install_provider(
     // eligibility authority (no second announce path). The store leg guarantees `index` is `Some`
     // whenever the flag is set.
     let mut post_fetch_announce: Option<Arc<dyn daemon_core::PostFetchAnnounce>> =
-        if cfg.libp2p_announce_after_fetch && !cfg.lan_share_custom_builds {
+        if cfg.libp2p_announce_after_fetch && !cfg.manages_lan_store() {
             let index = index.clone().ok_or_else(|| {
                 "internal: --libp2p-announce-after-fetch set but the store leg built no index"
                     .to_string()
@@ -2200,9 +2273,16 @@ async fn install_provider(
         )
     };
 
-    let lan_metadata = if let Some(key_file) = &cfg.lan_signing_key_file {
-        let signer = daemon_libp2p::lan_metadata::LanSigningKey::load(key_file)?;
-        if !cfg.lan_trusted_public_keys.contains(&signer.public_key()) {
+    let lan_metadata = if cfg.manages_lan_store() {
+        let signer = cfg
+            .lan_signing_key_file
+            .as_ref()
+            .map(|path| daemon_libp2p::lan_metadata::LanSigningKey::load(path))
+            .transpose()?;
+        if signer
+            .as_ref()
+            .is_some_and(|s| !cfg.lan_trusted_public_keys.contains(&s.public_key()))
+        {
             return Err("LAN signing key must match an explicitly trusted LAN public key".into());
         }
         let PublicationPlan::Lan(lan) = &plan else {
@@ -2212,6 +2292,7 @@ async fn install_provider(
             daemon_libp2p::lan_metadata::LocalLanMetadata::new(
                 daemon_libp2p::lan_metadata::LocalLanMetadataConfig {
                     signer,
+                    relay_keys,
                     diagnostics: cfg.diagnostics,
                     fabric: fabric.clone(),
                     readiness: readiness.clone(),
@@ -2226,18 +2307,9 @@ async fn install_provider(
                         cfg.libp2p_provide_store.len(),
                     )?,
                     store_dir: cfg.store_dir.clone().into(),
-                    state_file: cfg
-                        .libp2p_state_dir
-                        .as_ref()
-                        .expect("validated state directory")
-                        .join("lan-custom-supply.json"),
+                    state_file: cfg.lan_supply_file(),
                     ttl_secs,
-                    excluded: cfg
-                        .libp2p_seed_nar
-                        .iter()
-                        .chain(cfg.libp2p_provide_store.iter())
-                        .map(|(hash, _)| *hash)
-                        .collect(),
+                    excluded,
                     upstream_keys: lan_upstream_keys(&cfg.lan_upstream_public_keys),
                 },
             )?,
@@ -2245,18 +2317,13 @@ async fn install_provider(
     } else {
         None
     };
-    if lan_metadata.is_some() {
+    if cfg.lan_share_custom_builds {
         println!(
             "LAN custom-build sharing enabled: LAN peers may request locally held paths by store hash; metadata uses the configured LAN signing key."
         );
     }
     let metadata_refresh = lan_metadata.as_ref().map(|source| source.start_refresh());
-    // The holdings publisher is gated on having a store to serve, NOT on the custom
-    // signing key: a plain lan-share peer whose store leg exists (announce-after-fetch or
-    // provide-store provisions) pushes the same store index plus the NAR fingerprints of
-    // its servable provisions, so its compressed PUBLIC NARs are offloaded from the LAN.
-    // Custom-path claims stay with the signing key (the key-less publisher never claims
-    // custom paths).
+    // Static-only providers still advertise their explicit store provisions.
     let store_holdings = if lan_metadata.is_none() {
         index.clone().map(|index| {
             daemon_libp2p::lan_metadata::StoreBackedHoldings::new(
@@ -2301,7 +2368,8 @@ async fn install_provider(
                 source,
                 lan_metadata
                     .as_ref()
-                    .map(|local| local.signer.holdings_certificate(fabric.peer_id())),
+                    .and_then(|local| local.signer.as_ref())
+                    .map(|signer| signer.holdings_certificate(fabric.peer_id())),
                 TrustedNarKeys::from_lines(&cfg.lan_trusted_public_keys)
                     .map_err(|e| e.to_string())?
                     .public_keys(),
@@ -2320,6 +2388,7 @@ async fn install_provider(
     }
     let metadata_serve = lan_metadata
         .as_ref()
+        .filter(|_| cfg.lan_share_custom_builds || cfg.lan_relay_signed)
         .map(|source| {
             fabric.handle().serve_lan_metadata(
                 source.clone() as Arc<dyn fabric_libp2p::metadata::LanMetadataSource>
@@ -2922,8 +2991,9 @@ async fn main() -> ExitCode {
 
     // A LAN consumer can trust custom signatures without opting into serving
     // those outputs. Only upstream-signed paths may enter its post-fetch supply.
-    let upstream_only_sharing =
-        !cfg.lan_trusted_public_keys.is_empty() && !cfg.lan_share_custom_builds;
+    let upstream_only_sharing = !cfg.lan_trusted_public_keys.is_empty()
+        && !cfg.lan_share_custom_builds
+        && !cfg.lan_relay_signed;
     let public_allowlist = if upstream_only_sharing {
         Arc::new(PublicNarAllowlist::in_memory(
             TrustedNarKeys::from_lines([CACHE_NIXOS_ORG_KEY]).expect("built-in cache public key"),
@@ -3236,6 +3306,7 @@ async fn main() -> ExitCode {
             handle: swarm_handle.clone().expect("validated LAN swarm"),
             local: _serve_guard
                 .as_ref()
+                .filter(|_| cfg.lan_share_custom_builds || cfg.lan_relay_signed)
                 .and_then(|guard| guard.lan_metadata.clone()),
             keys: TrustedNarKeys::from_lines(&cfg.lan_trusted_public_keys)
                 .expect("validated LAN keys"),
@@ -3814,6 +3885,7 @@ mod bootstrap_guard_tests {
             no_narinfo_cache: false,
             no_nar_redirect: false,
             lan_share_custom_builds: false,
+            lan_relay_signed: false,
             lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
             lan_min_peer_bandwidth: 0,
             lan_signing_key_file: None,
@@ -5615,6 +5687,7 @@ echo complete > "$2"
             no_narinfo_cache: false,
             no_nar_redirect: false,
             lan_share_custom_builds: false,
+            lan_relay_signed: false,
             lan_holdings_encoding: fabric_libp2p::holdings::HoldingsEncoding::Exact,
             lan_min_peer_bandwidth: 0,
             lan_signing_key_file: None,
@@ -6046,6 +6119,44 @@ mod lan_custom_config_tests {
         let set = config(&["--lan-min-peer-bandwidth", "2000000"]).unwrap();
         assert_eq!(set.lan_min_peer_bandwidth, 2_000_000);
         assert!(config(&["--lan-min-peer-bandwidth", "fast"]).is_err());
+    }
+
+    #[test]
+    fn signed_relay_requires_explicit_opt_in_and_builder_trust() {
+        let flags = [
+            "--profile",
+            "lan-share",
+            "--libp2p-announce-after-fetch",
+            "--lan-relay-signed",
+            "--lan-trusted-public-key",
+            "lan-test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ];
+        assert!(config(&flags[..4]).is_err());
+        let relay = config(&flags).expect("keyless relay can carry trusted original signatures");
+        assert!(relay.lan_signing_key_file.is_none());
+        assert!(!relay.lan_share_custom_builds);
+    }
+
+    #[test]
+    fn relay_state_cannot_warm_a_public_only_provider() {
+        let mut cfg = config(&[
+            "--profile",
+            "lan-share",
+            "--libp2p-announce-after-fetch",
+            "--libp2p-state-dir",
+            "/tmp/test-state",
+            "--lan-trusted-public-key",
+            "lan-test:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ])
+        .unwrap();
+        let public = cfg.lan_supply_file().unwrap();
+        cfg.lan_relay_signed = true;
+        let relay = cfg.lan_supply_file().unwrap();
+        assert_ne!(relay, public);
+        cfg.lan_trusted_public_keys.clear();
+        assert_ne!(cfg.lan_supply_file().unwrap(), relay);
+        cfg.lan_share_custom_builds = true;
+        assert_ne!(cfg.lan_supply_file().unwrap(), public);
     }
 
     #[test]

@@ -348,6 +348,7 @@ in
       };
 
       customBuilds = {
+        relaySigned = lib.mkEnableOption "relaying existing outputs signed by trusted LAN builders without a signing key";
         enable = lib.mkEnableOption "sharing locally built outputs using an explicit LAN signing key";
         signingKeyFile = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
@@ -370,7 +371,7 @@ in
       announceAfterFetch = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Announce-after-fetch (`--libp2p-announce-after-fetch`): become a discoverable holder of what you fetch, within an integer budget. Requires `provider`. Usually set via `profile = \"public-share\"`.";
+        description = "Announce-after-fetch (`--libp2p-announce-after-fetch`): on LAN, share verified upstream-signed paths already in the store or added later, within the announce budget. Requires `provider`. Usually set via `profile = \"public-share\"`.";
       };
 
       lanHoldingsEncoding = lib.mkOption {
@@ -608,6 +609,11 @@ in
         message = "services.nix-p2p.upstream must point to a cache outside the active nix-p2p listeners.";
       }
       {
+        assertion = !lcfg.customBuilds.relaySigned ||
+          (!lcfg.customBuilds.enable && lcfg.customBuilds.trustedPublicKeys != [ ] && lcfg.announceAfterFetch);
+        message = "Keyless LAN relay requires trustedPublicKeys and announceAfterFetch with customBuilds.enable disabled.";
+      }
+      {
         assertion = !lcfg.customBuilds.enable || (lcfg.enable && profile == "lan-share"
           && lcfg.customBuilds.signingKeyFile != null && lcfg.customBuilds.trustedPublicKeys != [ ]
           && lcfg.stateDir != null);
@@ -777,6 +783,7 @@ in
             ++ lib.optionals (lcfg.lanHoldingsEncoding != null) [ "--lan-holdings-encoding" lcfg.lanHoldingsEncoding ]
             ++ lib.optionals (lcfg.lanMinPeerBandwidth != null) [ "--lan-min-peer-bandwidth" (toString lcfg.lanMinPeerBandwidth) ]
             ++ lib.optionals (!lcfg.narRedirect) [ "--no-nar-redirect" ]
+            ++ lib.optionals lcfg.customBuilds.relaySigned [ "--lan-relay-signed" ]
             ++ lib.optionals lcfg.customBuilds.enable [ "--lan-share-custom-builds" "--lan-signing-key-file" "%d/lan-signing-key" ]
             ++ lib.concatMap (k: [ "--lan-trusted-public-key" k ]) lcfg.customBuilds.trustedPublicKeys
             ++ lib.optionals (!lcfg.relayServer) [ "--libp2p-no-relay-server" ]
