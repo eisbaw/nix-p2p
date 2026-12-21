@@ -1,0 +1,4 @@
+name: nix-p2p/disclosure
+version: 0.0.1
+dependencies:
+  codeql/rust-all: 0.2.27
