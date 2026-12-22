@@ -699,6 +699,11 @@ vm-lan-codecs:
     expire_in: 30 days
     paths: [artifacts/lan-codecs/]
 
+vm-lan-chunks:
+  extends: vm-lan-codecs
+  variables:
+    LAN_VM_CHUNKS: "1"
+
 vm-lan-restart:
   extends: vm-lan-parity
   variables:
