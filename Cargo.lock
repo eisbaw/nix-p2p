@@ -1006,6 +1006,7 @@ dependencies = [
  "proc-supervisor",
  "proptest",
  "rand 0.8.7",
+ "rustix",
  "tokio",
  "tracing",
  "tracing-subscriber",

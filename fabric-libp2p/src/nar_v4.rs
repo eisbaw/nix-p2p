@@ -395,20 +395,21 @@ fn parse_hash_pair(pair: &[u8; 64]) -> (bao_tree::blake3::Hash, bao_tree::blake3
     )
 }
 
-/// One independent LZ4 block, acceleration 4. Only the encoded length
+const LZ4_MODE: lz4::block::CompressionMode = lz4::block::CompressionMode::FAST(4);
+
+/// One independent LZ4 block. Only the encoded length
 /// goes on the wire. Bao geometry supplies the exact decoded length.
-fn lz4_leaf(raw: &[u8], mut framed: Vec<u8>) -> io::Result<Vec<u8>> {
+fn lz4_leaf(
+    raw: &[u8],
+    mut framed: Vec<u8>,
+    mode: lz4::block::CompressionMode,
+) -> io::Result<Vec<u8>> {
     let bound = lz4::block::compress_bound(raw.len())?;
     if bound > MAX_ENCODED_LEAF_BYTES {
         return Err(io::Error::other("LZ4 leaf exceeds framing bound"));
     }
     framed.resize(4 + bound, 0);
-    let len = lz4::block::compress_to_buffer(
-        raw,
-        Some(lz4::block::CompressionMode::FAST(4)),
-        false,
-        &mut framed[4..],
-    )?;
+    let len = lz4::block::compress_to_buffer(raw, Some(mode), false, &mut framed[4..])?;
     framed[..4].copy_from_slice(&(len as u32).to_le_bytes());
     framed.truncate(4 + len);
     Ok(framed)
@@ -444,9 +445,20 @@ fn encoded_leaf(raw: &[u8], level: i32, mut framed: Vec<u8>) -> io::Result<Vec<u
 pub(crate) fn encode_validated<D: ReadAt, O: Outboard, W: OwnedWireSink>(
     data: D,
     outboard: O,
+    writer: W,
+    codec: WireCodec,
+    level: i32,
+) -> io::Result<(W, u64, u64)> {
+    encode_with_mode(data, outboard, writer, codec, level, LZ4_MODE)
+}
+
+fn encode_with_mode<D: ReadAt, O: Outboard, W: OwnedWireSink>(
+    data: D,
+    outboard: O,
     mut writer: W,
     codec: WireCodec,
     level: i32,
+    mode: lz4::block::CompressionMode,
 ) -> io::Result<(W, u64, u64)> {
     let tree = outboard.tree();
     let mut expected = vec![outboard.root()];
@@ -545,7 +557,7 @@ pub(crate) fn encode_validated<D: ReadAt, O: Outboard, W: OwnedWireSink>(
                     }
                     WireCodec::Zstd | WireCodec::Lz4 => {
                         framed = if codec == WireCodec::Lz4 {
-                            lz4_leaf(payload, framed)?
+                            lz4_leaf(payload, framed, mode)?
                         } else {
                             encoded_leaf(payload, level, framed)?
                         };
@@ -847,6 +859,9 @@ where
     }
     Ok(raw_bytes)
 }
+
+#[cfg(test)]
+mod sweep;
 
 #[cfg(test)]
 mod tests {
@@ -1273,8 +1288,8 @@ mod tests {
         for body in [
             oversized,
             frame[..frame.len() - 1].to_vec(),
-            lz4_leaf(&raw[..65535], Vec::new()).unwrap(),
-            lz4_leaf(&vec![19; 65536], Vec::new()).unwrap(),
+            lz4_leaf(&raw[..65535], Vec::new(), LZ4_MODE).unwrap(),
+            lz4_leaf(&vec![19; 65536], Vec::new(), LZ4_MODE).unwrap(),
         ] {
             let mut input = io::Cursor::new([body.as_slice(), COMPLETE_MARKER].concat());
             assert!(
@@ -1706,7 +1721,7 @@ mod tests {
                         corrupted[corrupt_idx] ^= 1u8 << bit;
                         let mut forged_wire = match codec {
                             WireCodec::Raw => corrupted,
-                            WireCodec::Lz4 => lz4_leaf(&corrupted, Vec::new()).unwrap(),
+                            WireCodec::Lz4 => lz4_leaf(&corrupted, Vec::new(), LZ4_MODE).unwrap(),
                             WireCodec::Zstd => encoded_leaf(&corrupted, 3, Vec::new()).unwrap(),
                         };
                         forged_wire.extend_from_slice(COMPLETE_MARKER);

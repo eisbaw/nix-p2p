@@ -305,6 +305,8 @@ def address_plan_lock(pm: str, subnets: tuple[str, ...]):
     written against). Podman refuses a second network on a subnet already in use, so
     two concurrent runs of such a topology would collide; per-run names cannot help.
 
+    Fixed-IP networks disable Podman DNS to avoid a shared port 53 dependency.
+    Multicast DNS discovery runs in the daemon and remains enabled where tested.
     The lock is an flock, so the kernel releases it when its holder dies. Every network
     on these subnets is created and removed under it, hence any key-labelled network
     still on one of `subnets` once we hold the lock belongs to a run that died without
@@ -2072,6 +2074,7 @@ class Libp2pNetnsTopology:
                     "create",
                     "--label",
                     PROJECT_LABEL,
+                    "--disable-dns",
                     "--subnet",
                     subnet,
                     net,
@@ -2576,6 +2579,7 @@ class Libp2pMdnsTopology:
                 "create",
                 "--label",
                 PROJECT_LABEL,
+                "--disable-dns",
                 "--subnet",
                 self.SUBNET,
                 self.NET,
@@ -3077,6 +3081,7 @@ class Libp2pLanShareServeTopology:
                 "create",
                 "--label",
                 PROJECT_LABEL,
+                "--disable-dns",
                 "--subnet",
                 self.SUBNET,
                 self.NET,
@@ -3601,6 +3606,7 @@ class Libp2pIsolationBridgeTopology:
                 "create",
                 "--label",
                 PROJECT_LABEL,
+                "--disable-dns",
                 "--subnet",
                 self.LAN_SUBNET,
                 self.LAN_NET,
@@ -3613,6 +3619,7 @@ class Libp2pIsolationBridgeTopology:
                 "create",
                 "--label",
                 PROJECT_LABEL,
+                "--disable-dns",
                 "--subnet",
                 self.PUB_SUBNET,
                 self.PUB_NET,
