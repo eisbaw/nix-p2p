@@ -472,6 +472,27 @@ lan-codec-sweep: _headroom _toolchain
     test -s "$rows"
     mv "$rows" artifacts/lan-codecs.csv
 
+# Sequential keyless VM comparison on the same runner. All builds start at v0.2.0.
+vm-lan-codecs: _headroom _python
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LAN_RUN="$(date -u +%s%N)-$$"
+    export LAN_RELEASE="git+file://$PWD?rev=fe0e0040a7815c14bc2d5444715f97af5acfe089"
+    root="artifacts/lan-codecs/$LAN_RUN"
+    for variant in release lz4-32 raw zstd-1; do
+        export LAN_VARIANT="$variant"
+        out=$(nix build --no-link --print-out-paths --impure --expr '
+            import ./nixos/vm-lan-codec.nix {
+              release = builtins.getFlake (builtins.getEnv "LAN_RELEASE");
+              variant = builtins.getEnv "LAN_VARIANT";
+              run = builtins.getEnv "LAN_RUN";
+            }')
+        dest="$root/$variant"
+        mkdir -p "$dest"
+        cp "$out/results.json" "$out/results.txt" "$dest/"
+        "${NIX_P2P_PYTHON}/bin/python3" scripts/lan_codec_vm.py "$dest/results.json" | tee "$dest/summary.csv"
+    done
+
 # Fresh signed and keyless full-store measurements, including a provider restart.
 vm-lan-parity: _headroom
     #!/usr/bin/env bash

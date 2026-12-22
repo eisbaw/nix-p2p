@@ -675,6 +675,23 @@ lan-codec-sweep:
     expire_in: 30 days
     paths: [artifacts/lan-codecs.csv]
 
+vm-lan-codecs:
+  stage: vm
+  needs: []
+  timeout: 2h
+  resource_group: vm-tournament
+  tags: [linux/nix, kvm]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+  script:
+    - nix develop -c just vm-lan-codecs
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths: [artifacts/lan-codecs/]
+
 vm-lan-parity:
   stage: vm
   needs: []

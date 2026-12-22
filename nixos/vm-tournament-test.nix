@@ -55,7 +55,7 @@
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
 , closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null
 , arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false
-, loadNote ? null, pairedCold ? false, parity ? null }:
+, loadNote ? null, pairedCold ? false, parity ? null, recordPeerBytes ? false }:
 
 let
   lib = pkgs.lib;
@@ -146,7 +146,8 @@ let
     # request_timing=debug: per-phase timings of every request (upstream connect/reuse);
     # serve_decline=debug: which serve bound declined a peer's NAR request.
     systemd.services.nix-p2p-daemon.environment.RUST_LOG = "info,narinfo_race=debug,request_timing=debug,serve_decline=debug,fabric_libp2p::metadata=debug"
-      + lib.optionalString (parity != null) ",fabric_libp2p::holdings=debug";
+      + lib.optionalString (parity != null) ",fabric_libp2p::holdings=debug"
+      + lib.optionalString (recordPeerBytes && n == 2) ",fabric_libp2p::nar=debug";
     services.nix-p2p = {
       enable = true;
       # Path-specific readiness diagnostics stay inside the disposable supplier.
@@ -197,7 +198,7 @@ let
     lan_rtt_ms = lanRttMs;
     runs = runs;
     min_fetched = minFetched;
-    inherit arms parity;
+    inherit arms parity recordPeerBytes;
     probe_links = probeLinks && parity == null;
     paired_cold = pairedCold;
     holdings_encoding = holdingsEncoding;
@@ -567,7 +568,7 @@ pkgs.testers.runNixOSTest {
         for m in (consumer, peer):
             cpu, mem, peak = daemon_usage(m)
             usage[m.name] = {
-                "daemon_cpu_ms": cpu - usage_before[m][0] if cpu >= 0 else None,
+                "daemon_cpu_ms": cpu - usage_before[m][0] if cpu >= 0 and usage_before[m][0] >= 0 else None,
                 "daemon_memory_bytes": mem,
                 "daemon_memory_peak_bytes": peak,
             }
