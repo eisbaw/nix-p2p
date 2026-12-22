@@ -479,7 +479,7 @@ vm-lan-codecs: _headroom _python
     export LAN_RUN="$(date -u +%s%N)-$$"
     export LAN_RELEASE="git+file://$PWD?rev=fe0e0040a7815c14bc2d5444715f97af5acfe089"
     root="artifacts/lan-codecs/$LAN_RUN"
-    for variant in release lz4-32 raw zstd-1; do
+    for variant in zstd-1 raw lz4-32 lz4-1 release; do
         export LAN_VARIANT="$variant"
         out=$(nix build --no-link --print-out-paths --impure --expr '
             import ./nixos/vm-lan-codec.nix {

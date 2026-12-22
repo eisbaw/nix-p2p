@@ -11,6 +11,10 @@ let
         --replace-fail 'lz4_enabled: true,' 'lz4_enabled: false,' \
         --replace-fail 'zstd_enabled: true,' 'zstd_enabled: false,'
     '';
+    lz4-1 = ''
+      substituteInPlace fabric-libp2p/src/nar_v4.rs \
+        --replace-fail 'CompressionMode::FAST(4)' 'CompressionMode::FAST(1)'
+    '';
     lz4-32 = ''
       substituteInPlace fabric-libp2p/src/nar_v4.rs \
         --replace-fail 'CompressionMode::FAST(4)' 'CompressionMode::FAST(32)'

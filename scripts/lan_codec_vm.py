@@ -6,7 +6,13 @@ import sys
 from pathlib import Path
 from statistics import median
 
-CODECS = {"release": "lz4", "raw": "raw", "lz4-32": "lz4", "zstd-1": "zstd"}
+CODECS = {
+    "release": "lz4",
+    "raw": "raw",
+    "lz4-1": "lz4",
+    "lz4-32": "lz4",
+    "zstd-1": "zstd",
+}
 
 
 def measure(run, codec):
