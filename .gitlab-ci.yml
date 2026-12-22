@@ -699,6 +699,11 @@ vm-lan-codecs:
     expire_in: 30 days
     paths: [artifacts/lan-codecs/]
 
+vm-lan-zstd:
+  extends: vm-lan-codecs
+  variables:
+    LAN_ZSTD_BASE: "293269619b81582e88042b9c21398de21120a870"
+
 vm-lan-chunks:
   extends: vm-lan-codecs
   variables:

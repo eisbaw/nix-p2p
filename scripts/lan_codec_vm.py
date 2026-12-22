@@ -14,6 +14,7 @@ CODECS = {
     "lz4-1": "lz4",
     "lz4-32": "lz4",
     "zstd-1": "zstd",
+    "zstd-1-head": "zstd",
 }
 
 
