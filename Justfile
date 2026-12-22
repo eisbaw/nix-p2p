@@ -477,6 +477,7 @@ vm-lan-codecs: _headroom _python
     #!/usr/bin/env bash
     set -euo pipefail
     export LAN_RUN="$(date -u +%s%N)-$$"
+    "${NIX_P2P_PYTHON}/bin/python3" scripts/test_lan_codec_vm.py
     export LAN_RELEASE="git+file://$PWD?rev=fe0e0040a7815c14bc2d5444715f97af5acfe089"
     root="artifacts/lan-codecs/$LAN_RUN"
     for variant in zstd-1 raw lz4-32 lz4-1 release; do

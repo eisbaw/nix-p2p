@@ -264,6 +264,7 @@ pkgs.testers.runNixOSTest {
   };
 
   testScript = ''
+    import hashlib
     import json
     import os
     import pathlib
@@ -490,6 +491,8 @@ pkgs.testers.runNixOSTest {
             return int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else 0
         nars = [l for l in lines if " /nar/" in l]
         by_daemon = [l for l in nars if " Nix/" not in l]
+        # Fingerprint the multiset, preserving retries but ignoring concurrent arrival order.
+        nix_paths = sorted(l.split('"')[1].split()[1] for l in nars if " Nix/" in l)
         # Trailing "$msec $request_time" (seconds, 3 decimals) as integer ms; a request
         # started at its end minus its duration.
         def to_ms(v):
@@ -517,6 +520,7 @@ pkgs.testers.runNixOSTest {
             "narinfo": sum(".narinfo " in l for l in lines),
             "nar": len(nars),
             "nar_via_daemon": len(by_daemon),
+            "nix_paths_sha256": hashlib.sha256(json.dumps(nix_paths).encode()).hexdigest(),
             "nar_bytes_via_daemon": sum(nar_bytes(l) for l in by_daemon),
             "nar_bytes_by_nix": sum(nar_bytes(l) for l in nars if " Nix/" in l),
         }
