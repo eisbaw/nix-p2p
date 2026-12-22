@@ -246,13 +246,27 @@ pub fn negotiate_serve_codec(
 /// result is an UNSIGNED transport encoding - the peer re-derives the signed identity from the
 /// decoded bytes.
 ///
-/// Current `/nar/4` serving does not use this whole-NAR helper: it creates one bounded
-/// [`StreamingZstdEncoder`] per authenticated Bao leaf. This bulk helper remains for the
+/// Current `/nar/4` serving uses [`ZstdFrameEncoder`] on authenticated leaves.
+/// This whole-input helper remains for the
 /// offline measurement harness (`measure_link_compression.rs`) and codec tests, where one
 /// deterministic whole-input frame is wanted. For the same input, bulk and streamed
 /// production both yield a standard frame decoded identically by [`BoundedZstdDecoder`].
 pub fn compress_zstd(raw: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
     zstd::bulk::compress(raw, level)
+}
+
+/// Reuse the compressor workspace across independent frames in one response.
+/// Each call emits a self-contained frame into the caller's bounded buffer.
+pub struct ZstdFrameEncoder(zstd::bulk::Compressor<'static>);
+
+impl ZstdFrameEncoder {
+    pub fn new(level: i32) -> std::io::Result<Self> {
+        zstd::bulk::Compressor::new(level).map(Self)
+    }
+
+    pub fn encode(&mut self, raw: &[u8], out: &mut [u8]) -> std::io::Result<usize> {
+        self.0.compress_to_buffer(raw, out)
+    }
 }
 
 /// One compression output block: the scratch a single encode step drains into. The compress-side
@@ -264,8 +278,7 @@ const ENCODE_BLOCK: usize = 128 * 1024;
 /// [`BoundedZstdDecoder`]. It drives the low-level encoder in bounded scratch and produces
 /// one standard zstd frame across any number of [`compress_block`](Self::compress_block)
 /// calls followed by [`finish`](Self::finish). Some callers can drain early output between
-/// blocks; `/nar/4` instead uses one instance for each already-authenticated 64-KiB leaf and
-/// retains that bounded frame until its u32 length prefix is known.
+/// blocks. Use [`ZstdFrameEncoder`] for independent frames with known input sizes.
 pub struct StreamingZstdEncoder {
     encoder: Encoder<'static>,
     /// One reusable output block; a single encode step drains at most this many bytes at a time.

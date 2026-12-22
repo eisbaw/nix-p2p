@@ -203,7 +203,8 @@ fn measure_chunks(
                 WireCodec::Zstd => {
                     let mut out = Vec::new();
                     let mut encoder =
-                        StreamingZstdEncoder::new(level, Some(part.len() as u64)).unwrap();
+                        peer_fabric::StreamingZstdEncoder::new(level, Some(part.len() as u64))
+                            .unwrap();
                     encoder.compress_block(part, &mut out).unwrap();
                     encoder.finish(&mut out).unwrap();
                     out
