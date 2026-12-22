@@ -708,6 +708,15 @@ vm-lan-restart:
       when: manual
       allow_failure: true
 
+vm-lan-transfer:
+  extends: vm-lan-parity
+  variables:
+    LAN_TRANSFER_BASE: "61561516a0d7137306d2410ac4cecc143cd57958"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+
 vm-lan-parity:
   stage: vm
   needs: []

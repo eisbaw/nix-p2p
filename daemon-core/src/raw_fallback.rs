@@ -957,7 +957,7 @@ impl BoundedRawPeer {
             let mut sent: u64 = 0;
             let body_started = tokio::time::Instant::now();
             let mut since_bytes = body_started;
-            let mut first_byte: Option<tokio::time::Instant> = None;
+            let mut first_frame = None;
             let why = loop {
                 // The response body owns cancellation: the client hanging up drops the
                 // receiving end of `tx`, and the peer read selects on that closure, so a
@@ -987,22 +987,23 @@ impl BoundedRawPeer {
                     }
                     Some(Ok(frame)) => match frame.into_data() {
                         Ok(data) if !data.is_empty() => {
-                            let body = first_byte.get_or_insert_with(tokio::time::Instant::now);
-                            // A peer whose projected finish is later than the upstream's
-                            // measured estimate is replaced by it - a chunk just inside the
-                            // gap bound is progress, but not acceptable progress.
+                            // Measure from the end of the first frame to the end of this
+                            // one. Keep the continuation offset at the forwarded prefix.
+                            let received = sent.saturating_add(data.len() as u64);
+                            let (start, initial) = *first_frame
+                                .get_or_insert_with(|| (tokio::time::Instant::now(), received));
                             if peer_later_than_upstream(
-                                body.elapsed(),
-                                sent,
-                                nar_size_bytes.saturating_sub(sent),
+                                start.elapsed(),
+                                received - initial,
+                                nar_size_bytes.saturating_sub(received),
                                 upstream_ms,
                             ) {
                                 break format!(
-                                    "at {sent} of {nar_size_bytes} bytes it projects a later \
+                                    "at {received} of {nar_size_bytes} bytes it projects a later \
                                      finish than the upstream"
                                 );
                             }
-                            sent += data.len() as u64;
+                            sent = received;
                             since_bytes = tokio::time::Instant::now();
                             // Past NarSize the verified body has already failed. At
                             // NarSize the body is whole: mark the channel's end at the
