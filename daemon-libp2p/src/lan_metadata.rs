@@ -1241,6 +1241,51 @@ impl<K: std::hash::Hash + Eq + Clone> KeyedLocks<K> {
     }
 }
 
+/// Single-use handoff between the pre-network supply check and the initial
+/// holdings scan. No entries are read from disk or carried across restarts.
+/// Larger registries continue through the existing bounded batch lookup.
+#[derive(Default)]
+pub struct KeylessRestart {
+    answers: HashMap<PathBuf, Box<[u8]>>,
+    payload_bytes: usize,
+}
+
+impl KeylessRestart {
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    fn retain(&mut self, path: &std::path::Path, bytes: Vec<u8>) {
+        if self.answers.len() >= Self::MAX_ENTRIES
+            || bytes.len() > Self::MAX_BYTES - self.payload_bytes
+        {
+            return;
+        }
+        self.payload_bytes += bytes.len();
+        self.answers
+            .insert(path.to_owned(), bytes.into_boxed_slice());
+    }
+
+    fn take_verified(
+        &mut self,
+        path: &std::path::Path,
+        upstream: &TrustedNarKeys,
+        relay: &TrustedNarKeys,
+    ) -> Option<(NarHashKey, u64, Box<[u8]>)> {
+        use daemon_core::public_allowlist::prove_public;
+        let bytes = self.answers.remove(path)?;
+        let proof = prove_public(&bytes, upstream)
+            .or_else(|_| prove_public(&bytes, relay))
+            .ok()?;
+        let signed_path = bytes
+            .strip_prefix(b"StorePath: ")?
+            .split(|&b| b == b'\n')
+            .next()?;
+        (proof.store_hash == indexed_path_hash(path)?
+            && signed_path == path.as_os_str().as_encoded_bytes())
+        .then_some((proof.nar_hash, proof.nar_size, bytes))
+    }
+}
+
 /// What `nix path-info --json` says about one path, as needed for a LAN narinfo.
 struct PathMeta {
     nar_hash: NarHashKey,
@@ -1635,7 +1680,7 @@ impl LocalLanMetadata {
             println!("LAN verified metadata published path={path_text}");
         }
         if !self
-            .remember_alias_answer(hash, &path, nar_hash, &bytes)
+            .remember_alias_answer(hash, &path, nar_hash, size, &bytes)
             .await
         {
             return Err("alias retired during publication");
@@ -1683,14 +1728,15 @@ impl LocalLanMetadata {
         hash: &str,
         path: &std::path::Path,
         nar_hash: NarHashKey,
+        size: u64,
         bytes: &[u8],
     ) -> bool {
         let state = self.aliases.state.lock().await;
-        if !state
-            .paths
-            .get(hash)
-            .is_some_and(|alias| alias.key == nar_hash && alias.path.as_path() == path)
-        {
+        if !state.paths.get(hash).is_some_and(|alias| {
+            alias.key == nar_hash
+                && alias.path.as_path() == path
+                && alias.derived.nar_size_uncompressed_nar == size
+        }) {
             return false;
         }
         self.remember_answer(hash, path, nar_hash, bytes);
@@ -1725,6 +1771,13 @@ impl LocalLanMetadata {
     /// it holds without a first slow lookup. A single recovery worker owned by
     /// this task retries persisted aliases that missed the startup deadline.
     pub fn start_store_index(self: &Arc<Self>) -> fabric_libp2p::metadata::LanMetadataServer {
+        self.start_store_index_with(KeylessRestart::default())
+    }
+
+    pub fn start_store_index_with(
+        self: &Arc<Self>,
+        restart: KeylessRestart,
+    ) -> fabric_libp2p::metadata::LanMetadataServer {
         let source = self.clone();
         fabric_libp2p::metadata::LanMetadataServer::new(tokio::spawn(async move {
             let started = std::time::Instant::now();
@@ -1733,7 +1786,7 @@ impl LocalLanMetadata {
                 tracing::warn!(%error, "LAN store index build failed");
                 tokio::time::sleep(STORE_INDEX_POLL).await;
             }
-            let _recovery = source.restore_persisted_aliases().await;
+            let _recovery = source.restore_persisted_aliases(restart).await;
             tracing::info!(
                 paths = source.store_len(),
                 servable = source.servable_len(),
@@ -1993,6 +2046,7 @@ impl LocalLanMetadata {
     /// new admissions, even when every registry slot is occupied.
     async fn restore_persisted_aliases(
         self: &Arc<Self>,
+        restart: KeylessRestart,
     ) -> Option<fabric_libp2p::metadata::LanMetadataServer> {
         // A store entry can itself be a dangling symlink. Only definite
         // absence permits dropping it from conservative classification.
@@ -2000,9 +2054,12 @@ impl LocalLanMetadata {
             .aliases
             .existing_paths(|path| !matches!(StorePath::try_exists_at(path), Ok(false)))
             .await;
-        if tokio::time::timeout(LAN_METADATA_TIMEOUT, self.sign_persisted_aliases(&paths))
-            .await
-            .is_err()
+        if tokio::time::timeout(
+            LAN_METADATA_TIMEOUT,
+            self.sign_persisted_aliases(&paths, restart),
+        )
+        .await
+        .is_err()
         {
             tracing::warn!("LAN persisted metadata exceeded startup deadline");
         }
@@ -2033,7 +2090,9 @@ impl LocalLanMetadata {
                 if pending.is_empty() {
                     return;
                 }
-                source.sign_persisted_aliases(&pending).await;
+                source
+                    .sign_persisted_aliases(&pending, KeylessRestart::default())
+                    .await;
             }
             let remaining = source
                 .answers
@@ -2048,13 +2107,28 @@ impl LocalLanMetadata {
         Some(fabric_libp2p::metadata::LanMetadataServer::new(worker))
     }
 
-    async fn sign_persisted_aliases(&self, paths: &[PathBuf]) {
+    async fn sign_persisted_aliases(&self, paths: &[PathBuf], mut restart: KeylessRestart) {
         for chunk in paths.chunks(PATH_INFO_BATCH) {
             tokio::task::yield_now().await;
-            let texts: Vec<String> = chunk
-                .iter()
-                .filter_map(|p| p.to_str().map(str::to_owned))
-                .collect();
+            let mut texts = Vec::new();
+            for path in chunk {
+                if self.signer.is_none()
+                    && let Some((key, size, bytes)) =
+                        restart.take_verified(path, &self.upstream_keys, &self.relay_keys)
+                    && let Some(hash) = indexed_path_hash(path)
+                    && self
+                        .remember_alias_answer(hash, path, key, size, &bytes)
+                        .await
+                {
+                    continue;
+                }
+                if let Some(name) = path.to_str() {
+                    texts.push(name.to_owned());
+                }
+            }
+            if texts.is_empty() {
+                continue;
+            }
             for (path, info) in self.lookup_batch(&texts).await {
                 let Some(meta) = parse_path_info(&info) else {
                     continue;
@@ -2074,6 +2148,7 @@ impl LocalLanMetadata {
                     hash,
                     std::path::Path::new(&path),
                     meta.nar_hash,
+                    meta.size,
                     &bytes,
                 )
                 .await;
@@ -2988,7 +3063,7 @@ impl BoundedLanStore {
         upstream: &TrustedNarKeys,
         relay: &TrustedNarKeys,
         excluded: &HashSet<NarHashKey>,
-    ) -> Result<(), String> {
+    ) -> Result<KeylessRestart, String> {
         use daemon_core::IndexStore;
         let entries = Self::new(file.clone(), MAX_LAN_SERVABLE_PATHS)
             .load()
@@ -3001,6 +3076,7 @@ impl BoundedLanStore {
         )?;
         let paths = aliases.paths_snapshot();
         let mut rejected = Vec::new();
+        let mut restart = KeylessRestart::default();
         for chunk in paths.chunks(PATH_INFO_BATCH) {
             let names: Vec<_> = chunk.iter().filter_map(|path| path.to_str()).collect();
             let infos: HashMap<_, _> =
@@ -3014,15 +3090,17 @@ impl BoundedLanStore {
                 let name = path.to_str().ok_or("invalid LAN store path")?;
                 let hash = indexed_path_hash(path).ok_or("invalid LAN alias")?;
                 let alias = state.paths.get(hash).ok_or("missing LAN alias")?;
-                if !infos
+                if let Some(bytes) = infos
                     .get(name)
                     .and_then(parse_path_info)
-                    .is_some_and(|meta| {
+                    .filter(|meta| {
                         meta.nar_hash == alias.key
                             && meta.size == alias.derived.nar_size_uncompressed_nar
-                            && meta.for_supply(name, None, upstream, relay).is_some()
                     })
+                    .and_then(|meta| meta.for_supply(name, None, upstream, relay))
                 {
+                    restart.retain(path, bytes);
+                } else {
                     rejected.push(hash.to_owned());
                 }
             }
@@ -3053,7 +3131,7 @@ impl BoundedLanStore {
                 index.unregister(&entry.key).map_err(|e| e.to_string())?;
             }
         }
-        Ok(())
+        Ok(restart)
     }
 
     /// Reserve the supply files before loading or registering static paths.
@@ -3735,6 +3813,51 @@ mod tests {
         assert!(lan_only_metadata(&only_lan, &lan_keys, &upstream_keys));
         assert!(!lan_only_metadata(&forged, &lan_keys, &upstream_keys));
         assert!(!lan_only_metadata(&carried, &lan_keys, &upstream_keys));
+    }
+
+    #[test]
+    fn restart_answers_are_bound_to_exact_paths_and_current_authority() {
+        let path = "/nix/store/00000000000000000000000000000000-output";
+        let other = "/nix/store/00000000000000000000000000000000-renamed";
+        let hash = NarHashKey::from_raw_nar(b"x");
+        let origin = origin_signer();
+        let trusted = TrustedNarKeys::from_lines([origin.public_key()]).unwrap();
+        let none = TrustedNarKeys::empty();
+        let signed = origin.sign(path, hash, 1, &[], &[]);
+        let mut restart = KeylessRestart::default();
+        restart.retain(other.as_ref(), signed.clone());
+        assert!(
+            restart
+                .take_verified(other.as_ref(), &trusted, &none)
+                .is_none()
+        );
+        restart.retain(path.as_ref(), signed.clone());
+        assert!(restart.take_verified(path.as_ref(), &none, &none).is_none());
+        for (upstream, relay) in [(&trusted, &none), (&none, &trusted)] {
+            restart.retain(path.as_ref(), signed.clone());
+            let (key, size, bytes) = restart
+                .take_verified(path.as_ref(), upstream, relay)
+                .unwrap();
+            assert_eq!((key, size, bytes.as_ref()), (hash, 1, signed.as_slice()));
+            assert!(
+                restart
+                    .take_verified(path.as_ref(), upstream, relay)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn restart_handoff_bounds_payload_and_entry_count() {
+        let mut restart = KeylessRestart::default();
+        for n in 0..=KeylessRestart::MAX_ENTRIES {
+            restart.retain(format!("path-{n}").as_ref(), vec![1]);
+        }
+        assert_eq!(restart.answers.len(), KeylessRestart::MAX_ENTRIES);
+        let mut restart = KeylessRestart::default();
+        restart.retain("full".as_ref(), vec![0; KeylessRestart::MAX_BYTES]);
+        restart.retain("extra".as_ref(), vec![1]);
+        assert_eq!(restart.answers.len(), 1);
     }
 
     #[test]
@@ -5660,6 +5783,7 @@ mod tests {
                     &old[..32],
                     &source.store_dir.join(old),
                     NarHashKey::from_raw_nar(b"old"),
+                    3,
                     &original,
                 )
                 .await

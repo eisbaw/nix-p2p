@@ -692,6 +692,15 @@ vm-lan-codecs:
     expire_in: 30 days
     paths: [artifacts/lan-codecs/]
 
+vm-lan-restart:
+  extends: vm-lan-parity
+  variables:
+    LAN_RESTART_CHECK: "1"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+
 vm-lan-parity:
   stage: vm
   needs: []

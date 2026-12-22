@@ -55,7 +55,8 @@
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
 , closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null
 , arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false
-, loadNote ? null, pairedCold ? false, parity ? null, recordPeerBytes ? false }:
+, loadNote ? null, pairedCold ? false, parity ? null, recordPeerBytes ? false
+, checkRestartLookups ? false, releaseControl ? false }:
 
 let
   lib = pkgs.lib;
@@ -127,6 +128,14 @@ let
   ipWan = n: "192.168.2.${toString n}";
   upstreamUrl = "http://${ipWan 3}";
 
+  # Measure real Nix invocations inside the disposable supplier. Retain the
+  # resolved binary so the probe cannot change which Nix package is executed.
+  nixProbe = pkgs.writeShellScriptBin "nix" ''
+    if [[ " $* " == *" path-info "* ]]; then
+      printf '%s\n' "$@" >> /var/lib/nix-p2p/restart-lookups
+    fi
+    exec "$VM_REAL_NIX" "$@"
+  '';
   lanShareNode = n: { ... }: {
     imports = [ module ];
     virtualisation.vlans = [ 1 2 ];
@@ -152,6 +161,11 @@ let
       enable = true;
       # Path-specific readiness diagnostics stay inside the disposable supplier.
       package = if parity != null && n == 2 then pkgs.writeShellScriptBin "daemon-libp2p" ''
+        ${lib.optionalString checkRestartLookups ''
+          export VM_REAL_NIX="$(command -v nix)"
+          export PATH="${nixProbe}/bin:$PATH"
+          : > /var/lib/nix-p2p/restart-lookups
+        ''}
         exec ${lib.getExe daemonLibp2p} --diagnostics "$@"
       '' else daemonLibp2p;
       upstream = upstreamUrl;
@@ -198,7 +212,7 @@ let
     lan_rtt_ms = lanRttMs;
     runs = runs;
     min_fetched = minFetched;
-    inherit arms parity recordPeerBytes;
+    inherit arms parity recordPeerBytes checkRestartLookups releaseControl;
     probe_links = probeLinks && parity == null;
     paired_cold = pairedCold;
     holdings_encoding = holdingsEncoding;
@@ -626,20 +640,44 @@ pkgs.testers.runNixOSTest {
                 seen, last_change = now, time.monotonic_ns()
         return (time.monotonic_ns() - start) // 1_000_000
 
+    restart_samples = []
+
+    def restart_supplier():
+        start = time.monotonic_ns()
+        peer.succeed("systemctl restart nix-p2p-daemon.service")
+        peer.wait_until_succeeds(
+            "id=$(systemctl show -p InvocationID --value nix-p2p-daemon.service); "
+            "journalctl _SYSTEMD_INVOCATION_ID=$id -o cat --no-pager "
+            "| grep -F 'LAN store index built'", timeout=180
+        )
+        settled = (time.monotonic_ns() - start) // 1_000_000
+        if P["checkRestartLookups"]:
+            from collections import Counter
+            queries = Counter(peer.succeed("cat /var/lib/nix-p2p/restart-lookups").splitlines())
+            checked = [queries[path] for path in order if queries[path]]
+            assert len(checked) > len(order) // 2, "restart did not revalidate a majority of the closure"
+            # Measure both ends on the guest monotonic clock. The test driver's
+            # one-second readiness polling is too coarse for this comparison.
+            launched = int(peer.succeed("systemctl show -p ExecMainStartTimestampMonotonic --value nix-p2p-daemon.service"))
+            event = json.loads(peer.succeed(
+                "id=$(systemctl show -p InvocationID --value nix-p2p-daemon.service); "
+                "journalctl _SYSTEMD_INVOCATION_ID=$id -o json --no-pager --grep='LAN store index built' -n 1"
+            ))
+            elapsed_us = int(event["__MONOTONIC_TIMESTAMP"]) - launched
+            assert elapsed_us > 0 and launched > 0
+            restart_samples.append({"index_us": elapsed_us, "lookups": dict(Counter(checked))})
+            print(f"Restart sample: {restart_samples[-1]}")
+            expected = 2 if P["releaseControl"] else 1
+            assert set(checked) == {expected}, f"unexpected keyless restart lookups: {dict(Counter(checked))}"
+        return settled
+
     results = {}
     settle_ms = {}
     for arm in ARMS:
         if arm == "half":
             settle_ms[arm] = peer_holds(half)
         elif arm == "restarted":
-            restart_start = time.monotonic_ns()
-            peer.succeed("systemctl restart nix-p2p-daemon.service")
-            peer.wait_until_succeeds(
-                "id=$(systemctl show -p InvocationID --value nix-p2p-daemon.service); "
-                "journalctl _SYSTEMD_INVOCATION_ID=$id -o cat --no-pager "
-                "| grep -F 'LAN store index built'", timeout=180
-            )
-            settle_ms[arm] = (time.monotonic_ns() - restart_start) // 1_000_000
+            settle_ms[arm] = restart_supplier()
             peer.succeed("nix-store --check-validity " + " ".join(order))
         elif arm == "full":
             settle_ms[arm] = peer_holds(order)
@@ -828,6 +866,12 @@ pkgs.testers.runNixOSTest {
             }
             print(f"link probe: {link_probe}")
 
+    if P["checkRestartLookups"]:
+        # Additional restarts come after all transfers to avoid priming their caches.
+        for _ in range(4):
+            restart_supplier()
+            peer.sleep(1)
+
     direct = results["direct"]
     for arm, r in results.items():
         r["cold_vs_direct_pct"] = r["cold_median_ms"] * 100 // direct["cold_median_ms"]
@@ -848,6 +892,7 @@ pkgs.testers.runNixOSTest {
         "shaping_check": shaping_check,
         "link_probe": link_probe,
         "peer_settle_ms": settle_ms,
+        "restart_samples": restart_samples,
         "lan_ping_summary": lan_probe,
         "arms": results,
     }

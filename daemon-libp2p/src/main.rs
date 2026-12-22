@@ -2008,7 +2008,7 @@ async fn install_provider(
         .chain(cfg.libp2p_provide_store.iter())
         .map(|(hash, _)| *hash)
         .collect();
-    if cfg.manages_lan_store()
+    let restart = if cfg.manages_lan_store()
         && !cfg.lan_share_custom_builds
         && let (Some(file), Some(store)) = (cfg.lan_supply_file(), index.as_ref())
     {
@@ -2019,8 +2019,10 @@ async fn install_provider(
             &relay_keys,
             &excluded,
         )
-        .await?;
-    }
+        .await?
+    } else {
+        Default::default()
+    };
 
     // The supplier can answer direct requests as soon as the serve gate opens.
     // Check both static legs before handing either one to a networked node.
@@ -2335,7 +2337,7 @@ async fn install_provider(
         None
     };
     let store_index = match (&lan_metadata, &store_holdings) {
-        (Some(source), _) => Some(source.start_store_index()),
+        (Some(source), _) => Some(source.start_store_index_with(restart)),
         (None, Some(publisher)) => Some(publisher.start()),
         (None, None) => None,
     };
