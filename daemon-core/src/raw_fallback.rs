@@ -3146,6 +3146,46 @@ mod tests {
         ));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn arriving_final_leaf_needs_no_upstream_continuation() {
+        use peer_fabric::transfer_stats::{Sample, TransferStats, UPSTREAM};
+
+        let raw = &nar()[..128 * 1024];
+        let chunks = raw.chunks(64 * 1024).map(<[u8]>::to_vec).collect();
+        let mut source = bounded(Peer::Trickles(Duration::from_millis(120), chunks), raw);
+        source.body_idle = Duration::from_secs(1);
+        let origin = Arc::new(Narinfos {
+            body: Some(upstream_narinfo(raw, "nar/f.nar.zst", "zstd")),
+            asked: Mutex::new(Vec::new()),
+        });
+        let stats = Box::leak(Box::new(TransferStats::new()));
+        stats.record(
+            UPSTREAM,
+            Sample {
+                ttfb_ms: 10,
+                bytes: 1_000_000,
+                total_ms: 110,
+            },
+        );
+        let upstream = Arc::get_mut(&mut source.upstream).unwrap();
+        upstream.stats = stats;
+        upstream.narinfo = origin.clone();
+        let response = source
+            .resolve(
+                &raw_key_for(raw),
+                Some(SignedNarSize::from_verified_narinfo(raw.len() as u64)),
+            )
+            .await
+            .unwrap();
+        let (got, end) = delivered(response).await;
+        assert!(
+            origin.asked.lock().unwrap().is_empty(),
+            "started an upstream lookup after the last peer leaf arrived"
+        );
+        end.unwrap();
+        assert_eq!(got, raw);
+    }
+
     /// A peer that trickles - one 1 KB chunk every 900 ms, just inside the 1 s body-gap
     /// bound - is replaced by the upstream once its projected finish is later than the
     /// upstream's measured estimate, within that estimate. Old rule: only the gap bound
