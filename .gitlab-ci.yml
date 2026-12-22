@@ -675,6 +675,13 @@ lan-codec-sweep:
     expire_in: 30 days
     paths: [artifacts/lan-codecs.csv]
 
+lan-chunk-sweep:
+  extends: lan-codec-sweep
+  variables:
+    LAN_CHUNKS: "1"
+  artifacts:
+    paths: [artifacts/lan-chunks.csv]
+
 vm-lan-codecs:
   stage: vm
   needs: []
