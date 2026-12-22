@@ -499,7 +499,9 @@ vm-lan-parity: _headroom
     set -euo pipefail
     export LAN_RUN="$(date -u +%s%N)-$$"
     export LAN_FLAKE="git+file://$PWD?rev=$(git rev-parse HEAD)"
-    for profile in keyless signed; do
+    profiles=(keyless signed)
+    if [[ "${LAN_RESTART_CHECK:-}" == 1 ]]; then profiles=(keyless); fi
+    for profile in "${profiles[@]}"; do
         export LAN_PROFILE="$profile"
         out=$(nix build --no-link --print-out-paths --impure --expr '
             let
@@ -511,7 +513,9 @@ vm-lan-parity: _headroom
               loadNote = builtins.getEnv "LAN_RUN";
               parity = builtins.getEnv "LAN_PROFILE";
               probeLinks = true;
-              arms = if builtins.getEnv "LAN_SMOKE" == "1"
+              checkRestartLookups = builtins.getEnv "LAN_RESTART_CHECK" == "1";
+              recordPeerBytes = builtins.getEnv "LAN_RESTART_CHECK" == "1";
+              arms = if builtins.getEnv "LAN_SMOKE" == "1" || builtins.getEnv "LAN_RESTART_CHECK" == "1"
                 then [ "direct" "full" "restarted" ]
                 else [ "direct" "none" "half" "full" "restarted" "frozen" ];
               runs = if builtins.getEnv "LAN_SMOKE" == "1" then 1 else 3;

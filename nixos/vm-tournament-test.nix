@@ -55,7 +55,8 @@
 { pkgs, daemonLibp2p, lanRttMs ? 1, runs ? 3
 , closureFile ? ./vm-tournament/closure.json, minFetched ? 100, holdingsEncoding ? null
 , arms ? [ "direct" "none" "half" "full" "frozen" ], probeLinks ? false
-, loadNote ? null, pairedCold ? false, parity ? null, recordPeerBytes ? false }:
+, loadNote ? null, pairedCold ? false, parity ? null, recordPeerBytes ? false
+, checkRestartLookups ? false }:
 
 let
   lib = pkgs.lib;
@@ -127,6 +128,14 @@ let
   ipWan = n: "192.168.2.${toString n}";
   upstreamUrl = "http://${ipWan 3}";
 
+  # Measure real Nix invocations inside the disposable supplier. Retain the
+  # resolved binary so the probe cannot change which Nix package is executed.
+  nixProbe = pkgs.writeShellScriptBin "nix" ''
+    if [[ " $* " == *" path-info "* ]]; then
+      printf '%s\n' "$@" >> /var/lib/nix-p2p/restart-lookups
+    fi
+    exec "$VM_REAL_NIX" "$@"
+  '';
   lanShareNode = n: { ... }: {
     imports = [ module ];
     virtualisation.vlans = [ 1 2 ];
@@ -152,6 +161,11 @@ let
       enable = true;
       # Path-specific readiness diagnostics stay inside the disposable supplier.
       package = if parity != null && n == 2 then pkgs.writeShellScriptBin "daemon-libp2p" ''
+        ${lib.optionalString checkRestartLookups ''
+          export VM_REAL_NIX="$(command -v nix)"
+          export PATH="${nixProbe}/bin:$PATH"
+          : > /var/lib/nix-p2p/restart-lookups
+        ''}
         exec ${lib.getExe daemonLibp2p} --diagnostics "$@"
       '' else daemonLibp2p;
       upstream = upstreamUrl;
@@ -198,7 +212,7 @@ let
     lan_rtt_ms = lanRttMs;
     runs = runs;
     min_fetched = minFetched;
-    inherit arms parity recordPeerBytes;
+    inherit arms parity recordPeerBytes checkRestartLookups;
     probe_links = probeLinks && parity == null;
     paired_cold = pairedCold;
     holdings_encoding = holdingsEncoding;
@@ -640,6 +654,13 @@ pkgs.testers.runNixOSTest {
                 "| grep -F 'LAN store index built'", timeout=180
             )
             settle_ms[arm] = (time.monotonic_ns() - restart_start) // 1_000_000
+            if P["checkRestartLookups"]:
+                from collections import Counter
+                queries = Counter(peer.succeed("cat /var/lib/nix-p2p/restart-lookups").splitlines())
+                checked = [queries[path] for path in order if queries[path]]
+                assert len(checked) > len(order) // 2, "restart did not revalidate a majority of the closure"
+                print(f"Restart path-info histogram: {dict(Counter(checked))}")
+                assert max(checked) == 1, f"duplicate keyless restart lookups: {dict(Counter(checked))}"
             peer.succeed("nix-store --check-validity " + " ".join(order))
         elif arm == "full":
             settle_ms[arm] = peer_holds(order)
