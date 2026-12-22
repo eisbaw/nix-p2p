@@ -415,9 +415,16 @@ fn lz4_leaf(
     Ok(framed)
 }
 
+#[cfg(test)]
+thread_local! {
+    static ZSTD_CONTEXTS: Cell<usize> = const { Cell::new(0) };
+}
+
 fn encoded_leaf(raw: &[u8], level: i32, mut framed: Vec<u8>) -> io::Result<Vec<u8>> {
     framed.clear();
     framed.extend_from_slice(&[0u8; 4]);
+    #[cfg(test)]
+    ZSTD_CONTEXTS.set(ZSTD_CONTEXTS.get() + 1);
     let mut encoder = StreamingZstdEncoder::new(level, Some(raw.len() as u64))?;
     encoder.compress_block(raw, &mut framed)?;
     encoder.finish(&mut framed)?;
@@ -883,6 +890,30 @@ mod tests {
         let mut body = Vec::new();
         encode_validated(raw, &outboard, &mut body, codec, 3).unwrap();
         (outboard, body)
+    }
+
+    #[test]
+    fn zstd_context_is_created_once_per_transfer() {
+        let raw = vec![0x5a; 4 * BAO_BLOCK_SIZE.bytes() + 17];
+        for codec in [WireCodec::Raw, WireCodec::Lz4, WireCodec::Zstd] {
+            ZSTD_CONTEXTS.set(0);
+            let (outboard, mut body) = encoded(&raw, codec);
+            body.extend_from_slice(COMPLETE_MARKER);
+            let mut decoded = Vec::new();
+            decode_verified(
+                &mut io::Cursor::new(body),
+                outboard.root,
+                raw.len() as u64,
+                codec,
+                |leaf| {
+                    decoded.extend_from_slice(&leaf);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(decoded == raw);
+            assert_eq!(ZSTD_CONTEXTS.get(), usize::from(codec == WireCodec::Zstd));
+        }
     }
 
     #[test]
