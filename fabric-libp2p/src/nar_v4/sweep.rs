@@ -101,6 +101,16 @@ fn measure_lan_codecs() {
     // Positive LZ4 parameters select FAST acceleration, negative select HC.
     arms.extend([1, 2, 4, 8, 16, 32, 64, -3, -9].map(|n| (Lz4, n)));
     arms.extend([-12, -6, -3, -1, 1, 2, 3, 5, 9].map(|n| (Zstd, n)));
+    let chunks = std::env::var_os("LAN_CHUNKS").is_some();
+    let sizes: &[usize] = if chunks {
+        &[64, 128, 256, 512, 1024]
+    } else {
+        &[0]
+    };
+    let mut settings: Vec<_> = arms
+        .into_iter()
+        .flat_map(|(codec, level)| sizes.iter().map(move |kib| (codec, level, kib * 1024)))
+        .collect();
     let mut files: Vec<_> = fs::read_dir(std::env::var_os("LAN_CORPUS").unwrap())
         .unwrap()
         .map(|f| f.unwrap().path())
@@ -109,7 +119,16 @@ fn measure_lan_codecs() {
     assert!(!files.is_empty());
     let mut rows =
         io::BufWriter::new(fs::File::create(std::env::var_os("LAN_ROWS").unwrap()).unwrap());
-    writeln!(rows, "path,trial,codec,level,raw_bytes,body_bytes,encode_wall_ns,encode_cpu_ns,decode_wall_ns,decode_cpu_ns").unwrap();
+    let sizes = if chunks {
+        "chunk_bytes,raw_bytes,compressed_bytes"
+    } else {
+        "raw_bytes,body_bytes"
+    };
+    writeln!(
+        rows,
+        "path,trial,codec,level,{sizes},encode_wall_ns,encode_cpu_ns,decode_wall_ns,decode_cpu_ns"
+    )
+    .unwrap();
     let mut total = 0;
     for file in &files {
         let raw = fs::read(file).unwrap();
@@ -118,8 +137,13 @@ fn measure_lan_codecs() {
         let name = file.file_name().unwrap().to_str().unwrap();
         let outboard = create_outboard(&mut io::Cursor::new(&raw), size).unwrap();
         for trial in 0..3 {
-            arms.rotate_left(7);
-            for &(codec, level) in &arms {
+            settings.rotate_left(7);
+            for &(codec, level, chunk) in &settings {
+                if chunks {
+                    let (bytes, ew, ec, dw, dc) = measure_chunks(&raw, codec, level, chunk);
+                    writeln!(rows,"{name},{trial},{codec:?},{level},{chunk},{size},{bytes},{ew},{ec},{dw},{dc}").unwrap();
+                    continue;
+                }
                 let (body, ew, ec) = timed(|| sweep_body(&raw, &outboard, codec, level));
                 let mut decoded = Vec::with_capacity(raw.len());
                 let (_, dw, dc) = timed(|| {
@@ -152,6 +176,60 @@ fn measure_lan_codecs() {
     println!(
         "Verified {} NARs ({total} bytes) across {} settings",
         files.len(),
-        arms.len()
+        settings.len()
     );
+}
+
+/// Isolate independent compression blocks from Bao geometry, I/O and network scheduling.
+/// Keep each NAR separate, including its short tail. Never send these blocks to a peer.
+#[cfg(target_os = "linux")]
+fn measure_chunks(
+    raw: &[u8],
+    codec: WireCodec,
+    level: i32,
+    chunk: usize,
+) -> (usize, u128, i128, u128, i128) {
+    let (blocks, ew, ec) = timed(|| {
+        raw.chunks(chunk)
+            .map(|part| match codec {
+                WireCodec::Lz4 => {
+                    let mode = if level < 0 {
+                        CompressionMode::HIGHCOMPRESSION(-level)
+                    } else {
+                        CompressionMode::FAST(level)
+                    };
+                    compress(part, Some(mode), false).unwrap()
+                }
+                WireCodec::Zstd => {
+                    let mut out = Vec::new();
+                    let mut encoder =
+                        StreamingZstdEncoder::new(level, Some(part.len() as u64)).unwrap();
+                    encoder.compress_block(part, &mut out).unwrap();
+                    encoder.finish(&mut out).unwrap();
+                    out
+                }
+                WireCodec::Raw => part.to_vec(),
+            })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(blocks.len(), raw.len().div_ceil(chunk));
+    let (decoded, dw, dc) = timed(|| {
+        blocks
+            .iter()
+            .zip(raw.chunks(chunk))
+            .map(|(block, part)| match codec {
+                WireCodec::Lz4 => lz4::block::decompress(block, Some(part.len() as i32)).unwrap(),
+                WireCodec::Zstd => {
+                    let mut decoder =
+                        BoundedZstdDecoder::with_window_log_max(part.len() as u64, chunk.ilog2())
+                            .unwrap();
+                    decoder.push(block).unwrap();
+                    decoder.finish().unwrap()
+                }
+                WireCodec::Raw => block.clone(),
+            })
+            .collect::<Vec<_>>()
+    });
+    assert!(decoded.iter().map(Vec::as_slice).eq(raw.chunks(chunk)));
+    (blocks.iter().map(Vec::len).sum(), ew, ec, dw, dc)
 }

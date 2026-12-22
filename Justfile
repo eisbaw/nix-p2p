@@ -470,7 +470,11 @@ lan-codec-sweep: _headroom _toolchain
     LAN_CORPUS="$corpus" LAN_ROWS="$rows" \
         cargo test --release --locked -p fabric-libp2p --lib nar_v4::sweep::measure_lan_codecs -- --exact --ignored --nocapture
     test -s "$rows"
-    mv "$rows" artifacts/lan-codecs.csv
+    if [[ -v LAN_CHUNKS ]]; then
+        mv "$rows" artifacts/lan-chunks.csv
+    else
+        mv "$rows" artifacts/lan-codecs.csv
+    fi
 
 # Sequential keyless VM comparison on the same runner. All builds start at v0.2.0.
 vm-lan-codecs: _headroom _python
