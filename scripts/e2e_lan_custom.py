@@ -262,6 +262,7 @@ def scenario_lan_custom(ctx, expect, private_bootstrap=False):
                 "network",
                 "create",
                 "--internal",
+                "--disable-dns",
                 "--subnet",
                 subnet,
                 "--label",
