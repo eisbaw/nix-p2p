@@ -500,16 +500,22 @@ vm-lan-parity: _headroom
     export LAN_RUN="$(date -u +%s%N)-$$"
     export LAN_FLAKE="git+file://$PWD?rev=$(git rev-parse HEAD)"
     profiles=(keyless signed)
-    if [[ "${LAN_RESTART_CHECK:-}" == 1 ]]; then profiles=(keyless); fi
+    if [[ "${LAN_RESTART_CHECK:-}" == 1 ]]; then profiles=(release keyless); fi
     for profile in "${profiles[@]}"; do
         export LAN_PROFILE="$profile"
+        export LAN_BINARY="$LAN_FLAKE"
+        if [[ "$profile" == release ]]; then
+            export LAN_PROFILE=keyless
+            export LAN_BINARY="git+file://$PWD?rev=fe0e0040a7815c14bc2d5444715f97af5acfe089"
+        fi
         out=$(nix build --no-link --print-out-paths --impure --expr '
             let
               f = builtins.getFlake (builtins.getEnv "LAN_FLAKE");
               system = "x86_64-linux";
             in import ./nixos/vm-tournament-test.nix {
               pkgs = import f.inputs.nixpkgs { inherit system; overlays = [ (import f.inputs.rust-overlay) ]; };
-              daemonLibp2p = f.packages.${system}.daemon-libp2p;
+              daemonLibp2p = (builtins.getFlake (builtins.getEnv "LAN_BINARY")).packages.${system}.daemon-libp2p;
+              releaseControl = builtins.getEnv "LAN_BINARY" != builtins.getEnv "LAN_FLAKE";
               loadNote = builtins.getEnv "LAN_RUN";
               parity = builtins.getEnv "LAN_PROFILE";
               probeLinks = true;
