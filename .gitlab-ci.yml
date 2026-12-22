@@ -660,6 +660,21 @@ bench-stream:
   script:
     - nix develop -c just bench-stream
 
+lan-codec-sweep:
+  stage: test
+  needs: []
+  timeout: 90m
+  resource_group: vm-tournament
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+  script:
+    - nix develop -c just lan-codec-sweep
+  artifacts:
+    expire_in: 30 days
+    paths: [artifacts/lan-codecs.csv]
+
 vm-lan-parity:
   stage: vm
   needs: []

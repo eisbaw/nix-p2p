@@ -455,6 +455,23 @@ vm-tournament-lock *ARGS: _python
 vm-tournament-measure: _python
     "${NIX_P2P_PYTHON}/bin/python3" scripts/vm_tournament_cdn.py measure
 
+# Compare verified /nar/4 body codecs on every NAR in the locked mpv closure.
+lan-codec-sweep: _headroom _toolchain
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LAN_FLAKE="git+file://$PWD?rev=$(git rev-parse HEAD)"
+    corpus=$(nix build --no-link --print-out-paths --impure --expr '
+        let f = builtins.getFlake (builtins.getEnv "LAN_FLAKE");
+        in import ./nixos/lan-codec-corpus.nix {
+          pkgs = import f.inputs.nixpkgs { system = builtins.currentSystem; };
+        }')
+    mkdir -p artifacts
+    rows=$(mktemp "$PWD/artifacts/lan-codecs.XXXXXXXX")
+    LAN_CORPUS="$corpus" LAN_ROWS="$rows" \
+        cargo test --release --locked -p fabric-libp2p --lib nar_v4::sweep::measure_lan_codecs -- --exact --ignored --nocapture
+    test -s "$rows"
+    mv "$rows" artifacts/lan-codecs.csv
+
 # Fresh signed and keyless full-store measurements, including a provider restart.
 vm-lan-parity: _headroom
     #!/usr/bin/env bash
