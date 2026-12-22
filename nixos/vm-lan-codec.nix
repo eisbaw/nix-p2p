@@ -1,5 +1,5 @@
-# Only disposable VM builds get policy changes. Start every variant from
-# the identical v0.2.0 package, including its original dependency closure.
+# Only disposable VM builds get policy changes. The caller pins the package
+# and dependency closure for each revision under comparison.
 { release, variant, run }:
 let
   system = "x86_64-linux";

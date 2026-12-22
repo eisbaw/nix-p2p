@@ -476,7 +476,7 @@ lan-codec-sweep: _headroom _toolchain
         mv "$rows" artifacts/lan-codecs.csv
     fi
 
-# Sequential keyless VM comparison on the same runner. All builds start at v0.2.0.
+# Sequential keyless VM comparison on the same runner. Defaults to v0.2.0.
 vm-lan-codecs: _headroom _python
     #!/usr/bin/env bash
     set -euo pipefail
@@ -487,14 +487,21 @@ vm-lan-codecs: _headroom _python
     variants=(zstd-1 raw lz4-32 lz4-1 release)
     if [[ "${LAN_VM_CHUNKS:-}" == 1 ]]; then
         variants=(release lz4-128k zstd-1-128k zstd-1)
+    elif [[ -n "${LAN_ZSTD_BASE:-}" ]]; then
+        [[ "$LAN_ZSTD_BASE" =~ ^[0-9a-f]{40}$ ]]
+        export LAN_RELEASE="git+file://$PWD?rev=$LAN_ZSTD_BASE"
+        variants=(zstd-1 zstd-1-head)
     fi
     for variant in "${variants[@]}"; do
-        export LAN_VARIANT="$variant"
+        if [[ "$variant" == zstd-1-head ]]; then
+            export LAN_RELEASE="git+file://$PWD?rev=$(git rev-parse HEAD)"
+        fi
+        export LAN_VARIANT="${variant%-head}" LAN_SAMPLE="$LAN_RUN-$variant"
         out=$(nix build --no-link --print-out-paths --impure --expr '
             import ./nixos/vm-lan-codec.nix {
               release = builtins.getFlake (builtins.getEnv "LAN_RELEASE");
               variant = builtins.getEnv "LAN_VARIANT";
-              run = builtins.getEnv "LAN_RUN";
+              run = builtins.getEnv "LAN_SAMPLE";
             }')
         dest="$root/$variant"
         mkdir -p "$dest"

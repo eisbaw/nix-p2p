@@ -18,7 +18,7 @@ use bao_tree::{BaoTree, BlockSize, ChunkRanges};
 use bytes::Bytes;
 #[cfg(test)]
 use peer_fabric::compress_zstd;
-use peer_fabric::{BoundedZstdDecoder, DecodeError, StreamingZstdEncoder, WireCodec};
+use peer_fabric::{BoundedZstdDecoder, DecodeError, WireCodec, ZstdFrameEncoder};
 
 /// 64 KiB raw leaves: BLAKE3's 1-KiB chunks grouped by `2^6`.
 pub(crate) const BAO_BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(6);
@@ -415,24 +415,20 @@ fn lz4_leaf(
     Ok(framed)
 }
 
-fn encoded_leaf(raw: &[u8], level: i32, mut framed: Vec<u8>) -> io::Result<Vec<u8>> {
-    framed.clear();
-    framed.extend_from_slice(&[0u8; 4]);
-    let mut encoder = StreamingZstdEncoder::new(level, Some(raw.len() as u64))?;
-    encoder.compress_block(raw, &mut framed)?;
-    encoder.finish(&mut framed)?;
-    let encoded_len = framed
-        .len()
-        .checked_sub(4)
-        .ok_or_else(|| io::Error::other("zstd leaf framing lost its fixed length prefix"))?;
-    if encoded_len > MAX_ENCODED_LEAF_BYTES {
-        return Err(io::Error::other(format!(
-            "zstd encoded leaf was {encoded_len} B, over fixed {MAX_ENCODED_LEAF_BYTES} B bound"
-        )));
-    }
-    let encoded_len = u32::try_from(encoded_len)
-        .map_err(|_| io::Error::other("encoded leaf length does not fit u32"))?;
-    framed[..4].copy_from_slice(&encoded_len.to_le_bytes());
+#[cfg(test)]
+thread_local! {
+    static ZSTD_CONTEXTS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn encoded_leaf(
+    raw: &[u8],
+    encoder: &mut ZstdFrameEncoder,
+    mut framed: Vec<u8>,
+) -> io::Result<Vec<u8>> {
+    framed.resize(4 + MAX_ENCODED_LEAF_BYTES, 0);
+    let len = encoder.encode(raw, &mut framed[4..])?;
+    framed[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    framed.truncate(4 + len);
     Ok(framed)
 }
 
@@ -470,6 +466,13 @@ fn encode_with_mode<D: ReadAt, O: Outboard, W: OwnedWireSink>(
     let mut raw = Vec::with_capacity(leaf_size + depth * 64);
     let mut framed = Vec::new();
     let mut proof = Vec::new();
+    let mut zstd = if codec == WireCodec::Zstd {
+        #[cfg(test)]
+        ZSTD_CONTEXTS.set(ZSTD_CONTEXTS.get() + 1);
+        Some(ZstdFrameEncoder::new(level)?)
+    } else {
+        None
+    };
     if codec != WireCodec::Raw {
         framed.reserve_exact(MAX_ENCODED_LEAF_BYTES + 4);
         proof.reserve_exact(64);
@@ -556,10 +559,9 @@ fn encode_with_mode<D: ReadAt, O: Outboard, W: OwnedWireSink>(
                         wire_bytes = next_wire_bytes;
                     }
                     WireCodec::Zstd | WireCodec::Lz4 => {
-                        framed = if codec == WireCodec::Lz4 {
-                            lz4_leaf(payload, framed, mode)?
-                        } else {
-                            encoded_leaf(payload, level, framed)?
+                        framed = match zstd.as_mut() {
+                            Some(encoder) => encoded_leaf(payload, encoder, framed)?,
+                            None => lz4_leaf(payload, framed, mode)?,
                         };
                         let next_wire_bytes = checked_add_bytes(
                             wire_bytes,
@@ -883,6 +885,30 @@ mod tests {
         let mut body = Vec::new();
         encode_validated(raw, &outboard, &mut body, codec, 3).unwrap();
         (outboard, body)
+    }
+
+    #[test]
+    fn zstd_context_is_created_once_per_transfer() {
+        let raw = vec![0x5a; 4 * BAO_BLOCK_SIZE.bytes() + 17];
+        for codec in [WireCodec::Raw, WireCodec::Lz4, WireCodec::Zstd] {
+            ZSTD_CONTEXTS.set(0);
+            let (outboard, mut body) = encoded(&raw, codec);
+            body.extend_from_slice(COMPLETE_MARKER);
+            let mut decoded = Vec::new();
+            decode_verified(
+                &mut io::Cursor::new(body),
+                outboard.root,
+                raw.len() as u64,
+                codec,
+                |leaf| {
+                    decoded.extend_from_slice(&leaf);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(decoded == raw);
+            assert_eq!(ZSTD_CONTEXTS.get(), usize::from(codec == WireCodec::Zstd));
+        }
     }
 
     #[test]
@@ -1722,7 +1748,7 @@ mod tests {
                         let mut forged_wire = match codec {
                             WireCodec::Raw => corrupted,
                             WireCodec::Lz4 => lz4_leaf(&corrupted, Vec::new(), LZ4_MODE).unwrap(),
-                            WireCodec::Zstd => encoded_leaf(&corrupted, 3, Vec::new()).unwrap(),
+                            WireCodec::Zstd => encoded_leaf(&corrupted, &mut ZstdFrameEncoder::new(3).unwrap(), Vec::new()).unwrap(),
                         };
                         forged_wire.extend_from_slice(COMPLETE_MARKER);
                         let mut exposed = Vec::new();

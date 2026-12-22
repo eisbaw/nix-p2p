@@ -86,6 +86,31 @@ fn timed<T>(run: impl FnOnce() -> T) -> (T, u128, i128) {
     (result, start.elapsed().as_nanos(), cost)
 }
 
+/// Compare only the frame encoder, alternating order within each NAR and
+/// checking the complete sequence of length-prefixed frames outside timing.
+#[cfg(target_os = "linux")]
+fn zstd_frames(raw: &[u8], level: i32, reuse: bool) -> Vec<u8> {
+    let mut output = Vec::with_capacity(raw.len());
+    let mut framed = Vec::with_capacity(MAX_ENCODED_LEAF_BYTES + 4);
+    let mut encoder = reuse.then(|| ZstdFrameEncoder::new(level).unwrap());
+    for leaf in raw.chunks(BAO_BLOCK_SIZE.bytes()) {
+        if let Some(enc) = encoder.as_mut() {
+            framed = encoded_leaf(leaf, enc, framed).unwrap();
+        } else {
+            framed.clear();
+            framed.extend_from_slice(&[0; 4]);
+            let mut enc =
+                peer_fabric::StreamingZstdEncoder::new(level, Some(leaf.len() as u64)).unwrap();
+            enc.compress_block(leaf, &mut framed).unwrap();
+            enc.finish(&mut framed).unwrap();
+            let len = (framed.len() - 4) as u32;
+            framed[..4].copy_from_slice(&len.to_le_bytes());
+        }
+        output.extend_from_slice(&framed);
+    }
+    output
+}
+
 /// Single-threaded Bao body CPU and wall time. Excludes outboard preparation,
 /// store reads, network waits, allocation of the consumer's destination and
 /// the final equality assertion. The VM comparison covers those system costs.
@@ -117,6 +142,28 @@ fn measure_lan_codecs() {
         .collect();
     files.sort();
     assert!(!files.is_empty());
+    if !chunks {
+        for level in [1, 3] {
+            for trial in 0..4 {
+                let mut times = [(0u128, 0i128); 2];
+                for (i, file) in files.iter().enumerate() {
+                    let raw = fs::read(file).unwrap();
+                    let first = (trial + i) % 2;
+                    let (a, aw, ac) = timed(|| zstd_frames(&raw, level, first == 1));
+                    let (b, bw, bc) = timed(|| zstd_frames(&raw, level, first == 0));
+                    assert!(a == b, "Zstd frame mismatch for {file:?} at level {level}");
+                    times[first].0 += aw;
+                    times[first].1 += ac;
+                    times[1 - first].0 += bw;
+                    times[1 - first].1 += bc;
+                }
+                println!(
+                    "ZSTD-PAIR level={level} trial={trial} (wall_ns,cpu_ns) fresh={:?} reuse={:?}",
+                    times[0], times[1]
+                );
+            }
+        }
+    }
     let mut rows =
         io::BufWriter::new(fs::File::create(std::env::var_os("LAN_ROWS").unwrap()).unwrap());
     let sizes = if chunks {
@@ -203,7 +250,8 @@ fn measure_chunks(
                 WireCodec::Zstd => {
                     let mut out = Vec::new();
                     let mut encoder =
-                        StreamingZstdEncoder::new(level, Some(part.len() as u64)).unwrap();
+                        peer_fabric::StreamingZstdEncoder::new(level, Some(part.len() as u64))
+                            .unwrap();
                     encoder.compress_block(part, &mut out).unwrap();
                     encoder.finish(&mut out).unwrap();
                     out
