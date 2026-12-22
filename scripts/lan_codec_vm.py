@@ -8,6 +8,8 @@ from statistics import median
 
 CODECS = {
     "release": "lz4",
+    "lz4-128k": "lz4",
+    "zstd-1-128k": "zstd",
     "raw": "raw",
     "lz4-1": "lz4",
     "lz4-32": "lz4",
