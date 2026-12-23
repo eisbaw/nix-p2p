@@ -20,22 +20,22 @@ One mechanism, three uses: trustless CDN offload, a LAN cache with no server, an
 
 ## LAN performance
 
-A full **keyless** LAN peer delivered a **1.83–1.91× warm speedup** over direct upstream. After restarting the peer with persistent state, it delivered **1.86–1.91×**. Public paths keep their upstream signatures. The supplier needs no builder signing key.
+A full **keyless** LAN peer delivered a **1.9× warm speedup** over direct upstream, including after a restart with persistent state. Public paths keep their upstream signatures. The supplier needs no builder signing key.
 
-Each cell shows the range across two NixOS VM comparisons at `3c8eea25` using the same 182-path `mpv` closure. Each factor divides the median direct time by the median time with nix-p2p in that profile and run, with three samples per median. Higher is better.
+Each cell averages the speedups from two NixOS VM runs at `3c8eea25` using the same 182-path `mpv` closure. For each run, we divided the median direct time by the median time with nix-p2p, using three samples per median. Higher is better.
 
 | LAN peer | Keyless cold | Keyless warm | Signing enabled cold | Signing enabled warm |
 | --- | ---: | ---: | ---: | ---: |
-| Direct upstream | 1.00× | 1.00× | 1.00× | 1.00× |
-| Empty | 0.96× | 1.00× | 0.93–0.95× | 1.00–1.01× |
-| Half (91 paths) | 1.19–1.46× | 1.55–1.62× | 1.47–1.51× | 1.59–1.60× |
-| Full (182 paths) | 1.56–1.64× | 1.83–1.91× | 1.56–1.59× | 1.67–1.70× |
-| Full after restart | 1.73–1.76× | 1.86–1.91× | 1.57–1.64× | 1.75–1.83× |
-| Frozen | 0.94–0.97× | 1.00× | 0.94–0.95× | 1.00× |
+| Direct upstream | 1.0× | 1.0× | 1.0× | 1.0× |
+| Empty | 1.0× | 1.0× | 0.9× | 1.0× |
+| Half (91 paths) | 1.3× | 1.6× | 1.5× | 1.6× |
+| Full (182 paths) | 1.6× | 1.9× | 1.6× | 1.7× |
+| Full after restart | 1.7× | 1.9× | 1.6× | 1.8× |
+| Frozen | 1.0× | 1.0× | 0.9× | 1.0× |
 
-**Cold** clears the consumer's Nix and daemon metadata caches. **Warm** retains them. Both fetch the NAR bodies again. Timings start after peer readiness checks. Restart to index readiness took an additional 2.36–2.39 seconds keyless and 1.39–1.40 seconds with signing enabled. The keyless supplier rechecks persisted aliases against current store metadata and trust.
+**Cold** clears the consumer's Nix and daemon metadata caches. **Warm** retains them. Both fetch the NAR bodies again. Timings start after peer readiness checks. Restart to index readiness took an additional 2.4 seconds keyless and 1.4 seconds with signing enabled. The keyless supplier rechecks persisted aliases against current store metadata and trust.
 
-The test shapes upstream to [46 ms RTT and 9.26 MB/s](nixos/vm-tournament/cdn-link.json) with a 1 ms LAN RTT target. Results depend on host load and fallback decisions. In one cold sample after restart the consumer made 154 upstream NAR requests for the 182-path closure despite having a full keyless peer. In the repeat run the three cold samples made 0, 2 and 3 upstream requests.
+The test shapes upstream to [46 ms RTT and 9.3 MB/s](nixos/vm-tournament/cdn-link.json) with a 1 ms LAN RTT target. Results depend on host load and fallback decisions. In one cold sample after restart the consumer made 154 upstream NAR requests for the 182-path closure despite having a full keyless peer. In the repeat run the three cold samples made 0, 2 and 3 upstream requests.
 
 <details>
 <summary>Reproduce the comparison on x86_64 Linux with KVM</summary>
